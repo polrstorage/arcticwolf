@@ -26,7 +26,8 @@ bridge; the client mounts the server's `/data` export and runs the upstream
 POSIX read/write suite. Build inputs live under `nfstest/`:
 
 - `nfstest/server/Dockerfile` — server image (`container build`).
-- `nfstest/client/Dockerfile` — nfstest client image.
+- `nfstest/client/Dockerfile` — nfstest client image; CI builds the same one
+  with docker in `ci/nfstest.sh`.
 - `nfstest/kernel/` — a Linux kernel `Image` rebuilt from Apple's own kernel
   config with `CONFIG_NFS_FS=y` (the default Apple kernel has no NFS client).
   `make nfstest-kernel` builds it once and caches it in `nfstest/kernel/out/`.
