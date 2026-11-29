@@ -14,6 +14,8 @@ use tracing::{debug, warn};
 
 use crate::fsal::NfsBackend;
 use crate::metrics::Metrics;
+use crate::protocol::v3::nfs::NfsMessage;
+use crate::protocol::v3::reply::to_rpc_reply;
 use crate::protocol::v3::rpc::rpc_call_msg;
 use crate::rpc::auth::Credentials;
 
@@ -140,7 +142,9 @@ pub async fn dispatch(
         }
         13 => {
             // RMDIR - remove directory
-            rmdir::handle_rmdir(xid, args_data, backend, cred).await
+            let args = NfsMessage::deserialize_rmdir3args(args_data)?;
+            let reply = rmdir::handle_rmdir(&args, backend, cred).await;
+            to_rpc_reply(xid, &reply)
         }
         14 => {
             // RENAME - rename file or directory
@@ -248,6 +252,42 @@ mod tests {
             .await
             .expect("NULL must succeed");
         assert_eq!(metrics.nfs_ops.null.load(Relaxed), 1);
+    }
+
+    /// RMDIR through the dispatcher: the arguments come off the wire, the
+    /// handler runs, and its typed reply goes back as bytes.
+    #[tokio::test]
+    async fn rmdir_is_decoded_run_and_encoded() {
+        use crate::fsal::ExportRegistry;
+        use crate::protocol::v3::nfs::{RMDIR3args, fhandle3, filename3};
+        use std::os::unix::fs::PermissionsExt;
+        use xdr_codec::Pack;
+
+        let (backend, dir) = test_backend();
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        // The export squashes root to nobody: let anyone change the directory.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let mut args = Vec::new();
+        RMDIR3args {
+            dir: fhandle3(backend.root_handle_for("/data").unwrap()),
+            name: filename3("empty".to_string()),
+        }
+        .pack(&mut args)
+        .unwrap();
+
+        let reply = dispatch(
+            &make_nfs_call(13),
+            &args,
+            &backend,
+            &Metrics::new(),
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply[24..28], [0, 0, 0, 0], "NFS3_OK after the RPC header");
+        assert!(!dir.path().join("empty").exists());
     }
 
     #[tokio::test]

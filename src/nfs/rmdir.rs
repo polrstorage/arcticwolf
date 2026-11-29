@@ -2,40 +2,24 @@
 //
 // Remove a directory from a parent directory
 
-use anyhow::Result;
-use bytes::BytesMut;
 use tracing::{debug, warn};
 
 use crate::fsal::NfsBackend;
-use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
-use crate::protocol::v3::rpc::RpcMessage;
+use crate::protocol::v3::nfs::{NfsMessage, RMDIR3args, fattr3, nfsstat3};
+use crate::protocol::v3::reply::{RmdirReply, WccData};
 use crate::rpc::auth::Credentials;
 
 /// Handle NFS RMDIR request
 ///
 /// Removes a directory from the specified parent directory. The directory
 /// must be empty to be removed successfully.
-///
-/// # Arguments
-/// * `xid` - Transaction ID from RPC call
-/// * `args_data` - Serialized RMDIR3args
-/// * `filesystem` - Filesystem instance
-///
-/// # Returns
-/// Serialized RPC reply with RMDIR3res
 pub async fn handle_rmdir(
-    xid: u32,
-    args_data: &[u8],
+    args: &RMDIR3args,
     filesystem: &dyn NfsBackend,
     cred: &Credentials,
-) -> Result<BytesMut> {
-    debug!("NFS RMDIR: xid={}", xid);
-
-    // Parse arguments
-    let args = NfsMessage::deserialize_rmdir3args(args_data)?;
-
+) -> RmdirReply {
     debug!(
-        "  parent dir handle: {} bytes, dirname: {}",
+        "NFS RMDIR: parent dir handle: {} bytes, dirname: {}",
         args.dir.0.len(),
         args.name.0
     );
@@ -43,7 +27,7 @@ pub async fn handle_rmdir(
     // Reject rmdir against handles whose export is configured read_only.
     if let Err(status) = super::access_check::check_writable(filesystem, &args.dir.0) {
         debug!("RMDIR denied: parent dir belongs to a read-only export");
-        return create_rmdir_response(xid, status, None);
+        return reply(status, None);
     }
 
     // Removing an entry needs write + search permission on the directory,
@@ -59,7 +43,7 @@ pub async fn handle_rmdir(
         Ok(attrs) => attrs,
         Err(status) => {
             debug!("RMDIR denied: {:?}", status);
-            return create_rmdir_response(xid, status, None);
+            return reply(status, None);
         }
     };
     if let Err(status) =
@@ -67,11 +51,8 @@ pub async fn handle_rmdir(
             .await
     {
         debug!("RMDIR denied by sticky bit");
-        return create_rmdir_response(xid, status, Some(NfsMessage::fsal_to_fattr3(&dir_attrs)));
+        return reply(status, Some(NfsMessage::fsal_to_fattr3(&dir_attrs)));
     }
-
-    // Get parent directory attributes before removal (for wcc_data)
-    let _dir_before = filesystem.getattr(&args.dir.0).await.ok();
 
     // Perform rmdir operation
     match filesystem.rmdir(&args.dir.0, &args.name.0).await {
@@ -84,11 +65,11 @@ pub async fn handle_rmdir(
                 Err(e) => {
                     warn!("Failed to get parent dir attributes after rmdir: {}", e);
                     // Continue anyway, removal succeeded
-                    return create_rmdir_response(xid, nfsstat3::NFS3_OK, None);
+                    return reply(nfsstat3::NFS3_OK, None);
                 }
             };
 
-            create_rmdir_response(xid, nfsstat3::NFS3_OK, Some(dir_after))
+            reply(nfsstat3::NFS3_OK, Some(dir_after))
         }
         Err(e) => {
             warn!("RMDIR failed for '{}': {}", args.name.0, e);
@@ -127,173 +108,117 @@ pub async fn handle_rmdir(
                 .ok()
                 .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
 
-            create_rmdir_response(xid, status, dir_after)
+            reply(status, dir_after)
         }
     }
 }
 
-/// Create RMDIR response
-fn create_rmdir_response(
-    xid: u32,
-    status: nfsstat3,
-    dir_attr: Option<crate::protocol::v3::nfs::fattr3>,
-) -> Result<BytesMut> {
-    use xdr_codec::Pack;
-
-    let mut buf = Vec::new();
-
-    // 1. nfsstat3 status
-    (status as i32).pack(&mut buf)?;
-
-    // 2. wcc_data (parent directory)
-    // wcc_data = pre_op_attr + post_op_attr
-
-    // 2.1 pre_op_attr (before the operation) - we don't track this, so send FALSE
-    false.pack(&mut buf)?; // pre_op_attr: attributes_follow = FALSE
-
-    // 2.2 post_op_attr (after the operation)
-    match dir_attr {
-        Some(attr) => {
-            true.pack(&mut buf)?; // post_op_attr: attributes_follow = TRUE
-            attr.pack(&mut buf)?;
-        }
-        None => {
-            false.pack(&mut buf)?; // post_op_attr: attributes_follow = FALSE
-        }
-    }
-
-    let res_data = BytesMut::from(&buf[..]);
-
-    debug!(
-        "RMDIR response: status={:?}, response size: {} bytes",
+/// The reply for `status`. The directory's attributes from before the call
+/// are never reported, only those from after it when they are known.
+fn reply(status: nfsstat3, dir_after: Option<fattr3>) -> RmdirReply {
+    RmdirReply {
         status,
-        res_data.len()
-    );
-
-    RpcMessage::create_success_reply_with_data(xid, res_data)
+        dir_wcc: WccData {
+            before: None,
+            after: dir_after,
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsal::Filesystem;
     use crate::fsal::local::LocalFilesystem;
+    use crate::protocol::v3::nfs::{fhandle3, filename3};
     use std::fs;
-    use std::path::PathBuf;
+    use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn test_rmdir() {
-        // Create test directory
-        let test_dir = PathBuf::from("/tmp/nfs_test_rmdir");
-        let _ = fs::remove_dir_all(&test_dir);
-        fs::create_dir_all(&test_dir).unwrap();
+    /// An export rooted in a fresh temporary directory.
+    fn export() -> (TempDir, LocalFilesystem) {
+        let root = TempDir::new().unwrap();
+        let fs = LocalFilesystem::new(root.path().to_str().unwrap().to_string(), 1).unwrap();
+        (root, fs)
+    }
 
-        // Create an empty directory to remove
-        let target_dir = test_dir.join("emptydir");
-        fs::create_dir(&target_dir).unwrap();
+    /// RMDIR of `name` in the directory `dir` names.
+    fn rmdir_args(dir: Vec<u8>, name: &str) -> RMDIR3args {
+        RMDIR3args {
+            dir: fhandle3(dir),
+            name: filename3(name.to_string()),
+        }
+    }
 
-        // Create filesystem
-        let fs = LocalFilesystem::new("/tmp/nfs_test_rmdir".to_string(), 1).unwrap();
-
-        // Get root handle
-        let root_handle = fs.root_file_handle();
-
-        // Create RMDIR3args manually
-        use xdr_codec::Pack;
-        let mut args_buf = Vec::new();
-
-        // dir (fhandle3)
-        let fhandle = crate::protocol::v3::nfs::fhandle3(root_handle.clone());
-        fhandle.pack(&mut args_buf).unwrap();
-
-        // name (filename3)
-        let dirname = crate::protocol::v3::nfs::filename3("emptydir".to_string());
-        dirname.pack(&mut args_buf).unwrap();
-
-        // Verify directory exists before removal
-        assert!(target_dir.exists());
-
-        // Call RMDIR
-        let result = handle_rmdir(12345, &args_buf, &fs, &Credentials::root()).await;
-        assert!(result.is_ok(), "RMDIR should succeed");
-
-        // Verify directory was removed
-        assert!(!target_dir.exists(), "Directory should be removed");
-
-        // Cleanup
-        fs::remove_dir_all(&test_dir).unwrap();
+    async fn rmdir_in_root(fs: &LocalFilesystem, name: &str) -> RmdirReply {
+        let args = rmdir_args(fs.root_file_handle(), name);
+        handle_rmdir(&args, fs, &Credentials::root()).await
     }
 
     #[tokio::test]
-    async fn test_rmdir_nonexistent() {
-        // Create test directory
-        let test_dir = PathBuf::from("/tmp/nfs_test_rmdir_nonexistent");
-        let _ = fs::remove_dir_all(&test_dir);
-        fs::create_dir_all(&test_dir).unwrap();
+    async fn removes_an_empty_directory() {
+        let (root, fs) = export();
+        fs::create_dir(root.path().join("empty")).unwrap();
 
-        // Create filesystem (directory does NOT exist)
-        let fs = LocalFilesystem::new("/tmp/nfs_test_rmdir_nonexistent".to_string(), 1).unwrap();
+        let reply = rmdir_in_root(&fs, "empty").await;
 
-        // Get root handle
-        let root_handle = fs.root_file_handle();
-
-        // Create RMDIR3args manually
-        use xdr_codec::Pack;
-        let mut args_buf = Vec::new();
-
-        let fhandle = crate::protocol::v3::nfs::fhandle3(root_handle.clone());
-        fhandle.pack(&mut args_buf).unwrap();
-
-        let dirname = crate::protocol::v3::nfs::filename3("does_not_exist".to_string());
-        dirname.pack(&mut args_buf).unwrap();
-
-        // Call RMDIR - should fail with NOENT
-        let result = handle_rmdir(12345, &args_buf, &fs, &Credentials::root()).await;
-        assert!(result.is_ok(), "RMDIR should return response (not crash)");
-
-        // TODO: Parse response and verify status is NFS3ERR_NOENT
-
-        // Cleanup
-        fs::remove_dir_all(&test_dir).unwrap();
+        assert_eq!(reply.status, nfsstat3::NFS3_OK);
+        assert!(!root.path().join("empty").exists());
+        // The parent as it is once the entry is gone, for the client's cache.
+        let parent = fs.getattr(&fs.root_file_handle()).await.unwrap();
+        assert_eq!(
+            reply.dir_wcc.after,
+            Some(NfsMessage::fsal_to_fattr3(&parent))
+        );
+        assert_eq!(reply.dir_wcc.before, None);
     }
 
     #[tokio::test]
-    async fn test_rmdir_not_empty() {
-        // Create test directory
-        let test_dir = PathBuf::from("/tmp/nfs_test_rmdir_notempty");
-        let _ = fs::remove_dir_all(&test_dir);
-        fs::create_dir_all(&test_dir).unwrap();
+    async fn a_missing_directory_is_noent() {
+        let (_root, fs) = export();
 
-        // Create a non-empty directory
-        let target_dir = test_dir.join("nonemptydir");
-        fs::create_dir(&target_dir).unwrap();
-        fs::write(target_dir.join("somefile.txt"), "data").unwrap();
+        let reply = rmdir_in_root(&fs, "does_not_exist").await;
 
-        // Create filesystem
-        let fs = LocalFilesystem::new("/tmp/nfs_test_rmdir_notempty".to_string(), 1).unwrap();
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_NOENT);
+        // RFC 1813: wcc_data comes back on failure too.
+        assert!(reply.dir_wcc.after.is_some());
+    }
 
-        // Get root handle
-        let root_handle = fs.root_file_handle();
+    #[tokio::test]
+    async fn a_directory_with_entries_stays() {
+        let (root, fs) = export();
+        fs::create_dir(root.path().join("full")).unwrap();
+        fs::write(root.path().join("full/file"), "data").unwrap();
 
-        // Create RMDIR3args manually
-        use xdr_codec::Pack;
-        let mut args_buf = Vec::new();
+        let reply = rmdir_in_root(&fs, "full").await;
 
-        let fhandle = crate::protocol::v3::nfs::fhandle3(root_handle.clone());
-        fhandle.pack(&mut args_buf).unwrap();
+        assert_ne!(reply.status, nfsstat3::NFS3_OK);
+        assert!(root.path().join("full/file").exists());
+    }
 
-        let dirname = crate::protocol::v3::nfs::filename3("nonemptydir".to_string());
-        dirname.pack(&mut args_buf).unwrap();
+    #[tokio::test]
+    async fn a_caller_without_write_permission_on_the_parent_is_denied() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (root, fs) = export();
+        fs::create_dir(root.path().join("empty")).unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = fs::metadata(root.path()).unwrap().uid();
+        let stranger = Credentials::sys(owner + 1, owner + 1);
 
-        // Call RMDIR - should fail with NOTEMPTY
-        let result = handle_rmdir(12345, &args_buf, &fs, &Credentials::root()).await;
-        assert!(result.is_ok(), "RMDIR should return response (not crash)");
+        let args = rmdir_args(fs.root_file_handle(), "empty");
+        let reply = handle_rmdir(&args, &fs, &stranger).await;
 
-        // Verify directory still exists
-        assert!(target_dir.exists(), "Directory should still exist");
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_ACCES);
+        assert!(root.path().join("empty").exists());
+    }
 
-        // TODO: Parse response and verify status is NFS3ERR_NOTEMPTY
+    #[tokio::test]
+    async fn a_parent_handle_nobody_issued_is_stale() {
+        let (_root, fs) = export();
+        let args = rmdir_args(vec![0xAB; 32], "anything");
 
-        // Cleanup
-        fs::remove_dir_all(&test_dir).unwrap();
+        let reply = handle_rmdir(&args, &fs, &Credentials::root()).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_STALE);
+        assert_eq!(reply.dir_wcc.after, None);
     }
 }

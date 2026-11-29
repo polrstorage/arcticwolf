@@ -1,0 +1,197 @@
+// NFSv3 procedure results as values
+//
+// A handler returns one of these and the dispatcher encodes it. What a
+// procedure answers is then written down once, in the shape RFC 1813 gives
+// it, and a test reads fields instead of bytes.
+
+use anyhow::Result;
+use bytes::BytesMut;
+use xdr_codec::Pack;
+
+use super::nfs::{fattr3, nfsstat3, nfstime3};
+use super::rpc::RpcMessage;
+
+/// A procedure result that knows its XDR encoding.
+pub trait NfsReply {
+    /// Append the result to `out`, starting with its `nfsstat3`.
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()>;
+}
+
+/// The accepted RPC reply that carries `reply` for the call `xid`.
+pub fn to_rpc_reply(xid: u32, reply: &impl NfsReply) -> Result<BytesMut> {
+    let mut body = Vec::new();
+    reply.encode(&mut body)?;
+    RpcMessage::create_success_reply_with_data(xid, BytesMut::from(body.as_slice()))
+}
+
+/// `wcc_attr` (RFC 1813 §2.6): what a client compares with its cache to
+/// tell whether someone else changed the object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WccAttr {
+    pub size: u64,
+    pub mtime: nfstime3,
+    pub ctime: nfstime3,
+}
+
+/// `wcc_data` (RFC 1813 §2.6): an object before and after the operation.
+/// Either side may be missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WccData {
+    pub before: Option<WccAttr>,
+    pub after: Option<fattr3>,
+}
+
+impl WccData {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        match &self.before {
+            Some(attr) => {
+                true.pack(out)?;
+                attr.size.pack(out)?;
+                attr.mtime.pack(out)?;
+                attr.ctime.pack(out)?;
+            }
+            None => {
+                false.pack(out)?;
+            }
+        }
+        match &self.after {
+            Some(attr) => {
+                true.pack(out)?;
+                attr.pack(out)?;
+            }
+            None => {
+                false.pack(out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `RMDIR3res` (RFC 1813 §3.3.13). Its success and failure arms carry the
+/// same data, so one struct covers both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RmdirReply {
+    pub status: nfsstat3,
+    pub dir_wcc: WccData,
+}
+
+impl NfsReply for RmdirReply {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        (self.status as i32).pack(out)?;
+        self.dir_wcc.encode(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::nfs::ftype3;
+    use super::*;
+
+    fn encoded(reply: &impl NfsReply) -> Vec<u8> {
+        let mut out = Vec::new();
+        reply.encode(&mut out).unwrap();
+        out
+    }
+
+    fn directory_attributes() -> fattr3 {
+        let time = |seconds| nfstime3 {
+            seconds,
+            nseconds: 0,
+        };
+        fattr3 {
+            type_: ftype3::NF3DIR,
+            mode: 0o755,
+            nlink: 2,
+            uid: 10,
+            gid: 20,
+            size: 4096,
+            used: 4096,
+            rdev: 0,
+            fsid: 7,
+            fileid: 8,
+            atime: time(1),
+            mtime: time(2),
+            ctime: time(3),
+        }
+    }
+
+    #[test]
+    fn rmdir_reply_without_attributes_is_the_status_and_two_absent_markers() {
+        let reply = RmdirReply {
+            status: nfsstat3::NFS3ERR_NOTEMPTY,
+            dir_wcc: WccData {
+                before: None,
+                after: None,
+            },
+        };
+        #[rustfmt::skip]
+        assert_eq!(encoded(&reply), [
+            0, 0, 0, 66, // NFS3ERR_NOTEMPTY
+            0, 0, 0, 0,  // before: absent
+            0, 0, 0, 0,  // after: absent
+        ]);
+    }
+
+    #[test]
+    fn wcc_data_before_is_size_then_mtime_then_ctime() {
+        let reply = RmdirReply {
+            status: nfsstat3::NFS3_OK,
+            dir_wcc: WccData {
+                before: Some(WccAttr {
+                    size: 0x0102,
+                    mtime: nfstime3 {
+                        seconds: 3,
+                        nseconds: 4,
+                    },
+                    ctime: nfstime3 {
+                        seconds: 5,
+                        nseconds: 6,
+                    },
+                }),
+                after: None,
+            },
+        };
+        #[rustfmt::skip]
+        assert_eq!(encoded(&reply), [
+            0, 0, 0, 0,             // NFS3_OK
+            0, 0, 0, 1,             // before: present
+            0, 0, 0, 0, 0, 0, 1, 2, // size
+            0, 0, 0, 3, 0, 0, 0, 4, // mtime
+            0, 0, 0, 5, 0, 0, 0, 6, // ctime
+            0, 0, 0, 0,             // after: absent
+        ]);
+    }
+
+    #[test]
+    fn wcc_data_after_is_a_marker_and_the_whole_fattr3() {
+        let attributes = directory_attributes();
+        let mut fattr3_bytes = Vec::new();
+        attributes.pack(&mut fattr3_bytes).unwrap();
+        assert_eq!(fattr3_bytes.len(), 84, "fattr3 is 84 bytes on the wire");
+
+        let reply = RmdirReply {
+            status: nfsstat3::NFS3_OK,
+            dir_wcc: WccData {
+                before: None,
+                after: Some(attributes),
+            },
+        };
+        let mut expected = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        expected.extend_from_slice(&fattr3_bytes);
+        assert_eq!(encoded(&reply), expected);
+    }
+
+    #[test]
+    fn rpc_reply_puts_the_result_after_the_24_byte_accepted_header() {
+        let reply = RmdirReply {
+            status: nfsstat3::NFS3ERR_NOENT,
+            dir_wcc: WccData {
+                before: None,
+                after: None,
+            },
+        };
+        let message = to_rpc_reply(0x0a0b0c0d, &reply).unwrap();
+        assert_eq!(message[..4], [0x0a, 0x0b, 0x0c, 0x0d], "xid");
+        assert_eq!(message[24..], encoded(&reply)[..]);
+    }
+}
