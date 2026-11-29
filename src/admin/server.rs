@@ -118,6 +118,7 @@ pub fn bind_admin_socket(socket_path: &Path, socket_mode: u32) -> Result<UnixLis
     // process state visible to all threads.
     let saved_umask = unsafe { libc::umask(0o077) };
     let listener_result = UnixListener::bind(socket_path);
+    // SAFETY: restores the mask captured above; same reasoning applies.
     unsafe {
         libc::umask(saved_umask);
     }

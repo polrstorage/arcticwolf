@@ -341,14 +341,10 @@ impl AdminMetrics {
             .by_command
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(counter) = map.get(tag) {
+        // `new` inserts `UNKNOWN_ADMIN_COMMAND_TAG`, so an unrecognised tag
+        // always has a bucket to land in.
+        if let Some(counter) = map.get(tag).or_else(|| map.get(UNKNOWN_ADMIN_COMMAND_TAG)) {
             counter.fetch_add(1, Ordering::Relaxed);
-        } else {
-            // `UNKNOWN_ADMIN_COMMAND_TAG` is always inserted by `new`, so this
-            // lookup cannot miss.
-            map.get(UNKNOWN_ADMIN_COMMAND_TAG)
-                .expect("unknown-command bucket is pre-populated by AdminMetrics::new")
-                .fetch_add(1, Ordering::Relaxed);
         }
     }
 

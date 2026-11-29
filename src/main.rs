@@ -120,7 +120,7 @@ async fn main() -> Result<()> {
     // Ownership of objects created through NFS is assigned with chown(2),
     // which needs CAP_CHOWN. Say so up front rather than letting every
     // CREATE log a warning and every client chown fail with NFS3ERR_PERM.
-    let euid = unsafe { libc::geteuid() };
+    let euid = nix::unistd::geteuid().as_raw();
     if euid != 0 {
         eprintln!(
             "Warning: running as uid {euid}, not root: new files will stay owned by uid {euid} \
@@ -276,7 +276,7 @@ async fn main() -> Result<()> {
             .exports
             .iter()
             .find(|e| e.uid == export.uid)
-            .expect("every ExportInfo originates from a config entry");
+            .with_context(|| format!("export uid {} has no config entry", export.uid))?;
         let backend_path = match &source.backend {
             config::BackendConfig::Local { path } => path.display().to_string(),
         };
@@ -362,7 +362,7 @@ async fn main() -> Result<()> {
             .audit
             .path
             .as_ref()
-            .expect("validate() guarantees audit.path is set when audit.enabled is true");
+            .context("audit.enabled is true but audit.path is not set")?;
         println!("Audit log:");
         println!("  Path: {}", path.display());
         println!();

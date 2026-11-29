@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Emit the VERGEN_* env vars first so build/version metadata is
     // available even if XDR codegen is short-circuited by a cached run.
     emit_build_metadata()?;
-    generate_xdr_types();
+    generate_xdr_types()?;
     Ok(())
 }
 
@@ -35,22 +35,16 @@ fn emit_build_metadata() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Run `xdrgen` over the XDR v3 specs and write the generated Rust types
-/// into `OUT_DIR`. Panics on failure — a broken codegen step must fail the
-/// build loudly.
-fn generate_xdr_types() {
-    let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
+/// into `OUT_DIR`. A broken codegen step fails the build.
+fn generate_xdr_types() -> Result<(), Box<dyn std::error::Error>> {
+    let out_dir = env::var("OUT_DIR")?;
     let out_path = Path::new(&out_dir);
 
     // XDR v3 directory
     let xdr_v3 = PathBuf::from("xdr/v3");
 
-    // Check if xdrgen is available
-    let xdrgen_check = Command::new("xdrgen").arg("--version").output();
-
-    if xdrgen_check.is_err() {
-        eprintln!("WARNING: xdrgen not found in PATH");
-        eprintln!("Please install xdrgen: cargo install xdrgen");
-        panic!("xdrgen is required for build");
+    if Command::new("xdrgen").arg("--version").output().is_err() {
+        return Err("xdrgen not found in PATH; install it with `cargo install xdrgen`".into());
     }
 
     // List of XDR specs to compile
@@ -72,16 +66,15 @@ fn generate_xdr_types() {
         let output = Command::new("xdrgen")
             .arg(&spec_path)
             .output()
-            .unwrap_or_else(|e| panic!("Failed to run xdrgen: {}", e));
+            .map_err(|e| format!("failed to run xdrgen: {e}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            panic!("xdrgen failed for {}: {}", spec_file, stderr);
+            return Err(format!("xdrgen failed for {spec_file}: {stderr}").into());
         }
 
-        // Write stdout to output file
-        let mut generated_code = String::from_utf8(output.stdout.clone())
-            .unwrap_or_else(|e| panic!("Invalid UTF-8 in generated code: {}", e));
+        let mut generated_code = String::from_utf8(output.stdout)
+            .map_err(|e| format!("invalid UTF-8 in code generated from {spec_file}: {e}"))?;
 
         // Fix Copy trait issue for union types with Box
         // Remove Copy from enums that contain Box<T> in any variant
@@ -153,8 +146,9 @@ fn generate_xdr_types() {
         }
 
         fs::write(&output_path, generated_code.as_bytes())
-            .unwrap_or_else(|e| panic!("Failed to write {}: {}", output_path.display(), e));
+            .map_err(|e| format!("failed to write {}: {e}", output_path.display()))?;
 
         println!("cargo:warning=Generated {} from {}", output_file, spec_file);
     }
+    Ok(())
 }

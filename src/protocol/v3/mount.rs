@@ -17,7 +17,9 @@ use crate::fsal::ExportInfo;
     non_snake_case,
     non_upper_case_globals,
     unused_assignments,
-    clippy::all
+    clippy::all,
+    clippy::restriction,
+    reason = "xdrgen output"
 )]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/mount_generated.rs"));

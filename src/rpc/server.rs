@@ -199,9 +199,7 @@ async fn handle_connection(
                     error!("Failed to handle RPC message: {}", e);
 
                     // Try to parse XID from buffer to send proper error response
-                    if buffer.len() >= 4 {
-                        let xid = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-
+                    if let Some(xid) = buffer.first_chunk().copied().map(u32::from_be_bytes) {
                         // Send PROG_UNAVAIL error response
                         match RpcMessage::create_prog_unavail_reply(xid) {
                             Ok(error_response) => {
@@ -262,7 +260,7 @@ async fn handle_rpc_message(
     debug!(
         "Complete RPC message ({} bytes): {:02x?}",
         data.len(),
-        &data[..data.len().min(100)]
+        data.get(..100).unwrap_or(data)
     );
 
     // Deserialize RPC call header. A failure here means the frame's RPC call

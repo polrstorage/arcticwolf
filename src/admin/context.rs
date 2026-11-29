@@ -85,7 +85,6 @@ impl AdminContext {
     /// state. `main.rs` shares the result across per-connection tasks
     /// behind the returned `Arc` (see the type-level note on why `Clone`
     /// is deliberately not derived).
-    #[allow(clippy::too_many_arguments)]
     pub fn shared(
         start_time: Instant,
         server_metadata: Arc<ServerMetadata>,

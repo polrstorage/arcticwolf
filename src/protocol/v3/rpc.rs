@@ -13,7 +13,9 @@ use xdr_codec::{Pack, Unpack};
     non_camel_case_types,
     non_snake_case,
     non_upper_case_globals,
-    clippy::all
+    clippy::all,
+    clippy::restriction,
+    reason = "xdrgen output"
 )]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/rpc_generated.rs"));

@@ -22,7 +22,6 @@ use std::path::PathBuf;
 
 use crate::config::{DEFAULT_ANON_ID, Squash};
 
-#[allow(unused_imports)]
 pub use handle::{FileHandle, FileHandleExt, HandleManager};
 pub use local::LocalFilesystem;
 pub use multi_export::MultiExportFilesystem;
@@ -127,7 +126,6 @@ pub struct FileTime {
 /// Directory entry
 ///
 /// Represents a single entry in a directory listing.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DirEntry {
     /// File ID (inode number)
@@ -506,7 +504,6 @@ pub trait ExportRegistry: Send + Sync {
     fn squash_policy(&self, handle: &FileHandle) -> SquashPolicy;
 
     /// Decode the export uid embedded in `handle`'s prefix, if present.
-    #[allow(dead_code)]
     fn export_for_handle(&self, handle: &FileHandle) -> Option<u32>;
 
     /// List uids that were live during this daemon's run and have since
@@ -536,16 +533,12 @@ impl<T: Filesystem + ExportRegistry> NfsBackend for T {}
 /// Phase 3 moved the production translation into
 /// [`MultiExportFilesystem::build_from_config`], so this enum is now
 /// referenced only from the per-operation NFS unit tests in `src/nfs/*.rs`.
-/// Marked `#[allow(dead_code)]` because the main binary doesn't see those
-/// `#[cfg(test)]` call sites.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum BackendConfig {
     /// Local filesystem backend rooted at `path`.
     Local { path: PathBuf },
 }
 
-#[allow(dead_code)]
 impl BackendConfig {
     /// Build the backend for this configuration, binding it to `export_uid`
     /// so every file handle it produces carries that uid in its prefix.

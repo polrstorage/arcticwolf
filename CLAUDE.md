@@ -178,6 +178,19 @@ See `arcticwolf.example.toml` for a fuller annotated example.
 
 ## Code Quality Guidelines
 
+### Checks that stand in for review comments
+
+`make lint` denies, in everything that ships (library and binaries; test code
+is exempt): `unwrap`/`expect`, `panic!`/`unreachable!`/`todo!`, indexing and
+slicing that can panic, `unsafe` blocks without a `// SAFETY:` comment, and
+`#[allow]`/`#[expect]` without a `reason`. Return the error instead: a request
+must not be able to take the daemon down. Prefer
+`#[expect(lint, reason = "...")]` over `#[allow]`, so the exemption fails the
+build once it is no longer needed.
+
+When a review finds a class of mistake, add the lint or test that catches it
+rather than another paragraph here.
+
 ### Logging Initialization Order
 Do not use `tracing::info!` or other tracing macros before `tracing_subscriber::init()` - messages will be silently dropped. Use `println!` or `eprintln!` for output before tracing is initialized.
 
