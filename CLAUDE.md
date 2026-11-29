@@ -14,6 +14,7 @@ Arctic Wolf is a Rust-based NFSv3 server implementing RFC 1813 (NFSv3), RFC 5531
 make build    # Build in container (Earthly)
 make test     # Run unit tests (Earthly)
 make lint     # Run clippy + rustfmt (Earthly)
+make verify   # lint + test + ci/nfstest.sh on a Linux host: one verdict per stage
 make nfstest  # Full NFS integration test on Apple `container`
 ```
 
