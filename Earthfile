@@ -22,8 +22,7 @@ common:
     # Copy source code
     COPY src ./src
 
-    # Copy Rust integration tests (cargo discovers tests/*.rs; the .py
-    # files in this directory are nfstest scripts and are ignored by cargo)
+    # Copy Rust integration tests
     COPY tests ./tests
 
     # Pre-fetch dependencies to speed up subsequent builds

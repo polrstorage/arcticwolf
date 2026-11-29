@@ -77,19 +77,12 @@ arcticwolf/
 │   │
 │   └── main.rs                 # Server entry point
 │
-├── tests/                      # Integration tests
-│   ├── test_rpc_null.py        # RPC NULL test
-│   ├── test_portmap.py         # PORTMAP tests
-│   ├── test_mount_null.py      # MOUNT NULL test
-│   ├── test_mount.py           # MOUNT protocol tests
-│   ├── test_nfs_null.py        # NFS NULL test
-│   ├── test_nfs_getattr.py     # GETATTR tests
-│   ├── test_nfs_lookup.py      # LOOKUP tests
-│   ├── test_nfs_read.py        # READ tests
-│   ├── test_nfs_write.py       # WRITE tests
-│   ├── test_nfs_create.py      # CREATE tests
-│   ├── test_nfs_setattr.py     # SETATTR tests
-│   └── test_nfs_readdir.py     # READDIR tests
+├── tests/                      # Rust integration tests (run by `make test`)
+│   ├── test_admin_*.rs         # Admin socket commands, end to end
+│   ├── test_graceful_shutdown.rs
+│   └── test_architecture.rs    # Layering rules checked against src/
+│
+├── ci/nfstest.sh               # Real Linux client against a deployed server
 │
 ├── build.rs                    # XDR code generation (xdrgen)
 ├── Cargo.toml                  # Dependencies
@@ -651,49 +644,17 @@ let args = NfsMessage::deserialize_getattr3args(data)?;  // ✅ Ergonomic API
 
 ## Testing
 
-### Integration Tests
+Three layers gate every change, cheapest first:
 
-All tests are Python scripts in `tests/`:
+| Command | What it checks |
+|---------|----------------|
+| `make lint` | rustfmt, clippy, and the denied lints in `Cargo.toml` |
+| `make test` | Unit tests next to each handler and backend (`#[cfg(test)]`), the integration tests in `tests/*.rs`, and the layering rules in `tests/test_architecture.rs` |
+| `ci/nfstest.sh all` | A Linux kernel NFS client against the deployed server: exports, isolation, read-only, permissions and squashing (`verify`), then the `nfstest_posix` suite (`posix`) |
 
-| Test File | Purpose | Status |
-|-----------|---------|--------|
-| `test_rpc_null.py` | RPC NULL procedure | ✅ |
-| `test_portmap.py` | PORTMAP procedures | ✅ |
-| `test_mount_null.py` | MOUNT NULL | ✅ |
-| `test_mount.py` | MOUNT MNT/UMNT/EXPORT | ✅ |
-| `test_nfs_null.py` | NFS NULL | ✅ |
-| `test_nfs_getattr.py` | NFS GETATTR | ✅ |
-| `test_nfs_lookup.py` | NFS LOOKUP | ✅ |
-| `test_nfs_read.py` | NFS READ | ✅ |
-| `test_nfs_write.py` | NFS WRITE | ✅ |
-| `test_nfs_create.py` | NFS CREATE | ✅ |
-| `test_nfs_setattr.py` | NFS SETATTR (truncate) | ✅ |
-| `test_nfs_readdir.py` | NFS READDIR | ✅ |
-
-### Running Tests
-
-```bash
-# Start server
-cargo run
-
-# Run all tests (separate terminal)
-for test in tests/test_*.py; do
-    echo "Running $test..."
-    python3 "$test"
-done
-```
-
-### Real-World Testing
-
-```bash
-# Mount as NFS client
-sudo mount -t nfs -o vers=3,proto=tcp,port=4000,mountport=4000,nolock,noresvport,nordirplus localhost:/ /mnt/test
-
-# Test operations
-echo "Hello NFS" > /mnt/test/file.txt
-cat /mnt/test/file.txt
-ls -la /mnt/test/
-```
+`ci/nfstest.sh` installs k3s and NFS client tools on the host it runs on, so
+use a CI runner or a disposable VM. `make nfstest` runs the POSIX suite on
+Apple `container` instead.
 
 ### Future Testing Strategy
 
@@ -752,8 +713,8 @@ make build
 2. **Add Handler**: `src/nfs/operation_name.rs`
 3. **Register in Dispatcher**: `src/nfs/dispatcher.rs`
 4. **Add FSAL Method** (if needed): `src/fsal/mod.rs`
-5. **Implement in Local Backend**: `src/fsal/local.rs`
-6. **Add Integration Test**: `tests/test_nfs_operation.py`
+5. **Implement in Local Backend**: `src/fsal/local/mod.rs`
+6. **Add Tests**: in the handler's `#[cfg(test)]` module; client-visible behaviour in `ci/nfstest.sh verify`
 7. **Update Documentation**: This file
 
 ## Known Issues & Lessons Learned
