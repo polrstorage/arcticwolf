@@ -18,7 +18,9 @@ use crate::fsal;
     non_upper_case_globals,
     invalid_value,
     unused_assignments,
-    clippy::all
+    clippy::all,
+    clippy::restriction,
+    reason = "xdrgen output"
 )]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/nfs_generated.rs"));
@@ -30,7 +32,6 @@ pub use generated::*;
 /// Wrapper for NFS messages providing serialization helpers
 pub struct NfsMessage;
 
-#[allow(dead_code)]
 impl NfsMessage {
     /// Deserialize GETATTR request
     pub fn deserialize_getattr3args(data: &[u8]) -> Result<GETATTR3args> {
@@ -250,7 +251,10 @@ impl NfsMessage {
     }
 
     /// Create a successful FSSTAT response
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of FSSTAT3resok"
+    )]
     pub fn create_fsstat_ok(
         obj_attributes: fattr3,
         tbytes: u64,
@@ -301,7 +305,10 @@ impl NfsMessage {
     ///
     /// RFC 1813 requires post_op_attr (bool discriminator + optional fattr3) but xdrgen
     /// doesn't support bool discriminators. We manually serialize the response here.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of FSINFO3resok"
+    )]
     pub fn create_fsinfo_ok(
         obj_attributes: fattr3,
         rtmax: u32,

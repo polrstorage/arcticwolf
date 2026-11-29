@@ -13,7 +13,9 @@ use xdr_codec::{Pack, Unpack};
     non_camel_case_types,
     non_snake_case,
     non_upper_case_globals,
-    clippy::all
+    clippy::all,
+    clippy::restriction,
+    reason = "xdrgen output"
 )]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/portmap_generated.rs"));
@@ -49,7 +51,6 @@ impl PortmapMessage {
     }
 
     /// Create a mapping entry
-    #[allow(dead_code)]
     pub fn create_mapping(prog: u32, vers: u32, prot: u32, port: u32) -> mapping {
         mapping {
             prog,

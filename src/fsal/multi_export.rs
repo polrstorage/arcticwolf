@@ -20,7 +20,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::config::{BackendConfig as ConfigBackend, ExportConfig};
 use crate::metrics::{ExportMetrics, ExportMetricsSnapshot};
@@ -415,26 +415,27 @@ impl MultiExportFilesystem {
         Ok((entry.fs.clone(), entry.metrics.clone()))
     }
 
-    /// Resolve `selector` to the uid of the matching live export.
+    /// Resolve `selector` to the matching live export and its uid.
     ///
     /// Reads the supplied snapshot rather than re-`load()`ing so admin
     /// mutations can do the uid lookup and the consistency checks against
     /// the same snapshot they're about to derive a successor from.
-    fn resolve_selector(snapshot: &ExportsSnapshot, selector: &ExportSelector) -> Result<u32> {
-        match selector {
-            ExportSelector::Name(name) => snapshot
+    fn resolve_selector<'a>(
+        snapshot: &'a ExportsSnapshot,
+        selector: &ExportSelector,
+    ) -> Result<(u32, &'a ExportEntry)> {
+        let uid = match selector {
+            ExportSelector::Name(name) => *snapshot
                 .by_name
                 .get(name.as_str())
-                .copied()
-                .ok_or_else(|| anyhow!("No export named {:?}", name)),
-            ExportSelector::Uid(uid) => {
-                if snapshot.by_uid.contains_key(uid) {
-                    Ok(*uid)
-                } else {
-                    Err(anyhow!("No export with uid {}", uid))
-                }
-            }
-        }
+                .ok_or_else(|| anyhow!("No export named {:?}", name))?,
+            ExportSelector::Uid(uid) => *uid,
+        };
+        let entry = snapshot
+            .by_uid
+            .get(&uid)
+            .ok_or_else(|| anyhow!("No export with uid {}", uid))?;
+        Ok((uid, entry))
     }
 
     /// Add a new export to the live snapshot.
@@ -454,7 +455,10 @@ impl MultiExportFilesystem {
         // rejections don't serialize behind a slower mutation.
         validate_input_invariants(config)?;
 
-        let _guard = self.write_lock.lock().expect("write_lock poisoned");
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let current = self.state.load();
         if current.by_uid.contains_key(&config.uid) {
             bail!("Export uid {} is already in use", config.uid);
@@ -515,13 +519,13 @@ impl MultiExportFilesystem {
     /// Serialized against other admin mutations via `write_lock`; readers
     /// (NFS RPC handlers) are unaffected.
     pub fn remove_export(&self, selector: &ExportSelector) -> Result<RemovedExport> {
-        let _guard = self.write_lock.lock().expect("write_lock poisoned");
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let current = self.state.load();
-        let uid = Self::resolve_selector(&current, selector)?;
-
-        // `unwrap` is safe: `resolve_selector` returns only uids that are
-        // present in `current.by_uid`.
-        let name = current.by_uid[&uid].name.clone();
+        let (uid, entry) = Self::resolve_selector(&current, selector)?;
+        let name = entry.name.clone();
 
         let mut by_uid = current.by_uid.clone();
         let mut by_name = current.by_name.clone();
@@ -582,9 +586,8 @@ impl MultiExportFilesystem {
     /// removed if the selector resolves; errors otherwise.
     pub fn dry_run_remove(&self, selector: &ExportSelector) -> Result<(u32, String)> {
         let current = self.state.load();
-        let uid = Self::resolve_selector(&current, selector)?;
-        let name = current.by_uid[&uid].name.clone();
-        Ok((uid, name))
+        let (uid, entry) = Self::resolve_selector(&current, selector)?;
+        Ok((uid, entry.name.clone()))
     }
 
     /// Dry-run counterpart to [`update_export`]. Returns
@@ -592,8 +595,7 @@ impl MultiExportFilesystem {
     /// caller can render a `from → to` diff in the response.
     pub fn dry_run_update(&self, selector: &ExportSelector) -> Result<(u32, String, bool)> {
         let current = self.state.load();
-        let uid = Self::resolve_selector(&current, selector)?;
-        let entry = &current.by_uid[&uid];
+        let (uid, entry) = Self::resolve_selector(&current, selector)?;
         Ok((uid, entry.name.clone(), entry.read_only))
     }
 
@@ -621,17 +623,19 @@ impl MultiExportFilesystem {
             None => bail!("update_export called with no fields to mutate"),
         };
 
-        let _guard = self.write_lock.lock().expect("write_lock poisoned");
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let current = self.state.load();
-        let uid = Self::resolve_selector(&current, selector)?;
-        // `unwrap` safe: `resolve_selector` proved the key exists.
-        let entry = &current.by_uid[&uid];
+        let (uid, entry) = Self::resolve_selector(&current, selector)?;
         let name = entry.name.clone();
         let prev_ro = entry.read_only;
 
+        let mut updated = entry.clone();
+        updated.read_only = new_ro;
         let mut by_uid = current.by_uid.clone();
-        // `unwrap` safe: just cloned the map, key still present.
-        by_uid.get_mut(&uid).unwrap().read_only = new_ro;
+        by_uid.insert(uid, updated);
 
         let new_snapshot = ExportsSnapshot {
             by_uid,
@@ -659,11 +663,12 @@ impl MultiExportFilesystem {
     pub fn export_metrics(&self) -> Vec<ExportMetricsSnapshot> {
         use std::sync::atomic::Ordering::Relaxed;
         let snapshot = self.state.load();
-        let mut uids: Vec<u32> = snapshot.by_uid.keys().copied().collect();
-        uids.sort_unstable();
-        uids.into_iter()
-            .map(|uid| {
-                let entry = &snapshot.by_uid[&uid];
+        let mut entries: Vec<(u32, &ExportEntry)> =
+            snapshot.by_uid.iter().map(|(uid, e)| (*uid, e)).collect();
+        entries.sort_unstable_by_key(|(uid, _)| *uid);
+        entries
+            .into_iter()
+            .map(|(uid, entry)| {
                 let m = &entry.metrics;
                 ExportMetricsSnapshot {
                     uid,
@@ -692,20 +697,19 @@ impl ExportRegistry for MultiExportFilesystem {
         // order is otherwise nondeterministic and would destabilize logs
         // and the eventual MOUNT EXPORT response).
         let snapshot = self.state.load();
-        let mut uids: Vec<u32> = snapshot.by_uid.keys().copied().collect();
-        uids.sort_unstable();
-        uids.into_iter()
-            .map(|uid| {
-                let entry = &snapshot.by_uid[&uid];
-                ExportInfo {
-                    name: entry.name.clone(),
-                    uid,
-                    read_only: entry.read_only,
-                    squash: entry.squash.squash,
-                    anonuid: entry.squash.anonuid,
-                    anongid: entry.squash.anongid,
-                    fsal: entry.fsal.to_string(),
-                }
+        let mut entries: Vec<(u32, &ExportEntry)> =
+            snapshot.by_uid.iter().map(|(uid, e)| (*uid, e)).collect();
+        entries.sort_unstable_by_key(|(uid, _)| *uid);
+        entries
+            .into_iter()
+            .map(|(uid, entry)| ExportInfo {
+                name: entry.name.clone(),
+                uid,
+                read_only: entry.read_only,
+                squash: entry.squash.squash,
+                anonuid: entry.squash.anonuid,
+                anongid: entry.squash.anongid,
+                fsal: entry.fsal.to_string(),
             })
             .collect()
     }

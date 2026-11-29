@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// File handle type (opaque bytes)
 pub type FileHandle = Vec<u8>;
@@ -19,7 +19,6 @@ pub const HANDLE_LEN: usize = 32;
 /// Length of the export-uid prefix.
 pub const EXPORT_UID_LEN: usize = 4;
 /// Length of the random opaque tail.
-#[allow(dead_code)]
 pub const OPAQUE_LEN: usize = HANDLE_LEN - EXPORT_UID_LEN;
 
 /// Extension trait for parsing the export-uid prefix from a [`FileHandle`].
@@ -27,7 +26,6 @@ pub const OPAQUE_LEN: usize = HANDLE_LEN - EXPORT_UID_LEN;
 /// Used in Phase 3 by the multi-export router to dispatch handles to the
 /// owning backend; defined here so handle construction and inspection live
 /// next to each other.
-#[allow(dead_code)]
 pub trait FileHandleExt {
     /// Decode the export uid stored in the first 4 bytes (big-endian).
     ///
@@ -39,11 +37,9 @@ pub trait FileHandleExt {
 
 impl FileHandleExt for [u8] {
     fn export_uid(&self) -> Option<u32> {
-        if self.len() < EXPORT_UID_LEN {
-            return None;
-        }
-        let bytes: [u8; EXPORT_UID_LEN] = self[..EXPORT_UID_LEN].try_into().ok()?;
-        Some(u32::from_be_bytes(bytes))
+        self.first_chunk::<EXPORT_UID_LEN>()
+            .copied()
+            .map(u32::from_be_bytes)
     }
 }
 
@@ -79,50 +75,76 @@ impl HandleManager {
     /// If the path already has a handle, return the existing one.
     /// Otherwise, create a new handle whose first 4 bytes encode the
     /// manager's export uid and whose remaining 28 bytes are random.
-    pub fn create_handle(&self, path: PathBuf) -> FileHandle {
+    ///
+    /// Fails only if the kernel cannot supply random bytes.
+    pub fn create_handle(&self, path: PathBuf) -> std::io::Result<FileHandle> {
         // Check if path already has a handle
         {
-            let path_map = self.path_to_handle.read().unwrap();
+            let path_map = self
+                .path_to_handle
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             if let Some(handle) = path_map.get(&path) {
-                return handle.clone();
+                return Ok(handle.clone());
             }
         }
 
-        let mut handle = vec![0u8; HANDLE_LEN];
-        handle[..EXPORT_UID_LEN].copy_from_slice(&self.export_uid.to_be_bytes());
-        fill_random(&mut handle[EXPORT_UID_LEN..]);
+        // `getrandom(2)` allocates no descriptor, so the NFS hot path does
+        // not pay an `open("/dev/urandom")` for every new handle.
+        let mut opaque = [0u8; OPAQUE_LEN];
+        getrandom::fill(&mut opaque)
+            .map_err(|e| std::io::Error::other(format!("getrandom failed: {e}")))?;
+        let mut handle = Vec::with_capacity(HANDLE_LEN);
+        handle.extend_from_slice(&self.export_uid.to_be_bytes());
+        handle.extend_from_slice(&opaque);
 
         // Store mappings
         {
-            let mut handle_map = self.handle_to_path.write().unwrap();
-            let mut path_map = self.path_to_handle.write().unwrap();
+            let mut handle_map = self
+                .handle_to_path
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut path_map = self
+                .path_to_handle
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
 
             handle_map.insert(handle.clone(), path.clone());
             path_map.insert(path.clone(), handle.clone());
         }
 
         tracing::debug!("Created file handle for path: {:?}", path);
-        handle
+        Ok(handle)
     }
 
     /// Look up the path for a file handle
     pub fn lookup_path(&self, handle: &FileHandle) -> Option<PathBuf> {
-        let handle_map = self.handle_to_path.read().unwrap();
+        let handle_map = self
+            .handle_to_path
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         handle_map.get(handle).cloned()
     }
 
     /// Check if a file handle exists
-    #[allow(dead_code)]
     pub fn is_valid(&self, handle: &FileHandle) -> bool {
-        let handle_map = self.handle_to_path.read().unwrap();
+        let handle_map = self
+            .handle_to_path
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         handle_map.contains_key(handle)
     }
 
     /// Remove a file handle (e.g., when file is deleted)
-    #[allow(dead_code)]
     pub fn remove_handle(&self, handle: &FileHandle) -> Option<PathBuf> {
-        let mut handle_map = self.handle_to_path.write().unwrap();
-        let mut path_map = self.path_to_handle.write().unwrap();
+        let mut handle_map = self
+            .handle_to_path
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut path_map = self
+            .path_to_handle
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
 
         if let Some(path) = handle_map.remove(handle) {
             path_map.remove(&path);
@@ -134,20 +156,13 @@ impl HandleManager {
     }
 
     /// Get total number of handles
-    #[allow(dead_code)]
     pub fn count(&self) -> usize {
-        let handle_map = self.handle_to_path.read().unwrap();
+        let handle_map = self
+            .handle_to_path
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         handle_map.len()
     }
-}
-
-/// Fill `dst` with cryptographically random bytes.
-///
-/// Backed by the `getrandom` crate, which on Linux is the `getrandom(2)`
-/// syscall — no per-call file descriptor is allocated, so the NFS hot path
-/// does not pay an `open("/dev/urandom")` for every handle creation.
-fn fill_random(dst: &mut [u8]) {
-    getrandom::fill(dst).expect("getrandom failed");
 }
 
 #[cfg(test)]
@@ -159,7 +174,7 @@ mod tests {
         let manager = HandleManager::new(1);
         let path = PathBuf::from("/test/file.txt");
 
-        let handle = manager.create_handle(path.clone());
+        let handle = manager.create_handle(path.clone()).unwrap();
         assert_eq!(manager.lookup_path(&handle), Some(path));
     }
 
@@ -168,8 +183,8 @@ mod tests {
         let manager = HandleManager::new(1);
         let path = PathBuf::from("/test/file.txt");
 
-        let handle1 = manager.create_handle(path.clone());
-        let handle2 = manager.create_handle(path.clone());
+        let handle1 = manager.create_handle(path.clone()).unwrap();
+        let handle2 = manager.create_handle(path.clone()).unwrap();
 
         assert_eq!(handle1, handle2);
     }
@@ -179,7 +194,7 @@ mod tests {
         let manager = HandleManager::new(1);
         let path = PathBuf::from("/test/file.txt");
 
-        let handle = manager.create_handle(path.clone());
+        let handle = manager.create_handle(path.clone()).unwrap();
         assert!(manager.is_valid(&handle));
 
         let removed_path = manager.remove_handle(&handle);
@@ -190,7 +205,7 @@ mod tests {
     #[test]
     fn test_handle_layout_round_trip() {
         let manager = HandleManager::new(5);
-        let handle = manager.create_handle(PathBuf::from("/x"));
+        let handle = manager.create_handle(PathBuf::from("/x")).unwrap();
         assert_eq!(handle.len(), HANDLE_LEN);
         assert_eq!(handle.export_uid().unwrap(), 5);
     }
@@ -199,8 +214,8 @@ mod tests {
     fn test_distinct_uids_distinct_prefix() {
         let m1 = HandleManager::new(1);
         let m2 = HandleManager::new(2);
-        let h1 = m1.create_handle(PathBuf::from("/a"));
-        let h2 = m2.create_handle(PathBuf::from("/a"));
+        let h1 = m1.create_handle(PathBuf::from("/a")).unwrap();
+        let h2 = m2.create_handle(PathBuf::from("/a")).unwrap();
         assert_ne!(&h1[..EXPORT_UID_LEN], &h2[..EXPORT_UID_LEN]);
         assert_eq!(h1.export_uid().unwrap(), 1);
         assert_eq!(h2.export_uid().unwrap(), 2);
@@ -211,8 +226,8 @@ mod tests {
         // Two paths within one export get the same uid prefix but different
         // (random) tails — collision probability is 2^-224.
         let manager = HandleManager::new(7);
-        let h1 = manager.create_handle(PathBuf::from("/a"));
-        let h2 = manager.create_handle(PathBuf::from("/b"));
+        let h1 = manager.create_handle(PathBuf::from("/a")).unwrap();
+        let h2 = manager.create_handle(PathBuf::from("/b")).unwrap();
         assert_eq!(&h1[..EXPORT_UID_LEN], &h2[..EXPORT_UID_LEN]);
         assert_ne!(&h1[EXPORT_UID_LEN..], &h2[EXPORT_UID_LEN..]);
     }

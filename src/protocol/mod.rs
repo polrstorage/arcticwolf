@@ -6,5 +6,4 @@
 pub mod v3;
 
 // Re-export commonly used types
-#[allow(unused_imports)]
 pub use v3::{MountMessage, NfsMessage, PortmapMessage, RpcMessage};

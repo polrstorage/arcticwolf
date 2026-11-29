@@ -42,7 +42,7 @@ pub async fn handle_fsinfo(
     debug!(
         "FSINFO: args_data = {} bytes, hex: {:02x?}",
         args_data.len(),
-        &args_data[..args_data.len().min(100)]
+        args_data.get(..100).unwrap_or(args_data)
     );
 
     let args = NfsMessage::deserialize_fsinfo3args(args_data)?;

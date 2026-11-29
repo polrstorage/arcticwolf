@@ -3,7 +3,7 @@
 // Maintains the mapping of (program, version, protocol) -> port
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::protocol::v3::portmap::mapping;
 
@@ -34,7 +34,10 @@ impl Registry {
     pub fn set(&self, map: &mapping) -> bool {
         let key = (map.prog, map.vers, map.prot);
 
-        let mut mappings = self.mappings.write().unwrap();
+        let mut mappings = self
+            .mappings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         mappings.insert(key, map.port);
 
         tracing::info!(
@@ -54,7 +57,10 @@ impl Registry {
     pub fn unset(&self, map: &mapping) -> bool {
         let key = (map.prog, map.vers, map.prot);
 
-        let mut mappings = self.mappings.write().unwrap();
+        let mut mappings = self
+            .mappings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let existed = mappings.remove(&key).is_some();
 
         if existed {
@@ -75,7 +81,7 @@ impl Registry {
     pub fn getport(&self, map: &mapping) -> u32 {
         let key = (map.prog, map.vers, map.prot);
 
-        let mappings = self.mappings.read().unwrap();
+        let mappings = self.mappings.read().unwrap_or_else(PoisonError::into_inner);
         let port = mappings.get(&key).copied().unwrap_or(0);
 
         tracing::debug!(
@@ -90,9 +96,8 @@ impl Registry {
     }
 
     /// Get all registered mappings (PMAPPROC_DUMP)
-    #[allow(dead_code)]
     pub fn dump(&self) -> Vec<mapping> {
-        let mappings = self.mappings.read().unwrap();
+        let mappings = self.mappings.read().unwrap_or_else(PoisonError::into_inner);
 
         mappings
             .iter()

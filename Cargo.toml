@@ -86,6 +86,23 @@ arcticwolf = { path = ".", features = ["test-util"] }
 # drain-timeout test runs on paused time to stay deterministic on slow CI.
 tokio = { version = "1", features = ["test-util"] }
 
+# Everything that ships reports errors as values: a request must not be
+# able to panic the daemon. Test code is not linted (`make lint` runs clippy
+# without `--all-targets`).
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+dbg_macro = "deny"
+# `unsafe` and lint exemptions state their justification where the compiler
+# can check that it is there.
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+
 [build-dependencies]
 # xdrgen itself is installed as a CLI tool (see build.rs), not a crate.
 # `vergen-gitcl` generates the VERGEN_* compile-time env vars consumed by

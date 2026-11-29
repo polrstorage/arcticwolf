@@ -56,7 +56,7 @@ impl LocalFilesystem {
         let handle_manager = HandleManager::new(export_uid);
 
         // Create root handle
-        let root_handle = handle_manager.create_handle(root_path.clone());
+        let root_handle = handle_manager.create_handle(root_path.clone())?;
 
         debug!("LocalFilesystem created with root: {:?}", root_path);
 
@@ -209,7 +209,7 @@ impl Filesystem for LocalFilesystem {
         }
 
         // Create or get existing handle
-        let handle = self.handle_manager.create_handle(full_path);
+        let handle = self.handle_manager.create_handle(full_path)?;
 
         debug!("LOOKUP: {:?}/{} -> handle", dir_path, name);
 
@@ -413,22 +413,14 @@ impl Filesystem for LocalFilesystem {
         let path = self.resolve_handle(handle)?;
 
         // `lchown` so a symlink's own owner changes rather than its
-        // target's. -1 leaves the respective id untouched. Changing the
+        // target's. `None` leaves the respective id untouched. Changing the
         // owner needs CAP_CHOWN, so this fails with EPERM when the daemon
         // is not running as root; the handler maps that to NFS3ERR_PERM.
-        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-            .context("path contains NUL")?;
-        let uid_arg = uid.map_or(u32::MAX, |u| u) as libc::uid_t;
-        let gid_arg = gid.map_or(u32::MAX, |g| g) as libc::gid_t;
-        tokio::task::spawn_blocking(move || {
-            if unsafe { libc::lchown(c_path.as_ptr(), uid_arg, gid_arg) } != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        })
-        .await
-        .context("spawn_blocking failed")?
-        .context(format!("Failed to chown {:?} to {:?}:{:?}", path, uid, gid))?;
+        let target = path.clone();
+        tokio::task::spawn_blocking(move || std::os::unix::fs::lchown(&target, uid, gid))
+            .await
+            .context("spawn_blocking failed")?
+            .context(format!("Failed to chown {:?} to {:?}:{:?}", path, uid, gid))?;
 
         debug!("SETATTR: {:?} uid={:?} gid={:?}", path, uid, gid);
 
@@ -473,7 +465,7 @@ impl Filesystem for LocalFilesystem {
             .context("Failed to set permissions")?;
 
         // Create handle
-        let handle = self.handle_manager.create_handle(full_path.clone());
+        let handle = self.handle_manager.create_handle(full_path.clone())?;
 
         debug!("CREATE: {:?} mode={:o} -> handle", full_path, mode);
 
@@ -542,7 +534,7 @@ impl Filesystem for LocalFilesystem {
             Err(e) => return Err(e).context(format!("Failed to create file: {:?}", full_path)),
         }
 
-        Ok(self.handle_manager.create_handle(full_path))
+        Ok(self.handle_manager.create_handle(full_path)?)
     }
 
     async fn remove(&self, dir_handle: &FileHandle, name: &str) -> Result<()> {
@@ -604,7 +596,7 @@ impl Filesystem for LocalFilesystem {
         .context("Failed to set permissions")?;
 
         // Create handle
-        let handle = self.handle_manager.create_handle(full_path.clone());
+        let handle = self.handle_manager.create_handle(full_path.clone())?;
 
         debug!("MKDIR: {:?} mode={:o} -> handle", full_path, mode);
 
@@ -722,7 +714,7 @@ impl Filesystem for LocalFilesystem {
         debug!("SYMLINK: {:?} -> {}", symlink_path, target);
 
         // Create handle for the new symlink
-        let handle = self.handle_manager.create_handle(symlink_path.clone());
+        let handle = self.handle_manager.create_handle(symlink_path.clone())?;
         Ok(handle)
     }
 
@@ -862,7 +854,8 @@ impl Filesystem for LocalFilesystem {
             match file_type_clone {
                 FileType::NamedPipe => {
                     use std::ffi::CString;
-                    let c_path = CString::new(file_path_clone.to_str().unwrap())?;
+                    let c_path = CString::new(file_path_clone.as_os_str().as_encoded_bytes())?;
+                    // SAFETY: `c_path` is NUL-terminated and outlives the call.
                     let result = unsafe { libc::mkfifo(c_path.as_ptr(), mode as libc::mode_t) };
                     if result != 0 {
                         return Err(anyhow::anyhow!(
@@ -879,7 +872,7 @@ impl Filesystem for LocalFilesystem {
                 }
                 FileType::CharDevice | FileType::BlockDevice => {
                     use std::ffi::CString;
-                    let c_path = CString::new(file_path_clone.to_str().unwrap())?;
+                    let c_path = CString::new(file_path_clone.as_os_str().as_encoded_bytes())?;
                     let dev = libc::makedev(rdev.0, rdev.1);
                     let mode_with_type = (mode as libc::mode_t)
                         | match file_type_clone {
@@ -887,6 +880,7 @@ impl Filesystem for LocalFilesystem {
                             FileType::BlockDevice => libc::S_IFBLK as libc::mode_t,
                             _ => 0,
                         };
+                    // SAFETY: `c_path` is NUL-terminated and outlives the call.
                     let result = unsafe { libc::mknod(c_path.as_ptr(), mode_with_type, dev) };
                     if result != 0 {
                         return Err(anyhow::anyhow!(
@@ -912,7 +906,7 @@ impl Filesystem for LocalFilesystem {
         .context("spawn_blocking failed")??;
 
         // Create handle for the new special file
-        let handle = self.handle_manager.create_handle(file_path.clone());
+        let handle = self.handle_manager.create_handle(file_path.clone())?;
         Ok(handle)
     }
 }
@@ -948,6 +942,8 @@ fn ftype_of(ft: fs::FileType) -> FileType {
 /// not returned: the object exists, and the usual cause is a daemon
 /// without `CAP_CHOWN`, which main.rs warns about at startup.
 fn chown_fd(file: &fs::File, path: &Path, owner: Owner) {
+    // SAFETY: `file` stays open across the call and the path argument is a
+    // NUL-terminated literal.
     let rc = unsafe {
         libc::fchownat(
             file.as_raw_fd(),
@@ -999,7 +995,7 @@ fn pin_new_object(path: &Path, want: FileType) -> std::io::Result<fs::File> {
         .custom_flags(flags)
         .open(path)?;
     let meta = file.metadata()?;
-    if ftype_of(meta.file_type()) != want || meta.uid() != unsafe { libc::geteuid() } {
+    if ftype_of(meta.file_type()) != want || meta.uid() != nix::unistd::geteuid().as_raw() {
         return Err(std::io::Error::other(format!(
             "{:?} was replaced before it could be handed over",
             path
@@ -1011,10 +1007,10 @@ fn pin_new_object(path: &Path, want: FileType) -> std::io::Result<fs::File> {
 /// The mtime and atime seconds a CREATE EXCLUSIVE verifier is stored as:
 /// its first and second four bytes, big-endian, as knfsd does.
 fn verifier_times(verifier: [u8; 8]) -> (u32, u32) {
-    let (m, a) = verifier.split_at(4);
+    let [m0, m1, m2, m3, a0, a1, a2, a3] = verifier;
     (
-        u32::from_be_bytes(m.try_into().unwrap()),
-        u32::from_be_bytes(a.try_into().unwrap()),
+        u32::from_be_bytes([m0, m1, m2, m3]),
+        u32::from_be_bytes([a0, a1, a2, a3]),
     )
 }
 
@@ -1033,6 +1029,7 @@ fn query_fs_stats(path: &Path) -> Result<FsStats> {
     // SAFETY: zero-initialized libc::statvfs is a valid POD per POSIX; the
     // syscall fills it on success and the caller only reads fields on rc==0.
     let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is NUL-terminated and `sv` is a writable statvfs.
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut sv) };
     if rc != 0 {
         return Err(anyhow!(
@@ -1064,18 +1061,21 @@ fn query_fs_stats(path: &Path) -> Result<FsStats> {
         4096
     };
 
+    // SAFETY: `c_path` is NUL-terminated and pathconf only reads it.
+    let pathconf = |name| unsafe { libc::pathconf(c_path.as_ptr(), name) };
+
     // pathconf returns -1 for "unknown / no limit"; substitute a sensible
     // default so wire reply fields are never garbage.
-    let name_max = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_NAME_MAX) };
+    let name_max = pathconf(libc::_PC_NAME_MAX);
     let max_name_len = if name_max > 0 { name_max as u32 } else { 255 };
 
-    let link_max = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_LINK_MAX) };
+    let link_max = pathconf(libc::_PC_LINK_MAX);
     let link_max = if link_max > 0 { link_max as u32 } else { 32000 };
 
     // _PC_NO_TRUNC > 0 means the filesystem rejects oversize names. Treat
     // an "unknown" answer (-1) as "rejects" — matches Linux ext4 default
     // and is the safer fsstat advertisement.
-    let no_truncate_pc = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_NO_TRUNC) };
+    let no_truncate_pc = pathconf(libc::_PC_NO_TRUNC);
     let no_truncate = no_truncate_pc != 0;
 
     Ok(FsStats {

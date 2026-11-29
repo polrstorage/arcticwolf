@@ -349,15 +349,14 @@ async fn run_log_level_set(cli: &Cli, level: &str) -> ExitCode {
 
 /// Translate the CLI's `--name`/`--uid` pair into the wire `ExportSelector`.
 ///
-/// Clap's `ArgGroup(required=true, multiple=false)` guarantees that exactly
-/// one of the two is `Some`, so the caller never sees a `None`/`None` pair.
-/// The `unreachable!` branch documents that invariant for the reader and
-/// pins a regression test if the group config ever gets weakened.
-fn selector_from(name: Option<&str>, uid: Option<u32>) -> ExportSelector {
+/// Clap's `ArgGroup(required=true, multiple=false)` hands over exactly one
+/// of the two; `None` is what the caller sees should that group ever be
+/// weakened.
+fn selector_from(name: Option<&str>, uid: Option<u32>) -> Option<ExportSelector> {
     match (name, uid) {
-        (Some(name), None) => ExportSelector::Name(name.to_string()),
-        (None, Some(uid)) => ExportSelector::Uid(uid),
-        _ => unreachable!("clap ArgGroup guarantees exactly one selector arg"),
+        (Some(name), None) => Some(ExportSelector::Name(name.to_string())),
+        (None, Some(uid)) => Some(ExportSelector::Uid(uid)),
+        _ => None,
     }
 }
 
@@ -437,7 +436,10 @@ async fn run_exports_add(cli: &Cli, args: &ExportsAddArgs) -> ExitCode {
 
 /// `arcticwolfctl exports remove` — retire or pre-flight an export.
 async fn run_exports_remove(cli: &Cli, args: &ExportsSelectorArgs) -> ExitCode {
-    let selector = selector_from(args.name.as_deref(), args.uid);
+    let Some(selector) = selector_from(args.name.as_deref(), args.uid) else {
+        eprintln!("arcticwolfctl: exactly one of --name or --uid is required");
+        return ExitCode::FAILURE;
+    };
     let data = match client::exports_remove(&cli.socket, selector, args.dry_run).await {
         Ok(data) => data,
         Err(err) => {
@@ -459,7 +461,10 @@ async fn run_exports_remove(cli: &Cli, args: &ExportsSelectorArgs) -> ExitCode {
 
 /// `arcticwolfctl exports update` — update or pre-flight an export.
 async fn run_exports_update(cli: &Cli, args: &ExportsUpdateArgs) -> ExitCode {
-    let selector = selector_from(args.name.as_deref(), args.uid);
+    let Some(selector) = selector_from(args.name.as_deref(), args.uid) else {
+        eprintln!("arcticwolfctl: exactly one of --name or --uid is required");
+        return ExitCode::FAILURE;
+    };
     let data =
         match client::exports_update(&cli.socket, selector, args.read_only, args.dry_run).await {
             Ok(data) => data,
