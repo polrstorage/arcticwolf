@@ -6,8 +6,5 @@
 # here, and also when a listed one stops failing: delete its line in the
 # change that fixes it.
 
-# rmdir(2) on a non-empty directory surfaces as EIO.
-rmdir | rmdir - removing non-empty directory should return an error, expecting ENOTEMPTY but got EIO
-
 # close(2) on a file that was unlinked while open gets ESTALE.
 unlink | Traceback: OSError: [Errno 116] Stale file handle

@@ -6,7 +6,48 @@
 //! function. The wider refactor — making FSAL return a typed error so
 //! handlers stop string-matching — is tracked separately.
 
+use std::io::ErrorKind;
+
 use crate::protocol::v3::nfs::nfsstat3;
+
+/// The status for an operation the backend could not carry out.
+///
+/// Decided by the kind of the OS error underneath, never by the message:
+/// messages carry names the client chose, so matching on their text lets a
+/// file name pick the status. A failure with no OS error in it is
+/// `NFS3ERR_IO`.
+///
+/// For a handle that does not resolve use [`classify_handle_error`]: there
+/// a missing object means the handle is stale, not that an entry is absent.
+pub(crate) fn backend_error_status(e: &anyhow::Error) -> nfsstat3 {
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .map_or(nfsstat3::NFS3ERR_IO, |io_err| {
+            status_for_kind(io_err.kind())
+        })
+}
+
+/// The NFSv3 status that stands for an OS error of `kind`.
+pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
+    match kind {
+        ErrorKind::NotFound => nfsstat3::NFS3ERR_NOENT,
+        ErrorKind::PermissionDenied => nfsstat3::NFS3ERR_ACCES,
+        ErrorKind::AlreadyExists => nfsstat3::NFS3ERR_EXIST,
+        ErrorKind::CrossesDevices => nfsstat3::NFS3ERR_XDEV,
+        ErrorKind::NotADirectory => nfsstat3::NFS3ERR_NOTDIR,
+        ErrorKind::IsADirectory => nfsstat3::NFS3ERR_ISDIR,
+        ErrorKind::InvalidInput => nfsstat3::NFS3ERR_INVAL,
+        ErrorKind::FileTooLarge => nfsstat3::NFS3ERR_FBIG,
+        ErrorKind::StorageFull => nfsstat3::NFS3ERR_NOSPC,
+        ErrorKind::ReadOnlyFilesystem => nfsstat3::NFS3ERR_ROFS,
+        ErrorKind::TooManyLinks => nfsstat3::NFS3ERR_MLINK,
+        ErrorKind::InvalidFilename => nfsstat3::NFS3ERR_NAMETOOLONG,
+        ErrorKind::DirectoryNotEmpty => nfsstat3::NFS3ERR_NOTEMPTY,
+        ErrorKind::QuotaExceeded => nfsstat3::NFS3ERR_DQUOT,
+        ErrorKind::StaleNetworkFileHandle => nfsstat3::NFS3ERR_STALE,
+        _ => nfsstat3::NFS3ERR_IO,
+    }
+}
 
 /// Classify a FSAL error as `NFS3ERR_STALE` or `NFS3ERR_IO`.
 ///
@@ -37,6 +78,55 @@ pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
 mod tests {
     use super::*;
     use crate::protocol::v3::nfs::nfsstat3;
+
+    #[test]
+    fn every_os_error_kind_has_its_status() {
+        let expected = [
+            (ErrorKind::NotFound, nfsstat3::NFS3ERR_NOENT),
+            (ErrorKind::PermissionDenied, nfsstat3::NFS3ERR_ACCES),
+            (ErrorKind::AlreadyExists, nfsstat3::NFS3ERR_EXIST),
+            (ErrorKind::CrossesDevices, nfsstat3::NFS3ERR_XDEV),
+            (ErrorKind::NotADirectory, nfsstat3::NFS3ERR_NOTDIR),
+            (ErrorKind::IsADirectory, nfsstat3::NFS3ERR_ISDIR),
+            (ErrorKind::InvalidInput, nfsstat3::NFS3ERR_INVAL),
+            (ErrorKind::FileTooLarge, nfsstat3::NFS3ERR_FBIG),
+            (ErrorKind::StorageFull, nfsstat3::NFS3ERR_NOSPC),
+            (ErrorKind::ReadOnlyFilesystem, nfsstat3::NFS3ERR_ROFS),
+            (ErrorKind::TooManyLinks, nfsstat3::NFS3ERR_MLINK),
+            (ErrorKind::InvalidFilename, nfsstat3::NFS3ERR_NAMETOOLONG),
+            (ErrorKind::DirectoryNotEmpty, nfsstat3::NFS3ERR_NOTEMPTY),
+            (ErrorKind::QuotaExceeded, nfsstat3::NFS3ERR_DQUOT),
+            (ErrorKind::StaleNetworkFileHandle, nfsstat3::NFS3ERR_STALE),
+            // No status of their own: a failing disk, an interrupted call.
+            (ErrorKind::Other, nfsstat3::NFS3ERR_IO),
+            (ErrorKind::Interrupted, nfsstat3::NFS3ERR_IO),
+            (ErrorKind::UnexpectedEof, nfsstat3::NFS3ERR_IO),
+        ];
+        for (kind, status) in expected {
+            assert_eq!(status_for_kind(kind), status, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn backend_error_status_reads_the_kind_through_context() {
+        let os_error = std::io::Error::from(ErrorKind::DirectoryNotEmpty);
+        let wrapped = anyhow::Error::from(os_error).context("Failed to remove directory");
+        assert_eq!(backend_error_status(&wrapped), nfsstat3::NFS3ERR_NOTEMPTY);
+    }
+
+    #[test]
+    fn backend_error_status_ignores_what_the_message_says() {
+        let os_error = std::io::Error::from(ErrorKind::NotFound);
+        let wrapped = anyhow::Error::from(os_error)
+            .context("Failed to remove directory: \"/export/not empty, Permission denied\"");
+        assert_eq!(backend_error_status(&wrapped), nfsstat3::NFS3ERR_NOENT);
+    }
+
+    #[test]
+    fn backend_error_without_an_os_error_is_io() {
+        let error = anyhow::anyhow!("Invalid directory name: not found");
+        assert_eq!(backend_error_status(&error), nfsstat3::NFS3ERR_IO);
+    }
 
     #[test]
     fn classifies_stale_substrings() {

@@ -74,32 +74,7 @@ pub async fn handle_rmdir(
         Err(e) => {
             warn!("RMDIR failed for '{}': {}", args.name.0, e);
 
-            // Determine appropriate error code
-            let error_string = e.to_string();
-            let status = if error_string.contains("not found") || error_string.contains("No such") {
-                nfsstat3::NFS3ERR_NOENT
-            } else if error_string.contains("permission") || error_string.contains("Permission") {
-                nfsstat3::NFS3ERR_ACCES
-            } else if error_string.contains("not empty")
-                || error_string.contains("Directory not empty")
-            {
-                nfsstat3::NFS3ERR_NOTEMPTY
-            } else if error_string.contains("not a directory")
-                || error_string.contains("Not a directory")
-            {
-                nfsstat3::NFS3ERR_NOTDIR
-            } else {
-                // Try to get std::io::Error from anyhow::Error
-                if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
-                    match io_err.kind() {
-                        std::io::ErrorKind::NotFound => nfsstat3::NFS3ERR_NOENT,
-                        std::io::ErrorKind::PermissionDenied => nfsstat3::NFS3ERR_ACCES,
-                        _ => nfsstat3::NFS3ERR_IO,
-                    }
-                } else {
-                    nfsstat3::NFS3ERR_IO
-                }
-            };
+            let status = super::error::backend_error_status(&e);
 
             // Try to get current parent directory attributes for wcc_data
             let dir_after = filesystem
@@ -184,15 +159,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_directory_with_entries_stays() {
+    async fn a_directory_with_entries_is_notempty_and_stays() {
         let (root, fs) = export();
         fs::create_dir(root.path().join("full")).unwrap();
         fs::write(root.path().join("full/file"), "data").unwrap();
 
         let reply = rmdir_in_root(&fs, "full").await;
 
-        assert_ne!(reply.status, nfsstat3::NFS3_OK);
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_NOTEMPTY);
         assert!(root.path().join("full/file").exists());
+    }
+
+    #[tokio::test]
+    async fn a_regular_file_is_notdir_and_stays() {
+        let (root, fs) = export();
+        fs::write(root.path().join("file"), "data").unwrap();
+
+        let reply = rmdir_in_root(&fs, "file").await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_NOTDIR);
+        assert!(root.path().join("file").exists());
+    }
+
+    #[tokio::test]
+    async fn the_name_of_the_entry_does_not_decide_the_status() {
+        let (_root, fs) = export();
+
+        // Nothing by these names exists. What they spell must not matter.
+        for name in ["not empty", "Permission", "not a directory"] {
+            let reply = rmdir_in_root(&fs, name).await;
+            assert_eq!(reply.status, nfsstat3::NFS3ERR_NOENT, "{name:?}");
+        }
     }
 
     #[tokio::test]
@@ -209,6 +206,15 @@ mod tests {
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_ACCES);
         assert!(root.path().join("empty").exists());
+    }
+
+    #[tokio::test]
+    async fn a_name_longer_than_the_filesystem_allows_is_nametoolong() {
+        let (_root, fs) = export();
+
+        let reply = rmdir_in_root(&fs, &"x".repeat(256)).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_NAMETOOLONG);
     }
 
     #[tokio::test]
