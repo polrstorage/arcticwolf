@@ -7,6 +7,10 @@
 # verdict, and the tail of the log of a stage that failed, are printed.
 # The first failure stops the run.
 #
+# Several runs can go side by side, one per worktree for instance: each
+# gets its own log directory, and the nfstest stage, which owns state the
+# whole host shares, is taken in turns.
+#
 # The nfstest stage needs a Linux host with docker, passwordless sudo and
 # k3s. It refuses to run without k3s rather than install it for you; use
 # `ci/nfstest.sh setup` on a CI runner or a disposable VM to get one.
@@ -14,7 +18,10 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOG_DIR="${VERIFY_LOG_DIR:-${TMPDIR:-/tmp}/arcticwolf-verify}"
+LOG_DIR="${VERIFY_LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/arcticwolf-verify.XXXXXX")}"
+# What the nfstest stage shares with every other run on the host: the k3s
+# namespace, the mount points, ports 111 and 2049, and the image tag.
+LOCK_FILE="${VERIFY_LOCK_FILE:-/tmp/arcticwolf-nfstest.lock}"
 TAIL_LINES="${VERIFY_TAIL_LINES:-40}"
 IMAGE_REPO="${VERIFY_IMAGE_REPO:-local}"
 IMAGE_TAG="${VERIFY_IMAGE_TAG:-verify}"
@@ -53,8 +60,18 @@ done
 mkdir -p "${LOG_DIR}"
 for stage in "$@"; do
   log="${LOG_DIR}/${stage}.log"
+  if [ "${stage}" = nfstest ] && command -v flock >/dev/null 2>&1; then
+    : >>"${LOCK_FILE}"
+    exec 9<"${LOCK_FILE}"
+    if ! flock -n 9; then
+      echo "WAIT  nfstest   another run has the test cluster"
+      flock 9
+    fi
+  fi
   start="${SECONDS}"
-  if "stage_${stage}" >"${log}" 2>&1; then
+  # The lock stays with this shell: the stage's own processes do not get
+  # the descriptor, so nothing they leave behind can keep it held.
+  if "stage_${stage}" >"${log}" 2>&1 9<&-; then
     printf 'PASS  %-8s %4ss\n' "${stage}" "$((SECONDS - start))"
   else
     printf 'FAIL  %-8s %4ss  log: %s\n' "${stage}" "$((SECONDS - start))" "${log}"
@@ -63,5 +80,8 @@ for stage in "$@"; do
     sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "${log}" | tail -n "${TAIL_LINES}"
     exit 1
   fi
+  if [ "${stage}" = nfstest ]; then
+    exec 9<&-
+  fi
 done
-echo "VERDICT: pass ($*)"
+echo "VERDICT: pass ($*)  logs: ${LOG_DIR}"
