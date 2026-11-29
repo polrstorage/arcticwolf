@@ -67,7 +67,7 @@ FSAL (src/fsal/)
 
 **Protocol Middleware**: `src/protocol/v3/nfs.rs` provides `NfsMessage` with serialization helpers and FSAL-to-XDR conversions.
 
-**FSAL Trait**: `src/fsal/mod.rs` defines the `Filesystem` trait. `src/fsal/local.rs` implements the local filesystem backend.
+**FSAL Trait**: `src/fsal/mod.rs` defines the `Filesystem` trait. `src/fsal/local/mod.rs` implements the local filesystem backend.
 
 ### XDR Code Generation
 
@@ -87,8 +87,9 @@ Using structs for optional fields causes "failed to fill whole buffer" errors wi
 2. Create `src/nfs/operation_name.rs` with handler
 3. Register in `src/nfs/dispatcher.rs` (match proc number)
 4. Add FSAL method to `src/fsal/mod.rs` trait if needed
-5. Implement in `src/fsal/local.rs`
-6. Add test: `tests/test_nfs_operation.py`
+5. Implement in `src/fsal/local/mod.rs`
+6. Add tests in the handler's own `#[cfg(test)]` module (run by `make test`);
+   behaviour a real client must observe goes in `ci/nfstest.sh verify`
 
 ## Configuration Schema
 
