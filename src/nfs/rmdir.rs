@@ -104,6 +104,7 @@ fn reply(status: nfsstat3, dir_after: Option<fattr3>) -> RmdirReply {
 mod tests {
     use super::*;
     use crate::fsal::Filesystem;
+    use crate::fsal::faulty::{FaultyBackend, Op};
     use crate::fsal::local::LocalFilesystem;
     use crate::protocol::v3::nfs::{fhandle3, filename3};
     use std::fs;
@@ -215,6 +216,38 @@ mod tests {
         let reply = rmdir_in_root(&fs, &"x".repeat(256)).await;
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_NAMETOOLONG);
+    }
+
+    /// RMDIR of the empty directory `empty`, with the backend failing the
+    /// removal itself with an OS error of `kind`.
+    async fn rmdir_when_the_backend_fails(kind: std::io::ErrorKind) -> (TempDir, RmdirReply) {
+        let (root, fs) = export();
+        fs::create_dir(root.path().join("empty")).unwrap();
+        let args = rmdir_args(fs.root_file_handle(), "empty");
+        let backend = FaultyBackend::new(fs);
+        backend.fail(Op::Rmdir, kind);
+
+        let reply = handle_rmdir(&args, &backend, &Credentials::root()).await;
+        (root, reply)
+    }
+
+    #[tokio::test]
+    async fn the_os_refusing_the_removal_is_acces() {
+        let (root, reply) =
+            rmdir_when_the_backend_fails(std::io::ErrorKind::PermissionDenied).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_ACCES);
+        assert!(root.path().join("empty").exists());
+        // The parent did not change, and the client is shown that.
+        assert!(reply.dir_wcc.after.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failing_disk_is_io() {
+        let (root, reply) = rmdir_when_the_backend_fails(std::io::ErrorKind::Other).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_IO);
+        assert!(root.path().join("empty").exists());
     }
 
     #[tokio::test]
