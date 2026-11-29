@@ -3,6 +3,8 @@
 // Provides a common interface for filesystem operations, abstracting the
 // underlying storage backend (local filesystem, network filesystem, etc.)
 
+#[cfg(test)]
+pub mod faulty;
 pub mod handle;
 pub mod local;
 pub mod multi_export;
