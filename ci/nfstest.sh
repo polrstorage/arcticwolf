@@ -12,7 +12,9 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${IMAGE:-arcticwolf:test}"
-NFSTESTER_IMAGE="${NFSTESTER_IMAGE:-registry.opensuse.org/home/vcheng/containers/containers/nfstester:latest}"
+# Built from nfstest/client/Dockerfile under the tag the Apple-container
+# run uses (nfstest/scripts/config.py).
+NFSTEST_CLIENT_IMAGE="${NFSTEST_CLIENT_IMAGE:-arcticwolf-nfstest:client}"
 NFSTEST_CASES="${NFSTEST_CASES:-read,write}"
 MANIFEST="${REPO_ROOT}/deploy/k8s/deployment.yaml"
 
@@ -314,15 +316,17 @@ cmd_verify() {
   echo "root squash behaves as expected on /scratch"
 }
 
-# The nfstester image is amd64-only; on an arm64 host this relies on an
-# amd64 binfmt handler.
+# The client image is built here instead of pulled: its recipe is in this
+# repository, so it cannot go missing or change underneath CI.
 cmd_posix() {
+  log "Build the nfstest client image"
+  docker build -t "${NFSTEST_CLIENT_IMAGE}" "${REPO_ROOT}/nfstest/client"
+
   log "Run NFS POSIX tests (${NFSTEST_CASES}) against /data"
-  docker run --network host --privileged --rm --platform linux/amd64 \
-    "${NFSTESTER_IMAGE}" \
-    nfstest_posix -s localhost --export=/data --nfsversion=3 \
-    -o nolock,noresvport \
-    --runtest="${NFSTEST_CASES}"
+  # The image's entrypoint is `sh -c`: the whole command is one argument.
+  docker run --network host --privileged --rm "${NFSTEST_CLIENT_IMAGE}" \
+    "nfstest_posix -s localhost --export=/data --nfsversion=3 \
+      -o nolock,noresvport --runtest=${NFSTEST_CASES}"
 }
 
 cmd_logs() {
