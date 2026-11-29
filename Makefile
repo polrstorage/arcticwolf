@@ -14,7 +14,7 @@ TESTCASE ?= read,write
 # Default target
 .DEFAULT_GOAL := help
 
-.PHONY: help build test lint verify image lockfile \
+.PHONY: help build test lint verify guards image lockfile \
         nfstest nfstest-build nfstest-kernel nfstest-up nfstest-down clean
 
 # Show available targets and their descriptions
@@ -24,6 +24,7 @@ help:
 	@echo "  test            - Run unit tests (Earthly)"
 	@echo "  lint            - Run clippy and rustfmt checks (Earthly)"
 	@echo "  verify          - lint + test + NFS integration test, one verdict per stage"
+	@echo "  guards          - list what the current change does to the checks themselves"
 	@echo "  lockfile        - Regenerate Cargo.lock from Cargo.toml"
 	@echo "  nfstest         - Run NFS integration test on Apple containers"
 	@echo "  nfstest-build   - Build server + client images"
@@ -54,6 +55,12 @@ lint:
 # with e.g. `make verify STAGES="lint test"`.
 verify:
 	@./ci/verify.sh $(STAGES)
+
+# List edits to lint levels, #[allow]s, tolerated-failure lists, tests and
+# CI scripts between BASE (default upstream/main, else origin/main) and
+# the working tree.
+guards:
+	@./ci/guards.sh $(BASE)
 
 # Regenerate Cargo.lock from Cargo.toml
 lockfile:
