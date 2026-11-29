@@ -767,10 +767,9 @@ The current Python integration tests (`tests/test_nfs_*.py`) need the following 
    - Compare our server's responses with reference implementations
    - Validate wire format matches RFC 1813 exactly
 
-**Files to improve:**
-- `tests/test_nfs_create.py` - Add sattr3 length validation
-- `tests/test_nfs_setattr.py` - Add sattr3 length validation
-- `tests/test_nfs_write.py` - Add general response format validation
+**Where these tests go:** the `#[cfg(test)]` module of the handler, which
+already feeds it serialized arguments (`src/nfs/create.rs`,
+`src/nfs/setattr.rs`, `src/nfs/write.rs`).
 
 ### Other Improvements
 
