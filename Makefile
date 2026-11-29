@@ -14,7 +14,7 @@ TESTCASE ?= read,write
 # Default target
 .DEFAULT_GOAL := help
 
-.PHONY: help build test lint image lockfile \
+.PHONY: help build test lint verify image lockfile \
         nfstest nfstest-build nfstest-kernel nfstest-up nfstest-down clean
 
 # Show available targets and their descriptions
@@ -23,6 +23,7 @@ help:
 	@echo "  build           - Build release binary (Earthly)"
 	@echo "  test            - Run unit tests (Earthly)"
 	@echo "  lint            - Run clippy and rustfmt checks (Earthly)"
+	@echo "  verify          - lint + test + NFS integration test, one verdict per stage"
 	@echo "  lockfile        - Regenerate Cargo.lock from Cargo.toml"
 	@echo "  nfstest         - Run NFS integration test on Apple containers"
 	@echo "  nfstest-build   - Build server + client images"
@@ -47,6 +48,12 @@ test:
 # Run clippy and rustfmt checks
 lint:
 	$(EARTHLY) +lint
+
+# Run what CI runs (lint, test, ci/nfstest.sh) and print a verdict per stage.
+# The nfstest stage needs a Linux host that already has k3s; narrow the run
+# with e.g. `make verify STAGES="lint test"`.
+verify:
+	@./ci/verify.sh $(STAGES)
 
 # Regenerate Cargo.lock from Cargo.toml
 lockfile:
