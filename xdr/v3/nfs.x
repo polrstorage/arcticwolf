@@ -405,20 +405,8 @@ struct RMDIR3args {
     filename3 name;
 };
 
-struct RMDIR3resok {
-    fattr3 dir_wcc;  /* wcc_data for parent directory */
-};
-
-struct RMDIR3resfail {
-    fattr3 dir_wcc;  /* wcc_data for parent directory */
-};
-
-union RMDIR3res switch (nfsstat3 status) {
-    case NFS3_OK:
-        RMDIR3resok resok;
-    default:
-        RMDIR3resfail resfail;
-};
+/* RMDIR3res is RmdirReply in src/protocol/v3/reply.rs: its wcc_data has
+ * bool-discriminated unions, which xdrgen cannot generate. */
 
 /* ===== RENAME Procedure (14) ===== */
 

@@ -8,6 +8,7 @@
 pub mod mount;
 pub mod nfs;
 pub mod portmap;
+pub mod reply;
 pub mod rpc;
 
 // Re-export for convenience
