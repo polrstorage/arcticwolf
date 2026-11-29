@@ -1,0 +1,18 @@
+# Cells of errors.txt that no handler test is expected to assert, and why:
+#
+#   <procedure> <status> <reason>
+#
+# `*` in place of the procedure stands for every procedure that lists the
+# status. tests/test_rfc1813_coverage.rs fails when a line names a cell the
+# RFC does not have, or a named cell that a test does assert.
+
+* SERVERFAULT  the catch-all for failures with no status of their own
+
+READLINK NOTSUPP     the local backend supports the operation
+CREATE NOTSUPP       the local backend supports the operation
+MKDIR NOTSUPP        the local backend supports the operation
+SYMLINK NOTSUPP      the local backend supports the operation
+RMDIR NOTSUPP        the local backend supports the operation
+RENAME NOTSUPP       the local backend supports the operation
+LINK NOTSUPP         the local backend supports the operation
+READDIRPLUS NOTSUPP  the local backend supports the operation
