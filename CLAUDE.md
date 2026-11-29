@@ -188,6 +188,9 @@ must not be able to take the daemon down. Prefer
 `#[expect(lint, reason = "...")]` over `#[allow]`, so the exemption fails the
 build once it is no longer needed.
 
+`tests/test_architecture.rs` fails when a protocol layer names the OS directly
+or the FSAL imports a protocol layer.
+
 When a review finds a class of mistake, add the lint or test that catches it
 rather than another paragraph here.
 
