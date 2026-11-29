@@ -32,8 +32,8 @@ jobs:
       - name: Verify exports, isolation, read-only, fsstat and permissions
         run: ./ci/nfstest.sh verify
 
-      # skip test open until we start to review the failures
-      # read/write tests are mandatory and must pass
+      # Every nfstest_posix case runs; the assertions allowed to fail until
+      # they are fixed are listed in ci/nfstest-posix.known-failures.
       - name: Run NFS POSIX tests against /data
         run: ./ci/nfstest.sh posix
 

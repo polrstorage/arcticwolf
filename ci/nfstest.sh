@@ -15,7 +15,7 @@ IMAGE="${IMAGE:-arcticwolf:test}"
 # Built from nfstest/client/Dockerfile under the tag the Apple-container
 # run uses (nfstest/scripts/config.py).
 NFSTEST_CLIENT_IMAGE="${NFSTEST_CLIENT_IMAGE:-arcticwolf-nfstest:client}"
-NFSTEST_CASES="${NFSTEST_CASES:-read,write}"
+NFSTEST_CASES="${NFSTEST_CASES:-all}"
 MANIFEST="${REPO_ROOT}/deploy/k8s/deployment.yaml"
 
 # kubectl runs as the invoking user against a private 0600 copy of the
@@ -323,10 +323,20 @@ cmd_posix() {
   docker build -t "${NFSTEST_CLIENT_IMAGE}" "${REPO_ROOT}/nfstest/client"
 
   log "Run NFS POSIX tests (${NFSTEST_CASES}) against /data"
-  # The image's entrypoint is `sh -c`: the whole command is one argument.
+  local out rc=0
+  out="$(mktemp)"
+  # nfstest_posix exits non-zero on any failed assertion. What decides this
+  # step is the comparison with the failures already known. The image's
+  # entrypoint is `sh -c`: the whole command is one argument.
   docker run --network host --privileged --rm "${NFSTEST_CLIENT_IMAGE}" \
     "nfstest_posix -s localhost --export=/data --nfsversion=3 \
-      -o nolock,noresvport --runtest=${NFSTEST_CASES}"
+      -o nolock,noresvport --runtest=${NFSTEST_CASES}" 2>&1 | tee "${out}" || true
+
+  log "Compare with ci/nfstest-posix.known-failures"
+  "${REPO_ROOT}/ci/nfstest-posix-check.py" "${out}" \
+    "${REPO_ROOT}/ci/nfstest-posix.known-failures" || rc=$?
+  rm -f "${out}"
+  return "${rc}"
 }
 
 cmd_logs() {
