@@ -15,6 +15,7 @@ make build    # Build in container (Earthly)
 make test     # Run unit tests (Earthly)
 make lint     # Run clippy + rustfmt (Earthly)
 make verify   # lint + test + ci/nfstest.sh on a Linux host: one verdict per stage
+make guards   # what the current change does to the checks themselves
 make nfstest  # Full NFS integration test on Apple `container`
 ```
 
@@ -201,6 +202,11 @@ file formats are in `tests/rfc1813/README.md`.
 
 When a review finds a class of mistake, add the lint or test that catches it
 rather than another paragraph here.
+
+A change may also edit the checks themselves: a lint level, a new `#[allow]`,
+a line added to `ci/nfstest-posix.known-failures` or `tests/rfc1813/`, a
+removed test, a CI script. That can be right, but it must not go unseen: run
+`make guards` and put what it prints in the pull request description.
 
 ### Logging Initialization Order
 Do not use `tracing::info!` or other tracing macros before `tracing_subscriber::init()` - messages will be silently dropped. Use `println!` or `eprintln!` for output before tracing is initialized.
