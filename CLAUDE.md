@@ -193,6 +193,12 @@ build once it is no longer needed.
 `tests/test_architecture.rs` fails when a protocol layer names the OS directly
 or the FSAL imports a protocol layer.
 
+`tests/test_rfc1813_coverage.rs` holds every status code RFC 1813 lists for a
+procedure (`tests/rfc1813/errors.txt`) against that handler's own tests. A
+status with no test is either owed (`known-gaps.txt`) or exempt with a reason
+(`exempt.txt`); a new handler test for a listed gap removes its line. The
+file formats are in `tests/rfc1813/README.md`.
+
 When a review finds a class of mistake, add the lint or test that catches it
 rather than another paragraph here.
 
