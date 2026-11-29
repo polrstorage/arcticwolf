@@ -13,6 +13,13 @@ common:
     # Copy Cargo files (Cargo.lock is optional, Earthly will ignore if missing)
     COPY Cargo.toml Cargo.lock* ./
 
+    # Pre-fetch dependencies against empty targets, so the layer is reused
+    # until the manifest or the lockfile changes instead of being downloaded
+    # again after every source edit
+    RUN mkdir -p src/bin \
+        && touch src/lib.rs src/main.rs src/bin/arcticwolfctl.rs \
+        && cargo fetch
+
     # Copy build script for XDR type generation
     COPY build.rs ./
 
@@ -24,9 +31,6 @@ common:
 
     # Copy Rust integration tests
     COPY tests ./tests
-
-    # Pre-fetch dependencies to speed up subsequent builds
-    RUN cargo fetch
 
 # earthly +build
 build:
