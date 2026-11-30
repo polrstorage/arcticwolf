@@ -11,10 +11,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS COMMIT procedure (21)
 ///
@@ -45,10 +47,19 @@ pub async fn handle_commit(
         args.count
     );
 
-    // Same permission as WRITE: the data being committed got here through
-    // WRITE calls the caller was allowed to make.
-    if let Err(status) =
-        super::access_check::require_io(filesystem, &args.file.0, cred, super::perm::WRITE).await
+    // A regular file, as for READ and WRITE (RFC 1813 §3.3.21), and the
+    // same permission as WRITE: the data being committed got here through
+    // WRITE calls the caller was allowed to make. A read-only export
+    // serves COMMIT all the same (see the dispatcher).
+    if let Err(status) = super::access_check::require_io(
+        filesystem,
+        &args.file.0,
+        cred,
+        Requires::RegularFile,
+        ReadOnly::Serves,
+        super::perm::WRITE,
+    )
+    .await
     {
         debug!("COMMIT denied: {:?}", status);
         return create_commit_response(xid, status, None, None);
@@ -167,5 +178,73 @@ fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
         nfsstat3::NFS3ERR_ROFS // 30 - Read-only filesystem
     } else {
         nfsstat3::NFS3ERR_IO // 5 - I/O error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsal::local::answer_without_opening;
+    use crate::fsal::{BackendConfig, FileType, Filesystem};
+    use crate::protocol::v3::nfs::{COMMIT3args, fhandle3};
+    use tempfile::TempDir;
+    use xdr_codec::Pack;
+
+    /// COMMIT of the whole of what `handle` names, sent as root.
+    async fn commit(fs: &dyn NfsBackend, handle: Vec<u8>) -> BytesMut {
+        let args = COMMIT3args {
+            file: fhandle3(handle),
+            offset: 0,
+            count: 0,
+        };
+        let mut args_buf = Vec::new();
+        args.pack(&mut args_buf).unwrap();
+        handle_commit(12345, &args_buf, fs, &Credentials::root())
+            .await
+            .unwrap()
+    }
+
+    /// The NFS status of a reply: it follows the 24-byte accepted RPC
+    /// header.
+    fn status_of(reply: &[u8]) -> i32 {
+        i32::from_be_bytes(reply[24..28].try_into().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_regular_file_is_committed() {
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::write(temp_dir.path().join("file"), b"data").unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let file = fs.lookup(&fs.root_file_handle(), "file").await.unwrap();
+
+        let reply = commit(fs.as_ref(), file).await;
+
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+    }
+
+    /// COMMIT takes a regular file, as READ and WRITE do. What is neither
+    /// that, nor a directory, nor a link is the "invalid argument" nfsd
+    /// answers too: a FIFO stands for it, and it is not opened, which
+    /// would wait for a reader.
+    #[tokio::test]
+    async fn a_fifo_is_inval_and_is_not_opened() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let pipe = FileType::NamedPipe;
+        let fifo = fs
+            .mknod(&fs.root_file_handle(), "fifo", pipe, 0o666, (0, 0), None)
+            .await
+            .unwrap();
+
+        let reply =
+            answer_without_opening(&temp_dir.path().join("fifo"), commit(fs.as_ref(), fifo)).await;
+
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_INVAL as i32);
     }
 }

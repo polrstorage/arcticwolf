@@ -158,9 +158,10 @@ pub async fn dispatch(
         }
         21 => {
             // COMMIT - commit cached writes to stable storage.
-            // Intentionally not gated by check_writable: Linux nfs-utils
-            // serves COMMIT on read-only exports too, so writes that race
-            // with an export flip don't surface as ROFS at sync time.
+            // Intentionally not refused on a read-only export (its gate
+            // is told `ReadOnly::Serves`): Linux nfs-utils serves COMMIT
+            // on read-only exports too, so writes that race with an
+            // export flip don't surface as ROFS at sync time.
             commit::handle_commit(xid, args_data, backend, cred).await
         }
         _ => {

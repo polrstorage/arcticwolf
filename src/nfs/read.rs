@@ -6,10 +6,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS READ procedure (procedure 6)
 ///
@@ -40,9 +42,17 @@ pub async fn handle_read(
         args.count
     );
 
-    // Read permission, with the owner override of RFC 1813 §4.4.
-    if let Err(status) =
-        super::access_check::require_io(filesystem, &args.file.0, cred, super::perm::READ).await
+    // A regular file, and read permission on it, with the owner override
+    // of RFC 1813 §4.4.
+    if let Err(status) = super::access_check::require_io(
+        filesystem,
+        &args.file.0,
+        cred,
+        Requires::RegularFile,
+        ReadOnly::Serves,
+        super::perm::READ,
+    )
+    .await
     {
         debug!("READ denied: {:?}", status);
         let res_data = NfsMessage::create_read_error_response(status)?;
@@ -237,5 +247,53 @@ mod tests {
             result.is_ok(),
             "READ should return error response (not panic)"
         );
+    }
+
+    /// What is neither a regular file, nor a directory, nor a link: a
+    /// FIFO stands for it. RFC 1813 has no status of its own for it, so it
+    /// is the "invalid argument" nfsd answers too, and it is answered
+    /// without opening the FIFO, which would wait for a writer.
+    #[tokio::test]
+    async fn a_fifo_is_inval_and_is_not_opened() {
+        use crate::fsal::FileType;
+        use crate::fsal::local::answer_without_opening;
+        use crate::protocol::v3::nfs::READ3args;
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let fifo = fs
+            .mknod(
+                &fs.root_file_handle(),
+                "fifo",
+                FileType::NamedPipe,
+                0o666,
+                (0, 0),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let args = READ3args {
+            file: crate::protocol::v3::nfs::fhandle3(fifo),
+            offset: 0,
+            count: 100,
+        };
+        let mut args_buf = Vec::new();
+        args.pack(&mut args_buf).unwrap();
+
+        let reply = answer_without_opening(
+            &temp_dir.path().join("fifo"),
+            handle_read(12345, &args_buf, fs.as_ref(), &Credentials::root()),
+        )
+        .await
+        .unwrap();
+
+        // The status follows the 24-byte accepted RPC header.
+        let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+        assert_eq!(status, nfsstat3::NFS3ERR_INVAL as i32);
     }
 }

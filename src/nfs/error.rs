@@ -49,19 +49,42 @@ pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
     }
 }
 
-/// Classify a FSAL error as `NFS3ERR_STALE` or `NFS3ERR_IO`.
+/// Classify a failure to fetch what a handle names as `NFS3ERR_STALE` or
+/// `NFS3ERR_IO`: for `getattr` and `fs_stats`, the two fetches that take
+/// any kind of object, which is how GETATTR answers and how every gate
+/// first meets a handle.
+///
+/// `NFS3ERR_STALE` when the path the handle stands for no longer leads to
+/// the object: "The file referred to by that file handle no longer exists
+/// or access to it has been revoked" (RFC 1813 section 2.6). That is
+/// `NotFound`, and `NotADirectory` as well: something on the way that was
+/// a directory is one no more. These fetches ask for no kind of object,
+/// so "not a directory" cannot be about the object itself here. Where an
+/// operation does ask for a kind, its refusal is not classified here: it
+/// goes through [`backend_error_status`] and is `NFS3ERR_NOTDIR`, which
+/// is defined for "a non-directory in a directory operation".
+///
+/// `NFS3ERR_IO` for every other failure, which says nothing about the
+/// handle. A daemon that may not search a directory on the way is not
+/// `NFS3ERR_ACCES`: that status is about the caller's permission. A
+/// daemon out of descriptors (`EMFILE`, `ENFILE`) is IO as well; the
+/// RFC's word for a request the server cannot finish for now is
+/// `NFS3ERR_JUKEBOX` ("The client should wait and then try the request
+/// with a new RPC transaction ID"), which nfsd's `nfserrno` (vfs.c) gives
+/// to `ENOMEM` and `EAGAIN`, and `NFS3ERR_SERVERFAULT` to `ENFILE`, but
+/// the backend does not name that failure for anyone to answer it.
 ///
 /// Walks the anyhow error chain looking for a `std::io::Error` so callers
 /// like `LocalFilesystem::getattr` — which wrap the underlying io error in
-/// a context string that does not contain "not found" — still get mapped
-/// to `NFS3ERR_STALE` when the kind is `NotFound`. Falls back to substring
-/// matching for FSAL-internal anyhow errors (e.g. the router's
-/// "Invalid handle: stale export uid X") that don't carry an io::Error.
+/// a context string that does not contain "not found" — are classified
+/// by its kind. Falls back to substring matching for FSAL-internal anyhow
+/// errors (e.g. the router's "Invalid handle: stale export uid X") that
+/// don't carry an io::Error.
 pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
     for cause in e.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             return match io_err.kind() {
-                std::io::ErrorKind::NotFound => nfsstat3::NFS3ERR_STALE,
+                ErrorKind::NotFound | ErrorKind::NotADirectory => nfsstat3::NFS3ERR_STALE,
                 _ => nfsstat3::NFS3ERR_IO,
             };
         }
@@ -155,6 +178,59 @@ mod tests {
         let anyhow_err: anyhow::Error =
             anyhow::Error::from(io_err).context("Failed to stat: \"/tmp/missing\"");
         assert_eq!(classify_handle_error(&anyhow_err), nfsstat3::NFS3ERR_STALE);
+    }
+
+    /// The path of a handle that no longer leads to its object: what
+    /// was a directory on the way is one no more. The handle is stale,
+    /// like one whose object was removed. The same kind of error from an
+    /// operation that asks for a directory is that operation's to answer,
+    /// and stays NFS3ERR_NOTDIR.
+    #[test]
+    fn classifies_a_path_that_leads_nowhere_as_stale() {
+        use std::io;
+        let through_context = |kind: ErrorKind| {
+            anyhow::Error::from(io::Error::from(kind)).context("Cannot use \"/export/dir/entry\"")
+        };
+
+        for kind in [ErrorKind::NotFound, ErrorKind::NotADirectory] {
+            assert_eq!(
+                classify_handle_error(&through_context(kind)),
+                nfsstat3::NFS3ERR_STALE,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            backend_error_status(&through_context(ErrorKind::NotADirectory)),
+            nfsstat3::NFS3ERR_NOTDIR
+        );
+    }
+
+    /// No other failure to fetch what a handle names says anything about
+    /// the handle or about the caller: each is NFS3ERR_IO, whatever status
+    /// its kind has elsewhere.
+    #[test]
+    fn classifies_every_other_failure_as_io() {
+        use std::io;
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::IsADirectory,
+            ErrorKind::InvalidInput,
+            ErrorKind::StorageFull,
+            ErrorKind::Other,
+        ] {
+            let error = anyhow::Error::from(io::Error::from(kind)).context("Cannot use it");
+            assert_eq!(
+                classify_handle_error(&error),
+                nfsstat3::NFS3ERR_IO,
+                "{kind:?}"
+            );
+        }
+        // Nor does a failure with no OS error in it, unless it says the
+        // handle is none.
+        assert_eq!(
+            classify_handle_error(&anyhow::anyhow!("spawn_blocking failed")),
+            nfsstat3::NFS3ERR_IO
+        );
     }
 
     #[test]

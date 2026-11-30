@@ -6,10 +6,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{FileHandle, FileType, NfsBackend};
+use crate::fsal::{FileHandle, FileType, NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, createhow3, nfsstat3, sattr3, set_mode3, set_size3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS CREATE procedure (procedure 8)
 ///
@@ -45,19 +47,16 @@ pub async fn handle_create(
         filename
     );
 
-    // Reject creates against handles whose export is configured read_only.
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.where_dir.0) {
-        debug!("CREATE denied: parent dir belongs to a read-only export");
-        let res_data = NfsMessage::create_create_error_response(status)?;
-        return RpcMessage::create_success_reply_with_data(xid, res_data);
-    }
-
-    // Creating an entry needs write + search permission on the directory.
-    // The attributes double as the pre-op view for ownership inheritance.
+    // Creating an entry needs a directory, in an export that is not
+    // read-only, and write + search permission on it: asked in that
+    // order. The attributes double as the pre-op view for ownership
+    // inheritance.
     let dir_before = match super::access_check::require(
         filesystem,
         &args.where_dir.0,
         cred,
+        Requires::Directory,
+        ReadOnly::Refuses,
         super::perm::WRITE | super::perm::EXEC,
     )
     .await
@@ -238,9 +237,7 @@ async fn reuse_existing(
         return Ok(handle);
     }
     let who = super::access_check::identity_for(filesystem, &handle, cred);
-    if !super::perm::check_io(&existing, &who, super::perm::WRITE) {
-        return Err(nfsstat3::NFS3ERR_ACCES);
-    }
+    super::perm::permit_io(&existing, &who, Requires::RegularFile, super::perm::WRITE)?;
     filesystem.setattr_size(&handle, *size).await.map_err(|e| {
         debug!("CREATE: failed to truncate existing {}: {}", name, e);
         nfsstat3::NFS3ERR_IO

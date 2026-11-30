@@ -6,10 +6,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS RENAME request
 ///
@@ -44,28 +46,22 @@ pub async fn handle_rename(
         args.to_name.0
     );
 
-    // Reject renames where either side belongs to a read-only export.
-    // POSIX rename(2) writes both source and target directories, so a
-    // read-only source export must reject the operation even when the
-    // target export would accept the write — matches the kernel NFS
-    // server's behavior and avoids partial-state surprises.
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.from_dir.0) {
-        debug!("RENAME denied: source dir belongs to a read-only export");
-        return create_rename_response(xid, status, None, None);
-    }
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.to_dir.0) {
-        debug!("RENAME denied: target dir belongs to a read-only export");
-        return create_rename_response(xid, status, None, None);
-    }
-
-    // Both directories are written: write + search permission on each,
-    // plus the sticky-bit ownership rule on the source entry and on the
-    // target entry it would replace — the backend's rename(2) runs as the
-    // daemon and would otherwise overwrite it regardless of its owner.
+    // Both handles have to name directories, and both are written: a
+    // directory, in an export that is not read-only, with write + search
+    // permission on it, asked in that order of the source and then of the
+    // target, as nfsd verifies one handle and then the other
+    // (`nfsd_rename` in vfs.c). POSIX rename(2) writes both directories,
+    // so a read-only source export rejects the operation even when the
+    // target export would accept the write. Then comes the sticky-bit
+    // ownership rule on the source entry and on the target entry it would
+    // replace — the backend's rename(2) runs as the daemon and would
+    // otherwise overwrite it regardless of its owner.
     let from_attrs = match super::access_check::require(
         filesystem,
         &args.from_dir.0,
         cred,
+        Requires::Directory,
+        ReadOnly::Refuses,
         super::perm::WRITE | super::perm::EXEC,
     )
     .await
@@ -83,6 +79,8 @@ pub async fn handle_rename(
             filesystem,
             &args.to_dir.0,
             cred,
+            Requires::Directory,
+            ReadOnly::Refuses,
             super::perm::WRITE | super::perm::EXEC,
         )
         .await

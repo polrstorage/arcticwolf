@@ -4,10 +4,12 @@
 
 use tracing::{debug, warn};
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, RMDIR3args, fattr3, nfsstat3};
 use crate::protocol::v3::reply::{RmdirReply, WccData};
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS RMDIR request
 ///
@@ -24,18 +26,15 @@ pub async fn handle_rmdir(
         args.name.0
     );
 
-    // Reject rmdir against handles whose export is configured read_only.
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.dir.0) {
-        debug!("RMDIR denied: parent dir belongs to a read-only export");
-        return reply(status, None);
-    }
-
-    // Removing an entry needs write + search permission on the directory,
+    // Removing an entry needs a directory, in an export that is not
+    // read-only, write + search permission on it, asked in that order,
     // and ownership of the entry or directory when the sticky bit is set.
     let dir_attrs = match super::access_check::require(
         filesystem,
         &args.dir.0,
         cred,
+        Requires::Directory,
+        ReadOnly::Refuses,
         super::perm::MODIFY_ENTRIES,
     )
     .await

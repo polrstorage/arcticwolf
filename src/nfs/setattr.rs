@@ -6,10 +6,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{FileType, NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS SETATTR procedure (procedure 2)
 ///
@@ -36,24 +38,36 @@ pub async fn handle_setattr(
 
     debug!("SETATTR: file_handle={} bytes", args.object.0.len(),);
 
-    // Reject mutations against handles whose export is configured read_only.
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.object.0) {
-        debug!("SETATTR denied: handle belongs to a read-only export");
-        let res_data = NfsMessage::create_setattr_error_response(status)?;
-        return RpcMessage::create_success_reply_with_data(xid, res_data);
-    }
+    let new_attrs = &args.new_attributes;
+    let want_size = matches!(
+        new_attrs.size,
+        crate::protocol::v3::nfs::set_size3::SET_SIZE(_)
+    );
+
+    // A size is set on a regular file and on nothing else; without one
+    // SETATTR takes any object. That is what nfsd asks for too
+    // (`nfsd_setattr` in vfs.c), ahead of the guard and of any permission.
+    let kind = if want_size {
+        Requires::RegularFile
+    } else {
+        Requires::Any
+    };
 
     // Attributes before the change: the guard and the permission checks
     // below need them, so an object we cannot stat is not touched at all.
-    let before = match filesystem.getattr(&args.object.0).await {
-        Ok(attrs) => attrs,
-        Err(e) => {
-            debug!("SETATTR: failed to get attributes: {}", e);
-            let status = super::error::classify_handle_error(&e);
-            let res_data = NfsMessage::create_setattr_error_response(status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    };
+    // Once its kind is settled a read-only export refuses the request,
+    // whatever it would set.
+    let before =
+        match super::access_check::attributes(filesystem, &args.object.0, kind, ReadOnly::Refuses)
+            .await
+        {
+            Ok(attrs) => attrs,
+            Err(status) => {
+                debug!("SETATTR denied: {:?}", status);
+                let res_data = NfsMessage::create_setattr_error_response(status)?;
+                return RpcMessage::create_success_reply_with_data(xid, res_data);
+            }
+        };
 
     // Check guard if requested (guard is a union: CHECK with ctime or DONT_CHECK)
     if let crate::protocol::v3::nfs::sattrguard3::CHECK(guard_ctime) = &args.guard {
@@ -68,17 +82,20 @@ pub async fn handle_setattr(
         }
     }
 
-    // Apply attribute changes
-    let new_attrs = &args.new_attributes;
-
-    let want_mode = matches!(
-        new_attrs.mode,
-        crate::protocol::v3::nfs::set_mode3::SET_MODE(_)
-    );
-    let want_size = matches!(
-        new_attrs.size,
-        crate::protocol::v3::nfs::set_size3::SET_SIZE(_)
-    );
+    // A symbolic link has no mode of its own to set, and the mode of what
+    // it points at is not this request's to change. Like nfsd
+    // (`nfsd_sanitize_attrs` in vfs.c) the mode is dropped from the
+    // request before anyone is asked for the right to set it, and the
+    // rest of the request goes ahead.
+    let mode = match &new_attrs.mode {
+        crate::protocol::v3::nfs::set_mode3::SET_MODE(mode)
+            if before.ftype != FileType::SymbolicLink =>
+        {
+            Some(*mode)
+        }
+        _ => None,
+    };
+    let want_mode = mode.is_some();
     let uid = match &new_attrs.uid {
         crate::protocol::v3::nfs::set_uid3::SET_UID(u) => Some(*u),
         _ => None,
@@ -118,10 +135,10 @@ pub async fn handle_setattr(
     }
 
     // Handle mode change (permissions)
-    if let crate::protocol::v3::nfs::set_mode3::SET_MODE(mode) = &new_attrs.mode {
+    if let Some(mode) = mode {
         debug!("SETATTR: setting mode to {:o}", mode);
 
-        if let Err(e) = filesystem.setattr_mode(&args.object.0, *mode).await {
+        if let Err(e) = filesystem.setattr_mode(&args.object.0, mode).await {
             debug!("SETATTR: failed to set mode: {}", e);
             let error_status = if e.to_string().contains("not found") {
                 nfsstat3::NFS3ERR_STALE
@@ -342,6 +359,171 @@ mod tests {
     /// NFS status of a reply: it follows the 24-byte accepted RPC header.
     fn status_of(reply: &[u8]) -> i32 {
         i32::from_be_bytes(reply[24..28].try_into().unwrap())
+    }
+
+    /// SETATTR3args that set a mode, a size, both or neither, and nothing
+    /// else, with no guard. Written by hand like `chown_args`.
+    fn mode_and_size_args(
+        handle: &crate::fsal::FileHandle,
+        mode: Option<u32>,
+        size: Option<u64>,
+    ) -> Vec<u8> {
+        use crate::protocol::v3::nfs::fhandle3;
+        use xdr_codec::Pack;
+        let mut buf = Vec::new();
+        fhandle3(handle.clone()).pack(&mut buf).unwrap();
+        match mode {
+            Some(mode) => {
+                1i32.pack(&mut buf).unwrap(); // mode: SET_MODE
+                mode.pack(&mut buf).unwrap();
+            }
+            None => {
+                0i32.pack(&mut buf).unwrap(); // mode: DONT_SET_MODE
+            }
+        }
+        0i32.pack(&mut buf).unwrap(); // uid: DONT_SET_UID
+        0i32.pack(&mut buf).unwrap(); // gid: DONT_SET_GID
+        match size {
+            Some(size) => {
+                1i32.pack(&mut buf).unwrap(); // size: SET_SIZE
+                size.pack(&mut buf).unwrap();
+            }
+            None => {
+                0i32.pack(&mut buf).unwrap(); // size: DONT_SET_SIZE
+            }
+        }
+        0i32.pack(&mut buf).unwrap(); // atime: DONT_CHANGE
+        0i32.pack(&mut buf).unwrap(); // mtime: DONT_CHANGE
+        0i32.pack(&mut buf).unwrap(); // guard: DONT_CHECK
+        buf
+    }
+
+    /// A size is set on a regular file. A link to one is not one: the
+    /// request is refused and the file the link points at keeps its size.
+    #[tokio::test]
+    async fn a_size_is_not_set_through_a_link() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let root_handle = fs.root_file_handle();
+        let target = temp_dir.path().join("target");
+        fs::write(&target, b"all of it").unwrap();
+        let link = fs
+            .symlink(&root_handle, "link", "target", None)
+            .await
+            .unwrap();
+        // Truncation is refused to no one for want of permission here:
+        // root asks, and a stranger to whom the link's own 0777 grants
+        // everything.
+        let callers = [Credentials::root(), Credentials::sys(54321, 54321)];
+
+        for caller in &callers {
+            let args = mode_and_size_args(&link, None, Some(0));
+            let reply = handle_setattr(1, &args, fs.as_ref(), caller).await.unwrap();
+
+            assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_INVAL as i32);
+            assert_eq!(fs::read(&target).unwrap(), b"all of it");
+        }
+
+        // The file itself is cut by the same request.
+        let file = fs.lookup(&root_handle, "target").await.unwrap();
+        let args = mode_and_size_args(&file, None, Some(3));
+        let reply = handle_setattr(2, &args, fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert_eq!(fs::read(&target).unwrap(), b"all");
+    }
+
+    /// With a size, a directory is "is a directory" and anything else that
+    /// is no regular file is "invalid argument", as for WRITE. A FIFO
+    /// stands for anything else, and is not opened to find out.
+    #[tokio::test]
+    async fn a_size_is_set_on_nothing_but_a_regular_file() {
+        use crate::fsal::FileType;
+        use crate::fsal::local::answer_without_opening;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let root_handle = fs.root_file_handle();
+        let root = Credentials::root();
+
+        let args = mode_and_size_args(&root_handle, None, Some(0));
+        let reply = handle_setattr(1, &args, fs.as_ref(), &root).await.unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_ISDIR as i32);
+
+        let pipe = FileType::NamedPipe;
+        let fifo = fs
+            .mknod(&root_handle, "fifo", pipe, 0o666, (0, 0), None)
+            .await
+            .unwrap();
+        let args = mode_and_size_args(&fifo, None, Some(0));
+        let reply = answer_without_opening(
+            &temp_dir.path().join("fifo"),
+            handle_setattr(2, &args, fs.as_ref(), &root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_INVAL as i32);
+
+        // Without a size the same objects are taken: SETATTR is for any.
+        for handle in [&root_handle, &fifo] {
+            let args = mode_and_size_args(handle, Some(0o750), None);
+            let reply = handle_setattr(3, &args, fs.as_ref(), &root).await.unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        }
+    }
+
+    /// A mode set on a link is dropped and the request succeeds: neither
+    /// the link nor what it points at changes, whoever asks. On the file
+    /// itself the same request sets the mode.
+    #[tokio::test]
+    async fn a_mode_set_on_a_link_is_dropped() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let root_handle = fs.root_file_handle();
+        let target = temp_dir.path().join("target");
+        fs::write(&target, b"data").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = fs
+            .symlink(&root_handle, "link", "target", None)
+            .await
+            .unwrap();
+        let modes = || {
+            let link = fs::symlink_metadata(temp_dir.path().join("link")).unwrap();
+            let target = fs::metadata(&target).unwrap();
+            (link.mode() & 0o7777, target.mode() & 0o7777)
+        };
+        let before = modes();
+
+        // The stranger owns neither: with the mode dropped there is
+        // nothing left in the request that would need ownership.
+        for caller in [Credentials::root(), Credentials::sys(54321, 54321)] {
+            let args = mode_and_size_args(&link, Some(0o644), None);
+            let reply = handle_setattr(1, &args, fs.as_ref(), &caller)
+                .await
+                .unwrap();
+
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+            assert_eq!(modes(), before);
+        }
+
+        let file = fs.lookup(&root_handle, "target").await.unwrap();
+        let args = mode_and_size_args(&file, Some(0o644), None);
+        let reply = handle_setattr(2, &args, fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert_eq!(modes(), (before.0, 0o644));
     }
 
     #[tokio::test]

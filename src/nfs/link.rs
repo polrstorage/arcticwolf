@@ -11,10 +11,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS LINK procedure (15)
 ///
@@ -46,21 +48,17 @@ pub async fn handle_link(
     );
 
     // LINK writes a new directory entry into `link_dir` and bumps `file`'s
-    // nlink. Reject the call if either handle belongs to a read-only export.
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.file.0) {
-        debug!("LINK denied: source file belongs to a read-only export");
-        return create_link_response(xid, status, None, None);
-    }
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.link_dir.0) {
-        debug!("LINK denied: target dir belongs to a read-only export");
-        return create_link_response(xid, status, None, None);
-    }
-
-    // Creating an entry needs write + search permission on the directory.
+    // nlink, so a read-only export refuses it for either handle.
+    //
+    // Creating an entry needs a directory, in an export that is not
+    // read-only, and write + search permission on it: asked in that
+    // order.
     if let Err(status) = super::access_check::require(
         filesystem,
         &args.link_dir.0,
         cred,
+        Requires::Directory,
+        ReadOnly::Refuses,
         super::perm::WRITE | super::perm::EXEC,
     )
     .await
@@ -69,8 +67,25 @@ pub async fn handle_link(
         return create_link_response(xid, status, None, None);
     }
 
-    // Get source file attributes before operation (for post_op_attr)
-    let file_before = filesystem.getattr(&args.file.0).await.ok();
+    // What gets the second name is the object `file` names, whatever it
+    // is except a directory: a symbolic link itself, not what it points
+    // at. nfsd asks nothing more of it (`nfsd_link` in vfs.c), and checks
+    // it after the directory, as here. The attributes are the source's
+    // from before the operation (for post_op_attr).
+    let file_before = match super::access_check::attributes(
+        filesystem,
+        &args.file.0,
+        Requires::NotDirectory,
+        ReadOnly::Refuses,
+    )
+    .await
+    {
+        Ok(attrs) => attrs,
+        Err(status) => {
+            debug!("LINK denied: {:?}", status);
+            return create_link_response(xid, status, None, None);
+        }
+    };
 
     // Get target directory attributes before operation (for wcc_data)
     let dir_before = filesystem.getattr(&args.link_dir.0).await.ok();
@@ -105,8 +120,14 @@ pub async fn handle_link(
         }
         Err(e) => {
             warn!("LINK failed: {}", e);
-            let status = map_error_to_status(&e);
-            let file_attr = file_before.map(|attr| NfsMessage::fsal_to_fattr3(&attr));
+            // The kind of OS error decides, not what the message says:
+            // the message holds names the client chose. The backend gives
+            // every refusal of its own a kind: a name that is taken
+            // (NFS3ERR_EXIST), a name that is none (NFS3ERR_INVAL), and
+            // the router a pair of handles from two exports
+            // (NFS3ERR_XDEV).
+            let status = super::error::backend_error_status(&e);
+            let file_attr = Some(NfsMessage::fsal_to_fattr3(&file_before));
             let dir_attr = dir_before.map(|attr| NfsMessage::fsal_to_fattr3(&attr));
             create_link_response(xid, status, file_attr, dir_attr)
         }
@@ -173,27 +194,120 @@ fn create_link_response(
     RpcMessage::create_success_reply_with_data(xid, res_data)
 }
 
-/// Map filesystem errors to NFS status codes
-fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
-    let error_msg = error.to_string().to_lowercase();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsal::Filesystem;
+    use crate::fsal::local::LocalFilesystem;
+    use std::os::unix::fs::MetadataExt;
+    use tempfile::TempDir;
 
-    if error_msg.contains("not found") || error_msg.contains("no such file") {
-        nfsstat3::NFS3ERR_NOENT // 2 - No such file or directory
-    } else if error_msg.contains("already exists") || error_msg.contains("file exists") {
-        nfsstat3::NFS3ERR_EXIST // 17 - File exists
-    } else if error_msg.contains("permission denied") || error_msg.contains("access denied") {
-        nfsstat3::NFS3ERR_ACCES // 13 - Permission denied
-    } else if error_msg.contains("not a directory") {
-        nfsstat3::NFS3ERR_NOTDIR // 20 - Not a directory
-    } else if error_msg.contains("is a directory")
-        || error_msg.contains("cannot create hard link to directory")
-    {
-        nfsstat3::NFS3ERR_ISDIR // 21 - Is a directory
-    } else if error_msg.contains("cross-device") || error_msg.contains("different filesystem") {
-        nfsstat3::NFS3ERR_XDEV // 18 - Cross-device link
-    } else if error_msg.contains("invalid") {
-        nfsstat3::NFS3ERR_INVAL // 22 - Invalid argument
-    } else {
-        nfsstat3::NFS3ERR_IO // 5 - I/O error
+    /// LINK3args: a second name `name`, in the directory `dir` names, for
+    /// what `file` names.
+    fn link_args(file: &[u8], dir: &[u8], name: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        xdr_codec::pack_opaque_flex(file, None, &mut buf).unwrap();
+        xdr_codec::pack_opaque_flex(dir, None, &mut buf).unwrap();
+        xdr_codec::pack_opaque_flex(name.as_bytes(), None, &mut buf).unwrap();
+        buf
+    }
+
+    /// The status of the reply to LINK with `args`, sent as root.
+    async fn link_status(backend: &dyn NfsBackend, args: &[u8]) -> i32 {
+        let reply = handle_link(1, args, backend, &Credentials::root())
+            .await
+            .unwrap();
+        // The status follows the 24-byte accepted RPC header.
+        i32::from_be_bytes(reply[24..28].try_into().unwrap())
+    }
+
+    /// A name that is taken is NFS3ERR_EXIST, whatever the directory it
+    /// is in is called: each name here is one a status was once read from.
+    #[tokio::test]
+    async fn a_taken_name_is_exist_whatever_the_directory_is_called() {
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("file"), b"data").unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1).unwrap();
+        let top = fs.root_file_handle();
+        let file = fs.lookup(&top, "file").await.unwrap();
+
+        for name in [
+            "plain",
+            "not found",
+            "no such file",
+            "permission denied",
+            "not a directory",
+            "is a directory",
+            "cross-device",
+            "invalid",
+        ] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("taken"), b"x").unwrap();
+            // A link to nothing has its name as much as a file has.
+            std::os::unix::fs::symlink("nothing", dir.join("dangling")).unwrap();
+            let dir = fs.lookup(&top, name).await.unwrap();
+
+            for taken in ["taken", "dangling"] {
+                let status = link_status(&fs, &link_args(&file, &dir, taken)).await;
+                assert_eq!(status, nfsstat3::NFS3ERR_EXIST as i32, "{name}/{taken}");
+            }
+        }
+        // The file has the one name it had.
+        let names = std::fs::metadata(root.path().join("file")).unwrap().nlink();
+        assert_eq!(names, 1);
+    }
+
+    /// The backend's own refusal of a name that is none keeps the status
+    /// it had while LINK read its messages.
+    #[tokio::test]
+    async fn a_name_that_is_no_name_is_inval() {
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("file"), b"data").unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1).unwrap();
+        let top = fs.root_file_handle();
+        let file = fs.lookup(&top, "file").await.unwrap();
+
+        for name in ["a/b", ".."] {
+            let status = link_status(&fs, &link_args(&file, &top, name)).await;
+            assert_eq!(status, nfsstat3::NFS3ERR_INVAL as i32, "{name:?}");
+        }
+    }
+
+    /// A file of one export and a directory of another: the router's
+    /// refusal has the kind of link(2)'s own EXDEV.
+    #[tokio::test]
+    async fn handles_of_two_exports_are_xdev() {
+        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Squash};
+        use crate::fsal::{ExportRegistry, MultiExportFilesystem};
+
+        let (data, backup) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        std::fs::write(data.path().join("file"), b"data").unwrap();
+        let export = |name: &str, uid: u32, dir: &TempDir| ExportConfig {
+            name: name.to_string(),
+            uid,
+            read_only: false,
+            squash: Squash::None,
+            anonuid: DEFAULT_ANON_ID,
+            anongid: DEFAULT_ANON_ID,
+            backend: BackendConfig::Local {
+                path: dir.path().to_path_buf(),
+            },
+        };
+        let router = MultiExportFilesystem::build_from_config(&[
+            export("/data", 1, &data),
+            export("/backup", 2, &backup),
+        ])
+        .unwrap();
+        let file = router
+            .lookup(&router.root_handle_for("/data").unwrap(), "file")
+            .await
+            .unwrap();
+        let other = router.root_handle_for("/backup").unwrap();
+
+        let status = link_status(&router, &link_args(&file, &other, "again")).await;
+
+        assert_eq!(status, nfsstat3::NFS3ERR_XDEV as i32);
+        assert!(!backup.path().join("again").exists());
     }
 }

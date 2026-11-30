@@ -12,9 +12,17 @@
 //! VFS FSAL without `setfsuid`) share that window; `setfsuid(2)` is not an
 //! option here because it is per-thread and tokio tasks migrate between
 //! threads.
+//!
+//! Mode bits only mean something on an object of the kind the procedure is
+//! for: a symbolic link's own mode is 0777, whoever it belongs to. So the
+//! checks a handler can reach, [`permit`] and [`permit_io`], take the kind
+//! the handle argument requires and settle that first; the rules on the
+//! bits themselves are private to this module.
 
-use crate::fsal::{FileAttributes, FileType};
+use crate::fsal::{FileAttributes, FileType, Requires};
 use crate::protocol::v3::nfs::nfsstat3;
+
+use super::error::status_for_kind;
 
 /// Permission bits in the low octal digit, as `access(2)` uses them.
 pub const READ: u32 = 0o4;
@@ -54,12 +62,60 @@ impl Identity {
     }
 }
 
+/// Whether the object described by `attrs` is of the kind `kind`, and
+/// when it is not, the status that says so: `NFS3ERR_NOTDIR` where a
+/// directory is required; where a regular file is, `NFS3ERR_ISDIR` for a
+/// directory and `NFS3ERR_INVAL` for anything else. [`Requires::check`]
+/// holds the whole table and its basis.
+pub fn of_kind(attrs: &FileAttributes, kind: Requires) -> Result<(), nfsstat3> {
+    kind.check(attrs.ftype).map_err(status_for_kind)
+}
+
+/// Require an object of the kind `kind`, then every bit in `want` on it.
+///
+/// The kind comes first, as in Linux nfsd (`fh_verify` in nfsfh.c runs
+/// `nfsd_mode_check` before `nfsd_permission`): a 0600 file given where a
+/// directory is required is `NFS3ERR_NOTDIR` for its owner and for a
+/// stranger alike, not `NFS3ERR_ACCES` for one of them. RFC 1813 gives no
+/// precedence. A caller without the bits gets `NFS3ERR_ACCES`.
+pub fn permit(
+    attrs: &FileAttributes,
+    who: &Identity,
+    kind: Requires,
+    want: u32,
+) -> Result<(), nfsstat3> {
+    of_kind(attrs, kind)?;
+    if check(attrs, who, want) {
+        Ok(())
+    } else {
+        Err(nfsstat3::NFS3ERR_ACCES)
+    }
+}
+
+/// [`permit`] for READ, WRITE and COMMIT, with the owner override of
+/// [`check_io`].
+pub fn permit_io(
+    attrs: &FileAttributes,
+    who: &Identity,
+    kind: Requires,
+    want: u32,
+) -> Result<(), nfsstat3> {
+    of_kind(attrs, kind)?;
+    if check_io(attrs, who, want) {
+        Ok(())
+    } else {
+        Err(nfsstat3::NFS3ERR_ACCES)
+    }
+}
+
 /// Does `who` hold every bit in `want` on the object described by `attrs`?
 ///
 /// uid 0 passes read and write unconditionally; execute still needs at
 /// least one x bit on anything that is not a directory, so root cannot
 /// "execute" a plain data file.
-pub fn check(attrs: &FileAttributes, who: &Identity, want: u32) -> bool {
+///
+/// Private: handlers go through [`permit`], which asks for the kind first.
+fn check(attrs: &FileAttributes, who: &Identity, want: u32) -> bool {
     if who.is_superuser() {
         if want & EXEC != 0 && attrs.ftype != FileType::Directory && attrs.mode & 0o111 == 0 {
             return false;
@@ -72,7 +128,9 @@ pub fn check(attrs: &FileAttributes, who: &Identity, want: u32) -> bool {
 /// [`check`] with the owner override RFC 1813 §4.4 recommends for READ,
 /// WRITE and COMMIT: a client checks permissions at `open(2)` time, so a
 /// later `chmod` by the owner must not break I/O on the already-open file.
-pub fn check_io(attrs: &FileAttributes, who: &Identity, want: u32) -> bool {
+///
+/// Private: handlers go through [`permit_io`].
+fn check_io(attrs: &FileAttributes, who: &Identity, want: u32) -> bool {
     attrs.uid == who.uid || check(attrs, who, want)
 }
 
@@ -84,7 +142,10 @@ pub fn check_io(attrs: &FileAttributes, who: &Identity, want: u32) -> bool {
 /// - uid: only root may change it (`_POSIX_CHOWN_RESTRICTED`);
 /// - gid: a non-root owner may only move it to a group they belong to;
 /// - size: needs write permission (`NFS3ERR_ACCES`), owner override
-///   included as for WRITE.
+///   included as for WRITE, and before anything else a regular file to
+///   set it on: `NFS3ERR_ISDIR` for a directory, `NFS3ERR_INVAL` for
+///   anything else, as [`of_kind`] has it. nfsd asks for a regular file
+///   when, and only when, a size is set (`nfsd_setattr` in vfs.c).
 pub fn check_setattr(
     attrs: &FileAttributes,
     who: &Identity,
@@ -93,6 +154,9 @@ pub fn check_setattr(
     want_gid: Option<u32>,
     want_size: bool,
 ) -> Result<(), nfsstat3> {
+    if want_size {
+        of_kind(attrs, Requires::RegularFile)?;
+    }
     let owner = attrs.uid == who.uid;
     if who.is_superuser() {
         // root may do anything here; size still goes through the fs.
@@ -228,6 +292,130 @@ mod tests {
         let f = attrs(FileType::RegularFile, 0o000, 1000, 100);
         assert!(check_io(&f, &who(1000, 100, &[]), WRITE));
         assert!(!check_io(&f, &who(2000, 100, &[]), READ));
+    }
+
+    #[test]
+    fn another_kind_of_object_has_its_status() {
+        let dir = attrs(FileType::Directory, 0o755, 1000, 100);
+        let file = attrs(FileType::RegularFile, 0o644, 1000, 100);
+        let link = attrs(FileType::SymbolicLink, 0o777, 1000, 100);
+        let fifo = attrs(FileType::NamedPipe, 0o666, 1000, 100);
+
+        assert_eq!(of_kind(&dir, Requires::Directory), Ok(()));
+        for other in [&file, &link, &fifo] {
+            assert_eq!(
+                of_kind(other, Requires::Directory),
+                Err(nfsstat3::NFS3ERR_NOTDIR)
+            );
+        }
+
+        assert_eq!(of_kind(&file, Requires::RegularFile), Ok(()));
+        assert_eq!(
+            of_kind(&dir, Requires::RegularFile),
+            Err(nfsstat3::NFS3ERR_ISDIR)
+        );
+        for other in [&link, &fifo] {
+            assert_eq!(
+                of_kind(other, Requires::RegularFile),
+                Err(nfsstat3::NFS3ERR_INVAL)
+            );
+        }
+
+        // What LINK takes: the link itself gets the second name.
+        assert_eq!(of_kind(&link, Requires::NotDirectory), Ok(()));
+        assert_eq!(
+            of_kind(&dir, Requires::NotDirectory),
+            Err(nfsstat3::NFS3ERR_ISDIR)
+        );
+    }
+
+    #[test]
+    fn the_kind_is_settled_before_the_permission() {
+        let owner = who(1000, 100, &[]);
+        let stranger = who(2000, 200, &[]);
+        let root = who(0, 0, &[]);
+
+        // A file nobody else may touch, given where a directory is
+        // required: not a directory for everyone, its owner and root
+        // included, rather than no access for some.
+        let file = attrs(FileType::RegularFile, 0o600, 1000, 100);
+        for caller in [&owner, &stranger, &root] {
+            assert_eq!(
+                permit(&file, caller, Requires::Directory, EXEC),
+                Err(nfsstat3::NFS3ERR_NOTDIR)
+            );
+        }
+
+        // A link's own mode grants everything, and still it is no file.
+        let link = attrs(FileType::SymbolicLink, 0o777, 1000, 100);
+        for caller in [&owner, &stranger, &root] {
+            assert_eq!(
+                permit_io(&link, caller, Requires::RegularFile, READ),
+                Err(nfsstat3::NFS3ERR_INVAL)
+            );
+        }
+        let dir = attrs(FileType::Directory, 0o777, 1000, 100);
+        assert_eq!(
+            permit_io(&dir, &stranger, Requires::RegularFile, WRITE),
+            Err(nfsstat3::NFS3ERR_ISDIR)
+        );
+    }
+
+    #[test]
+    fn the_right_kind_still_needs_the_permission() {
+        let owner = who(1000, 100, &[]);
+        let stranger = who(2000, 200, &[]);
+
+        let dir = attrs(FileType::Directory, 0o700, 1000, 100);
+        assert_eq!(permit(&dir, &owner, Requires::Directory, EXEC), Ok(()));
+        assert_eq!(
+            permit(&dir, &stranger, Requires::Directory, EXEC),
+            Err(nfsstat3::NFS3ERR_ACCES)
+        );
+
+        // The owner override is for I/O only.
+        let file = attrs(FileType::RegularFile, 0o000, 1000, 100);
+        assert_eq!(
+            permit_io(&file, &owner, Requires::RegularFile, WRITE),
+            Ok(())
+        );
+        assert_eq!(
+            permit(&file, &owner, Requires::RegularFile, WRITE),
+            Err(nfsstat3::NFS3ERR_ACCES)
+        );
+        assert_eq!(
+            permit_io(&file, &stranger, Requires::RegularFile, WRITE),
+            Err(nfsstat3::NFS3ERR_ACCES)
+        );
+    }
+
+    #[test]
+    fn a_size_is_set_on_a_regular_file_only() {
+        let owner = who(1000, 100, &[]);
+        let stranger = who(2000, 200, &[]);
+        let dir = attrs(FileType::Directory, 0o755, 1000, 100);
+        let link = attrs(FileType::SymbolicLink, 0o777, 1000, 100);
+        let fifo = attrs(FileType::NamedPipe, 0o666, 1000, 100);
+
+        assert_eq!(
+            check_setattr(&dir, &owner, false, None, None, true),
+            Err(nfsstat3::NFS3ERR_ISDIR)
+        );
+        for other in [&link, &fifo] {
+            assert_eq!(
+                check_setattr(other, &owner, false, None, None, true),
+                Err(nfsstat3::NFS3ERR_INVAL)
+            );
+        }
+        // The kind comes before the ownership a mode change would need.
+        assert_eq!(
+            check_setattr(&dir, &stranger, true, None, None, true),
+            Err(nfsstat3::NFS3ERR_ISDIR)
+        );
+        // Without a size any object will do.
+        for any in [&dir, &link, &fifo] {
+            assert_eq!(check_setattr(any, &owner, true, None, None, false), Ok(()));
+        }
     }
 
     #[test]

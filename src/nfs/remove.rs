@@ -4,10 +4,12 @@
 
 use tracing::{debug, warn};
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, REMOVE3args, fattr3, nfsstat3};
 use crate::protocol::v3::reply::{RemoveReply, WccData};
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS REMOVE request
 ///
@@ -24,18 +26,15 @@ pub async fn handle_remove(
         args.name.0
     );
 
-    // Reject removes against handles whose export is configured read_only.
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.dir.0) {
-        debug!("REMOVE denied: parent dir belongs to a read-only export");
-        return reply(status, None);
-    }
-
-    // Removing an entry needs write + search permission on the directory,
+    // Removing an entry needs a directory, in an export that is not
+    // read-only, write + search permission on it, asked in that order,
     // and ownership of the entry or directory when the sticky bit is set.
     let dir_attrs = match super::access_check::require(
         filesystem,
         &args.dir.0,
         cred,
+        Requires::Directory,
+        ReadOnly::Refuses,
         super::perm::MODIFY_ENTRIES,
     )
     .await
@@ -249,30 +248,44 @@ mod tests {
         assert!(entries(&root).is_empty());
     }
 
-    /// Pins one thing: when a removal reaches the backend with a regular
-    /// file as its parent, the "not a directory" of the OS comes back as
-    /// NFS3ERR_NOTDIR, with the attributes of what the handle names.
-    ///
-    /// It does not say that a parent which is not a directory is always
-    /// NFS3ERR_NOTDIR. The permission check runs first and never looks at
-    /// the parent's type: it reads a regular file's x bit as search
-    /// permission. The request gets as far as the backend here only because
-    /// the file is made 0755. With an ordinary 0644 file the same request is
-    /// answered NFS3ERR_ACCES today, which this test leaves unpinned.
+    /// A parent that is not a directory is NFS3ERR_NOTDIR whatever its mode
+    /// and whoever asks: what kind of object the handle names is settled
+    /// before the permission on it. A regular file's x bit is not search
+    /// permission, and a 0644 file is no more NFS3ERR_ACCES than a 0755
+    /// one. The request never reaches the backend, so like every refusal
+    /// at the gate it comes without attributes.
     #[tokio::test]
-    async fn a_regular_file_with_an_x_bit_as_the_parent_is_notdir() {
+    async fn a_regular_file_as_the_parent_is_notdir_whatever_its_mode() {
         let (root, fs) = export();
         fs::write(root.path().join("file"), "data").unwrap();
-        fs::set_permissions(root.path().join("file"), fs::Permissions::from_mode(0o755)).unwrap();
         let file = fs.lookup(&fs.root_file_handle(), "file").await.unwrap();
-        let file_attributes = attributes(&fs, &file).await;
+        let owner = fs::metadata(root.path()).unwrap().uid();
+        let callers = [Credentials::root(), Credentials::sys(owner + 1, owner + 1)];
 
-        let args = remove_args(file, "anything");
-        let reply = handle_remove(&args, &fs, &Credentials::root()).await;
+        for mode in [0o755, 0o644, 0o600] {
+            fs::set_permissions(root.path().join("file"), fs::Permissions::from_mode(mode))
+                .unwrap();
+            for caller in &callers {
+                let args = remove_args(file.clone(), "anything");
+                let reply = handle_remove(&args, &fs, caller).await;
+
+                assert_eq!(reply.status, nfsstat3::NFS3ERR_NOTDIR, "{mode:o}");
+                assert_eq!(reply.dir_wcc.after, None, "{mode:o}");
+            }
+        }
+        assert_eq!(entries(&root), ["file"]);
+    }
+
+    /// What the handler saw as a directory can be something else by the
+    /// time the backend acts on it. The "not a directory" of the OS is
+    /// NFS3ERR_NOTDIR then as well, with the attributes of what the handle
+    /// names.
+    #[tokio::test]
+    async fn the_os_saying_the_parent_is_no_directory_is_notdir() {
+        let (root, parent, reply) = remove_when_the_backend_fails(ErrorKind::NotADirectory).await;
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_NOTDIR);
-        // dir_wcc describes the object the request called its directory.
-        assert_eq!(reply.dir_wcc.after, Some(file_attributes));
+        assert_eq!(reply.dir_wcc.after, Some(parent));
         assert_eq!(entries(&root), ["file"]);
     }
 

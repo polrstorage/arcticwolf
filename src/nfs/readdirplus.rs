@@ -7,10 +7,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{COOKIEVERFSIZE, NfsMessage, cookieverf3, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS READDIRPLUS request
 ///
@@ -47,14 +49,16 @@ pub async fn handle_readdirplus(
         args.maxcount
     );
 
-    // Listing needs read permission on the directory. Handing out the
-    // entries' handles and attributes is what LOOKUP does, so that part
-    // also needs search permission: without it the reply carries names
-    // only, and reading an entry still has to go through LOOKUP.
+    // Listing needs a directory, and read permission on it. Handing out
+    // the entries' handles and attributes is what LOOKUP does, so that
+    // part also needs search permission: without it the reply carries
+    // names only, and reading an entry still has to go through LOOKUP.
     let dir_attrs = match super::access_check::require(
         filesystem,
         &args.dir.0,
         cred,
+        Requires::Directory,
+        ReadOnly::Serves,
         super::perm::READ,
     )
     .await
@@ -67,7 +71,8 @@ pub async fn handle_readdirplus(
         }
     };
     let who = super::access_check::identity_for(filesystem, &args.dir.0, cred);
-    let with_handles = super::perm::check(&dir_attrs, &who, super::perm::EXEC);
+    let with_handles =
+        super::perm::permit(&dir_attrs, &who, Requires::Directory, super::perm::EXEC).is_ok();
     let dir_attr = NfsMessage::fsal_to_fattr3(&dir_attrs);
 
     // Read directory entries
