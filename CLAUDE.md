@@ -210,8 +210,9 @@ Each line it prints is either a missing test, or an edit that makes no
 difference; record the second kind in `.cargo/mutants.toml` with the reason.
 
 A change may also edit the checks themselves: a lint level, a new `#[allow]`,
-a line added to `ci/nfstest-posix.known-failures`, `tests/rfc1813/` or
-`.cargo/mutants.toml`, a removed test, a CI script. That can be right, but it must not go unseen: run
+a line added to `ci/nfstest-posix.known-failures`, `tests/rfc1813/`,
+`tests/handle-object-types/known-failures.txt` or `.cargo/mutants.toml`, a
+removed test, a CI script. That can be right, but it must not go unseen: run
 `make guards` and put what it prints in the pull request description.
 
 ### Logging Initialization Order

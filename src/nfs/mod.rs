@@ -31,3 +31,8 @@ mod symlink;
 mod write;
 
 pub use dispatcher::dispatch;
+
+// Last, so that nothing after it is taken for test code by
+// tests/test_architecture.rs.
+#[cfg(test)]
+mod handle_object_types;
