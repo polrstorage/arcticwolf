@@ -1,0 +1,11 @@
+# Settings for `make mutants` (cargo-mutants).
+#
+# exclude_re lists mutants no test can catch because they change nothing.
+# Each entry says why. `make guards` shows additions to this file.
+
+exclude_re = [
+    # perm::MODIFY_ENTRIES is WRITE | EXEC. The two are different bits, so
+    # `^` gives the same value as `|`. Mutants inside a function end with
+    # " in <function>"; the `$` keeps this entry to the constant.
+    'src/nfs/perm\.rs:\d+:\d+: replace \| with \^$',
+]

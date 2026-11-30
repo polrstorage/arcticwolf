@@ -54,6 +54,31 @@ jobs:
       - name: Run lint
         run: make lint
 
+  # Breaks each line the pull request touched and fails when a break gets
+  # past every unit test. An edit that changes nothing is recorded, with
+  # its reason, in .cargo/mutants.toml.
+  run-mutants:
+    name: Mutants
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # All of history: the comparison is with the merge base.
+          fetch-depth: 0
+
+      - name: Setup Earthly
+        uses: earthly/actions-setup@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run mutation testing on the changed lines
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: make mutants BASE="origin/${BASE_REF}"
+
   run-nfstest:
     name: NFS Integration Test
     needs: [run-build, run-unit-test, run-lint]

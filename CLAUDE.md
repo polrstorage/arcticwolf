@@ -16,6 +16,7 @@ make test     # Run unit tests (Earthly)
 make lint     # Run clippy + rustfmt (Earthly)
 make verify   # lint + test + ci/nfstest.sh on a Linux host: one verdict per stage
 make guards   # what the current change does to the checks themselves
+make mutants  # changes to the code that no unit test would notice
 make nfstest  # Full NFS integration test on Apple `container`
 ```
 
@@ -203,9 +204,14 @@ file formats are in `tests/rfc1813/README.md`.
 When a review finds a class of mistake, add the lint or test that catches it
 rather than another paragraph here.
 
+`make mutants` breaks the lines a change touched, one small edit at a time, and
+lists the edits every unit test survives; CI runs it on every pull request.
+Each line it prints is either a missing test, or an edit that makes no
+difference; record the second kind in `.cargo/mutants.toml` with the reason.
+
 A change may also edit the checks themselves: a lint level, a new `#[allow]`,
-a line added to `ci/nfstest-posix.known-failures` or `tests/rfc1813/`, a
-removed test, a CI script. That can be right, but it must not go unseen: run
+a line added to `ci/nfstest-posix.known-failures`, `tests/rfc1813/` or
+`.cargo/mutants.toml`, a removed test, a CI script. That can be right, but it must not go unseen: run
 `make guards` and put what it prints in the pull request description.
 
 ### Logging Initialization Order

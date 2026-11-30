@@ -6,8 +6,8 @@
 # Compares the working tree with its merge base on <base> and lists every
 # edit to what decides whether a change passes: lint levels, new
 # #[allow]/#[expect], tests that were removed or ignored, the lists of
-# tolerated failures and untested cells, and the tests, scripts and
-# workflows that do the checking. Such an edit can be right. It must not
+# tolerated failures, untested cells and excluded mutants, and the tests,
+# scripts and workflows that do the checking. Such an edit can be right. It must not
 # go unseen: put this output in the pull request.
 #
 # Prints one line when the checks are untouched. Always exits 0.
@@ -82,6 +82,11 @@ report "Entries added to the lists of tolerated failures and gaps" \
   "$(changed_lines + '^.[^#]' \
     ci/nfstest-posix.known-failures \
     tests/rfc1813/known-gaps.txt tests/rfc1813/exempt.txt)"
+report "Mutants excluded from mutation testing" \
+  "$(
+    changed_lines + '^.[^#]' .cargo/mutants.toml
+    changed_lines + 'mutants::skip' '*.rs'
+  )"
 report "RFC 1813 status table changed" \
   "$(tree_diff --stat "${base}" -- tests/rfc1813/errors.txt)"
 
