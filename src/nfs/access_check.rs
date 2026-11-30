@@ -5,28 +5,58 @@
 //
 // - the per-export `read_only` flag: every handler that mutates the
 //   filesystem (write, create, setattr, mkdir, remove, rmdir, rename,
-//   symlink, link, mknod) calls [`check_writable`] and short-circuits to
-//   `NFS3ERR_ROFS`. COMMIT is intentionally not gated — see the commit
-//   handler for the rationale;
+//   symlink, link, mknod) passes [`ReadOnly::Refuses`] to the gate it
+//   goes through and is answered `NFS3ERR_ROFS`. COMMIT is intentionally
+//   not gated — see the dispatcher for the rationale;
 // - POSIX permissions for the caller: [`identity_for`] applies the export's
 //   squash policy to the RPC credential, and [`require`] / [`require_io`]
 //   compare the resulting identity against the object's mode bits (see
 //   [`super::perm`]) before the backend call, returning `NFS3ERR_ACCES`.
+//
+// A handle argument is for one kind of object, and every gate that looks
+// at one is told which: [`require`], [`require_io`] and [`attributes`] take
+// a [`Requires`] and answer an object of another kind with its status
+// (`NFS3ERR_NOTDIR`, `NFS3ERR_ISDIR`, `NFS3ERR_INVAL`) before any
+// permission is looked at.
+//
+// The gates ask in one order, which is the order of Linux nfsd: the kind
+// of the object, then the read-only export, then the caller's permission.
+// `__fh_verify` (nfsfh.c) runs `nfsd_mode_check` before `nfsd_permission`,
+// and `nfsd_permission` (vfs.c) answers `nfserr_rofs` before it looks at a
+// mode bit. RFC 1813 gives the statuses no precedence. So WRITE to a
+// directory of a read-only export is `NFS3ERR_ISDIR`, and CREATE in one of
+// its regular files `NFS3ERR_NOTDIR`: what is wrong with the request
+// whatever the export allows.
 
-use crate::fsal::{ExportRegistry, FileAttributes, FileHandle, NfsBackend, Owner};
+use crate::fsal::{ExportRegistry, FileAttributes, FileHandle, NfsBackend, Owner, Requires};
 use crate::protocol::v3::nfs::nfsstat3;
 use crate::rpc::auth::Credentials;
 
 use super::error::classify_handle_error;
 use super::perm::{self, Identity};
 
+/// Whether a read-only export stands in the way of a request. Every gate
+/// is told, so that it asks at the right moment: after the kind of the
+/// object, before the caller's permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOnly {
+    /// The request changes what the export holds: a read-only export
+    /// refuses it with `NFS3ERR_ROFS`.
+    Refuses,
+    /// A read-only export serves the request too: whatever only reads,
+    /// and COMMIT (see the dispatcher).
+    Serves,
+}
+
 /// Return `Err(NFS3ERR_ROFS)` if `handle` belongs to a read-only export.
 ///
+/// Private: handlers say [`ReadOnly::Refuses`] to their gate, which asks
+/// here once the kind of the object is settled.
+///
 /// Handles with an unknown / missing export-uid prefix are treated as
-/// writable here; the per-operation handlers will see the same handle
-/// fail the subsequent backend call with `NFS3ERR_STALE`, so we don't
-/// need to duplicate that classification.
-pub fn check_writable(registry: &dyn ExportRegistry, handle: &FileHandle) -> Result<(), nfsstat3> {
+/// writable here; such a handle has failed the gate's `getattr` with
+/// `NFS3ERR_STALE` before this is asked.
+fn check_writable(registry: &dyn ExportRegistry, handle: &FileHandle) -> Result<(), nfsstat3> {
     if registry.is_read_only(handle) {
         Err(nfsstat3::NFS3ERR_ROFS)
     } else {
@@ -75,48 +105,71 @@ pub fn identity_for(
     }
 }
 
-/// Fetch `handle`'s attributes and require `want` permission bits on it.
+/// Fetch the attributes of the object `handle` names, which has to be of
+/// the kind `kind`, in an export that takes the request.
+///
+/// On its own this is the gate for an argument no permission is asked on:
+/// LINK's `file`, and SETATTR's `object`, whose rules are
+/// [`perm::check_setattr`]. It is also how [`require`] and [`require_io`]
+/// begin, so the order is the same at every gate: a handle the backend
+/// cannot resolve maps through [`classify_handle_error`] (usually
+/// `NFS3ERR_STALE`); then an object of another kind gets the status of
+/// [`perm::of_kind`]; then a read-only export refuses what `read_only`
+/// says it refuses, with `NFS3ERR_ROFS`.
+pub async fn attributes(
+    backend: &dyn NfsBackend,
+    handle: &FileHandle,
+    kind: Requires,
+    read_only: ReadOnly,
+) -> Result<FileAttributes, nfsstat3> {
+    let attrs = backend
+        .getattr(handle)
+        .await
+        .map_err(|e| classify_handle_error(&e))?;
+    perm::of_kind(&attrs, kind)?;
+    match read_only {
+        ReadOnly::Refuses => check_writable(backend, handle)?,
+        ReadOnly::Serves => {}
+    }
+    Ok(attrs)
+}
+
+/// Fetch `handle`'s attributes, require an object of the kind `kind` in
+/// an export that takes the request, and then `want` permission bits on
+/// the object.
 ///
 /// Returns the attributes so the handler can reuse them (most need the
-/// pre-op attributes for `wcc_data` anyway). A handle the backend cannot
-/// resolve maps through [`classify_handle_error`] (usually `NFS3ERR_STALE`);
-/// a permission miss is `NFS3ERR_ACCES`.
+/// pre-op attributes for `wcc_data` anyway). What comes before the
+/// permission is [`attributes`], and is answered whoever asks; a
+/// permission miss is `NFS3ERR_ACCES`.
 pub async fn require(
     backend: &dyn NfsBackend,
     handle: &FileHandle,
     cred: &Credentials,
+    kind: Requires,
+    read_only: ReadOnly,
     want: u32,
 ) -> Result<FileAttributes, nfsstat3> {
-    let attrs = backend
-        .getattr(handle)
-        .await
-        .map_err(|e| classify_handle_error(&e))?;
+    let attrs = attributes(backend, handle, kind, read_only).await?;
     let who = identity_for(backend, handle, cred);
-    if perm::check(&attrs, &who, want) {
-        Ok(attrs)
-    } else {
-        Err(nfsstat3::NFS3ERR_ACCES)
-    }
+    perm::permit(&attrs, &who, kind, want)?;
+    Ok(attrs)
 }
 
 /// [`require`] for READ / WRITE / COMMIT, with the owner override of
-/// [`perm::check_io`].
+/// [`perm::permit_io`].
 pub async fn require_io(
     backend: &dyn NfsBackend,
     handle: &FileHandle,
     cred: &Credentials,
+    kind: Requires,
+    read_only: ReadOnly,
     want: u32,
 ) -> Result<FileAttributes, nfsstat3> {
-    let attrs = backend
-        .getattr(handle)
-        .await
-        .map_err(|e| classify_handle_error(&e))?;
+    let attrs = attributes(backend, handle, kind, read_only).await?;
     let who = identity_for(backend, handle, cred);
-    if perm::check_io(&attrs, &who, want) {
-        Ok(attrs)
-    } else {
-        Err(nfsstat3::NFS3ERR_ACCES)
-    }
+    perm::permit_io(&attrs, &who, kind, want)?;
+    Ok(attrs)
 }
 
 /// Owner for an object the caller is about to create.
@@ -334,6 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn require_distinguishes_stale_from_acces() {
+        let serves = ReadOnly::Serves;
         let data = TempDir::new().unwrap();
         std::fs::write(data.path().join("f"), b"x").unwrap();
         std::fs::set_permissions(
@@ -366,9 +420,16 @@ mod tests {
         // A caller who is neither owner nor root cannot read 0600.
         let stranger = Credentials::sys(owner.wrapping_add(1).max(1), 65000);
         assert_eq!(
-            require(&router, &f, &stranger, perm::READ)
-                .await
-                .unwrap_err(),
+            require(
+                &router,
+                &f,
+                &stranger,
+                Requires::RegularFile,
+                serves,
+                perm::READ
+            )
+            .await
+            .unwrap_err(),
             nfsstat3::NFS3ERR_ACCES
         );
         // The owner override lets the owner through even without the bit.
@@ -377,25 +438,153 @@ mod tests {
             std::os::unix::fs::PermissionsExt::from_mode(0o000),
         )
         .unwrap();
+        let owner_cred = Credentials::sys(owner, 65000);
         assert!(
-            require_io(&router, &f, &Credentials::sys(owner, 65000), perm::READ)
-                .await
-                .is_ok()
+            require_io(
+                &router,
+                &f,
+                &owner_cred,
+                Requires::RegularFile,
+                serves,
+                perm::READ
+            )
+            .await
+            .is_ok()
         );
         assert_eq!(
-            require(&router, &f, &Credentials::sys(owner, 65000), perm::READ)
-                .await
-                .unwrap_err(),
+            require(
+                &router,
+                &f,
+                &owner_cred,
+                Requires::RegularFile,
+                serves,
+                perm::READ
+            )
+            .await
+            .unwrap_err(),
             nfsstat3::NFS3ERR_ACCES
         );
         // Unknown handles are stale, not a permission problem.
         let bogus: FileHandle = vec![0xff; 32];
+        let root = Credentials::root();
         assert_eq!(
-            require(&router, &bogus, &Credentials::root(), perm::READ)
+            require(
+                &router,
+                &bogus,
+                &root,
+                Requires::RegularFile,
+                serves,
+                perm::READ
+            )
+            .await
+            .unwrap_err(),
+            nfsstat3::NFS3ERR_STALE
+        );
+        assert_eq!(
+            require_io(
+                &router,
+                &bogus,
+                &root,
+                Requires::RegularFile,
+                serves,
+                perm::READ
+            )
+            .await
+            .unwrap_err(),
+            nfsstat3::NFS3ERR_STALE
+        );
+        assert_eq!(
+            attributes(&router, &bogus, Requires::Any, serves)
                 .await
                 .unwrap_err(),
             nfsstat3::NFS3ERR_STALE
         );
+    }
+
+    /// The three gates answer an object of another kind before they look
+    /// at who is asking: a stranger and the owner get the same status.
+    #[tokio::test]
+    async fn every_gate_answers_another_kind_before_the_permission() {
+        let serves = ReadOnly::Serves;
+        let data = TempDir::new().unwrap();
+        std::fs::write(data.path().join("f"), b"x").unwrap();
+        std::fs::set_permissions(
+            data.path().join("f"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("f", data.path().join("l")).unwrap();
+        let router = MultiExportFilesystem::build_from_config(&[export_with_squash(
+            "/data",
+            1,
+            data.path().to_path_buf(),
+            Squash::None,
+        )])
+        .unwrap();
+        let root_h = router.root_handle_for("/data").unwrap();
+        let f = crate::fsal::Filesystem::lookup(&router, &root_h, "f")
+            .await
+            .unwrap();
+        let l = crate::fsal::Filesystem::lookup(&router, &root_h, "l")
+            .await
+            .unwrap();
+        let owner = std::fs::metadata(data.path().join("f")).unwrap().uid_of();
+        let callers = [
+            Credentials::sys(owner, 65000),
+            Credentials::sys(owner.wrapping_add(1).max(1), 65000),
+        ];
+
+        for cred in &callers {
+            // A file, and a link to one, where a directory is required.
+            for handle in [&f, &l] {
+                assert_eq!(
+                    require(
+                        &router,
+                        handle,
+                        cred,
+                        Requires::Directory,
+                        serves,
+                        perm::EXEC
+                    )
+                    .await
+                    .unwrap_err(),
+                    nfsstat3::NFS3ERR_NOTDIR
+                );
+            }
+            // The link is not the file it points at, and the directory is
+            // no file either.
+            assert_eq!(
+                require_io(&router, &l, cred, Requires::RegularFile, serves, perm::READ)
+                    .await
+                    .unwrap_err(),
+                nfsstat3::NFS3ERR_INVAL
+            );
+            assert_eq!(
+                require_io(
+                    &router,
+                    &root_h,
+                    cred,
+                    Requires::RegularFile,
+                    serves,
+                    perm::READ
+                )
+                .await
+                .unwrap_err(),
+                nfsstat3::NFS3ERR_ISDIR
+            );
+        }
+
+        // No permission is asked here, only the kind.
+        assert_eq!(
+            attributes(&router, &root_h, Requires::NotDirectory, serves)
+                .await
+                .unwrap_err(),
+            nfsstat3::NFS3ERR_ISDIR
+        );
+        let link = attributes(&router, &l, Requires::NotDirectory, serves)
+            .await
+            .unwrap();
+        assert_eq!(link.ftype, crate::fsal::FileType::SymbolicLink);
     }
 
     #[tokio::test]
@@ -459,6 +648,314 @@ mod tests {
             .unwrap();
         let m = std::fs::metadata(data.path().join("sgid/inherits")).unwrap();
         assert_eq!((m.uid(), m.gid()), (1000, 4242));
+    }
+
+    /// A handle whose path no longer leads to its object is stale at
+    /// every gate, whatever kind the gate asks for: nothing is there to
+    /// be of a kind. An object that is there and of another kind is a
+    /// different matter, and keeps the status of its kind.
+    #[tokio::test]
+    async fn a_handle_whose_path_no_longer_leads_to_its_object_is_stale_at_every_gate() {
+        let serves = ReadOnly::Serves;
+        let data = TempDir::new().unwrap();
+        std::fs::create_dir(data.path().join("dir")).unwrap();
+        std::fs::write(data.path().join("dir/entry"), b"x").unwrap();
+        let router = MultiExportFilesystem::build_from_config(&[export_with_squash(
+            "/data",
+            1,
+            data.path().to_path_buf(),
+            Squash::None,
+        )])
+        .unwrap();
+        let root_h = router.root_handle_for("/data").unwrap();
+        let dir = crate::fsal::Filesystem::lookup(&router, &root_h, "dir")
+            .await
+            .unwrap();
+        let entry = crate::fsal::Filesystem::lookup(&router, &dir, "entry")
+            .await
+            .unwrap();
+        let root = Credentials::root();
+
+        // The directory becomes a regular file: the path of `entry` now
+        // leads through what is no directory.
+        std::fs::remove_dir_all(data.path().join("dir")).unwrap();
+        std::fs::write(data.path().join("dir"), b"a file now").unwrap();
+
+        let stale = nfsstat3::NFS3ERR_STALE;
+        for kind in [Requires::Any, Requires::Directory, Requires::RegularFile] {
+            assert_eq!(
+                attributes(&router, &entry, kind, serves).await.unwrap_err(),
+                stale,
+                "{kind:?}"
+            );
+            assert_eq!(
+                require(&router, &entry, &root, kind, serves, perm::READ)
+                    .await
+                    .unwrap_err(),
+                stale,
+                "{kind:?}"
+            );
+            assert_eq!(
+                require_io(&router, &entry, &root, kind, serves, perm::READ)
+                    .await
+                    .unwrap_err(),
+                stale,
+                "{kind:?}"
+            );
+        }
+
+        // The handle of the directory still leads to an object: a file,
+        // where a directory is asked for.
+        assert_eq!(
+            require(
+                &router,
+                &dir,
+                &root,
+                Requires::Directory,
+                serves,
+                perm::EXEC
+            )
+            .await
+            .unwrap_err(),
+            nfsstat3::NFS3ERR_NOTDIR
+        );
+    }
+
+    /// Arguments in wire order, written field by field: xdrgen cannot
+    /// pack the "leave it alone" arms of the unions in `sattr3`.
+    #[derive(Default)]
+    struct Wire(Vec<u8>);
+
+    impl Wire {
+        fn put(mut self, value: impl xdr_codec::Pack<Vec<u8>>) -> Self {
+            value.pack(&mut self.0).unwrap();
+            self
+        }
+
+        /// A file handle or data: a length, the bytes, and padding.
+        fn bytes(mut self, bytes: &[u8]) -> Self {
+            xdr_codec::pack_opaque_flex(bytes, None, &mut self.0).unwrap();
+            self
+        }
+
+        /// A name or a path, which travel like data.
+        fn text(self, text: &str) -> Self {
+            self.bytes(text.as_bytes())
+        }
+
+        /// A `sattr3` that sets the mode and the size that are given, and
+        /// nothing else.
+        fn attributes(self, mode: Option<u32>, size: Option<u64>) -> Self {
+            let wire = match mode {
+                Some(mode) => self.put(1u32).put(mode),
+                None => self.put(0u32),
+            };
+            // uid and gid are left alone.
+            let wire = wire.put(0u32).put(0u32);
+            let wire = match size {
+                Some(size) => wire.put(1u32).put(size),
+                None => wire.put(0u32),
+            };
+            // atime and mtime are left alone.
+            wire.put(0u32).put(0u32)
+        }
+    }
+
+    /// The status procedure `number` answers `arguments` with.
+    async fn answered(
+        backend: &dyn NfsBackend,
+        number: u32,
+        arguments: &Wire,
+        cred: &Credentials,
+    ) -> nfsstat3 {
+        use xdr_codec::Unpack;
+
+        // xid, CALL, RPC version 2, the NFS program in version 3, the
+        // procedure, and an empty AUTH_NONE credential and verifier.
+        let words = [7u32, 0, 2, 100003, 3, number, 0, 0, 0, 0];
+        let header: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+        let call = crate::protocol::v3::rpc::RpcMessage::deserialize_call(&header).unwrap();
+        let metrics = crate::metrics::Metrics::new();
+        let reply = crate::nfs::dispatch(&call, &arguments.0, backend, &metrics, cred)
+            .await
+            .unwrap();
+        // The status follows the 24-byte accepted RPC header.
+        let (status, _) = nfsstat3::unpack(&mut std::io::Cursor::new(&reply[24..28])).unwrap();
+        status
+    }
+
+    /// On a read-only export every procedure that changes something asks
+    /// in the order of nfsd: the kind of the object, then the export, then
+    /// the caller's permission. So an object of the wrong kind has the
+    /// status of its kind, the right kind is NFS3ERR_ROFS, and neither
+    /// depends on who asks: the stranger here has no right on anything.
+    #[tokio::test]
+    async fn on_a_read_only_export_the_kind_comes_first_and_the_permission_last() {
+        use nfsstat3::{
+            NFS3_OK as OK, NFS3ERR_INVAL as INVAL, NFS3ERR_ISDIR as ISDIR,
+            NFS3ERR_NOTDIR as NOTDIR, NFS3ERR_ROFS as ROFS,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = TempDir::new().unwrap();
+        let path = |name: &str| data.path().join(name);
+        std::fs::write(path("file"), b"content").unwrap();
+        std::fs::set_permissions(path("file"), PermissionsExt::from_mode(0o600)).unwrap();
+        std::fs::create_dir(path("dir")).unwrap();
+        std::fs::write(path("dir/entry"), b"entry").unwrap();
+        std::fs::create_dir(path("dir/sub")).unwrap();
+        std::fs::set_permissions(path("dir"), PermissionsExt::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink("file", path("link")).unwrap();
+        let router = MultiExportFilesystem::build_from_config(&[ExportConfig {
+            squash: Squash::None,
+            ..export("/data", 1, data.path().to_path_buf(), true)
+        }])
+        .unwrap();
+        let root = router.root_handle_for("/data").unwrap();
+        let lookup = |name: &'static str| crate::fsal::Filesystem::lookup(&router, &root, name);
+        let (file, dir, link) = (
+            lookup("file").await.unwrap(),
+            lookup("dir").await.unwrap(),
+            lookup("link").await.unwrap(),
+        );
+        let owner = std::fs::metadata(data.path()).unwrap().uid_of();
+        let callers = [
+            Credentials::sys(owner, owner),
+            Credentials::sys(owner + 1, owner + 1),
+        ];
+
+        let size = |handle| Wire::default().bytes(handle).attributes(None, Some(0));
+        let mode = |handle| Wire::default().bytes(handle).attributes(Some(0o640), None);
+        let write = |handle| {
+            let wire = Wire::default().bytes(handle).put(0u64).put(1u32);
+            // FILE_SYNC, and the one byte.
+            wire.put(2i32).bytes(b"x")
+        };
+        let named = |handle, name| Wire::default().bytes(handle).text(name);
+        let made = |handle| Wire::default().bytes(handle).text("new");
+        let rename = |from, to| named(from, "entry").bytes(to).text("new");
+        let link_of = |file, dir| Wire::default().bytes(file).bytes(dir).text("new");
+        // (what, procedure, arguments, the status)
+        let cases = [
+            // SETATTR: no guard after the attributes.
+            ("SETATTR size, directory", 2, size(&dir).put(0u32), ISDIR),
+            ("SETATTR size, link", 2, size(&link).put(0u32), INVAL),
+            ("SETATTR size, file", 2, size(&file).put(0u32), ROFS),
+            ("SETATTR mode, directory", 2, mode(&dir).put(0u32), ROFS),
+            ("SETATTR mode, link", 2, mode(&link).put(0u32), ROFS),
+            ("SETATTR mode, file", 2, mode(&file).put(0u32), ROFS),
+            ("WRITE, directory", 7, write(&dir), ISDIR),
+            ("WRITE, link", 7, write(&link), INVAL),
+            ("WRITE, file", 7, write(&file), ROFS),
+            // CREATE: UNCHECKED, with a mode.
+            (
+                "CREATE in a file",
+                8,
+                made(&file).put(0u32).attributes(Some(0o644), None),
+                NOTDIR,
+            ),
+            (
+                "CREATE in a link",
+                8,
+                made(&link).put(0u32).attributes(Some(0o644), None),
+                NOTDIR,
+            ),
+            (
+                "CREATE in a directory",
+                8,
+                made(&dir).put(0u32).attributes(Some(0o644), None),
+                ROFS,
+            ),
+            (
+                "MKDIR in a file",
+                9,
+                made(&file).attributes(Some(0o755), None),
+                NOTDIR,
+            ),
+            (
+                "MKDIR in a link",
+                9,
+                made(&link).attributes(Some(0o755), None),
+                NOTDIR,
+            ),
+            (
+                "MKDIR in a directory",
+                9,
+                made(&dir).attributes(Some(0o755), None),
+                ROFS,
+            ),
+            (
+                "SYMLINK in a file",
+                10,
+                made(&file).attributes(None, None).text("anywhere"),
+                NOTDIR,
+            ),
+            (
+                "SYMLINK in a directory",
+                10,
+                made(&dir).attributes(None, None).text("anywhere"),
+                ROFS,
+            ),
+            // MKNOD: a FIFO, with a mode.
+            (
+                "MKNOD in a file",
+                11,
+                made(&file).put(7i32).attributes(Some(0o644), None),
+                NOTDIR,
+            ),
+            (
+                "MKNOD in a directory",
+                11,
+                made(&dir).put(7i32).attributes(Some(0o644), None),
+                ROFS,
+            ),
+            ("REMOVE from a file", 12, named(&file, "entry"), NOTDIR),
+            ("REMOVE from a directory", 12, named(&dir, "entry"), ROFS),
+            ("RMDIR from a link", 13, named(&link, "sub"), NOTDIR),
+            ("RMDIR from a directory", 13, named(&dir, "sub"), ROFS),
+            ("RENAME out of a file", 14, rename(&file, &root), NOTDIR),
+            // One handle is settled before the other is looked at, as
+            // nfsd verifies them one after the other.
+            ("RENAME into a file", 14, rename(&dir, &file), ROFS),
+            ("RENAME between directories", 14, rename(&dir, &root), ROFS),
+            ("LINK into a file", 15, link_of(&file, &file), NOTDIR),
+            ("LINK of a directory", 15, link_of(&dir, &root), ROFS),
+            ("LINK of a file", 15, link_of(&file, &root), ROFS),
+            // COMMIT changes nothing a read-only export keeps anyone
+            // from changing: it is served, to whoever may write the file.
+            (
+                "COMMIT, directory",
+                21,
+                Wire::default().bytes(&dir).put(0u64).put(0u32),
+                ISDIR,
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        for (who, cred) in ["the owner", "a stranger"].iter().zip(&callers) {
+            for (what, procedure, arguments, status) in &cases {
+                let answer = answered(&router, *procedure, arguments, cred).await;
+                if answer != *status {
+                    wrong.push(format!("{what}, by {who}: {answer:?}, not {status:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+
+        // COMMIT of a regular file is served to its owner, read-only
+        // export or not.
+        let commit = Wire::default().bytes(&file).put(0u64).put(0u32);
+        assert_eq!(answered(&router, 21, &commit, &callers[0]).await, OK);
+
+        // And nothing was done.
+        assert_eq!(std::fs::read(path("file")).unwrap(), b"content");
+        let mut names: Vec<_> = std::fs::read_dir(data.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["dir", "file", "link"]);
+        assert!(path("dir/entry").exists() && path("dir/sub").exists());
     }
 
     /// `std::os::unix::fs::MetadataExt::uid` without the trait import noise.

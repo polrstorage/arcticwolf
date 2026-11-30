@@ -136,6 +136,11 @@ Required fields:
 - backend-specific keys — sit alongside the keys above. For `backend = "local"`:
   - `path` — absolute path on the server's local filesystem.
 
+  The local backend needs `/proc` mounted where the daemon runs: it holds each
+  object by a descriptor and reaches it through `/proc/self/fd`, so that a path
+  swapped under a request is never followed. It tries this on the export root
+  when the export is built, and without `/proc` startup fails saying so.
+
 Optional fields:
 
 - `read_only` — if `true`, deny writes against this export. Defaults to `false`.

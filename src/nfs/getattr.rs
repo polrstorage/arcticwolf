@@ -42,9 +42,11 @@ pub async fn handle_getattr(
         Ok(attrs) => attrs,
         Err(e) => {
             debug!("GETATTR failed: {}", e);
-            // Return NFS error - use STALE for invalid handle, IO for other errors
-            use crate::protocol::v3::nfs::nfsstat3;
-            let error_status = nfsstat3::NFS3ERR_STALE; // File handle error
+            // STALE for a handle whose path no longer leads to its
+            // object, IO for any other failure: told STALE for all of
+            // them, a client gives up handles that are good, the root's
+            // included. The same classification as at every gate.
+            let error_status = super::error::classify_handle_error(&e);
             let res_data = NfsMessage::create_getattr_error_response(error_status)?;
 
             return RpcMessage::create_success_reply_with_data(xid, res_data);
@@ -105,5 +107,100 @@ mod tests {
 
         let reply = result.unwrap();
         assert!(!reply.is_empty(), "Reply should contain data");
+    }
+
+    /// The status of the reply to GETATTR of what `handle` names.
+    async fn getattr_status(backend: &dyn NfsBackend, handle: Vec<u8>) -> i32 {
+        use crate::protocol::v3::nfs::{GETATTR3args, fhandle3};
+        use xdr_codec::Pack;
+
+        let mut args = Vec::new();
+        GETATTR3args {
+            object: fhandle3(handle),
+        }
+        .pack(&mut args)
+        .unwrap();
+        let reply = handle_getattr(1, &args, backend, &Credentials::root())
+            .await
+            .unwrap();
+        // The status follows the 24-byte accepted RPC header.
+        i32::from_be_bytes(reply[24..28].try_into().unwrap())
+    }
+
+    /// NFS3ERR_STALE tells a client to give the handle up, so it is for
+    /// the handle whose path no longer leads to its object: the object
+    /// was removed, a directory on the way to it became something else,
+    /// or the handle was never issued.
+    #[tokio::test]
+    async fn a_handle_whose_path_no_longer_leads_to_its_object_is_stale() {
+        use crate::fsal::Filesystem;
+        use crate::protocol::v3::nfs::nfsstat3;
+
+        let temp_dir = TempDir::new().unwrap();
+        let path = |name: &str| temp_dir.path().join(name);
+        std::fs::write(path("file"), b"data").unwrap();
+        std::fs::create_dir(path("dir")).unwrap();
+        std::fs::write(path("dir/entry"), b"data").unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let root = fs.root_file_handle();
+        let file = fs.lookup(&root, "file").await.unwrap();
+        let dir = fs.lookup(&root, "dir").await.unwrap();
+        let entry = fs.lookup(&dir, "entry").await.unwrap();
+        let ok = nfsstat3::NFS3_OK as i32;
+        assert_eq!(getattr_status(fs.as_ref(), entry.clone()).await, ok);
+
+        // The object is removed.
+        std::fs::remove_file(path("file")).unwrap();
+        let stale = nfsstat3::NFS3ERR_STALE as i32;
+        assert_eq!(getattr_status(fs.as_ref(), file).await, stale);
+
+        // The directory it was in is a regular file now: the path of the
+        // handle leads through what is no directory. That is no
+        // "non-directory in a directory operation" of the caller's.
+        std::fs::remove_dir_all(path("dir")).unwrap();
+        std::fs::write(path("dir"), b"a file now").unwrap();
+        assert_eq!(getattr_status(fs.as_ref(), entry).await, stale);
+        // What is at the path of the directory's own handle is described
+        // as what it is.
+        assert_eq!(getattr_status(fs.as_ref(), dir).await, ok);
+
+        // The handle was never issued.
+        assert_eq!(getattr_status(fs.as_ref(), vec![0xAB; 32]).await, stale);
+    }
+
+    /// No other failure says anything about the handle, and none is the
+    /// caller's doing: a backend that cannot get at an object that is
+    /// there (a failing disk, a daemon that may not search a directory on
+    /// the way, no descriptor to spare) answers NFS3ERR_IO, and the client
+    /// keeps its handles, the root's among them.
+    #[tokio::test]
+    async fn a_backend_that_cannot_get_at_the_object_is_io() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::nfsstat3;
+        use std::io::ErrorKind;
+
+        for kind in [
+            ErrorKind::Other,
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidInput,
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            let config = BackendConfig::Local {
+                path: temp_dir.path().to_path_buf(),
+            };
+            let fs = config.create_filesystem(1).unwrap();
+            let root = fs.root_file_handle();
+            let backend = FaultyBackend::new(*fs);
+            backend.fail(Op::Getattr, kind);
+
+            assert_eq!(
+                getattr_status(&backend, root).await,
+                nfsstat3::NFS3ERR_IO as i32,
+                "{kind:?}"
+            );
+        }
     }
 }

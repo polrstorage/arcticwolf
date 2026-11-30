@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -37,6 +37,17 @@ pub async fn handle_readlink(
 
     // Get symlink attributes before operation (for post_op_attr)
     let symlink_attr_before = filesystem.getattr(&args.symlink.0).await.ok();
+
+    // READLINK is for a symbolic link (RFC 1813 §3.3.5), and of anything
+    // else the RFC makes its example of NFS3ERR_INVAL (§2.6). A handle
+    // whose attributes could not be had is left to the backend to refuse.
+    if let Some(attrs) = &symlink_attr_before
+        && let Err(status) = super::perm::of_kind(attrs, Requires::SymbolicLink)
+    {
+        debug!("READLINK denied: {:?}", status);
+        let symlink_attr = Some(NfsMessage::fsal_to_fattr3(attrs));
+        return create_readlink_response(xid, status, symlink_attr, None);
+    }
 
     // Read the symlink target
     match filesystem.readlink(&args.symlink.0).await {
@@ -153,4 +164,49 @@ fn create_readlink_response(
 
     let res_data = BytesMut::from(&buf[..]);
     RpcMessage::create_success_reply_with_data(xid, res_data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsal::Filesystem;
+    use crate::fsal::faulty::{FaultyBackend, Op};
+    use crate::fsal::local::LocalFilesystem;
+    use crate::protocol::v3::nfs::fhandle3;
+    use tempfile::TempDir;
+    use xdr_codec::Pack;
+
+    /// The status of the reply to a READLINK of what `handle` names.
+    async fn readlink_status(backend: &dyn NfsBackend, handle: Vec<u8>) -> i32 {
+        let mut args = Vec::new();
+        fhandle3(handle).pack(&mut args).unwrap();
+        let reply = handle_readlink(1, &args, backend, &Credentials::root())
+            .await
+            .unwrap();
+        // The status follows the 24-byte accepted RPC header.
+        i32::from_be_bytes(reply[24..28].try_into().unwrap())
+    }
+
+    /// Only a link is read as one, and the handler says so itself before
+    /// the backend is asked: the backend here fails every READLINK it
+    /// gets, with an error that is no "invalid argument".
+    #[tokio::test]
+    async fn anything_but_a_link_is_inval_before_the_backend_is_asked() {
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("file"), b"data").unwrap();
+        std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
+        let local = LocalFilesystem::new(root.path(), 1).unwrap();
+        let top = local.root_file_handle();
+        let file = local.lookup(&top, "file").await.unwrap();
+        let link = local.lookup(&top, "link").await.unwrap();
+        let backend = FaultyBackend::new(local);
+        backend.fail(Op::Readlink, std::io::ErrorKind::Other);
+
+        let inval = nfsstat3::NFS3ERR_INVAL as i32;
+        assert_eq!(readlink_status(&backend, file).await, inval);
+        assert_eq!(readlink_status(&backend, top).await, inval);
+        // The link does reach the backend, which fails as it was told to.
+        let io = nfsstat3::NFS3ERR_IO as i32;
+        assert_eq!(readlink_status(&backend, link).await, io);
+    }
 }

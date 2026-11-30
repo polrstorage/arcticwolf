@@ -6,10 +6,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle SYMLINK procedure
 ///
@@ -38,18 +40,16 @@ pub async fn handle_symlink(
         args.symlink.symlink_data.0
     );
 
-    // Reject symlink creates against handles whose export is read_only.
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.where_dir.0) {
-        debug!("SYMLINK denied: parent dir belongs to a read-only export");
-        return create_symlink_response(xid, status, None, None, None);
-    }
-
-    // Creating an entry needs write + search permission on the directory.
-    // The attributes double as the pre-op view for wcc_data and ownership.
+    // Creating an entry needs a directory, in an export that is not
+    // read-only, and write + search permission on it: asked in that
+    // order. The attributes double as the pre-op view for wcc_data and
+    // ownership.
     let dir_before = match super::access_check::require(
         filesystem,
         &args.where_dir.0,
         cred,
+        Requires::Directory,
+        ReadOnly::Refuses,
         super::perm::WRITE | super::perm::EXEC,
     )
     .await
@@ -105,8 +105,11 @@ pub async fn handle_symlink(
         Err(e) => {
             warn!("SYMLINK failed: {}", e);
 
-            // Map error to NFS status code
-            let status = map_error_to_status(&e);
+            // The kind of OS error decides, not what the message says:
+            // the message holds the name and the link text, which are the
+            // client's to choose. A name that is taken is NFS3ERR_EXIST
+            // whatever the link was to hold.
+            let status = super::error::backend_error_status(&e);
 
             // Get parent directory attributes for failure case
             let dir_attr = Some(NfsMessage::fsal_to_fattr3(&dir_before));
@@ -114,54 +117,6 @@ pub async fn handle_symlink(
             create_symlink_response(xid, status, None, None, dir_attr)
         }
     }
-}
-
-/// Map filesystem error to NFS status code
-fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
-    let error_str = format!("{:?}", error);
-
-    // Check for specific error patterns
-    if error_str.contains("No such file") || error_str.contains("not found") {
-        return nfsstat3::NFS3ERR_NOENT;
-    }
-
-    if error_str.contains("already exists") {
-        return nfsstat3::NFS3ERR_EXIST;
-    }
-
-    if error_str.contains("Permission denied") || error_str.contains("Access denied") {
-        return nfsstat3::NFS3ERR_ACCES;
-    }
-
-    if error_str.contains("Not a directory") {
-        return nfsstat3::NFS3ERR_NOTDIR;
-    }
-
-    if error_str.contains("Name too long") {
-        return nfsstat3::NFS3ERR_NAMETOOLONG;
-    }
-
-    if error_str.contains("Read-only") {
-        return nfsstat3::NFS3ERR_ROFS;
-    }
-
-    if error_str.contains("No space") {
-        return nfsstat3::NFS3ERR_NOSPC;
-    }
-
-    // Try downcasting to std::io::Error
-    if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
-        use std::io::ErrorKind;
-        return match io_error.kind() {
-            ErrorKind::NotFound => nfsstat3::NFS3ERR_NOENT,
-            ErrorKind::AlreadyExists => nfsstat3::NFS3ERR_EXIST,
-            ErrorKind::PermissionDenied => nfsstat3::NFS3ERR_ACCES,
-            _ => nfsstat3::NFS3ERR_IO,
-        };
-    }
-
-    // Default to IO error
-    nfsstat3::NFS3ERR_IO
 }
 
 /// Create SYMLINK3res response
@@ -233,4 +188,88 @@ fn create_symlink_response(
 
     let res_data = BytesMut::from(&buf[..]);
     RpcMessage::create_success_reply_with_data(xid, res_data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsal::Filesystem;
+    use crate::fsal::local::LocalFilesystem;
+    use tempfile::TempDir;
+    use xdr_codec::Pack;
+
+    /// SYMLINK3args for a link `name`, in the directory `dir` names, that
+    /// is to hold `text`, with no attribute set. Written by hand: xdrgen
+    /// cannot pack the "leave it alone" arms of `sattr3`.
+    fn symlink_args(dir: &[u8], name: &str, text: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        xdr_codec::pack_opaque_flex(dir, None, &mut buf).unwrap();
+        xdr_codec::pack_opaque_flex(name.as_bytes(), None, &mut buf).unwrap();
+        // mode, uid, gid, size, atime, mtime: all left alone.
+        for _ in 0..6 {
+            0u32.pack(&mut buf).unwrap();
+        }
+        xdr_codec::pack_opaque_flex(text.as_bytes(), None, &mut buf).unwrap();
+        buf
+    }
+
+    /// The NFS status of a reply: it follows the 24-byte accepted RPC
+    /// header.
+    fn status_of(reply: &[u8]) -> i32 {
+        i32::from_be_bytes(reply[24..28].try_into().unwrap())
+    }
+
+    /// A name that is taken is NFS3ERR_EXIST. What the link was to hold,
+    /// and what the directory is called, are the client's to choose and
+    /// decide nothing: each text here is one a status was once read from.
+    #[tokio::test]
+    async fn a_taken_name_is_exist_whatever_the_link_was_to_hold() {
+        let root = TempDir::new().unwrap();
+        for dir in ["", "not found", "Permission denied"] {
+            let dir = root.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("taken"), b"x").unwrap();
+            // A link to nothing has its name as much as a file has.
+            std::os::unix::fs::symlink("nothing", dir.join("dangling")).unwrap();
+        }
+        let fs = LocalFilesystem::new(root.path(), 1).unwrap();
+        let top = fs.root_file_handle();
+        let directories = [
+            top.clone(),
+            fs.lookup(&top, "not found").await.unwrap(),
+            fs.lookup(&top, "Permission denied").await.unwrap(),
+        ];
+
+        for dir in &directories {
+            for text in [
+                "anywhere",
+                "docs/No such file.txt",
+                "a/not found/b",
+                "already exists",
+                "Permission denied",
+                "Access denied",
+                "Not a directory",
+                "Name too long",
+                "Read-only",
+                "No space",
+            ] {
+                for name in ["taken", "dangling"] {
+                    let args = symlink_args(dir, name, text);
+                    let reply = handle_symlink(1, &args, &fs, &Credentials::root())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        status_of(&reply),
+                        nfsstat3::NFS3ERR_EXIST as i32,
+                        "{name} -> {text:?}"
+                    );
+                }
+            }
+        }
+
+        // What had the names has them still.
+        assert_eq!(std::fs::read(root.path().join("taken")).unwrap(), b"x");
+        let dangling = std::fs::read_link(root.path().join("dangling")).unwrap();
+        assert_eq!(dangling.to_str(), Some("nothing"));
+    }
 }

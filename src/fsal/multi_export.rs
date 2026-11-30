@@ -366,9 +366,11 @@ impl MultiExportFilesystem {
     /// (`rename`, `link`) and return the shared backend.
     ///
     /// Both handles must decode to the same export uid; cross-export pairs
-    /// produce an error string containing `"cross-device"` so the NFS
-    /// dispatchers can map it to `NFS3ERR_XDEV` (RFC 1813 §3.3.14 for
-    /// RENAME, §3.3.15 for LINK). The shared backend is cloned out before
+    /// produce an error of kind `CrossesDevices`, the kind of rename(2)'s
+    /// and link(2)'s own `EXDEV`, with a message containing
+    /// `"cross-device"`, so the NFS handlers can map it to `NFS3ERR_XDEV`
+    /// (RFC 1813 §3.3.14 for RENAME, §3.3.15 for LINK) by the kind or, where
+    /// they still go by the message, by that. The shared backend is cloned out before
     /// the snapshot guard is dropped, preserving the "no guard across
     /// `.await`" invariant the trait methods rely on.
     fn inner_for_same_export_pair(
@@ -392,13 +394,9 @@ impl MultiExportFilesystem {
             )
         })?;
         if a_uid != b_uid {
-            return Err(anyhow!(
+            return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices)).context(format!(
                 "cross-device {} not supported ({} export uid {}, {} export uid {})",
-                op,
-                a_label,
-                a_uid,
-                b_label,
-                b_uid
+                op, a_label, a_uid, b_label, b_uid
             ));
         }
         let snapshot = self.state.load();
@@ -1173,6 +1171,18 @@ mod tests {
             .await
             .expect_err("must fail");
         assert!(err.to_string().contains("cross-device"), "got: {err}");
+        assert_eq!(
+            os_error_kind(&err),
+            Some(std::io::ErrorKind::CrossesDevices)
+        );
+    }
+
+    /// The kind of the OS error an operation failed with.
+    fn os_error_kind(error: &anyhow::Error) -> Option<std::io::ErrorKind> {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .map(std::io::Error::kind)
     }
 
     #[tokio::test]
@@ -1185,6 +1195,10 @@ mod tests {
             .await
             .expect_err("must fail");
         assert!(err.to_string().contains("cross-device"), "got: {err}");
+        assert_eq!(
+            os_error_kind(&err),
+            Some(std::io::ErrorKind::CrossesDevices)
+        );
     }
 
     #[tokio::test]

@@ -6,10 +6,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{COOKIEVERFSIZE, NfsMessage, cookieverf3, fileid3, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS READDIR request
 ///
@@ -48,9 +50,16 @@ pub async fn handle_readdir(
         }
     };
 
-    // Listing needs read permission on the directory.
-    if let Err(status) =
-        super::access_check::require(filesystem, &args.dir.0, cred, super::perm::READ).await
+    // Listing needs a directory, and read permission on it.
+    if let Err(status) = super::access_check::require(
+        filesystem,
+        &args.dir.0,
+        cred,
+        Requires::Directory,
+        ReadOnly::Serves,
+        super::perm::READ,
+    )
+    .await
     {
         debug!("READDIR denied: {:?}", status);
         let res_data = NfsMessage::create_readdir_error_response(status)?;

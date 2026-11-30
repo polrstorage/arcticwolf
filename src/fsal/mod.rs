@@ -110,6 +110,67 @@ pub enum FileType {
     NamedPipe = 7,
 }
 
+/// The kind of object an operation takes for one of its file handles.
+///
+/// A handle names whatever object it was made for, of any type, and
+/// nothing in it says which. So whoever is about to act on a handle states
+/// the kind the operation is for: the NFS handlers for every handle
+/// argument they check (`crate::nfs::access_check`), and a backend for
+/// every handle it turns into an object. [`check`](Self::check) is the one
+/// place that says what an object of another kind is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requires {
+    /// A directory: whatever looks up, lists, adds or removes entries.
+    Directory,
+    /// A regular file: reading, writing, committing, setting the size.
+    RegularFile,
+    /// A symbolic link: reading the text stored in one.
+    SymbolicLink,
+    /// Anything but a directory: what a hard link gives a second name to.
+    NotDirectory,
+    /// Anything but a symbolic link, which has no mode of its own to set.
+    NotSymbolicLink,
+    /// Any object: attributes, ownership, what the filesystem reports.
+    Any,
+}
+
+impl Requires {
+    /// Whether an object of type `found` is of this kind. When it is not,
+    /// the kind of OS error that says what is wrong with it, which
+    /// `crate::nfs::error` turns into the status of RFC 1813 section 2.6:
+    ///
+    /// - `NotADirectory` (`NFS3ERR_NOTDIR`): "The caller specified a
+    ///   non-directory in a directory operation";
+    /// - `IsADirectory` (`NFS3ERR_ISDIR`): "The caller specified a
+    ///   directory in a non-directory operation";
+    /// - `InvalidInput` (`NFS3ERR_INVAL`): "Invalid argument or
+    ///   unsupported argument for an operation", for everything else.
+    ///
+    /// These are also what Linux nfsd answers in NFSv3 (`nfsd_mode_check`
+    /// in nfsfh.c, through `nfsd3_map_status`), but for a directory where
+    /// a symbolic link is required: nfsd says `NFS3ERR_ISDIR`, and RFC
+    /// 1813 makes READLINK of anything but a link its example of
+    /// `NFS3ERR_INVAL`.
+    pub fn check(self, found: FileType) -> Result<(), std::io::ErrorKind> {
+        use std::io::ErrorKind::{InvalidInput, IsADirectory, NotADirectory};
+        match (self, found) {
+            (Requires::Any, _) => Ok(()),
+            (Requires::Directory, FileType::Directory) => Ok(()),
+            (Requires::Directory, _) => Err(NotADirectory),
+            (Requires::RegularFile, FileType::RegularFile) => Ok(()),
+            (Requires::RegularFile | Requires::NotDirectory, FileType::Directory) => {
+                Err(IsADirectory)
+            }
+            (Requires::RegularFile, _) => Err(InvalidInput),
+            (Requires::NotDirectory, _) => Ok(()),
+            (Requires::SymbolicLink, FileType::SymbolicLink) => Ok(()),
+            (Requires::SymbolicLink, _) => Err(InvalidInput),
+            (Requires::NotSymbolicLink, FileType::SymbolicLink) => Err(InvalidInput),
+            (Requires::NotSymbolicLink, _) => Ok(()),
+        }
+    }
+}
+
 /// Owner to give a newly created object: the caller's identity after the
 /// export's squash policy, with the parent's gid when it is set-gid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,9 +538,9 @@ impl Default for SquashPolicy {
 /// Registry of NFS exports, decoupled from per-handle filesystem operations.
 ///
 /// MOUNT MNT and MOUNT EXPORT operate against this view; the NFS write-class
-/// handlers consult [`is_read_only`](Self::is_read_only) via
-/// [`crate::nfs::access_check::check_writable`] to short-circuit mutations against
-/// read-only exports. [`export_for_handle`](Self::export_for_handle) is
+/// handlers consult [`is_read_only`](Self::is_read_only) through the gates
+/// of `crate::nfs::access_check` (`ReadOnly::Refuses`) to refuse mutations
+/// against read-only exports. [`export_for_handle`](Self::export_for_handle) is
 /// exposed mostly for diagnostics and tests.
 pub trait ExportRegistry: Send + Sync {
     /// Look up the root file handle for the export advertised as `name`.
@@ -558,6 +619,74 @@ impl BackendConfig {
                 let fs = LocalFilesystem::new(path, export_uid)?;
                 Ok(Box::new(fs))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind::{InvalidInput, IsADirectory, NotADirectory};
+
+    /// Every kind against every type of object, written out: a kind that
+    /// took one type too many would let an operation act on it.
+    #[test]
+    fn every_kind_takes_its_types_and_names_what_is_wrong_with_the_others() {
+        use FileType::{
+            BlockDevice, CharDevice, Directory, NamedPipe, RegularFile, Socket, SymbolicLink,
+        };
+        let expected = [
+            (Requires::Directory, Directory, Ok(())),
+            (Requires::Directory, RegularFile, Err(NotADirectory)),
+            (Requires::Directory, SymbolicLink, Err(NotADirectory)),
+            (Requires::Directory, NamedPipe, Err(NotADirectory)),
+            (Requires::Directory, Socket, Err(NotADirectory)),
+            (Requires::Directory, CharDevice, Err(NotADirectory)),
+            (Requires::Directory, BlockDevice, Err(NotADirectory)),
+            (Requires::RegularFile, Directory, Err(IsADirectory)),
+            (Requires::RegularFile, RegularFile, Ok(())),
+            (Requires::RegularFile, SymbolicLink, Err(InvalidInput)),
+            (Requires::RegularFile, NamedPipe, Err(InvalidInput)),
+            (Requires::RegularFile, Socket, Err(InvalidInput)),
+            (Requires::RegularFile, CharDevice, Err(InvalidInput)),
+            (Requires::RegularFile, BlockDevice, Err(InvalidInput)),
+            (Requires::SymbolicLink, Directory, Err(InvalidInput)),
+            (Requires::SymbolicLink, RegularFile, Err(InvalidInput)),
+            (Requires::SymbolicLink, SymbolicLink, Ok(())),
+            (Requires::SymbolicLink, NamedPipe, Err(InvalidInput)),
+            (Requires::SymbolicLink, Socket, Err(InvalidInput)),
+            (Requires::SymbolicLink, CharDevice, Err(InvalidInput)),
+            (Requires::SymbolicLink, BlockDevice, Err(InvalidInput)),
+            (Requires::NotDirectory, Directory, Err(IsADirectory)),
+            (Requires::NotDirectory, RegularFile, Ok(())),
+            (Requires::NotDirectory, SymbolicLink, Ok(())),
+            (Requires::NotDirectory, NamedPipe, Ok(())),
+            (Requires::NotDirectory, Socket, Ok(())),
+            (Requires::NotDirectory, CharDevice, Ok(())),
+            (Requires::NotDirectory, BlockDevice, Ok(())),
+            (Requires::NotSymbolicLink, Directory, Ok(())),
+            (Requires::NotSymbolicLink, RegularFile, Ok(())),
+            (Requires::NotSymbolicLink, SymbolicLink, Err(InvalidInput)),
+            (Requires::NotSymbolicLink, NamedPipe, Ok(())),
+            (Requires::NotSymbolicLink, Socket, Ok(())),
+            (Requires::NotSymbolicLink, CharDevice, Ok(())),
+            (Requires::NotSymbolicLink, BlockDevice, Ok(())),
+            (Requires::Any, Directory, Ok(())),
+            (Requires::Any, RegularFile, Ok(())),
+            (Requires::Any, SymbolicLink, Ok(())),
+            (Requires::Any, NamedPipe, Ok(())),
+            (Requires::Any, Socket, Ok(())),
+            (Requires::Any, CharDevice, Ok(())),
+            (Requires::Any, BlockDevice, Ok(())),
+        ];
+        // Six kinds, seven types.
+        assert_eq!(expected.len(), 42);
+        for (requires, found, answer) in expected {
+            assert_eq!(
+                requires.check(found),
+                answer,
+                "{requires:?} given {found:?}"
+            );
         }
     }
 }

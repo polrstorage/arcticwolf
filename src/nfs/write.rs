@@ -6,10 +6,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS WRITE procedure (procedure 7)
 ///
@@ -41,16 +43,18 @@ pub async fn handle_write(
         args.stable
     );
 
-    // Reject writes against handles whose export is configured read_only.
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.file.0) {
-        debug!("WRITE denied: handle belongs to a read-only export");
-        let res_data = NfsMessage::create_write_error_response(status)?;
-        return RpcMessage::create_success_reply_with_data(xid, res_data);
-    }
-
-    // Write permission, with the owner override of RFC 1813 §4.4.
-    if let Err(status) =
-        super::access_check::require_io(filesystem, &args.file.0, cred, super::perm::WRITE).await
+    // A regular file, in an export that is not read-only, and write
+    // permission on it, with the owner override of RFC 1813 §4.4: asked
+    // in that order.
+    if let Err(status) = super::access_check::require_io(
+        filesystem,
+        &args.file.0,
+        cred,
+        Requires::RegularFile,
+        ReadOnly::Refuses,
+        super::perm::WRITE,
+    )
+    .await
     {
         debug!("WRITE denied: {:?}", status);
         let res_data = NfsMessage::create_write_error_response(status)?;
@@ -271,5 +275,56 @@ mod tests {
             result.is_ok(),
             "WRITE should return error response (not panic)"
         );
+    }
+
+    /// What is neither a regular file, nor a directory, nor a link: a
+    /// FIFO stands for it. It is the "invalid argument" nfsd answers too,
+    /// answered without opening the FIFO, which would wait for a reader,
+    /// and with nothing written into it.
+    #[tokio::test]
+    async fn a_fifo_is_inval_and_is_not_opened() {
+        use crate::fsal::FileType;
+        use crate::fsal::local::answer_without_opening;
+        use crate::protocol::v3::nfs::{WRITE3args, fhandle3, stable_how};
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let fifo = fs
+            .mknod(
+                &fs.root_file_handle(),
+                "fifo",
+                FileType::NamedPipe,
+                0o666,
+                (0, 0),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let data = b"into the pipe";
+        let args = WRITE3args {
+            file: fhandle3(fifo),
+            offset: 0,
+            count: data.len() as u32,
+            stable: stable_how::FILE_SYNC,
+            data: data.to_vec(),
+        };
+        let mut args_buf = Vec::new();
+        args.pack(&mut args_buf).unwrap();
+
+        let reply = answer_without_opening(
+            &temp_dir.path().join("fifo"),
+            handle_write(12345, &args_buf, fs.as_ref(), &Credentials::root()),
+        )
+        .await
+        .unwrap();
+
+        // The status follows the 24-byte accepted RPC header.
+        let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+        assert_eq!(status, nfsstat3::NFS3ERR_INVAL as i32);
     }
 }

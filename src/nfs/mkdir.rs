@@ -6,10 +6,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS MKDIR request
 ///
@@ -39,18 +41,16 @@ pub async fn handle_mkdir(
         args.name.0
     );
 
-    // Reject mkdir against handles whose export is configured read_only.
-    if let Err(status) = super::access_check::check_writable(filesystem, &args.where_dir.0) {
-        debug!("MKDIR denied: parent dir belongs to a read-only export");
-        return create_mkdir_response(xid, status, None, None, None);
-    }
-
-    // Creating an entry needs write + search permission on the directory.
-    // The attributes double as the pre-op view for ownership inheritance.
+    // Creating an entry needs a directory, in an export that is not
+    // read-only, and write + search permission on it: asked in that
+    // order. The attributes double as the pre-op view for ownership
+    // inheritance.
     let dir_before = match super::access_check::require(
         filesystem,
         &args.where_dir.0,
         cred,
+        Requires::Directory,
+        ReadOnly::Refuses,
         super::perm::WRITE | super::perm::EXEC,
     )
     .await
