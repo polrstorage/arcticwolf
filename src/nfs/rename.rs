@@ -294,13 +294,12 @@ mod tests {
     use crate::fsal::local::LocalFilesystem;
     use std::fs;
     use std::io::Write;
-    use std::path::PathBuf;
 
     #[tokio::test]
     async fn test_rename_file() {
         // Create test directory
-        let test_dir = PathBuf::from("/tmp/nfs_test_rename");
-        let _ = fs::remove_dir_all(&test_dir);
+        let temp = tempfile::TempDir::new().unwrap();
+        let test_dir = temp.path().join("nfs_test_rename");
         fs::create_dir_all(&test_dir).unwrap();
 
         // Create a test file
@@ -308,7 +307,7 @@ mod tests {
         file.write_all(b"test content").unwrap();
 
         // Create filesystem
-        let fs = LocalFilesystem::new("/tmp/nfs_test_rename".to_string(), 1).unwrap();
+        let fs = LocalFilesystem::new(&test_dir, 1).unwrap();
 
         // Get root handle
         let root_handle = fs.root_file_handle();
@@ -353,15 +352,15 @@ mod tests {
     #[tokio::test]
     async fn test_rename_directory() {
         // Create test directory
-        let test_dir = PathBuf::from("/tmp/nfs_test_rename_dir");
-        let _ = fs::remove_dir_all(&test_dir);
+        let temp = tempfile::TempDir::new().unwrap();
+        let test_dir = temp.path().join("nfs_test_rename_dir");
         fs::create_dir_all(&test_dir).unwrap();
 
         // Create a test subdirectory
         fs::create_dir(test_dir.join("olddir")).unwrap();
 
         // Create filesystem
-        let fs = LocalFilesystem::new("/tmp/nfs_test_rename_dir".to_string(), 1).unwrap();
+        let fs = LocalFilesystem::new(&test_dir, 1).unwrap();
 
         // Get root handle
         let root_handle = fs.root_file_handle();

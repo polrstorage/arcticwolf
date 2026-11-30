@@ -195,13 +195,12 @@ mod tests {
     use super::*;
     use crate::fsal::local::LocalFilesystem;
     use std::fs;
-    use std::path::PathBuf;
 
     #[tokio::test]
     async fn test_readdirplus_basic() {
         // Create test directory
-        let test_dir = PathBuf::from("/tmp/nfs_test_readdirplus");
-        let _ = fs::remove_dir_all(&test_dir);
+        let temp = tempfile::TempDir::new().unwrap();
+        let test_dir = temp.path().join("nfs_test_readdirplus");
         fs::create_dir_all(&test_dir).unwrap();
 
         // Create some test files
@@ -210,7 +209,7 @@ mod tests {
         fs::create_dir(test_dir.join("subdir")).unwrap();
 
         // Create filesystem
-        let fs = LocalFilesystem::new("/tmp/nfs_test_readdirplus".to_string(), 1).unwrap();
+        let fs = LocalFilesystem::new(&test_dir, 1).unwrap();
 
         // Get root handle
         let root_handle = fs.root_file_handle();

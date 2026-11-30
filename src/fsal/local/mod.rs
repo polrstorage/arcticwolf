@@ -19,6 +19,11 @@ use tracing::{debug, warn};
 use super::handle::{FileHandle, HandleManager};
 use super::{DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner, Requires};
 
+// Test builds only: every export a test builds must be where kernel file
+// handles work (see `LocalFilesystem::new`).
+#[cfg(any(test, feature = "test-util"))]
+mod handle_probe;
+
 #[cfg(test)]
 use super::handle::FileHandleExt;
 #[cfg(test)]
@@ -184,6 +189,14 @@ impl LocalFilesystem {
                 root_path
             )
         })?;
+
+        // In a test build, an export goes where kernel file handles can be
+        // obtained and opened, or is not built: a test that put it on the
+        // container's overlayfs, or ran without the capability, would
+        // otherwise pass on something the server cannot do. After the
+        // /proc check, whose failure the chroot tests pin.
+        #[cfg(any(test, feature = "test-util"))]
+        handle_probe::ensure_kernel_handles(&root_path)?;
 
         let handle_manager = HandleManager::new(export_uid);
 
@@ -1372,6 +1385,9 @@ impl ExportRegistry for LocalFilesystem {
         handle.as_slice().export_uid()
     }
 }
+
+#[cfg(test)]
+mod test_environment;
 
 #[cfg(test)]
 mod tests {

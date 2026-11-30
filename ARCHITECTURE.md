@@ -688,7 +688,7 @@ cargo build
 RUST_LOG=debug cargo run
 
 # Run tests
-cargo test
+make test   # privileged, exports on a tmpfs; plain `cargo test` fails (see CLAUDE.md)
 
 # Format code
 cargo fmt

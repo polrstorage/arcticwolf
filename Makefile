@@ -43,9 +43,9 @@ help:
 build:
 	$(EARTHLY) +build
 
-# Run unit tests
+# Run unit tests. -P lets the test RUN be privileged (see the Earthfile).
 test:
-	$(EARTHLY) +test
+	$(EARTHLY) -P +test
 
 # Run clippy and rustfmt checks
 lint:
