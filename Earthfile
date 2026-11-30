@@ -50,6 +50,20 @@ lint:
     RUN cargo fmt -- --check
     RUN cargo clippy -- -D warnings
 
+# earthly --secret-file mutants_diff=<diff> +mutants --ARGS="--in-diff /tmp/mutants.diff"
+# Mutation testing. Run it through `make mutants` (ci/mutants.sh), which
+# prepares the diff and trims the output.
+mutants:
+    FROM +common
+    RUN cargo install cargo-mutants --locked --version 27.1.0
+    COPY --if-exists .cargo/mutants.toml .cargo/mutants.toml
+    ARG ARGS=""
+    # Each mutant meets the unit tests only: they take a second, the
+    # integration suites far longer. cargo-mutants exits non-zero when a
+    # mutant survives; ci/mutants.sh takes the verdict from the output.
+    RUN --no-cache --mount=type=secret,id=mutants_diff,target=/tmp/mutants.diff \
+        cargo mutants $ARGS --no-shuffle -j 2 -- --lib || true
+
 # earthly +lockfile
 # Reconcile Cargo.lock with Cargo.toml — preserves existing pins when
 # constraints still permit. If a top-level requirement in Cargo.toml
