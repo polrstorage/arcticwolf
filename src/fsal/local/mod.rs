@@ -11,13 +11,26 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::fs as tokio_fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::{debug, warn};
 
-use super::handle::{FileHandle, HandleManager};
+use super::handle::FileHandle;
 use super::{DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner, Requires};
+
+mod handles;
+use handles::{Change, HandleScheme, NOT_ISSUED, ObjectId, PathHandles};
+
+/// What the backend says of a handle the scheme refused as [`NOT_ISSUED`],
+/// whatever words the scheme used. The NFS handlers answer it by this
+/// text: `"Invalid handle"` is `NFS3ERR_STALE` in READ, WRITE, ACCESS,
+/// FSINFO and `classify_handle_error`, and `"not found"` is what LOOKUP,
+/// CREATE, MKDIR, RENAME, MKNOD and COMMIT, among others, take it by. It
+/// is the text the backend has always given, and changing it changes
+/// those answers.
+const NEVER_ISSUED: &str = "Invalid handle: not found in handle manager";
 
 // Test builds only: every export a test builds must be where kernel file
 // handles work (see `LocalFilesystem::new`).
@@ -50,8 +63,9 @@ use super::{ExportInfo, ExportRegistry, SquashPolicy};
 /// outlives every call on them, whatever becomes of the request that
 /// asked.
 struct Pinned {
-    /// The path the handle stands for: for messages, and for the handles
-    /// of entries. No call is made on it.
+    /// The path the handle stands for: for messages, for `validate_path`,
+    /// and for today's handle scheme, which keeps handles against paths.
+    /// No call is made on it.
     path: PathBuf,
     /// The `O_PATH | O_NOFOLLOW` descriptor.
     file: fs::File,
@@ -137,10 +151,9 @@ impl Pinned {
 pub struct LocalFilesystem {
     /// Root directory for exports
     root_path: PathBuf,
-    /// File handle manager
-    handle_manager: HandleManager,
-    /// Root file handle
-    root_handle: FileHandle,
+    /// How the handles of this export work: everything that concerns a
+    /// handle goes through it.
+    handles: Arc<dyn HandleScheme>,
     /// For tests: what to do the moment [`pin`](Self::pin) has taken hold
     /// of an object. See [`when_pinned`](Self::when_pinned).
     #[cfg(test)]
@@ -148,9 +161,9 @@ pub struct LocalFilesystem {
 }
 
 /// What a test has done the moment an object is held: called with the
-/// path the handle stands for.
+/// identity of the object.
 #[cfg(test)]
-type PinnedHook = Box<dyn FnMut(&Path) + Send>;
+type PinnedHook = Box<dyn FnMut(ObjectId) + Send>;
 
 impl LocalFilesystem {
     /// Create a new local filesystem backend
@@ -161,6 +174,18 @@ impl LocalFilesystem {
     ///   filesystem produces. The Phase-3 multi-export router uses the prefix
     ///   to dispatch operations to the right backend.
     pub fn new<P: AsRef<Path>>(root_path: P, export_uid: u32) -> Result<Self> {
+        Self::with_handles(root_path, |root| {
+            let scheme: Arc<dyn HandleScheme> = Arc::new(PathHandles::new(export_uid, root)?);
+            Ok(scheme)
+        })
+    }
+
+    /// The backend for the export at `root_path`, with the handle scheme
+    /// `scheme` makes for it from the export root, held.
+    fn with_handles<P: AsRef<Path>>(
+        root_path: P,
+        scheme: impl FnOnce(&Pinned) -> io::Result<Arc<dyn HandleScheme>>,
+    ) -> Result<Self> {
         let root_path = root_path.as_ref().canonicalize().context(format!(
             "Failed to canonicalize root path: {:?}",
             root_path.as_ref()
@@ -198,17 +223,13 @@ impl LocalFilesystem {
         #[cfg(any(test, feature = "test-util"))]
         handle_probe::ensure_kernel_handles(&root_path)?;
 
-        let handle_manager = HandleManager::new(export_uid);
-
-        // Create root handle
-        let root_handle = handle_manager.create_handle(root_path.clone())?;
+        let handles = scheme(&root)?;
 
         debug!("LocalFilesystem created with root: {:?}", root_path);
 
         Ok(Self {
             root_path,
-            handle_manager,
-            root_handle,
+            handles,
             #[cfg(test)]
             pinned_hook: std::sync::Mutex::new(None),
         })
@@ -222,7 +243,7 @@ impl LocalFilesystem {
     /// `root_handle` method — a multi-export router has no single root, so
     /// callers go through [`ExportRegistry::root_handle_for`] by name.
     pub fn root_file_handle(&self) -> FileHandle {
-        self.root_handle.clone()
+        self.handles.root()
     }
 
     /// The object `handle` names, held open: the one way from a handle to
@@ -232,26 +253,68 @@ impl LocalFilesystem {
     /// kind [`Requires::check`] names (`NotADirectory`, `IsADirectory`,
     /// `InvalidInput`).
     ///
-    /// For a handle nobody was given, the error string starts with
-    /// `"Invalid handle"` (not `"Invalid file handle"`) so the
-    /// per-operation NFS handlers' substring matchers map it to
-    /// `NFS3ERR_STALE`; the previous wording had `"file"` between the two
-    /// words and silently fell through to `NFS3ERR_IO`.
+    /// The handle scheme tells a handle that was malformed or never issued
+    /// by the kind [`NOT_ISSUED`], and only by the kind. For such a handle
+    /// this answers [`NEVER_ISSUED`] whatever the scheme's own words are,
+    /// with no OS error in it: the NFS handlers answer it by that text
+    /// (`NFS3ERR_STALE` where they classify a handle), and an OS error
+    /// kind in the chain would have them answer by the kind instead. Any
+    /// other failure keeps its kind, as the OS gave it.
     async fn pin(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned> {
-        let path = self
-            .handle_manager
-            .lookup_path(handle)
-            .ok_or_else(|| anyhow!("Invalid handle: not found in handle manager"))?;
-        let shown = path.clone();
-        let pinned = tokio::task::spawn_blocking(move || Pinned::open(path, requires))
+        let handles = Arc::clone(&self.handles);
+        let handle = handle.clone();
+        let pinned = tokio::task::spawn_blocking(move || handles.open(&handle, requires))
             .await
             .context("spawn_blocking failed")?
-            .with_context(|| format!("Cannot use {:?} where {:?} is required", shown, requires))?;
+            .map_err(|error| {
+                if error.kind() == NOT_ISSUED {
+                    anyhow!(NEVER_ISSUED)
+                } else {
+                    anyhow::Error::from(error)
+                }
+            })?;
 
         #[cfg(test)]
-        self.just_pinned(&pinned.path);
+        self.just_pinned(ObjectId::of(&pinned.meta));
 
         Ok(pinned)
+    }
+
+    /// Tell the handle scheme that `name` in `dir` is the object just
+    /// made there, as `made` read it. When it could not be read (from the
+    /// new descriptor, or by the name, which may stand for nothing by
+    /// then) the scheme is not told, and the operation still succeeds as
+    /// it did.
+    fn created(&self, dir: &Pinned, name: &str, made: io::Result<ObjectId>) {
+        match made {
+            Ok(object) => self.handles.changed(Change::Created {
+                dir: ObjectId::of(&dir.meta),
+                name: name.to_string(),
+                object,
+            }),
+            Err(error) => warn!(
+                "{:?} was made, but not told to the handle scheme: {}",
+                name, error
+            ),
+        }
+    }
+
+    /// Tell the handle scheme that `name` in `dir`, which was the object
+    /// `removed` read with its link count, is gone. Not told when that
+    /// could not be read, as for [`created`](Self::created).
+    fn removed(&self, dir: &Pinned, name: &str, removed: io::Result<(ObjectId, u64)>) {
+        match removed {
+            Ok((object, links_before)) => self.handles.changed(Change::Removed {
+                dir: ObjectId::of(&dir.meta),
+                name: name.to_string(),
+                object,
+                links_before,
+            }),
+            Err(error) => warn!(
+                "{:?} was removed, but not told to the handle scheme: {}",
+                name, error
+            ),
+        }
     }
 
     /// Validate that a path is within the export root
@@ -369,7 +432,7 @@ impl Filesystem for LocalFilesystem {
         // Check the entry exists without following it: a dangling symlink
         // is still an entry the client may READLINK, chown or remove.
         let entry = name.to_string();
-        let found = tokio::task::spawn_blocking(move || fs::symlink_metadata(dir.entry(&entry)))
+        let (dir, found) = with_held(dir, move |dir| fs::symlink_metadata(dir.entry(&entry)))
             .await
             .context("spawn_blocking failed")?;
         if found.is_err() {
@@ -378,10 +441,7 @@ impl Filesystem for LocalFilesystem {
 
         debug!("LOOKUP: {:?} -> handle", full_path);
 
-        // Create or get existing handle
-        let handle = self.handle_manager.create_handle(full_path)?;
-
-        Ok(handle)
+        Ok(self.handles.entry_handle(&dir, name)?)
     }
 
     async fn getattr(&self, handle: &FileHandle) -> Result<FileAttributes> {
@@ -570,19 +630,20 @@ impl Filesystem for LocalFilesystem {
         // made (and may hand to the client) from one that was already there.
         let entry = name.to_string();
         let path = full_path.clone();
-        tokio::task::spawn_blocking(move || {
+        let (dir, made) = with_held(dir, move |dir| {
             let file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(dir.entry(&entry))?;
-            settle_new_file(&file, &path, mode, owner)
+            settle_new_file(&file, &path, mode, owner)?;
+            Ok::<_, io::Error>(file.metadata().map(|meta| ObjectId::of(&meta)))
         })
         .await
-        .context("spawn_blocking failed")?
-        .context(format!("Failed to create file: {:?}", full_path))?;
+        .context("spawn_blocking failed")?;
+        let made = made.context(format!("Failed to create file: {:?}", full_path))?;
+        self.created(&dir, name, made);
 
-        // Create handle
-        let handle = self.handle_manager.create_handle(full_path.clone())?;
+        let handle = self.handles.entry_handle(&dir, name)?;
 
         debug!("CREATE: {:?} mode={:o} -> handle", full_path, mode);
 
@@ -611,7 +672,9 @@ impl Filesystem for LocalFilesystem {
         let (v_mtime, v_atime) = verifier_times(verifier);
         let entry = name.to_string();
         let path = full_path.clone();
-        tokio::task::spawn_blocking(move || {
+        // What was made, when this request made it; `None` for a
+        // retransmit, which finds what the first request made.
+        let (dir, made) = with_held(dir, move |dir| {
             let entry = dir.entry(&entry);
             let taken = match fs::OpenOptions::new()
                 .write(true)
@@ -623,7 +686,8 @@ impl Filesystem for LocalFilesystem {
                     let times = fs::FileTimes::new()
                         .set_accessed(SystemTime::UNIX_EPOCH + Duration::from_secs(v_atime.into()))
                         .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(v_mtime.into()));
-                    return file.set_times(times);
+                    file.set_times(times)?;
+                    return Ok(Some(file.metadata().map(|meta| ObjectId::of(&meta))));
                 }
                 Err(e) => e,
             };
@@ -635,16 +699,19 @@ impl Filesystem for LocalFilesystem {
                     "CREATE EXCLUSIVE: {:?} carries the verifier, retransmit",
                     path
                 );
-                Ok(())
+                Ok(None)
             } else {
                 Err(taken)
             }
         })
         .await
-        .context("spawn_blocking failed")?
-        .context(format!("Failed to create file: {:?}", full_path))?;
+        .context("spawn_blocking failed")?;
+        let made = made.context(format!("Failed to create file: {:?}", full_path))?;
+        if let Some(made) = made {
+            self.created(&dir, name, made);
+        }
 
-        Ok(self.handle_manager.create_handle(full_path)?)
+        Ok(self.handles.entry_handle(&dir, name)?)
     }
 
     async fn remove(&self, dir_handle: &FileHandle, name: &str) -> Result<()> {
@@ -662,10 +729,13 @@ impl Filesystem for LocalFilesystem {
 
         // Remove file
         let entry = name.to_string();
-        tokio::task::spawn_blocking(move || fs::remove_file(dir.entry(&entry)))
-            .await
-            .context("spawn_blocking failed")?
-            .context(format!("Failed to remove file: {:?}", full_path))?;
+        let (dir, removed) = with_held(dir, move |dir| {
+            take_away(&dir.entry(&entry), |entry| fs::remove_file(entry))
+        })
+        .await
+        .context("spawn_blocking failed")?;
+        let object = removed.context(format!("Failed to remove file: {:?}", full_path))?;
+        self.removed(&dir, name, object);
 
         debug!("REMOVE: {:?}", full_path);
 
@@ -696,18 +766,19 @@ impl Filesystem for LocalFilesystem {
         // at something else.
         let entry = name.to_string();
         let path = full_path.clone();
-        tokio::task::spawn_blocking(move || {
+        let (dir, made) = with_held(dir, move |dir| {
             let entry = dir.entry(&entry);
             fs::create_dir(&entry)?;
             let made = pin_new_object(&entry, FileType::Directory)?;
-            settle_new_file(&made, &path, mode, owner)
+            settle_new_file(&made, &path, mode, owner)?;
+            Ok::<_, io::Error>(made.metadata().map(|meta| ObjectId::of(&meta)))
         })
         .await
-        .context("spawn_blocking failed")?
-        .context(format!("Failed to create directory: {:?}", full_path))?;
+        .context("spawn_blocking failed")?;
+        let made = made.context(format!("Failed to create directory: {:?}", full_path))?;
+        self.created(&dir, name, made);
 
-        // Create handle
-        let handle = self.handle_manager.create_handle(full_path.clone())?;
+        let handle = self.handles.entry_handle(&dir, name)?;
 
         debug!("MKDIR: {:?} mode={:o} -> handle", full_path, mode);
 
@@ -729,10 +800,13 @@ impl Filesystem for LocalFilesystem {
 
         // Remove directory
         let entry = name.to_string();
-        tokio::task::spawn_blocking(move || fs::remove_dir(dir.entry(&entry)))
-            .await
-            .context("spawn_blocking failed")?
-            .context(format!("Failed to remove directory: {:?}", full_path))?;
+        let (dir, removed) = with_held(dir, move |dir| {
+            take_away(&dir.entry(&entry), |entry| fs::remove_dir(entry))
+        })
+        .await
+        .context("spawn_blocking failed")?;
+        let object = removed.context(format!("Failed to remove directory: {:?}", full_path))?;
+        self.removed(&dir, name, object);
 
         debug!("RMDIR: {:?}", full_path);
 
@@ -764,15 +838,37 @@ impl Filesystem for LocalFilesystem {
         self.validate_path(&from_full_path)?;
         self.validate_path(&to_full_path)?;
 
-        // Rename/move the file or directory
+        // Rename/move the file or directory. What moves, and what it
+        // replaces, are read just before: once moved, the old name says
+        // nothing and the new one no longer says what was there.
         let (from, to) = (from_name.to_string(), to_name.to_string());
-        tokio::task::spawn_blocking(move || fs::rename(from_dir.entry(&from), to_dir.entry(&to)))
-            .await
-            .context("spawn_blocking failed")?
-            .context(format!(
-                "Failed to rename {:?} to {:?}",
-                from_full_path, to_full_path
-            ))?;
+        let held = (from_dir, to_dir);
+        let ((from_dir, to_dir), renamed) = with_held(held, move |(from_dir, to_dir)| {
+            let (from, to) = (from_dir.entry(&from), to_dir.entry(&to));
+            let object = identity_at(&from);
+            let replaced = identity_at(&to).ok();
+            fs::rename(&from, &to).map(|()| (object, replaced))
+        })
+        .await
+        .context("spawn_blocking failed")?;
+        let (object, replaced) = renamed.context(format!(
+            "Failed to rename {:?} to {:?}",
+            from_full_path, to_full_path
+        ))?;
+        match object {
+            Ok(object) => self.handles.changed(Change::Renamed {
+                from_dir: ObjectId::of(&from_dir.meta),
+                from_name: from_name.to_string(),
+                to_dir: ObjectId::of(&to_dir.meta),
+                to_name: to_name.to_string(),
+                object,
+                replaced,
+            }),
+            Err(error) => warn!(
+                "{:?} was renamed {:?}, but not told to the handle scheme: {}",
+                from_name, to_name, error
+            ),
+        }
 
         debug!("RENAME: {:?} -> {:?}", from_full_path, to_full_path);
 
@@ -803,26 +899,27 @@ impl Filesystem for LocalFilesystem {
         let entry = name.to_string();
         let text = target.to_string();
         let path = symlink_path.clone();
-        tokio::task::spawn_blocking(move || {
+        let (dir, made) = with_held(dir, move |dir| {
             let entry = dir.entry(&entry);
             std::os::unix::fs::symlink(&text, &entry)?;
             if let Some(owner) = owner {
                 let link = pin_new_object(&entry, FileType::SymbolicLink)?;
                 chown_fd(&link, &path, owner);
             }
-            Ok::<(), io::Error>(())
+            Ok::<_, io::Error>(identity_at(&entry))
         })
         .await
-        .context("spawn_blocking failed")?
-        .context(format!(
+        .context("spawn_blocking failed")?;
+        let made = made.context(format!(
             "Failed to create symlink {:?} -> {}",
             symlink_path, target
         ))?;
+        self.created(&dir, name, made);
 
         debug!("SYMLINK: {:?} -> {}", symlink_path, target);
 
         // Create handle for the new symlink
-        let handle = self.handle_manager.create_handle(symlink_path.clone())?;
+        let handle = self.handles.entry_handle(&dir, name)?;
         Ok(handle)
     }
 
@@ -873,7 +970,7 @@ impl Filesystem for LocalFilesystem {
 
         let entry = name.to_string();
         let (shown_link, shown_file) = (link_path.clone(), file_path.clone());
-        tokio::task::spawn_blocking(move || {
+        let ((file, dir), linked) = with_held((file, dir), move |(file, dir)| {
             let entry = dir.entry(&entry);
 
             // Check if target already exists, without following it: a
@@ -885,13 +982,19 @@ impl Filesystem for LocalFilesystem {
             }
 
             // Create hard link
-            link_held(&file, &entry).context(format!(
+            link_held(file, &entry).context(format!(
                 "Failed to create hard link {:?} -> {:?}",
                 shown_link, shown_file
             ))
         })
         .await
-        .context("spawn_blocking failed")??;
+        .context("spawn_blocking failed")?;
+        linked?;
+        self.handles.changed(Change::Linked {
+            object: ObjectId::of(&file.meta),
+            dir: ObjectId::of(&dir.meta),
+            name: name.to_string(),
+        });
 
         debug!("LINK: {:?} -> {:?}", link_path, file_path);
 
@@ -946,7 +1049,6 @@ impl Filesystem for LocalFilesystem {
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let file_path = dir.path.join(name);
 
         debug!(
             "MKNOD: {:?}/{} type={:?} mode={:o} rdev=({}, {})",
@@ -957,7 +1059,7 @@ impl Filesystem for LocalFilesystem {
         let entry = name.to_string();
         let file_type_clone = file_type;
 
-        tokio::task::spawn_blocking(move || {
+        let (dir, made) = with_held(dir, move |dir| {
             // The new node, as an entry of the directory held.
             let file_path_clone = dir.entry(&entry);
             match file_type_clone {
@@ -1009,15 +1111,51 @@ impl Filesystem for LocalFilesystem {
                 let node = pin_new_object(&file_path_clone, file_type_clone)?;
                 chown_fd(&node, &file_path_clone, owner);
             }
-            Ok(())
+            Ok(identity_at(&file_path_clone))
         })
         .await
-        .context("spawn_blocking failed")??;
+        .context("spawn_blocking failed")?;
+        self.created(&dir, name, made?);
 
         // Create handle for the new special file
-        let handle = self.handle_manager.create_handle(file_path.clone())?;
+        let handle = self.handles.entry_handle(&dir, name)?;
         Ok(handle)
     }
+}
+
+/// Run `work` on the blocking pool with what is `held`, and have it back
+/// with what `work` gave: the descriptors stay open for every call `work`
+/// makes on their paths, and after, for the handle scheme.
+async fn with_held<H, T>(
+    held: H,
+    work: impl FnOnce(&H) -> T + Send + 'static,
+) -> std::result::Result<(H, T), tokio::task::JoinError>
+where
+    H: Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let done = work(&held);
+        (held, done)
+    })
+    .await
+}
+
+/// The identity of what is at `entry` itself, a link included.
+fn identity_at(entry: &Path) -> io::Result<ObjectId> {
+    fs::symlink_metadata(entry).map(|meta| ObjectId::of(&meta))
+}
+
+/// Take the name `entry` away with `remove`, and say what it was and how
+/// many names it had: read by the name just before, as nothing can be
+/// read of it after, so another request on the name in between can make
+/// that another object.
+fn take_away(
+    entry: &Path,
+    remove: fn(&Path) -> io::Result<()>,
+) -> io::Result<io::Result<(ObjectId, u64)>> {
+    let object = fs::symlink_metadata(entry).map(|meta| (ObjectId::of(&meta), meta.nlink()));
+    remove(entry).map(|()| object)
 }
 
 /// Up to `count` entries of the directory `dir`, starting after the first
@@ -1333,16 +1471,16 @@ pub(crate) async fn answer_without_opening<T>(fifo: &Path, request: impl Future<
 /// this is in a build that ships.
 #[cfg(test)]
 impl LocalFilesystem {
-    /// From now on, call `hook` with the path of each object as
+    /// From now on, call `hook` with the identity of each object as
     /// [`pin`](Self::pin) takes hold of it, before the operation that
     /// asked goes on.
-    fn when_pinned(&self, hook: impl FnMut(&Path) + Send + 'static) {
+    fn when_pinned(&self, hook: impl FnMut(ObjectId) + Send + 'static) {
         *self.pinned_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
-    fn just_pinned(&self, path: &Path) {
+    fn just_pinned(&self, object: ObjectId) {
         if let Some(hook) = self.pinned_hook.lock().unwrap().as_mut() {
-            hook(path);
+            hook(object);
         }
     }
 }
@@ -2434,7 +2572,7 @@ mod tests {
     /// `op` is none, none after the last. A match with no catch-all arm,
     /// so that an operation added to the backend is one this list does
     /// not compile without.
-    fn operation_after(op: Option<Op>) -> Option<Op> {
+    pub(super) fn operation_after(op: Option<Op>) -> Option<Op> {
         match op {
             None => Some(Op::Lookup),
             Some(Op::Lookup) => Some(Op::Getattr),
@@ -2559,7 +2697,7 @@ mod tests {
     }
 
     /// Exchange what the names `a` and `b` stand for, in one step.
-    fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    pub(super) fn exchange(a: &Path, b: &Path) -> io::Result<()> {
         let a = std::ffi::CString::new(a.as_os_str().as_encoded_bytes()).unwrap();
         let b = std::ffi::CString::new(b.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: both paths are NUL-terminated and outlive the call.
@@ -2599,6 +2737,13 @@ mod tests {
             differences.push(format!("{path:?} is there"));
         }
         differences.join(", ")
+    }
+
+    /// What a request answered: words, or a handle, which is named once
+    /// the names of the export are as they would have been.
+    enum Answer {
+        Said(String),
+        Gave(FileHandle),
     }
 
     /// An export for one operation to be run in, with an object of each
@@ -2691,57 +2836,89 @@ mod tests {
         /// Comes with whether that has happened.
         fn exchange_once_pinned(&self, held: Held, decoy: Decoy) -> Arc<AtomicBool> {
             let (path, other) = (self.path_of(held), self.path_of_decoy(held, decoy));
+            let object = identity_at(&path).unwrap();
             let happened = Arc::new(AtomicBool::new(false));
             let seen = happened.clone();
             self.fs.when_pinned(move |pinned| {
-                if pinned == path && !seen.swap(true, Ordering::SeqCst) {
+                if pinned == object && !seen.swap(true, Ordering::SeqCst) {
                     exchange(&path, &other).unwrap();
                 }
             });
             happened
         }
 
-        /// The handle as the path it stands for, from the export root.
-        fn named_by(&self, handle: &FileHandle) -> String {
-            let path = self.fs.handle_manager.lookup_path(handle).unwrap();
-            let path = path.strip_prefix(&self.fs.root_path).unwrap();
-            format!("a handle for {path:?}")
+        /// The handle as the entries of the export it is the handle of,
+        /// from the export root: those whose LOOKUP gives these very bytes.
+        async fn named_by(&self, handle: &FileHandle) -> String {
+            let mut names = Vec::new();
+            let mut pending = vec![(self.root.clone(), PathBuf::new())];
+            while let Some((dir, path)) = pending.pop() {
+                let (entries, _) = self.fs.readdir(&dir, 0, 1000).await.unwrap();
+                for entry in entries {
+                    // No handle for a link out of the export.
+                    let Ok(found) = self.fs.lookup(&dir, &entry.name).await else {
+                        continue;
+                    };
+                    let name = path.join(&entry.name);
+                    if found == *handle {
+                        names.push(name.clone());
+                    }
+                    if entry.file_type == FileType::Directory {
+                        pending.push((found, name));
+                    }
+                }
+            }
+            names.sort();
+            format!("a handle for {names:?}")
+        }
+
+        /// What `perform` answered, with a handle it gave named by
+        /// [`named_by`](Self::named_by): for a request run with an object
+        /// taken from under it, once the names are put back.
+        async fn told(&self, answer: Result<Answer, String>) -> Result<String, String> {
+            match answer? {
+                Answer::Said(said) => Ok(said),
+                Answer::Gave(handle) => Ok(self.named_by(&handle).await),
+            }
         }
 
         /// One request of `op`, on the objects of the stage. What it
         /// answered, in words that are the same on another stage; for a
         /// failure, the kind of the error.
-        async fn perform(&self, op: Op, second: bool) -> Result<String, String> {
+        async fn perform(&self, op: Op, second: bool) -> Result<Answer, String> {
             let fs = &self.fs;
             let (root, file, dir) = (&self.root, &self.file, &self.dir);
-            let handle = |made: Result<FileHandle>| made.map(|handle| self.named_by(&handle));
-            let done = |result: Result<()>| result.map(|()| "done".to_string());
+            let handle = |made: Result<FileHandle>| made.map(Answer::Gave);
+            let done = |result: Result<()>| result.map(|()| Answer::Said("done".to_string()));
+            let said = |result: Result<String>| result.map(Answer::Said);
             let pipe = FileType::NamedPipe;
             let outcome = match op {
                 Op::Lookup => handle(fs.lookup(dir, "held-only").await),
-                Op::Getattr => fs.getattr(file).await.map(|is| {
+                Op::Getattr => said(fs.getattr(file).await.map(|is| {
                     let whose = format!("{}:{}", is.uid, is.gid);
                     format!(
                         "{:?} {:o} {} bytes x{} {whose}",
                         is.ftype, is.mode, is.size, is.nlink
                     )
-                }),
-                Op::Read => fs
-                    .read(file, 0, 4096)
-                    .await
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-                Op::Readdir => fs.readdir(dir, 0, 100).await.map(|(entries, eof)| {
+                })),
+                Op::Read => said(
+                    fs.read(file, 0, 4096)
+                        .await
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                ),
+                Op::Readdir => said(fs.readdir(dir, 0, 100).await.map(|(entries, eof)| {
                     let mut names: Vec<String> = entries
                         .iter()
                         .map(|entry| format!("{} {:?}", entry.name, entry.file_type))
                         .collect();
                     names.sort();
                     format!("{names:?}, the end: {eof}")
-                }),
-                Op::Write => fs
-                    .write(file, 4, b"WRITTEN")
-                    .await
-                    .map(|count| format!("{count} bytes")),
+                })),
+                Op::Write => said(
+                    fs.write(file, 4, b"WRITTEN")
+                        .await
+                        .map(|count| format!("{count} bytes")),
+                ),
                 Op::SetattrSize => done(fs.setattr_size(file, 3).await),
                 Op::SetattrMode => done(fs.setattr_mode(file, 0o640).await),
                 Op::SetattrOwner => {
@@ -2764,7 +2941,7 @@ mod tests {
                 Op::Rename if second => done(fs.rename(root, "spare", dir, "new").await),
                 Op::Rename => done(fs.rename(dir, "entry", root, "new").await),
                 Op::Symlink => handle(fs.symlink(dir, "new", "anywhere", None).await),
-                Op::Readlink => fs.readlink(&self.link).await,
+                Op::Readlink => said(fs.readlink(&self.link).await),
                 Op::Link if second => handle(fs.link(&self.spare, dir, "new").await),
                 Op::Link => handle(fs.link(file, root, "new").await),
                 Op::Commit => done(fs.commit(file, 0, 0).await),
@@ -2772,14 +2949,14 @@ mod tests {
                 // What tells the export's filesystem from `/proc` whatever
                 // the export is on: it has room for data, and `/proc`
                 // reports none at all.
-                Op::FsStats => fs.fs_stats(file).await.map(|stats| {
+                Op::FsStats => said(fs.fs_stats(file).await.map(|stats| {
                     let room = if stats.total_bytes > 0 {
                         "room"
                     } else {
                         "no room"
                     };
                     format!("a filesystem with {room} for data")
-                }),
+                })),
             };
             outcome.map_err(|error| format!("{:?}", kind_of(&error)))
         }
@@ -2852,6 +3029,7 @@ mod tests {
         exchange(&stage.path_of(held), &stage.path_of_decoy(held, decoy))
             .map_err(|error| format!("left no way to put the names back: {error}"))?;
         let now = stage.export_tree();
+        let answer = stage.told(answer).await;
 
         let mut wrong = Vec::new();
         let beside = stage.outside_tree();
@@ -2932,7 +3110,8 @@ mod tests {
                 let handle = if second { ", its second handle" } else { "" };
 
                 let stage = Stage::new().await;
-                let undisturbed = (stage.perform(op, second).await, stage.export_tree());
+                let answer = stage.perform(op, second).await;
+                let undisturbed = (stage.told(answer).await, stage.export_tree());
                 if undisturbed.0.is_err() {
                     failures.push(format!(
                         "{op:?}{handle} does not work to begin with: {:?}",

@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use crate::config::{DEFAULT_ANON_ID, Squash};
 
-pub use handle::{FileHandle, FileHandleExt, HandleManager};
+pub use handle::{FileHandle, FileHandleExt};
 pub use local::LocalFilesystem;
 pub use multi_export::MultiExportFilesystem;
 

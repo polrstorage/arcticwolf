@@ -100,7 +100,7 @@ fn validate_input_invariants(config: &ExportConfig) -> Result<()> {
 /// `dry_run_add` (which drops it immediately) so both paths agree on
 /// whether a given input *can* initialize a backend.
 ///
-/// The HandleManager allocation inside `LocalFilesystem::new` is cheap and
+/// The handle scheme allocation inside `LocalFilesystem::new` is cheap and
 /// invisible — the value lies in catching path-doesn't-exist and
 /// path-not-a-directory in the dry-run before a real `add` is attempted.
 fn build_backend(config: &ExportConfig) -> Result<LocalFilesystem> {
@@ -122,7 +122,7 @@ fn build_backend(config: &ExportConfig) -> Result<LocalFilesystem> {
 /// snapshot from the current one with `HashMap::clone()` (which moves each
 /// entry through `Clone`); cloning an `ExportEntry` only clones the inner
 /// `Arc<LocalFilesystem>` and `Arc<ExportMetrics>` (cheap refcount bumps), it
-/// does not duplicate the backend's `HandleManager` state. The
+/// does not duplicate the backend's handle scheme state. The
 /// `Arc<ExportMetrics>` being shared rather than deep-copied is load-bearing:
 /// it is why per-export counters survive an `update_export` rebuild (the same
 /// allocation is carried into the new snapshot) yet reset on `remove_export`
@@ -554,7 +554,7 @@ impl MultiExportFilesystem {
     ///
     /// Backend initialization (path exists, is a directory) is exercised
     /// the same way `add_export` does it: by constructing the backend and
-    /// discarding it. The HandleManager allocation is cheap; the goal is
+    /// discarding it. The handle scheme allocation is cheap; the goal is
     /// that `dry_run_add` cannot return `Ok` for an input that would fail
     /// `add_export`.
     pub fn dry_run_add(&self, config: &ExportConfig) -> Result<()> {
