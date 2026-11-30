@@ -20,6 +20,8 @@ use crate::protocol::v3::nfs::nfsstat3;
 pub const READ: u32 = 0o4;
 pub const WRITE: u32 = 0o2;
 pub const EXEC: u32 = 0o1;
+/// What adding or removing an entry takes: write and search on the directory.
+pub const MODIFY_ENTRIES: u32 = WRITE | EXEC;
 
 /// Caller identity after the export's squash policy has been applied.
 #[derive(Debug, Clone, PartialEq, Eq)]

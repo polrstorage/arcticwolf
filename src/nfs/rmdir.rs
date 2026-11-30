@@ -36,7 +36,7 @@ pub async fn handle_rmdir(
         filesystem,
         &args.dir.0,
         cred,
-        super::perm::WRITE | super::perm::EXEC,
+        super::perm::MODIFY_ENTRIES,
     )
     .await
     {
