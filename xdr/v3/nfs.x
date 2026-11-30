@@ -358,20 +358,8 @@ struct REMOVE3args {
     filename3 name;
 };
 
-struct REMOVE3resok {
-    fattr3 dir_wcc;  /* post_op_attr for directory */
-};
-
-struct REMOVE3resfail {
-    fattr3 dir_wcc;  /* post_op_attr for directory */
-};
-
-union REMOVE3res switch (nfsstat3 status) {
-    case NFS3_OK:
-        REMOVE3resok resok;
-    default:
-        REMOVE3resfail resfail;
-};
+/* REMOVE3res is RemoveReply in src/protocol/v3/reply.rs: its wcc_data has
+ * bool-discriminated unions, which xdrgen cannot generate. */
 
 /* ===== MKDIR Procedure (9) ===== */
 

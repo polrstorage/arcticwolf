@@ -108,10 +108,6 @@ fn generate_xdr_types() -> Result<(), Box<dyn std::error::Error>> {
                 "#[derive( Clone , Debug , Eq , PartialEq )] pub enum CREATE3res",
             );
             generated_code = generated_code.replace(
-                "#[derive( Copy , Clone , Debug , Eq , PartialEq )] pub enum REMOVE3res",
-                "#[derive( Clone , Debug , Eq , PartialEq )] pub enum REMOVE3res",
-            );
-            generated_code = generated_code.replace(
                 "#[derive( Copy , Clone , Debug , Eq , PartialEq )] pub enum MKDIR3res",
                 "#[derive( Clone , Debug , Eq , PartialEq )] pub enum MKDIR3res",
             );
