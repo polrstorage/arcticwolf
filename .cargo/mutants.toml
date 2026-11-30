@@ -8,4 +8,7 @@ exclude_re = [
     # `^` gives the same value as `|`. Mutants inside a function end with
     # " in <function>"; the `$` keeps this entry to the constant.
     'src/nfs/perm\.rs:\d+:\d+: replace \| with \^$',
+    # Pinned::open opens with `O_PATH | O_NOFOLLOW`. The two are different
+    # bits, so `^` gives the same value as `|`.
+    'src/fsal/local/mod\.rs:\d+:\d+: replace \| with \^ in Pinned::open$',
 ]

@@ -4,9 +4,12 @@
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tokio::fs as tokio_fs;
@@ -14,12 +17,116 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::{debug, warn};
 
 use super::handle::{FileHandle, HandleManager};
-use super::{DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner};
+use super::{DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner, Requires};
 
 #[cfg(test)]
 use super::handle::FileHandleExt;
 #[cfg(test)]
 use super::{ExportInfo, ExportRegistry, SquashPolicy};
+
+/// The object a file handle names, held open.
+///
+/// A handle stands for a path, and a path names whatever is there at the
+/// moment it is used: something else after a rename, and with a symbolic
+/// link in the last place most calls go on to what the link points at. So
+/// no operation acts on the path. [`LocalFilesystem::pin`] opens it once,
+/// `O_PATH | O_NOFOLLOW`: that holds the object itself, a link included,
+/// without reading, writing or waiting on it (a FIFO does not block, a
+/// device is not touched). What the descriptor says the object is decides
+/// whether the operation takes it, and everything the operation then does
+/// goes through the descriptor: [`itself`](Self::itself) and
+/// [`entry`](Self::entry) are paths the kernel resolves from the object
+/// held, [`reopen`](Self::reopen) opens that object, and what is put at
+/// the path meanwhile is another object the operation never sees.
+///
+/// Those paths are made of the descriptor's number, which means something
+/// only while the descriptor is open. They are therefore used on the
+/// blocking pool by a closure that owns the `Pinned`: the descriptor then
+/// outlives every call on them, whatever becomes of the request that
+/// asked.
+struct Pinned {
+    /// The path the handle stands for: for messages, and for the handles
+    /// of entries. No call is made on it.
+    path: PathBuf,
+    /// The `O_PATH | O_NOFOLLOW` descriptor.
+    file: fs::File,
+    /// What the descriptor says the object is.
+    meta: fs::Metadata,
+}
+
+/// What [`Pinned::reopen`] opens a regular file for.
+enum Access {
+    Read,
+    Write,
+}
+
+impl Pinned {
+    /// Hold what is at `path`, which has to be of the kind `requires`:
+    /// anything else is refused with the kind of error [`Requires::check`]
+    /// names, and nothing has been done to it.
+    fn open(path: PathBuf, requires: Requires) -> io::Result<Self> {
+        // With `O_PATH` the access mode means nothing: nothing is read or
+        // written through this descriptor, and no permission on the object
+        // is needed to get it. It is `write` so that an open that ever came
+        // without `O_PATH` would fail on the first directory it met
+        // (`EISDIR`), and with it every request, rather than turn into an
+        // ordinary open, which waits forever on a FIFO whose other end
+        // nobody holds.
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(&path)?;
+        let meta = file.metadata()?;
+        requires.check(ftype_of(meta.file_type()))?;
+        Ok(Self { path, file, meta })
+    }
+
+    /// The object, as a path for the calls that take one. The kernel does
+    /// not walk `/proc/self/fd/N` like a path: it goes straight to the
+    /// object the descriptor holds, and stops there even when that is a
+    /// symbolic link, so a call that would follow a link in the last place
+    /// of an ordinary path acts on the object itself here.
+    fn itself(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+    }
+
+    /// The entry `name` of this directory: resolved from the directory
+    /// held, wherever its path leads by now.
+    fn entry(&self, name: &str) -> PathBuf {
+        self.itself().join(name)
+    }
+
+    /// Make sure the path [`itself`](Self::itself) gives is the object
+    /// held: that `/proc` is mounted here and its `fd` entries lead where
+    /// they say. Everything this backend does to an object rests on that.
+    fn check_itself(&self) -> io::Result<()> {
+        let reached = fs::metadata(self.itself())?;
+        if (reached.dev(), reached.ino()) != (self.meta.dev(), self.meta.ino()) {
+            return Err(io::Error::other(format!(
+                "{:?} is not the object it was opened for",
+                self.itself()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Open the object held for reading or for writing. For a regular
+    /// file, which [`LocalFilesystem::pin`] has made sure of: nothing else
+    /// is opened this way.
+    async fn reopen(self, access: Access) -> io::Result<tokio_fs::File> {
+        let file = tokio::task::spawn_blocking(move || {
+            let mut options = fs::OpenOptions::new();
+            match access {
+                Access::Read => options.read(true),
+                Access::Write => options.write(true),
+            };
+            options.open(self.itself())
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(tokio_fs::File::from_std(file))
+    }
+}
 
 /// Local filesystem implementation
 pub struct LocalFilesystem {
@@ -29,7 +136,16 @@ pub struct LocalFilesystem {
     handle_manager: HandleManager,
     /// Root file handle
     root_handle: FileHandle,
+    /// For tests: what to do the moment [`pin`](Self::pin) has taken hold
+    /// of an object. See [`when_pinned`](Self::when_pinned).
+    #[cfg(test)]
+    pinned_hook: std::sync::Mutex<Option<PinnedHook>>,
 }
+
+/// What a test has done the moment an object is held: called with the
+/// path the handle stands for.
+#[cfg(test)]
+type PinnedHook = Box<dyn FnMut(&Path) + Send>;
 
 impl LocalFilesystem {
     /// Create a new local filesystem backend
@@ -53,6 +169,22 @@ impl LocalFilesystem {
             return Err(anyhow!("Root path is not a directory: {:?}", root_path));
         }
 
+        // Every operation reaches its object through `/proc/self/fd` (see
+        // `Pinned`). Where that does not lead to the object, nothing this
+        // backend does would work, and the statuses a client got would not
+        // say why: so the export root is tried here, and a daemon without
+        // `/proc` does not start.
+        let root = Pinned::open(root_path.clone(), Requires::Directory)
+            .with_context(|| format!("Failed to open root path: {:?}", root_path))?;
+        root.check_itself().with_context(|| {
+            format!(
+                "The local backend needs /proc: it reaches every object of an export through \
+                 /proc/self/fd, and here that does not lead to the export root {:?}. \
+                 Mount /proc where the daemon runs",
+                root_path
+            )
+        })?;
+
         let handle_manager = HandleManager::new(export_uid);
 
         // Create root handle
@@ -64,6 +196,8 @@ impl LocalFilesystem {
             root_path,
             handle_manager,
             root_handle,
+            #[cfg(test)]
+            pinned_hook: std::sync::Mutex::new(None),
         })
     }
 
@@ -78,16 +212,33 @@ impl LocalFilesystem {
         self.root_handle.clone()
     }
 
-    /// Resolve a file handle to a full path.
+    /// The object `handle` names, held open: the one way from a handle to
+    /// what an operation acts on. `requires` is the kind of object the
+    /// operation takes for this handle. An object of another kind is
+    /// refused here, before anything is done with it, with the OS error
+    /// kind [`Requires::check`] names (`NotADirectory`, `IsADirectory`,
+    /// `InvalidInput`).
     ///
-    /// Error string starts with `"Invalid handle"` (not `"Invalid file
-    /// handle"`) so the per-operation NFS handlers' substring matchers map
-    /// it to `NFS3ERR_STALE`; the previous wording had `"file"` between the
-    /// two words and silently fell through to `NFS3ERR_IO`.
-    fn resolve_handle(&self, handle: &FileHandle) -> Result<PathBuf> {
-        self.handle_manager
+    /// For a handle nobody was given, the error string starts with
+    /// `"Invalid handle"` (not `"Invalid file handle"`) so the
+    /// per-operation NFS handlers' substring matchers map it to
+    /// `NFS3ERR_STALE`; the previous wording had `"file"` between the two
+    /// words and silently fell through to `NFS3ERR_IO`.
+    async fn pin(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned> {
+        let path = self
+            .handle_manager
             .lookup_path(handle)
-            .ok_or_else(|| anyhow!("Invalid handle: not found in handle manager"))
+            .ok_or_else(|| anyhow!("Invalid handle: not found in handle manager"))?;
+        let shown = path.clone();
+        let pinned = tokio::task::spawn_blocking(move || Pinned::open(path, requires))
+            .await
+            .context("spawn_blocking failed")?
+            .with_context(|| format!("Cannot use {:?} where {:?} is required", shown, requires))?;
+
+        #[cfg(test)]
+        self.just_pinned(&pinned.path);
+
+        Ok(pinned)
     }
 
     /// Validate that a path is within the export root
@@ -190,49 +341,52 @@ impl LocalFilesystem {
 #[async_trait]
 impl Filesystem for LocalFilesystem {
     async fn lookup(&self, dir_handle: &FileHandle, name: &str) -> Result<FileHandle> {
-        let dir_path = self.resolve_handle(dir_handle)?;
+        let dir = self.pin(dir_handle, Requires::Directory).await?;
 
         // Security: prevent path traversal
         if name.contains('/') || name.contains("..") {
             return Err(anyhow!("Invalid filename: {}", name));
         }
 
-        let full_path = dir_path.join(name);
+        let full_path = dir.path.join(name);
 
         // Validate path is within export root
         self.validate_path(&full_path)?;
 
         // Check the entry exists without following it: a dangling symlink
         // is still an entry the client may READLINK, chown or remove.
-        if tokio_fs::symlink_metadata(&full_path).await.is_err() {
+        let entry = name.to_string();
+        let found = tokio::task::spawn_blocking(move || fs::symlink_metadata(dir.entry(&entry)))
+            .await
+            .context("spawn_blocking failed")?;
+        if found.is_err() {
             return Err(anyhow!("File not found: {}", name));
         }
 
+        debug!("LOOKUP: {:?} -> handle", full_path);
+
         // Create or get existing handle
         let handle = self.handle_manager.create_handle(full_path)?;
-
-        debug!("LOOKUP: {:?}/{} -> handle", dir_path, name);
 
         Ok(handle)
     }
 
     async fn getattr(&self, handle: &FileHandle) -> Result<FileAttributes> {
-        let path = self.resolve_handle(handle)?;
+        // The attributes of the object held, read through its descriptor:
+        // a symlink handle describes the link itself (NF3LNK), as READDIR
+        // already reports it, and a dangling link still has attributes to
+        // check SETATTR against.
+        let object = self.pin(handle, Requires::Any).await?;
 
-        // lstat: a symlink handle describes the link itself (NF3LNK), as
-        // READDIR already reports it, and a dangling link still has
-        // attributes to check SETATTR against.
-        let metadata = tokio_fs::symlink_metadata(&path)
-            .await
-            .context(format!("Failed to stat: {:?}", path))?;
-
-        Ok(self.metadata_to_attr(&metadata, &path))
+        Ok(self.metadata_to_attr(&object.meta, &object.path))
     }
 
     async fn read(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Vec<u8>> {
-        let path = self.resolve_handle(handle)?;
+        let object = self.pin(handle, Requires::RegularFile).await?;
+        let path = object.path.clone();
 
-        let mut file = tokio_fs::File::open(&path)
+        let mut file = object
+            .reopen(Access::Read)
             .await
             .context(format!("Failed to open file: {:?}", path))?;
 
@@ -265,89 +419,36 @@ impl Filesystem for LocalFilesystem {
         cookie: u64,
         count: u32,
     ) -> Result<(Vec<DirEntry>, bool)> {
-        let dir_path = self.resolve_handle(dir_handle)?;
+        let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let dir_path = dir.path.clone();
 
-        // Verify it's a directory
-        let metadata = tokio_fs::metadata(&dir_path)
+        let (entries, eof) = tokio::task::spawn_blocking(move || list(&dir, cookie, count))
             .await
-            .context(format!("Failed to stat directory: {:?}", dir_path))?;
-
-        if !metadata.is_dir() {
-            return Err(anyhow!("Not a directory: {:?}", dir_path));
-        }
-
-        // Read directory entries
-        let mut read_dir = tokio_fs::read_dir(&dir_path)
-            .await
+            .context("spawn_blocking failed")?
             .context(format!("Failed to read directory: {:?}", dir_path))?;
 
-        // Collect all entries
-        let mut entries: Vec<DirEntry> = Vec::new();
-        let mut index: u64 = 0;
-
-        while let Some(entry) = read_dir
-            .next_entry()
-            .await
-            .context("Failed to read directory entry")?
-        {
-            let entry_path = entry.path();
-            let entry_metadata = entry
-                .metadata()
-                .await
-                .context(format!("Failed to get metadata for: {:?}", entry_path))?;
-
-            let file_type = ftype_of(entry_metadata.file_type());
-
-            let name = entry.file_name().to_string_lossy().to_string();
-
-            // Skip entries before cookie (cookie is 0-based index + 1)
-            if cookie > 0 && index < cookie {
-                index += 1;
-                continue;
-            }
-
-            entries.push(DirEntry {
-                fileid: entry_metadata.ino(),
-                name,
-                file_type,
-            });
-
-            index += 1;
-
-            // Check if we've reached the requested count
-            if entries.len() >= count as usize {
-                debug!(
-                    "READDIR: {:?} cookie={} count={} -> {} entries (more available)",
-                    dir_path,
-                    cookie,
-                    count,
-                    entries.len()
-                );
-                return Ok((entries, false)); // Not EOF, more entries available
-            }
-        }
-
         debug!(
-            "READDIR: {:?} cookie={} count={} -> {} entries (EOF)",
+            "READDIR: {:?} cookie={} count={} -> {} entries (eof={})",
             dir_path,
             cookie,
             count,
-            entries.len()
+            entries.len(),
+            eof
         );
 
-        Ok((entries, true)) // EOF reached
+        Ok((entries, eof))
     }
 
     async fn write(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<u32> {
-        let path = self.resolve_handle(handle)?;
+        let object = self.pin(handle, Requires::RegularFile).await?;
+        let path = object.path.clone();
 
         // No O_CREAT: the handle names a file that exists, and a file that
         // vanished must fail rather than reappear owned by the daemon.
         // O_CREAT would also trip fs.protected_regular, which refuses it
         // to root on another user's file in a world-writable sticky dir.
-        let mut file = tokio_fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
+        let mut file = object
+            .reopen(Access::Write)
             .await
             .context(format!("Failed to open file for writing: {:?}", path))?;
 
@@ -374,11 +475,11 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn setattr_size(&self, handle: &FileHandle, size: u64) -> Result<()> {
-        let path = self.resolve_handle(handle)?;
+        let object = self.pin(handle, Requires::RegularFile).await?;
+        let path = object.path.clone();
 
-        let file = tokio_fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
+        let file = object
+            .reopen(Access::Write)
             .await
             .context(format!("Failed to open file for setattr: {:?}", path))?;
 
@@ -392,11 +493,15 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn setattr_mode(&self, handle: &FileHandle, mode: u32) -> Result<()> {
-        let path = self.resolve_handle(handle)?;
+        // A link has no mode of its own that Linux would set, and the mode
+        // of what it points at is not what the handle names.
+        let object = self.pin(handle, Requires::NotSymbolicLink).await?;
+        let path = object.path.clone();
 
         let permissions = fs::Permissions::from_mode(mode);
-        tokio_fs::set_permissions(&path, permissions)
+        tokio::task::spawn_blocking(move || fs::set_permissions(object.itself(), permissions))
             .await
+            .context("spawn_blocking failed")?
             .context(format!("Failed to set permissions: {:?}", path))?;
 
         debug!("SETATTR: {:?} mode={:o}", path, mode);
@@ -410,14 +515,15 @@ impl Filesystem for LocalFilesystem {
         uid: Option<u32>,
         gid: Option<u32>,
     ) -> Result<()> {
-        let path = self.resolve_handle(handle)?;
+        let object = self.pin(handle, Requires::Any).await?;
+        let path = object.path.clone();
 
-        // `lchown` so a symlink's own owner changes rather than its
-        // target's. `None` leaves the respective id untouched. Changing the
-        // owner needs CAP_CHOWN, so this fails with EPERM when the daemon
-        // is not running as root; the handler maps that to NFS3ERR_PERM.
-        let target = path.clone();
-        tokio::task::spawn_blocking(move || std::os::unix::fs::lchown(&target, uid, gid))
+        // On the object held, so a symlink's own owner changes rather than
+        // its target's. `None` leaves the respective id untouched. Changing
+        // the owner needs CAP_CHOWN, so this fails with EPERM when the
+        // daemon is not running as root; the handler maps that to
+        // NFS3ERR_PERM.
+        tokio::task::spawn_blocking(move || std::os::unix::fs::chown(object.itself(), uid, gid))
             .await
             .context("spawn_blocking failed")?
             .context(format!("Failed to chown {:?} to {:?}:{:?}", path, uid, gid))?;
@@ -434,14 +540,14 @@ impl Filesystem for LocalFilesystem {
         mode: u32,
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
-        let dir_path = self.resolve_handle(dir_handle)?;
+        let dir = self.pin(dir_handle, Requires::Directory).await?;
 
         // Security: prevent path traversal
         if name.contains('/') || name.contains("..") {
             return Err(anyhow!("Invalid filename: {}", name));
         }
 
-        let full_path = dir_path.join(name);
+        let full_path = dir.path.join(name);
 
         // Validate path is within export root
         self.validate_path(&full_path)?;
@@ -449,20 +555,18 @@ impl Filesystem for LocalFilesystem {
         // Create file. O_EXCL turns an existing entry into an error
         // instead of truncating it, so the caller can tell a file it just
         // made (and may hand to the client) from one that was already there.
-        let file = tokio_fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&full_path)
-            .await
-            .context(format!("Failed to create file: {:?}", full_path))?
-            .into_std()
-            .await;
-
+        let entry = name.to_string();
         let path = full_path.clone();
-        tokio::task::spawn_blocking(move || settle_new_file(&file, &path, mode, owner))
-            .await
-            .context("spawn_blocking failed")?
-            .context("Failed to set permissions")?;
+        tokio::task::spawn_blocking(move || {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.entry(&entry))?;
+            settle_new_file(&file, &path, mode, owner)
+        })
+        .await
+        .context("spawn_blocking failed")?
+        .context(format!("Failed to create file: {:?}", full_path))?;
 
         // Create handle
         let handle = self.handle_manager.create_handle(full_path.clone())?;
@@ -479,80 +583,75 @@ impl Filesystem for LocalFilesystem {
         owner: Option<Owner>,
         verifier: [u8; 8],
     ) -> Result<FileHandle> {
-        let dir_path = self.resolve_handle(dir_handle)?;
+        let dir = self.pin(dir_handle, Requires::Directory).await?;
 
         // Security: prevent path traversal
         if name.contains('/') || name.contains("..") {
             return Err(anyhow!("Invalid filename: {}", name));
         }
 
-        let full_path = dir_path.join(name);
+        let full_path = dir.path.join(name);
 
         // Validate path is within export root
         self.validate_path(&full_path)?;
 
         let (v_mtime, v_atime) = verifier_times(verifier);
-        match tokio_fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&full_path)
-            .await
-        {
-            Ok(file) => {
-                let file = file.into_std().await;
-                let path = full_path.clone();
-                tokio::task::spawn_blocking(move || {
+        let entry = name.to_string();
+        let path = full_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let entry = dir.entry(&entry);
+            let taken = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&entry)
+            {
+                Ok(file) => {
                     settle_new_file(&file, &path, 0o644, owner)?;
                     let times = fs::FileTimes::new()
                         .set_accessed(SystemTime::UNIX_EPOCH + Duration::from_secs(v_atime.into()))
                         .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(v_mtime.into()));
-                    file.set_times(times)
-                })
-                .await
-                .context("spawn_blocking failed")?
-                .context(format!("Failed to store the verifier on {:?}", full_path))?;
-                debug!("CREATE EXCLUSIVE: {:?} -> handle", full_path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // A retransmit of a create that did succeed finds an empty
-                // regular file still carrying the verifier.
-                let meta = tokio_fs::symlink_metadata(&full_path)
-                    .await
-                    .context(format!("Failed to stat: {:?}", full_path))?;
-                let retransmit = meta.file_type().is_file()
-                    && meta.len() == 0
-                    && meta.mtime() == i64::from(v_mtime)
-                    && meta.atime() == i64::from(v_atime);
-                if !retransmit {
-                    return Err(e).context(format!("Failed to create file: {:?}", full_path));
+                    return file.set_times(times);
                 }
+                Err(e) => e,
+            };
+            // A retransmit of a create that did succeed finds an empty
+            // regular file still carrying the verifier. Anything else at
+            // the name, and any other failure, is the error it was.
+            if carries_verifier(&entry, v_mtime, v_atime) {
                 debug!(
                     "CREATE EXCLUSIVE: {:?} carries the verifier, retransmit",
-                    full_path
+                    path
                 );
+                Ok(())
+            } else {
+                Err(taken)
             }
-            Err(e) => return Err(e).context(format!("Failed to create file: {:?}", full_path)),
-        }
+        })
+        .await
+        .context("spawn_blocking failed")?
+        .context(format!("Failed to create file: {:?}", full_path))?;
 
         Ok(self.handle_manager.create_handle(full_path)?)
     }
 
     async fn remove(&self, dir_handle: &FileHandle, name: &str) -> Result<()> {
-        let dir_path = self.resolve_handle(dir_handle)?;
+        let dir = self.pin(dir_handle, Requires::Directory).await?;
 
         // Security: prevent path traversal
         if name.contains('/') || name.contains("..") {
             return Err(anyhow!("Invalid filename: {}", name));
         }
 
-        let full_path = dir_path.join(name);
+        let full_path = dir.path.join(name);
 
         // Validate path is within export root
         self.validate_path(&full_path)?;
 
         // Remove file
-        tokio_fs::remove_file(&full_path)
+        let entry = name.to_string();
+        tokio::task::spawn_blocking(move || fs::remove_file(dir.entry(&entry)))
             .await
+            .context("spawn_blocking failed")?
             .context(format!("Failed to remove file: {:?}", full_path))?;
 
         debug!("REMOVE: {:?}", full_path);
@@ -567,33 +666,32 @@ impl Filesystem for LocalFilesystem {
         mode: u32,
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
-        let dir_path = self.resolve_handle(dir_handle)?;
+        let dir = self.pin(dir_handle, Requires::Directory).await?;
 
         // Security: prevent path traversal
         if name.contains('/') || name.contains("..") {
             return Err(anyhow!("Invalid directory name: {}", name));
         }
 
-        let full_path = dir_path.join(name);
+        let full_path = dir.path.join(name);
 
         // Validate path is within export root
         self.validate_path(&full_path)?;
 
-        // Create directory
-        tokio_fs::create_dir(&full_path)
-            .await
-            .context(format!("Failed to create directory: {:?}", full_path))?;
-
-        // Owner and mode go through a descriptor of the directory we just
-        // made, so a concurrent rename cannot point them at something else.
+        // Create directory. Owner and mode go through a descriptor of the
+        // directory we just made, so a concurrent rename cannot point them
+        // at something else.
+        let entry = name.to_string();
         let path = full_path.clone();
         tokio::task::spawn_blocking(move || {
-            let dir = pin_new_object(&path, FileType::Directory)?;
-            settle_new_file(&dir, &path, mode, owner)
+            let entry = dir.entry(&entry);
+            fs::create_dir(&entry)?;
+            let made = pin_new_object(&entry, FileType::Directory)?;
+            settle_new_file(&made, &path, mode, owner)
         })
         .await
         .context("spawn_blocking failed")?
-        .context("Failed to set permissions")?;
+        .context(format!("Failed to create directory: {:?}", full_path))?;
 
         // Create handle
         let handle = self.handle_manager.create_handle(full_path.clone())?;
@@ -604,21 +702,23 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn rmdir(&self, dir_handle: &FileHandle, name: &str) -> Result<()> {
-        let dir_path = self.resolve_handle(dir_handle)?;
+        let dir = self.pin(dir_handle, Requires::Directory).await?;
 
         // Security: prevent path traversal
         if name.contains('/') || name.contains("..") {
             return Err(anyhow!("Invalid directory name: {}", name));
         }
 
-        let full_path = dir_path.join(name);
+        let full_path = dir.path.join(name);
 
         // Validate path is within export root
         self.validate_path(&full_path)?;
 
         // Remove directory
-        tokio_fs::remove_dir(&full_path)
+        let entry = name.to_string();
+        tokio::task::spawn_blocking(move || fs::remove_dir(dir.entry(&entry)))
             .await
+            .context("spawn_blocking failed")?
             .context(format!("Failed to remove directory: {:?}", full_path))?;
 
         debug!("RMDIR: {:?}", full_path);
@@ -633,8 +733,8 @@ impl Filesystem for LocalFilesystem {
         to_dir_handle: &FileHandle,
         to_name: &str,
     ) -> Result<()> {
-        let from_dir_path = self.resolve_handle(from_dir_handle)?;
-        let to_dir_path = self.resolve_handle(to_dir_handle)?;
+        let from_dir = self.pin(from_dir_handle, Requires::Directory).await?;
+        let to_dir = self.pin(to_dir_handle, Requires::Directory).await?;
 
         // Security: prevent path traversal
         if from_name.contains('/') || from_name.contains("..") {
@@ -644,16 +744,18 @@ impl Filesystem for LocalFilesystem {
             return Err(anyhow!("Invalid target name: {}", to_name));
         }
 
-        let from_full_path = from_dir_path.join(from_name);
-        let to_full_path = to_dir_path.join(to_name);
+        let from_full_path = from_dir.path.join(from_name);
+        let to_full_path = to_dir.path.join(to_name);
 
         // Validate both paths are within export root
         self.validate_path(&from_full_path)?;
         self.validate_path(&to_full_path)?;
 
         // Rename/move the file or directory
-        tokio_fs::rename(&from_full_path, &to_full_path)
+        let (from, to) = (from_name.to_string(), to_name.to_string());
+        tokio::task::spawn_blocking(move || fs::rename(from_dir.entry(&from), to_dir.entry(&to)))
             .await
+            .context("spawn_blocking failed")?
             .context(format!(
                 "Failed to rename {:?} to {:?}",
                 from_full_path, to_full_path
@@ -671,45 +773,38 @@ impl Filesystem for LocalFilesystem {
         target: &str,
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
-        let dir_path = self.resolve_handle(dir_handle)?;
+        let dir = self.pin(dir_handle, Requires::Directory).await?;
 
         // Security: prevent path traversal in symlink name
         if name.contains('/') || name.contains("..") {
             return Err(anyhow!("Invalid symlink name: {}", name));
         }
 
-        let symlink_path = dir_path.join(name);
+        let symlink_path = dir.path.join(name);
 
         // Validate symlink path is within export root
         self.validate_path(&symlink_path)?;
 
-        // Check if file/symlink already exists
-        if symlink_path.exists() {
-            return Err(anyhow!(
-                "File or symlink already exists: {:?}",
-                symlink_path
-            ));
-        }
-
-        // Create symbolic link
-        tokio_fs::symlink(target, &symlink_path)
-            .await
-            .context(format!(
-                "Failed to create symlink {:?} -> {}",
-                symlink_path, target
-            ))?;
-
-        if let Some(owner) = owner {
-            let path = symlink_path.clone();
-            tokio::task::spawn_blocking(move || {
-                let link = pin_new_object(&path, FileType::SymbolicLink)?;
+        // Create symbolic link. A name that is taken, by a dangling link
+        // too, fails with `AlreadyExists` and is left as it is.
+        let entry = name.to_string();
+        let text = target.to_string();
+        let path = symlink_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let entry = dir.entry(&entry);
+            std::os::unix::fs::symlink(&text, &entry)?;
+            if let Some(owner) = owner {
+                let link = pin_new_object(&entry, FileType::SymbolicLink)?;
                 chown_fd(&link, &path, owner);
-                Ok::<(), std::io::Error>(())
-            })
-            .await
-            .context("spawn_blocking failed")?
-            .context("Failed to set owner")?;
-        }
+            }
+            Ok::<(), io::Error>(())
+        })
+        .await
+        .context("spawn_blocking failed")?
+        .context(format!(
+            "Failed to create symlink {:?} -> {}",
+            symlink_path, target
+        ))?;
 
         debug!("SYMLINK: {:?} -> {}", symlink_path, target);
 
@@ -719,20 +814,15 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn readlink(&self, handle: &FileHandle) -> Result<String> {
-        let path = self.resolve_handle(handle)?;
-
-        // Verify the path is a symlink
-        let metadata = tokio_fs::symlink_metadata(&path)
-            .await
-            .context(format!("Failed to get metadata for {:?}", path))?;
-
-        if !metadata.file_type().is_symlink() {
-            return Err(anyhow!("Not a symbolic link: {:?}", path));
-        }
+        // Anything but a symbolic link is `InvalidInput`, which is also
+        // what readlink(2) says of one.
+        let link = self.pin(handle, Requires::SymbolicLink).await?;
+        let path = link.path.clone();
 
         // Read the symlink target
-        let target = tokio_fs::read_link(&path)
+        let target = tokio::task::spawn_blocking(move || read_link_held(&link))
             .await
+            .context("spawn_blocking failed")?
             .context(format!("Failed to read symlink {:?}", path))?;
 
         let target_str = target.to_string_lossy().to_string();
@@ -748,44 +838,47 @@ impl Filesystem for LocalFilesystem {
         dir_handle: &FileHandle,
         name: &str,
     ) -> Result<FileHandle> {
-        let file_path = self.resolve_handle(file_handle)?;
-        let dir_path = self.resolve_handle(dir_handle)?;
+        // Cannot create hard link to a directory (POSIX restriction).
+        // Anything else gets the second name itself: a symbolic link is
+        // not followed to what it points at.
+        let file = self.pin(file_handle, Requires::NotDirectory).await?;
+        let dir = self.pin(dir_handle, Requires::Directory).await?;
 
-        // Security: prevent path traversal in link name
+        // Security: prevent path traversal in link name. The refusal has
+        // the kind of an invalid argument: LINK takes its status from the
+        // kind, never from a message with the client's name in it.
         if name.contains('/') || name.contains("..") {
-            return Err(anyhow!("Invalid link name: {}", name));
+            return Err(io::Error::from(io::ErrorKind::InvalidInput))
+                .context(format!("Invalid link name: {}", name));
         }
 
-        let link_path = dir_path.join(name);
+        let file_path = file.path.clone();
+        let link_path = dir.path.join(name);
 
         // Validate link path is within export root
         self.validate_path(&link_path)?;
 
-        // Check if target already exists
-        if link_path.exists() {
-            return Err(anyhow!("File already exists: {:?}", link_path));
-        }
+        let entry = name.to_string();
+        let (shown_link, shown_file) = (link_path.clone(), file_path.clone());
+        tokio::task::spawn_blocking(move || {
+            let entry = dir.entry(&entry);
 
-        // Get source file metadata to check if it's a directory
-        let metadata = tokio_fs::metadata(&file_path)
-            .await
-            .context(format!("Failed to get metadata for {:?}", file_path))?;
+            // Check if target already exists, without following it: a
+            // dangling link has the name as well. Refused with the kind
+            // link(2) itself would give.
+            if fs::symlink_metadata(&entry).is_ok() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                    .context(format!("File already exists: {:?}", shown_link));
+            }
 
-        // Cannot create hard link to a directory (POSIX restriction)
-        if metadata.is_dir() {
-            return Err(anyhow!(
-                "Cannot create hard link to directory: {:?}",
-                file_path
-            ));
-        }
-
-        // Create hard link
-        tokio_fs::hard_link(&file_path, &link_path)
-            .await
-            .context(format!(
+            // Create hard link
+            link_held(&file, &entry).context(format!(
                 "Failed to create hard link {:?} -> {:?}",
-                link_path, file_path
-            ))?;
+                shown_link, shown_file
+            ))
+        })
+        .await
+        .context("spawn_blocking failed")??;
 
         debug!("LINK: {:?} -> {:?}", link_path, file_path);
 
@@ -794,12 +887,12 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<()> {
-        let path = self.resolve_handle(handle)?;
+        let object = self.pin(handle, Requires::RegularFile).await?;
+        let path = object.path.clone();
 
         // Open file for syncing
-        let file = tokio_fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
+        let file = object
+            .reopen(Access::Write)
             .await
             .context(format!("Failed to open file for commit: {:?}", path))?;
 
@@ -820,11 +913,12 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn fs_stats(&self, handle: &FileHandle) -> Result<FsStats> {
-        let path = self.resolve_handle(handle)?;
+        // Any object will do: the answer is about the filesystem it is on.
+        let object = self.pin(handle, Requires::Any).await?;
 
         // statvfs/pathconf are synchronous syscalls; run them on the blocking
         // pool so they don't stall the tokio reactor under load.
-        tokio::task::spawn_blocking(move || query_fs_stats(&path))
+        tokio::task::spawn_blocking(move || query_fs_stats(&object))
             .await
             .context("spawn_blocking failed")?
     }
@@ -838,19 +932,21 @@ impl Filesystem for LocalFilesystem {
         rdev: (u32, u32),
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
-        let dir_path = self.resolve_handle(dir_handle)?;
-        let file_path = dir_path.join(name);
+        let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let file_path = dir.path.join(name);
 
         debug!(
             "MKNOD: {:?}/{} type={:?} mode={:o} rdev=({}, {})",
-            dir_path, name, file_type, mode, rdev.0, rdev.1
+            dir.path, name, file_type, mode, rdev.0, rdev.1
         );
 
         // Create special files using libc on Linux; blocking operations are wrapped in spawn_blocking.
-        let file_path_clone = file_path.clone();
+        let entry = name.to_string();
         let file_type_clone = file_type;
 
         tokio::task::spawn_blocking(move || {
+            // The new node, as an entry of the directory held.
+            let file_path_clone = dir.entry(&entry);
             match file_type_clone {
                 FileType::NamedPipe => {
                     use std::ffi::CString;
@@ -909,6 +1005,102 @@ impl Filesystem for LocalFilesystem {
         let handle = self.handle_manager.create_handle(file_path.clone())?;
         Ok(handle)
     }
+}
+
+/// Up to `count` entries of the directory `dir`, starting after the first
+/// `cookie` of them, and whether that reaches the end of the directory.
+///
+/// The entries are those of the directory held, and each is described as
+/// it is itself: a link among them is reported as a link.
+fn list(dir: &Pinned, cookie: u64, count: u32) -> io::Result<(Vec<DirEntry>, bool)> {
+    let mut entries = Vec::new();
+    let mut index: u64 = 0;
+    for entry in fs::read_dir(dir.itself())? {
+        let entry = entry?;
+
+        // Skip the entries already listed: the cookie of an entry is its
+        // place in the listing, counted from one.
+        index += 1;
+        if index <= cookie {
+            continue;
+        }
+
+        let metadata = entry.metadata()?;
+        entries.push(DirEntry {
+            fileid: metadata.ino(),
+            name: entry.file_name().to_string_lossy().to_string(),
+            file_type: ftype_of(metadata.file_type()),
+        });
+
+        // Check if we've reached the requested count
+        if entries.len() >= count as usize {
+            return Ok((entries, false)); // Not EOF, more entries available
+        }
+    }
+    Ok((entries, true)) // EOF reached
+}
+
+/// Give the object `file` holds the second name `new`.
+///
+/// `linkat(2)` on the descriptor's own path, with `AT_SYMLINK_FOLLOW` so
+/// that the kernel goes from that path to the object held. It does not go
+/// on from there: when the object is a symbolic link, the link gets the
+/// name, not what it points at. (`AT_EMPTY_PATH` on the descriptor itself
+/// would say the same, but needs `CAP_DAC_READ_SEARCH`.)
+fn link_held(file: &Pinned, new: &Path) -> io::Result<()> {
+    let old = std::ffi::CString::new(file.itself().into_os_string().into_vec())?;
+    let new = std::ffi::CString::new(new.as_os_str().as_encoded_bytes())?;
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let rc = unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            old.as_ptr(),
+            libc::AT_FDCWD,
+            new.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The text stored in the symbolic link `link` holds.
+///
+/// `readlinkat(2)` with an empty path reads the link the descriptor holds.
+/// `read_link` on [`Pinned::itself`] would not do: it reads where the
+/// descriptor's own path points, which is the path of the link.
+fn read_link_held(link: &Pinned) -> io::Result<OsString> {
+    // A link holds less than PATH_MAX bytes.
+    let mut text = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: the descriptor is open, the path is a NUL-terminated literal,
+    // and the kernel writes at most `text.len()` bytes to `text`.
+    let length = unsafe {
+        libc::readlinkat(
+            link.file.as_raw_fd(),
+            c"".as_ptr(),
+            text.as_mut_ptr().cast(),
+            text.len(),
+        )
+    };
+    // Negative on failure, with the reason in errno.
+    let length = usize::try_from(length).map_err(|_| io::Error::last_os_error())?;
+    text.truncate(length);
+    Ok(OsString::from_vec(text))
+}
+
+/// Whether `entry` is what a CREATE EXCLUSIVE with this verifier left: an
+/// empty regular file with the verifier in its times. The entry itself is
+/// looked at, never what a link there points at.
+fn carries_verifier(entry: &Path, v_mtime: u32, v_atime: u32) -> bool {
+    fs::symlink_metadata(entry).is_ok_and(|meta| {
+        meta.file_type().is_file()
+            && meta.len() == 0
+            && meta.mtime() == i64::from(v_mtime)
+            && meta.atime() == i64::from(v_atime)
+    })
 }
 
 /// Map an `std` file type onto the FSAL's.
@@ -1014,27 +1206,29 @@ fn verifier_times(verifier: [u8; 8]) -> (u32, u32) {
     )
 }
 
-/// Query `statvfs(2)` and `pathconf(2)` to assemble [`FsStats`] for `path`.
+/// Query `fstatvfs(3)` and `fpathconf(3)` to assemble [`FsStats`] for the
+/// filesystem `object` is on.
+///
+/// Both ask through the descriptor, so the answer is about the object
+/// held: for a symbolic link, the filesystem the link is on, whether or
+/// not it points at anything.
 ///
 /// Runs entirely from synchronous syscalls so callers can dispatch it on the
 /// blocking pool. The fallback defaults for `_PC_*` queries match what NFSv3
 /// servers typically advertise when the underlying filesystem doesn't expose
 /// a meaningful value (255 char names, 32k hard links).
-fn query_fs_stats(path: &Path) -> Result<FsStats> {
-    use std::ffi::CString;
-
-    let c_path =
-        CString::new(path.as_os_str().as_encoded_bytes()).context("Path contains interior NUL")?;
+fn query_fs_stats(object: &Pinned) -> Result<FsStats> {
+    let fd = object.file.as_raw_fd();
 
     // SAFETY: zero-initialized libc::statvfs is a valid POD per POSIX; the
     // syscall fills it on success and the caller only reads fields on rc==0.
     let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is NUL-terminated and `sv` is a writable statvfs.
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut sv) };
+    // SAFETY: `object` keeps `fd` open and `sv` is a writable statvfs.
+    let rc = unsafe { libc::fstatvfs(fd, &mut sv) };
     if rc != 0 {
         return Err(anyhow!(
             "statvfs({:?}) failed: {}",
-            path,
+            object.path,
             std::io::Error::last_os_error()
         ));
     }
@@ -1061,8 +1255,8 @@ fn query_fs_stats(path: &Path) -> Result<FsStats> {
         4096
     };
 
-    // SAFETY: `c_path` is NUL-terminated and pathconf only reads it.
-    let pathconf = |name| unsafe { libc::pathconf(c_path.as_ptr(), name) };
+    // SAFETY: `object` keeps `fd` open for as long as this closure is used.
+    let pathconf = |name| unsafe { libc::fpathconf(fd, name) };
 
     // pathconf returns -1 for "unknown / no limit"; substitute a sensible
     // default so wire reply fields are never garbage.
@@ -1098,6 +1292,48 @@ fn query_fs_stats(path: &Path) -> Result<FsStats> {
     })
 }
 
+/// For a test that hands a FIFO to something that has to refuse it
+/// unopened.
+///
+/// Opening a FIFO waits for its other end, and nobody holds one here: a
+/// request that opens the FIFO does not answer. So `request` gets a moment
+/// and no longer. Then the other end is opened and a byte put in, which
+/// lets go whatever is stuck in the FIFO, and the test fails on an
+/// assertion instead of hanging the run.
+#[cfg(test)]
+pub(crate) async fn answer_without_opening<T>(fifo: &Path, request: impl Future<Output = T>) -> T {
+    use std::io::Write as _;
+
+    let answer = tokio::time::timeout(Duration::from_secs(5), request).await;
+    let mut other_end = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo)
+        .expect("the other end of the FIFO");
+    other_end.write_all(b"x").expect("a byte into the FIFO");
+    answer.expect("no answer: the FIFO was opened, and that waits for its other end")
+}
+
+/// The moment between taking hold of an object and acting on it, for the
+/// test that puts something else at the object's path just then. None of
+/// this is in a build that ships.
+#[cfg(test)]
+impl LocalFilesystem {
+    /// From now on, call `hook` with the path of each object as
+    /// [`pin`](Self::pin) takes hold of it, before the operation that
+    /// asked goes on.
+    fn when_pinned(&self, hook: impl FnMut(&Path) + Send + 'static) {
+        *self.pinned_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn just_pinned(&self, path: &Path) {
+        if let Some(hook) = self.pinned_hook.lock().unwrap().as_mut() {
+            hook(path);
+        }
+    }
+}
+
 /// Degenerate [`ExportRegistry`] impl so a bare `LocalFilesystem` satisfies
 /// [`NfsBackend`] in unit tests that don't bother wiring up a full
 /// [`MultiExportFilesystem`]. A real server always goes through the router,
@@ -1111,7 +1347,7 @@ fn query_fs_stats(path: &Path) -> Result<FsStats> {
 ///   advertised name for a bare LocalFilesystem; MOUNT MNT against one
 ///   would correctly fail with NOENT.
 /// - `is_read_only`: always `false`, since LocalFilesystem itself carries no
-///   read-only flag. `check_writable` therefore always allows mutations
+///   read-only flag. The handlers' gates therefore always allow mutations
 ///   through a bare LocalFilesystem (which is what the per-op tests want).
 /// - `export_for_handle`: decode the uid prefix straight from the handle.
 #[cfg(test)]
@@ -1581,5 +1817,1128 @@ mod tests {
         // So is the same verifier once the file holds data.
         std::fs::write(temp_dir.path().join("x"), b"data").unwrap();
         assert!(fs.create_exclusive(&root, "x", None, verf).await.is_err());
+    }
+
+    // ===== A handle is never taken for what a link points at =====
+
+    /// The kind of the OS error an operation failed with.
+    fn kind_of(error: &anyhow::Error) -> Option<io::ErrorKind> {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<io::Error>())
+            .map(io::Error::kind)
+    }
+
+    /// Everything below `root`: each entry with its type and mode and what
+    /// it holds (the bytes of a file, the text of a link). Equal before
+    /// and after means nothing was added, removed, written or chmodded.
+    fn snapshot(root: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let holds = if meta.is_file() {
+                    std::fs::read(&path).unwrap()
+                } else if meta.is_symlink() {
+                    std::fs::read_link(&path)
+                        .unwrap()
+                        .into_os_string()
+                        .into_vec()
+                } else {
+                    Vec::new()
+                };
+                if meta.is_dir() {
+                    pending.push(path.clone());
+                }
+                found.push((path, meta.mode(), holds));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// An export and a tree beside it, each with a file `file` and a
+    /// directory `dir` that holds a file `entry` and a directory `sub`.
+    struct Trees {
+        fs: LocalFilesystem,
+        export: TempDir,
+        outside: TempDir,
+        root: FileHandle,
+    }
+
+    impl Trees {
+        fn new() -> Self {
+            let export = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            for tree in [export.path(), outside.path()] {
+                std::fs::create_dir(tree.join("dir")).unwrap();
+                std::fs::write(tree.join("dir/entry"), b"entry").unwrap();
+                std::fs::create_dir(tree.join("dir/sub")).unwrap();
+                std::fs::write(tree.join("file"), b"content").unwrap();
+            }
+            let fs = LocalFilesystem::new(export.path(), 1).unwrap();
+            let root = fs.root_file_handle();
+            Self {
+                fs,
+                export,
+                outside,
+                root,
+            }
+        }
+
+        /// The handle of a new link `name` in the export root that holds
+        /// `text`. From `symlink`: `lookup` gives no handle for a link
+        /// that points out of the export.
+        async fn link(&self, name: &str, text: &str) -> FileHandle {
+            self.fs.symlink(&self.root, name, text, None).await.unwrap()
+        }
+
+        /// The path of `name` in the tree beside the export, as text.
+        fn outside(&self, name: &str) -> String {
+            self.outside.path().join(name).to_str().unwrap().to_string()
+        }
+
+        async fn handle(&self, name: &str) -> FileHandle {
+            self.fs.lookup(&self.root, name).await.unwrap()
+        }
+
+        fn both(&self) -> Vec<(PathBuf, u32, Vec<u8>)> {
+            let mut both = snapshot(self.export.path());
+            both.extend(snapshot(self.outside.path()));
+            both
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_directory_is_taken_for_a_directory() {
+        let trees = Trees::new();
+        let fs = &trees.fs;
+        let file = trees.handle("file").await;
+        let not_directories = [
+            trees.link("to-dir", "dir").await,
+            trees.link("out-dir", &trees.outside("dir")).await,
+            trees.link("dangling", "nothing").await,
+            file.clone(),
+        ];
+        let before = trees.both();
+
+        for handle in &not_directories {
+            let pipe = FileType::NamedPipe;
+            let refused = [
+                ("lookup", fs.lookup(handle, "entry").await.err()),
+                ("readdir", fs.readdir(handle, 0, 100).await.err()),
+                ("create", fs.create(handle, "new", 0o644, None).await.err()),
+                (
+                    "create_exclusive",
+                    fs.create_exclusive(handle, "new", None, [7; 8]).await.err(),
+                ),
+                ("remove", fs.remove(handle, "entry").await.err()),
+                ("mkdir", fs.mkdir(handle, "new", 0o755, None).await.err()),
+                ("rmdir", fs.rmdir(handle, "sub").await.err()),
+                (
+                    "rename from",
+                    fs.rename(handle, "entry", &trees.root, "new").await.err(),
+                ),
+                (
+                    "rename to",
+                    fs.rename(&trees.root, "file", handle, "new").await.err(),
+                ),
+                (
+                    "symlink",
+                    fs.symlink(handle, "new", "anywhere", None).await.err(),
+                ),
+                ("link", fs.link(&file, handle, "new").await.err()),
+                (
+                    "mknod",
+                    fs.mknod(handle, "new", pipe, 0o644, (0, 0), None)
+                        .await
+                        .err(),
+                ),
+            ];
+            for (operation, error) in refused {
+                let error = error.unwrap_or_else(|| panic!("{operation} took it for a directory"));
+                assert_eq!(
+                    kind_of(&error),
+                    Some(io::ErrorKind::NotADirectory),
+                    "{operation}: {error:#}"
+                );
+            }
+        }
+        assert_eq!(trees.both(), before);
+    }
+
+    #[tokio::test]
+    async fn only_a_regular_file_is_read_written_cut_or_committed() {
+        let trees = Trees::new();
+        let fs = &trees.fs;
+        let not_files = [
+            (
+                trees.link("to-file", "file").await,
+                io::ErrorKind::InvalidInput,
+            ),
+            (
+                trees.link("out-file", &trees.outside("file")).await,
+                io::ErrorKind::InvalidInput,
+            ),
+            (
+                trees.link("dangling", "nothing").await,
+                io::ErrorKind::InvalidInput,
+            ),
+            (trees.handle("dir").await, io::ErrorKind::IsADirectory),
+        ];
+        let before = trees.both();
+
+        for (handle, kind) in &not_files {
+            let refused = [
+                ("read", fs.read(handle, 0, 16).await.err()),
+                ("write", fs.write(handle, 0, b"written").await.err()),
+                ("setattr_size", fs.setattr_size(handle, 0).await.err()),
+                ("commit", fs.commit(handle, 0, 0).await.err()),
+            ];
+            for (operation, error) in refused {
+                let error = error.unwrap_or_else(|| panic!("{operation} took it for a file"));
+                assert_eq!(kind_of(&error), Some(*kind), "{operation}: {error:#}");
+            }
+        }
+        assert_eq!(trees.both(), before);
+    }
+
+    /// Anything else that is no regular file: a FIFO stands for all of
+    /// it. Opening one would wait for its other end.
+    #[tokio::test]
+    async fn a_fifo_is_refused_without_being_opened() {
+        let (fs, temp_dir) = create_test_fs();
+        let root = fs.root_file_handle();
+        let fifo = fs
+            .mknod(&root, "fifo", FileType::NamedPipe, 0o600, (0, 0), None)
+            .await
+            .unwrap();
+        let path = temp_dir.path().join("fifo");
+
+        let refused = [
+            (
+                "read",
+                answer_without_opening(&path, fs.read(&fifo, 0, 16))
+                    .await
+                    .err(),
+            ),
+            (
+                "write",
+                answer_without_opening(&path, fs.write(&fifo, 0, b"written"))
+                    .await
+                    .err(),
+            ),
+            (
+                "setattr_size",
+                answer_without_opening(&path, fs.setattr_size(&fifo, 0))
+                    .await
+                    .err(),
+            ),
+            (
+                "commit",
+                answer_without_opening(&path, fs.commit(&fifo, 0, 0))
+                    .await
+                    .err(),
+            ),
+        ];
+        for (operation, error) in refused {
+            let error = error.unwrap_or_else(|| panic!("{operation} took a FIFO for a file"));
+            assert_eq!(
+                kind_of(&error),
+                Some(io::ErrorKind::InvalidInput),
+                "{operation}: {error:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mode_is_set_on_the_object_itself_and_never_through_a_link() {
+        let trees = Trees::new();
+        let fs = &trees.fs;
+        let export = trees.export.path();
+
+        fs.setattr_mode(&trees.handle("file").await, 0o640)
+            .await
+            .unwrap();
+        fs.setattr_mode(&trees.handle("dir").await, 0o750)
+            .await
+            .unwrap();
+        let mode = |name: &str| std::fs::metadata(export.join(name)).unwrap().mode() & 0o7777;
+        assert_eq!((mode("file"), mode("dir")), (0o640, 0o750));
+
+        let links = [
+            trees.link("to-file", "file").await,
+            trees.link("to-dir", "dir").await,
+            trees.link("out-file", &trees.outside("file")).await,
+            trees.link("dangling", "nothing").await,
+        ];
+        let before = trees.both();
+        for link in &links {
+            let error = fs.setattr_mode(link, 0o600).await.unwrap_err();
+            assert_eq!(
+                kind_of(&error),
+                Some(io::ErrorKind::InvalidInput),
+                "{error:#}"
+            );
+        }
+        // Neither the links nor what they point at.
+        assert_eq!(trees.both(), before);
+    }
+
+    #[tokio::test]
+    async fn a_second_name_goes_to_the_object_the_handle_names() {
+        let trees = Trees::new();
+        let fs = &trees.fs;
+        let export = trees.export.path();
+
+        // A directory gets none.
+        let error = fs
+            .link(&trees.handle("dir").await, &trees.root, "again")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            kind_of(&error),
+            Some(io::ErrorKind::IsADirectory),
+            "{error:#}"
+        );
+        assert!(std::fs::symlink_metadata(export.join("again")).is_err());
+
+        // A link gets it itself, wherever it points and whether or not
+        // anything is there.
+        let outside = snapshot(trees.outside.path());
+        let texts = [
+            ("to-file", "file".to_string()),
+            ("to-dir", "dir".to_string()),
+            ("out-file", trees.outside("file")),
+            ("dangling", "nothing".to_string()),
+        ];
+        for (name, text) in &texts {
+            let link = trees.link(name, text).await;
+            let again = format!("again-{name}");
+
+            fs.link(&link, &trees.root, &again).await.unwrap();
+
+            let first = std::fs::symlink_metadata(export.join(name)).unwrap();
+            let second = std::fs::symlink_metadata(export.join(&again)).unwrap();
+            assert!(second.file_type().is_symlink(), "{name}");
+            assert_eq!(second.ino(), first.ino(), "{name}");
+            assert_eq!(first.nlink(), 2, "{name}");
+            let stored = std::fs::read_link(export.join(&again)).unwrap();
+            assert_eq!(stored.to_str(), Some(text.as_str()), "{name}");
+        }
+        // What the links point at has the names it had.
+        assert_eq!(std::fs::metadata(export.join("file")).unwrap().nlink(), 1);
+        assert_eq!(snapshot(trees.outside.path()), outside);
+
+        // A name that is taken stays what it is, and a link to nothing has
+        // its name as much as a file has. The refusal has the kind link(2)
+        // gives it, which is what the LINK handler answers by.
+        let file = trees.handle("file").await;
+        for taken in ["dir", "dangling", "to-file"] {
+            let error = fs.link(&file, &trees.root, taken).await.unwrap_err();
+            assert_eq!(
+                kind_of(&error),
+                Some(io::ErrorKind::AlreadyExists),
+                "{taken}: {error:#}"
+            );
+        }
+        // So has the refusal of a name that is none.
+        for name in ["a/b", ".."] {
+            let error = fs.link(&file, &trees.root, name).await.unwrap_err();
+            assert_eq!(
+                kind_of(&error),
+                Some(io::ErrorKind::InvalidInput),
+                "{name}: {error:#}"
+            );
+        }
+        assert_eq!(std::fs::metadata(export.join("file")).unwrap().nlink(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_link_is_read_as_a_link() {
+        let trees = Trees::new();
+        let fs = &trees.fs;
+
+        let texts = [
+            ("to-file", "file".to_string()),
+            ("out-dir", trees.outside("dir")),
+            ("dangling", "nothing".to_string()),
+        ];
+        for (name, text) in &texts {
+            let link = trees.link(name, text).await;
+            assert_eq!(&fs.readlink(&link).await.unwrap(), text, "{name}");
+        }
+
+        for name in ["file", "dir"] {
+            let error = fs.readlink(&trees.handle(name).await).await.unwrap_err();
+            assert_eq!(
+                kind_of(&error),
+                Some(io::ErrorKind::InvalidInput),
+                "{name}: {error:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_to_nothing_is_described_as_the_link_it_is() {
+        let trees = Trees::new();
+        let fs = &trees.fs;
+        let dangling = trees.link("dangling", "nothing").await;
+
+        let attrs = fs.getattr(&dangling).await.unwrap();
+        assert_eq!(attrs.ftype, FileType::SymbolicLink);
+        assert_eq!(attrs.size, "nothing".len() as u64);
+
+        // The filesystem the link is on is the export's.
+        let of_link = fs.fs_stats(&dangling).await.unwrap();
+        let of_root = fs.fs_stats(&trees.root).await.unwrap();
+        assert_eq!(
+            (of_link.total_bytes, of_link.max_name_len, of_link.link_max),
+            (of_root.total_bytes, of_root.max_name_len, of_root.link_max)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_is_not_made_over_a_name_that_is_taken() {
+        let trees = Trees::new();
+        trees.link("dangling", "nothing").await;
+        let before = trees.both();
+
+        for taken in ["file", "dir", "dangling"] {
+            let error = trees
+                .fs
+                .symlink(&trees.root, taken, "elsewhere", None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                kind_of(&error),
+                Some(io::ErrorKind::AlreadyExists),
+                "{taken}: {error:#}"
+            );
+        }
+        assert_eq!(trees.both(), before);
+    }
+
+    /// The object is held from the moment its kind is known. What is put
+    /// at its path after that is another object, and is not acted on.
+    #[tokio::test]
+    async fn what_takes_the_place_of_an_object_once_it_is_held_is_not_acted_on() {
+        let trees = Trees::new();
+        let export = trees.export.path();
+
+        // A file gives way to a link to another file.
+        let held = Pinned::open(export.join("file"), Requires::RegularFile).unwrap();
+        std::fs::rename(export.join("file"), export.join("moved")).unwrap();
+        std::fs::write(trees.outside("file"), b"the other file").unwrap();
+        std::os::unix::fs::symlink(trees.outside("file"), export.join("file")).unwrap();
+        let mut read = String::new();
+        held.reopen(Access::Read)
+            .await
+            .unwrap()
+            .read_to_string(&mut read)
+            .await
+            .unwrap();
+        assert_eq!(read, "content");
+
+        // A directory gives way to a link to another directory.
+        let held = Pinned::open(export.join("dir"), Requires::Directory).unwrap();
+        std::fs::rename(export.join("dir"), export.join("moved-dir")).unwrap();
+        std::os::unix::fs::symlink(trees.outside("dir"), export.join("dir")).unwrap();
+        std::fs::write(held.entry("new"), b"").unwrap();
+        assert!(export.join("moved-dir/new").exists());
+        assert!(!trees.outside.path().join("dir/new").exists());
+        let (entries, eof) = list(&held, 0, 100).unwrap();
+        let mut names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["entry", "new", "sub"]);
+        assert!(eof);
+    }
+
+    #[tokio::test]
+    async fn a_listing_is_cut_at_the_count_and_taken_up_after_the_cookie() {
+        let (fs, temp_dir) = create_test_fs();
+        let root = fs.root_file_handle();
+        for name in ["a", "b", "c", "d", "e"] {
+            std::fs::write(temp_dir.path().join(name), b"").unwrap();
+        }
+        let names = |entries: &[DirEntry]| -> Vec<String> {
+            entries.iter().map(|entry| entry.name.clone()).collect()
+        };
+
+        let (all, eof) = fs.readdir(&root, 0, 100).await.unwrap();
+        assert!(eof);
+        let mut sorted = names(&all);
+        sorted.sort();
+        assert_eq!(sorted, ["a", "b", "c", "d", "e"]);
+
+        // Cut at the count: there is more.
+        let (first, eof) = fs.readdir(&root, 0, 2).await.unwrap();
+        assert!(!eof);
+        assert_eq!(first.len(), 2);
+
+        // Taken up after the two already seen: the rest, in the order of
+        // the whole listing, and none of them twice.
+        let (rest, eof) = fs.readdir(&root, 2, 100).await.unwrap();
+        assert!(eof);
+        let mut together = names(&first);
+        together.extend(names(&rest));
+        assert_eq!(together, names(&all));
+
+        // After the last one: nothing, and the end.
+        let (none, eof) = fs.readdir(&root, 5, 100).await.unwrap();
+        assert!(none.is_empty());
+        assert!(eof);
+    }
+
+    #[tokio::test]
+    async fn a_link_among_the_entries_is_listed_as_a_link() {
+        let trees = Trees::new();
+        trees.link("to-dir", "dir").await;
+
+        let (entries, _) = trees.fs.readdir(&trees.root, 0, 100).await.unwrap();
+
+        let listed = |name: &str| entries.iter().find(|entry| entry.name == name).unwrap();
+        assert_eq!(listed("to-dir").file_type, FileType::SymbolicLink);
+        assert_eq!(listed("dir").file_type, FileType::Directory);
+        assert_eq!(listed("file").file_type, FileType::RegularFile);
+        let link = std::fs::symlink_metadata(trees.export.path().join("to-dir")).unwrap();
+        assert_eq!(listed("to-dir").fileid, link.ino());
+    }
+
+    // ===== Where /proc does not lead to the object =====
+
+    /// The variable that tells a test it is the child of itself, and which
+    /// directory to make its root.
+    const JAIL: &str = "ARCTICWOLF_TEST_JAIL";
+
+    /// Run the test `name` of this module again in a process of its own,
+    /// which is to make `jail` its root directory: what that does to a
+    /// process must not happen to the one the other tests run in. The
+    /// child finds `jail` in its environment and takes the other branch
+    /// of the same test.
+    fn in_a_process_of_its_own(name: &str, jail: &Path) {
+        let test = format!("fsal::local::tests::{name}");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"])
+            .env(JAIL, jail)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{test} in a process of its own:\n{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    /// The backend reaches every object through `/proc/self/fd`. Where no
+    /// `/proc` is mounted nothing it does would work, so the export is not
+    /// built, and the error says what is missing.
+    #[test]
+    fn an_export_is_not_built_where_proc_is_not_mounted() {
+        let Some(jail) = std::env::var_os(JAIL) else {
+            if !running_as_root() {
+                eprintln!("skipping: needs root to change the root directory");
+                return;
+            }
+            let jail = TempDir::new().unwrap();
+            std::fs::create_dir(jail.path().join("export")).unwrap();
+            in_a_process_of_its_own(
+                "an_export_is_not_built_where_proc_is_not_mounted",
+                jail.path(),
+            );
+            return;
+        };
+
+        // The child: a root directory with an export in it and no /proc.
+        std::os::unix::fs::chroot(&jail).unwrap();
+        std::env::set_current_dir("/").unwrap();
+        assert!(!Path::new("/proc").exists());
+
+        let error = LocalFilesystem::new("/export", 1)
+            .err()
+            .expect("an export was built without /proc");
+
+        let said = format!("{error:#}");
+        assert!(said.contains("needs /proc"), "{said}");
+        assert!(said.contains("Mount /proc"), "{said}");
+        assert_eq!(kind_of(&error), Some(io::ErrorKind::NotFound), "{said}");
+    }
+
+    /// Being there is not enough: the path of a descriptor has to lead to
+    /// the object the descriptor holds. Here `/proc/self/fd` is a
+    /// directory of links that all lead to another directory.
+    #[test]
+    fn an_export_is_not_built_where_proc_leads_to_another_object() {
+        let Some(jail) = std::env::var_os(JAIL) else {
+            if !running_as_root() {
+                eprintln!("skipping: needs root to change the root directory");
+                return;
+            }
+            let jail = TempDir::new().unwrap();
+            std::fs::create_dir(jail.path().join("export")).unwrap();
+            std::fs::create_dir(jail.path().join("elsewhere")).unwrap();
+            std::fs::create_dir_all(jail.path().join("proc/self/fd")).unwrap();
+            for descriptor in 0..256 {
+                let entry = jail.path().join(format!("proc/self/fd/{descriptor}"));
+                std::os::unix::fs::symlink("/elsewhere", entry).unwrap();
+            }
+            in_a_process_of_its_own(
+                "an_export_is_not_built_where_proc_leads_to_another_object",
+                jail.path(),
+            );
+            return;
+        };
+
+        std::os::unix::fs::chroot(&jail).unwrap();
+        std::env::set_current_dir("/").unwrap();
+
+        let error = LocalFilesystem::new("/export", 1)
+            .err()
+            .expect("an export was built on a /proc that leads elsewhere");
+
+        let said = format!("{error:#}");
+        assert!(said.contains("needs /proc"), "{said}");
+        assert!(
+            said.contains("is not the object it was opened for"),
+            "{said}"
+        );
+    }
+
+    // ===== What stands at the path once the object is held =====
+
+    use crate::fsal::faulty::Op;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The operation of the backend that comes after `op`: the first when
+    /// `op` is none, none after the last. A match with no catch-all arm,
+    /// so that an operation added to the backend is one this list does
+    /// not compile without.
+    fn operation_after(op: Option<Op>) -> Option<Op> {
+        match op {
+            None => Some(Op::Lookup),
+            Some(Op::Lookup) => Some(Op::Getattr),
+            Some(Op::Getattr) => Some(Op::Read),
+            Some(Op::Read) => Some(Op::Readdir),
+            Some(Op::Readdir) => Some(Op::Write),
+            Some(Op::Write) => Some(Op::SetattrSize),
+            Some(Op::SetattrSize) => Some(Op::SetattrMode),
+            Some(Op::SetattrMode) => Some(Op::SetattrOwner),
+            Some(Op::SetattrOwner) => Some(Op::Create),
+            Some(Op::Create) => Some(Op::CreateExclusive),
+            Some(Op::CreateExclusive) => Some(Op::Remove),
+            Some(Op::Remove) => Some(Op::Mkdir),
+            Some(Op::Mkdir) => Some(Op::Rmdir),
+            Some(Op::Rmdir) => Some(Op::Rename),
+            Some(Op::Rename) => Some(Op::Symlink),
+            Some(Op::Symlink) => Some(Op::Readlink),
+            Some(Op::Readlink) => Some(Op::Link),
+            Some(Op::Link) => Some(Op::Commit),
+            Some(Op::Commit) => Some(Op::Mknod),
+            Some(Op::Mknod) => Some(Op::FsStats),
+            Some(Op::FsStats) => None,
+        }
+    }
+
+    /// The object of the stage an operation takes hold of.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Held {
+        File,
+        Dir,
+        Link,
+    }
+
+    /// What is put at the path of an object the moment it is held.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Decoy {
+        /// A link to the like object in the tree beside the export: an
+        /// operation that goes by the path again reaches out of the
+        /// export.
+        LinkOutside,
+        /// Another object of the same kind, in the export: an operation
+        /// that goes by the path again acts on the wrong object.
+        Another,
+        /// An object of another kind (a directory for a file or a link, a
+        /// file for a directory): an operation that goes by the path
+        /// again fails where it would have worked.
+        AnotherKind,
+        /// A link to a directory on another filesystem: `/proc`, which is
+        /// sure to be mounted, as the backend does not start without it.
+        /// For FSSTAT only, whose answer is about a filesystem: going by
+        /// the path again it answers for that one. Any other operation
+        /// that went by the path would be let loose on `/proc`.
+        LinkToOtherFilesystem,
+    }
+
+    const DECOYS: [Decoy; 3] = [Decoy::LinkOutside, Decoy::Another, Decoy::AnotherKind];
+
+    /// What is put in the object's place for `op`, one after the other.
+    fn decoys_for(op: Op) -> Vec<Decoy> {
+        let mut decoys = DECOYS.to_vec();
+        if matches!(op, Op::FsStats) {
+            decoys.push(Decoy::LinkToOtherFilesystem);
+        }
+        decoys
+    }
+
+    /// The handle an operation is run on with its object taken from under
+    /// it. RENAME and LINK take two handles, and `second` says which.
+    fn held_by(op: Op, second: bool) -> Held {
+        match op {
+            Op::Lookup
+            | Op::Readdir
+            | Op::Create
+            | Op::CreateExclusive
+            | Op::Remove
+            | Op::Mkdir
+            | Op::Rmdir
+            | Op::Rename
+            | Op::Symlink
+            | Op::Mknod => Held::Dir,
+            Op::Link if second => Held::Dir,
+            Op::Readlink => Held::Link,
+            Op::Link
+            | Op::Getattr
+            | Op::Read
+            | Op::Write
+            | Op::SetattrSize
+            | Op::SetattrMode
+            | Op::SetattrOwner
+            | Op::Commit
+            | Op::FsStats => Held::File,
+        }
+    }
+
+    /// Whether the operation has `validate_path` look over the path of
+    /// the entry it names in the directory it holds. That is a check on
+    /// the path as it is by then, kept as it was: with a link out of the
+    /// export at the directory's path it refuses, and nothing is done.
+    fn looks_the_path_over(op: Op, second: bool) -> bool {
+        match op {
+            Op::Lookup
+            | Op::Create
+            | Op::CreateExclusive
+            | Op::Remove
+            | Op::Mkdir
+            | Op::Rmdir
+            | Op::Rename
+            | Op::Symlink => true,
+            Op::Link => second,
+            Op::Mknod
+            | Op::Readdir
+            | Op::Readlink
+            | Op::Getattr
+            | Op::Read
+            | Op::Write
+            | Op::SetattrSize
+            | Op::SetattrMode
+            | Op::SetattrOwner
+            | Op::Commit
+            | Op::FsStats => false,
+        }
+    }
+
+    /// Exchange what the names `a` and `b` stand for, in one step.
+    fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+        let a = std::ffi::CString::new(a.as_os_str().as_encoded_bytes()).unwrap();
+        let b = std::ffi::CString::new(b.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: both paths are NUL-terminated and outlive the call.
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Every entry of a tree by its path in it: what it is, whose, under
+    /// how many names, and what it holds.
+    type Tree = BTreeMap<PathBuf, String>;
+
+    /// Where two trees differ, entry by entry.
+    fn differences(wanted: &Tree, found: &Tree) -> String {
+        let mut differences = Vec::new();
+        for (path, entry) in wanted {
+            match found.get(path) {
+                None => differences.push(format!("{path:?} is missing")),
+                Some(other) if other != entry => {
+                    differences.push(format!("{path:?} is [{other}], not [{entry}]"))
+                }
+                Some(_) => {}
+            }
+        }
+        for path in found.keys().filter(|path| !wanted.contains_key(*path)) {
+            differences.push(format!("{path:?} is there"));
+        }
+        differences.join(", ")
+    }
+
+    /// An export for one operation to be run in, with an object of each
+    /// kind to hold and, under `decoys`, what can be put in its place; and
+    /// a tree beside the export.
+    struct Stage {
+        fs: LocalFilesystem,
+        // Kept for the directory it removes when the stage goes.
+        _export: TempDir,
+        outside: TempDir,
+        root: FileHandle,
+        file: FileHandle,
+        dir: FileHandle,
+        link: FileHandle,
+        spare: FileHandle,
+    }
+
+    impl Stage {
+        async fn new() -> Self {
+            let export = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            let (e, o) = (export.path(), outside.path());
+            let beside = |name: &str| o.join(name);
+
+            std::fs::write(o.join("file"), b"OUTSIDE: a file beside the export").unwrap();
+            std::fs::create_dir_all(o.join("dir/sub")).unwrap();
+            std::fs::write(o.join("dir/entry"), b"OUTSIDE: an entry").unwrap();
+            std::fs::write(o.join("dir/decoy-only"), b"OUTSIDE").unwrap();
+
+            // What the operations hold, and what they name.
+            std::fs::write(e.join("file"), b"the file that is held").unwrap();
+            std::fs::create_dir_all(e.join("dir/sub")).unwrap();
+            std::fs::write(e.join("dir/entry"), b"an entry of the held directory").unwrap();
+            std::fs::write(e.join("dir/held-only"), b"in the held directory only").unwrap();
+            std::os::unix::fs::symlink("file", e.join("link")).unwrap();
+            std::fs::write(e.join("spare"), b"a spare file").unwrap();
+
+            // What takes their place.
+            let decoys = e.join("decoys");
+            std::fs::create_dir_all(decoys.join("File-AnotherKind")).unwrap();
+            std::os::unix::fs::symlink(beside("file"), decoys.join("File-LinkOutside")).unwrap();
+            std::fs::write(decoys.join("File-Another"), b"another file, a longer one").unwrap();
+            std::os::unix::fs::symlink(beside("dir"), decoys.join("Dir-LinkOutside")).unwrap();
+            std::fs::create_dir_all(decoys.join("Dir-Another/sub")).unwrap();
+            let another = decoys.join("Dir-Another");
+            std::fs::write(another.join("entry"), b"an entry of another directory").unwrap();
+            std::fs::write(another.join("decoy-only"), b"in the other directory only").unwrap();
+            std::fs::write(
+                decoys.join("Dir-AnotherKind"),
+                b"a file where a directory was",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(beside("file"), decoys.join("Link-LinkOutside")).unwrap();
+            std::os::unix::fs::symlink("spare", decoys.join("Link-Another")).unwrap();
+            std::fs::write(decoys.join("Link-AnotherKind"), b"a file where a link was").unwrap();
+            std::os::unix::fs::symlink("/proc", decoys.join("File-LinkToOtherFilesystem")).unwrap();
+
+            let fs = LocalFilesystem::new(e, 1).unwrap();
+            let root = fs.root_file_handle();
+            Self {
+                file: fs.lookup(&root, "file").await.unwrap(),
+                dir: fs.lookup(&root, "dir").await.unwrap(),
+                link: fs.lookup(&root, "link").await.unwrap(),
+                spare: fs.lookup(&root, "spare").await.unwrap(),
+                root,
+                fs,
+                _export: export,
+                outside,
+            }
+        }
+
+        /// The path the handle of `held` stands for.
+        fn path_of(&self, held: Held) -> PathBuf {
+            self.fs.root_path.join(match held {
+                Held::File => "file",
+                Held::Dir => "dir",
+                Held::Link => "link",
+            })
+        }
+
+        fn path_of_decoy(&self, held: Held, decoy: Decoy) -> PathBuf {
+            self.fs
+                .root_path
+                .join("decoys")
+                .join(format!("{held:?}-{decoy:?}"))
+        }
+
+        /// From now on: the moment `held` has been pinned, the first time
+        /// it is, `decoy` stands at its path and it stands at the decoy's.
+        /// Comes with whether that has happened.
+        fn exchange_once_pinned(&self, held: Held, decoy: Decoy) -> Arc<AtomicBool> {
+            let (path, other) = (self.path_of(held), self.path_of_decoy(held, decoy));
+            let happened = Arc::new(AtomicBool::new(false));
+            let seen = happened.clone();
+            self.fs.when_pinned(move |pinned| {
+                if pinned == path && !seen.swap(true, Ordering::SeqCst) {
+                    exchange(&path, &other).unwrap();
+                }
+            });
+            happened
+        }
+
+        /// The handle as the path it stands for, from the export root.
+        fn named_by(&self, handle: &FileHandle) -> String {
+            let path = self.fs.handle_manager.lookup_path(handle).unwrap();
+            let path = path.strip_prefix(&self.fs.root_path).unwrap();
+            format!("a handle for {path:?}")
+        }
+
+        /// One request of `op`, on the objects of the stage. What it
+        /// answered, in words that are the same on another stage; for a
+        /// failure, the kind of the error.
+        async fn perform(&self, op: Op, second: bool) -> Result<String, String> {
+            let fs = &self.fs;
+            let (root, file, dir) = (&self.root, &self.file, &self.dir);
+            let handle = |made: Result<FileHandle>| made.map(|handle| self.named_by(&handle));
+            let done = |result: Result<()>| result.map(|()| "done".to_string());
+            let pipe = FileType::NamedPipe;
+            let outcome = match op {
+                Op::Lookup => handle(fs.lookup(dir, "held-only").await),
+                Op::Getattr => fs.getattr(file).await.map(|is| {
+                    let whose = format!("{}:{}", is.uid, is.gid);
+                    format!(
+                        "{:?} {:o} {} bytes x{} {whose}",
+                        is.ftype, is.mode, is.size, is.nlink
+                    )
+                }),
+                Op::Read => fs
+                    .read(file, 0, 4096)
+                    .await
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                Op::Readdir => fs.readdir(dir, 0, 100).await.map(|(entries, eof)| {
+                    let mut names: Vec<String> = entries
+                        .iter()
+                        .map(|entry| format!("{} {:?}", entry.name, entry.file_type))
+                        .collect();
+                    names.sort();
+                    format!("{names:?}, the end: {eof}")
+                }),
+                Op::Write => fs
+                    .write(file, 4, b"WRITTEN")
+                    .await
+                    .map(|count| format!("{count} bytes")),
+                Op::SetattrSize => done(fs.setattr_size(file, 3).await),
+                Op::SetattrMode => done(fs.setattr_mode(file, 0o640).await),
+                Op::SetattrOwner => {
+                    // Someone else when that can be done, which takes root.
+                    let (uid, gid) = if running_as_root() {
+                        (1234, 1234)
+                    } else {
+                        (
+                            nix::unistd::geteuid().as_raw(),
+                            nix::unistd::getegid().as_raw(),
+                        )
+                    };
+                    done(fs.setattr_owner(file, Some(uid), Some(gid)).await)
+                }
+                Op::Create => handle(fs.create(dir, "new", 0o644, None).await),
+                Op::CreateExclusive => handle(fs.create_exclusive(dir, "new", None, [7; 8]).await),
+                Op::Remove => done(fs.remove(dir, "entry").await),
+                Op::Mkdir => handle(fs.mkdir(dir, "new", 0o755, None).await),
+                Op::Rmdir => done(fs.rmdir(dir, "sub").await),
+                Op::Rename if second => done(fs.rename(root, "spare", dir, "new").await),
+                Op::Rename => done(fs.rename(dir, "entry", root, "new").await),
+                Op::Symlink => handle(fs.symlink(dir, "new", "anywhere", None).await),
+                Op::Readlink => fs.readlink(&self.link).await,
+                Op::Link if second => handle(fs.link(&self.spare, dir, "new").await),
+                Op::Link => handle(fs.link(file, root, "new").await),
+                Op::Commit => done(fs.commit(file, 0, 0).await),
+                Op::Mknod => handle(fs.mknod(dir, "new", pipe, 0o644, (0, 0), None).await),
+                // What tells the export's filesystem from `/proc` whatever
+                // the export is on: it has room for data, and `/proc`
+                // reports none at all.
+                Op::FsStats => fs.fs_stats(file).await.map(|stats| {
+                    let room = if stats.total_bytes > 0 {
+                        "room"
+                    } else {
+                        "no room"
+                    };
+                    format!("a filesystem with {room} for data")
+                }),
+            };
+            outcome.map_err(|error| format!("{:?}", kind_of(&error)))
+        }
+
+        /// The tree at `root`. What a link holds is its text, with the
+        /// tree beside the export called `<outside>` wherever it is.
+        fn tree(&self, root: &Path) -> Tree {
+            let outside = self.outside.path().to_str().unwrap();
+            let mut tree = Tree::new();
+            let mut pending = vec![root.to_path_buf()];
+            while let Some(dir) = pending.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    let meta = std::fs::symlink_metadata(&path).unwrap();
+                    let holds = if meta.is_file() {
+                        String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned()
+                    } else if meta.is_symlink() {
+                        let text = std::fs::read_link(&path).unwrap();
+                        text.to_str().unwrap().replace(outside, "<outside>")
+                    } else {
+                        // A directory has entries, listed below. Anything
+                        // else, a FIFO for one, is not opened.
+                        String::new()
+                    };
+                    if meta.is_dir() {
+                        pending.push(path.clone());
+                    }
+                    let (mode, whose) = (meta.mode(), format!("{}:{}", meta.uid(), meta.gid()));
+                    tree.insert(
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        format!("{mode:o} {whose} x{} {holds:?}", meta.nlink()),
+                    );
+                }
+            }
+            tree
+        }
+
+        fn export_tree(&self) -> Tree {
+            self.tree(&self.fs.root_path)
+        }
+
+        fn outside_tree(&self) -> Tree {
+            self.tree(self.outside.path())
+        }
+    }
+
+    /// Run `op` with `decoy` put at the path of the object it holds the
+    /// moment it holds it, and hold what it did against `undisturbed`:
+    /// what the same request answers, and leaves the export as, when
+    /// nothing is put anywhere. `Err` says what it did that it would not
+    /// have done to the object it held.
+    async fn with_the_object_exchanged(
+        op: Op,
+        second: bool,
+        decoy: Decoy,
+        undisturbed: &(Result<String, String>, Tree),
+    ) -> Result<(), String> {
+        let held = held_by(op, second);
+        let stage = Stage::new().await;
+        let (was, outside) = (stage.export_tree(), stage.outside_tree());
+        let exchanged = stage.exchange_once_pinned(held, decoy);
+
+        let answer = stage.perform(op, second).await;
+
+        if !exchanged.load(Ordering::SeqCst) {
+            return Err("never took hold of the object".to_string());
+        }
+        // The two names back where they were, so that the tree compares
+        // with the undisturbed one name by name.
+        exchange(&stage.path_of(held), &stage.path_of_decoy(held, decoy))
+            .map_err(|error| format!("left no way to put the names back: {error}"))?;
+        let now = stage.export_tree();
+
+        let mut wrong = Vec::new();
+        let beside = stage.outside_tree();
+        if beside != outside {
+            wrong.push(format!(
+                "changed the tree beside the export: {}",
+                differences(&outside, &beside)
+            ));
+        }
+        if looks_the_path_over(op, second) && decoy == Decoy::LinkOutside {
+            // `validate_path` has seen the path lead out of the export.
+            if answer.is_ok() {
+                wrong.push(format!(
+                    "answered {answer:?} though the path led out of the export"
+                ));
+            }
+            if now != was {
+                wrong.push(format!(
+                    "changed the export though it refused: {}",
+                    differences(&was, &now)
+                ));
+            }
+        } else {
+            let (wanted_answer, wanted_tree) = undisturbed;
+            if answer != *wanted_answer {
+                wrong.push(format!(
+                    "answered {answer:?}; on the object it held, {wanted_answer:?}"
+                ));
+            }
+            if now != *wanted_tree {
+                wrong.push(format!(
+                    "did not leave the export as it would have: {}",
+                    differences(wanted_tree, &now)
+                ));
+            }
+        }
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(wrong.join("; "))
+        }
+    }
+
+    /// An object is held from the moment its kind is known, and what
+    /// stands at its path after that is not what the operation is for.
+    /// Every operation of the backend is run here with its object's path
+    /// given to something else at exactly that moment, once for each
+    /// thing that would show an operation going by the path again, and
+    /// has to do what it does when nothing happens to the path: answer
+    /// the same, leave the export the same once the names are put back,
+    /// and leave the tree beside the export alone.
+    ///
+    /// Two operations leave less to see than the others, and their cases
+    /// say less:
+    ///
+    /// - FSSTAT answers about a filesystem, and every object of the three
+    ///   decoys is on the export's own: going by the path it would answer
+    ///   the same. Its case can fail through its fourth decoy alone, the
+    ///   link to `/proc`, and then by the answer: a filesystem with no
+    ///   room for data.
+    /// - COMMIT changes nothing that can be looked at afterwards: a sync
+    ///   of another file answers the same and leaves the same. Its case
+    ///   fails only where going by the path fails outright, with a
+    ///   directory at the path. So it shows that COMMIT does not open the
+    ///   path where that cannot work, and not which file was synced.
+    #[tokio::test]
+    async fn every_operation_acts_on_the_object_it_took_hold_of() {
+        let mut failures = Vec::new();
+        let mut cases = 0;
+        let mut next = operation_after(None);
+        while let Some(op) = next {
+            next = operation_after(Some(op));
+            for second in [false, true] {
+                if second && !matches!(op, Op::Rename | Op::Link) {
+                    continue;
+                }
+                cases += 1;
+                let handle = if second { ", its second handle" } else { "" };
+
+                let stage = Stage::new().await;
+                let undisturbed = (stage.perform(op, second).await, stage.export_tree());
+                if undisturbed.0.is_err() {
+                    failures.push(format!(
+                        "{op:?}{handle} does not work to begin with: {:?}",
+                        undisturbed.0
+                    ));
+                    continue;
+                }
+
+                for decoy in decoys_for(op) {
+                    let outcome = with_the_object_exchanged(op, second, decoy, &undisturbed).await;
+                    if let Err(found) = outcome {
+                        let held = held_by(op, second);
+                        failures.push(format!(
+                            "{op:?}{handle}, with {decoy:?} at the path of the {held:?} it held: {found}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Twenty operations, two of them with two handles.
+        assert_eq!(cases, 22);
+        assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 }
