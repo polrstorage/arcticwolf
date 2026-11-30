@@ -67,6 +67,21 @@ impl WccData {
     }
 }
 
+/// `REMOVE3res` (RFC 1813 §3.3.12). Its success and failure arms carry the
+/// same data, so one struct covers both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveReply {
+    pub status: nfsstat3,
+    pub dir_wcc: WccData,
+}
+
+impl NfsReply for RemoveReply {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        (self.status as i32).pack(out)?;
+        self.dir_wcc.encode(out)
+    }
+}
+
 /// `RMDIR3res` (RFC 1813 §3.3.13). Its success and failure arms carry the
 /// same data, so one struct covers both.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +128,52 @@ mod tests {
             mtime: time(2),
             ctime: time(3),
         }
+    }
+
+    #[test]
+    fn remove_reply_without_attributes_is_the_status_and_two_absent_markers() {
+        let reply = RemoveReply {
+            status: nfsstat3::NFS3ERR_NOENT,
+            dir_wcc: WccData {
+                before: None,
+                after: None,
+            },
+        };
+        #[rustfmt::skip]
+        assert_eq!(encoded(&reply), [
+            0, 0, 0, 2, // NFS3ERR_NOENT
+            0, 0, 0, 0, // before: absent
+            0, 0, 0, 0, // after: absent
+        ]);
+    }
+
+    /// What `dir_wcc` itself looks like is pinned by the `wcc_data_*` tests
+    /// below; this one pins where REMOVE puts it.
+    #[test]
+    fn remove_reply_is_the_status_followed_by_dir_wcc() {
+        let dir_wcc = WccData {
+            before: Some(WccAttr {
+                size: 4096,
+                mtime: nfstime3 {
+                    seconds: 2,
+                    nseconds: 0,
+                },
+                ctime: nfstime3 {
+                    seconds: 3,
+                    nseconds: 0,
+                },
+            }),
+            after: Some(directory_attributes()),
+        };
+        let mut expected = vec![0, 0, 0, 0]; // NFS3_OK
+        dir_wcc.encode(&mut expected).unwrap();
+        assert_eq!(expected.len(), 4 + (4 + 24) + (4 + 84));
+
+        let reply = RemoveReply {
+            status: nfsstat3::NFS3_OK,
+            dir_wcc,
+        };
+        assert_eq!(encoded(&reply), expected);
     }
 
     #[test]

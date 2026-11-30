@@ -138,7 +138,9 @@ pub async fn dispatch(
         }
         12 => {
             // REMOVE - remove file
-            remove::handle_remove(xid, args_data, backend, cred).await
+            let args = NfsMessage::deserialize_remove3args(args_data)?;
+            let reply = remove::handle_remove(&args, backend, cred).await;
+            to_rpc_reply(xid, &reply)
         }
         13 => {
             // RMDIR - remove directory
@@ -261,6 +263,50 @@ mod tests {
             .await
             .expect("NULL must succeed");
         assert_eq!(metrics.nfs_ops.null.load(Relaxed), 1);
+    }
+
+    /// REMOVE through the dispatcher: the arguments come off the wire, the
+    /// handler runs, and its typed reply goes back as bytes.
+    #[tokio::test]
+    async fn remove_is_decoded_run_and_encoded() {
+        use crate::fsal::ExportRegistry;
+        use crate::protocol::v3::nfs::{REMOVE3args, fhandle3, filename3};
+        use std::os::unix::fs::PermissionsExt;
+        use xdr_codec::Pack;
+
+        let (backend, dir) = test_backend();
+        std::fs::write(dir.path().join("file"), "data").unwrap();
+        // The export squashes root to nobody: let anyone change the directory.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let mut args = Vec::new();
+        REMOVE3args {
+            dir: fhandle3(backend.root_handle_for("/data").unwrap()),
+            name: filename3("file".to_string()),
+        }
+        .pack(&mut args)
+        .unwrap();
+
+        let reply = dispatch(
+            &make_nfs_call_with_xid(XID, 12),
+            &args,
+            &backend,
+            &Metrics::new(),
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply[..4], XID.to_be_bytes(), "the xid of the call");
+        assert_eq!(reply[24..28], [0, 0, 0, 0], "NFS3_OK after the RPC header");
+        assert_eq!(reply[28..32], [0, 0, 0, 0], "dir_wcc.before: absent");
+        assert_eq!(reply[32..36], [0, 0, 0, 1], "dir_wcc.after: present");
+        assert_eq!(
+            reply.len(),
+            36 + 84,
+            "the directory's fattr3 ends the reply"
+        );
+        assert!(!dir.path().join("file").exists());
     }
 
     /// RMDIR through the dispatcher: the arguments come off the wire, the

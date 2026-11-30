@@ -2,40 +2,24 @@
 //
 // Remove a file from a directory
 
-use anyhow::Result;
-use bytes::BytesMut;
 use tracing::{debug, warn};
 
 use crate::fsal::NfsBackend;
-use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
-use crate::protocol::v3::rpc::RpcMessage;
+use crate::protocol::v3::nfs::{NfsMessage, REMOVE3args, fattr3, nfsstat3};
+use crate::protocol::v3::reply::{RemoveReply, WccData};
 use crate::rpc::auth::Credentials;
 
 /// Handle NFS REMOVE request
 ///
 /// Removes a file from a directory. This operation is atomic - either the file
 /// is removed successfully or the directory is unchanged.
-///
-/// # Arguments
-/// * `xid` - Transaction ID from RPC call
-/// * `args_data` - Serialized REMOVE3args
-/// * `filesystem` - Filesystem instance
-///
-/// # Returns
-/// Serialized RPC reply with REMOVE3res
 pub async fn handle_remove(
-    xid: u32,
-    args_data: &[u8],
+    args: &REMOVE3args,
     filesystem: &dyn NfsBackend,
     cred: &Credentials,
-) -> Result<BytesMut> {
-    debug!("NFS REMOVE: xid={}", xid);
-
-    // Parse arguments
-    let args = NfsMessage::deserialize_remove3args(args_data)?;
-
+) -> RemoveReply {
     debug!(
-        "  dir handle: {} bytes, filename: {}",
+        "NFS REMOVE: dir handle: {} bytes, filename: {}",
         args.dir.0.len(),
         args.name.0
     );
@@ -43,7 +27,7 @@ pub async fn handle_remove(
     // Reject removes against handles whose export is configured read_only.
     if let Err(status) = super::access_check::check_writable(filesystem, &args.dir.0) {
         debug!("REMOVE denied: parent dir belongs to a read-only export");
-        return create_remove_response(xid, status, None);
+        return reply(status, None);
     }
 
     // Removing an entry needs write + search permission on the directory,
@@ -52,14 +36,14 @@ pub async fn handle_remove(
         filesystem,
         &args.dir.0,
         cred,
-        super::perm::WRITE | super::perm::EXEC,
+        super::perm::MODIFY_ENTRIES,
     )
     .await
     {
         Ok(attrs) => attrs,
         Err(status) => {
             debug!("REMOVE denied: {:?}", status);
-            return create_remove_response(xid, status, None);
+            return reply(status, None);
         }
     };
     if let Err(status) =
@@ -67,11 +51,8 @@ pub async fn handle_remove(
             .await
     {
         debug!("REMOVE denied by sticky bit");
-        return create_remove_response(xid, status, Some(NfsMessage::fsal_to_fattr3(&dir_attrs)));
+        return reply(status, Some(NfsMessage::fsal_to_fattr3(&dir_attrs)));
     }
-
-    // Get directory attributes before removal (for wcc_data)
-    let _dir_before = filesystem.getattr(&args.dir.0).await.ok();
 
     // Perform remove operation
     match filesystem.remove(&args.dir.0, &args.name.0).await {
@@ -84,36 +65,19 @@ pub async fn handle_remove(
                 Err(e) => {
                     warn!("Failed to get dir attributes after remove: {}", e);
                     // Continue anyway, removal succeeded
-                    return create_remove_response(xid, nfsstat3::NFS3_OK, None);
+                    return reply(nfsstat3::NFS3_OK, None);
                 }
             };
 
-            create_remove_response(xid, nfsstat3::NFS3_OK, Some(dir_after))
+            reply(nfsstat3::NFS3_OK, Some(dir_after))
         }
         Err(e) => {
             warn!("REMOVE failed for '{}': {}", args.name.0, e);
 
-            // Determine appropriate error code based on error message and IO error kind
-            let error_string = e.to_string();
-            let status = if error_string.contains("not found") || error_string.contains("No such") {
-                nfsstat3::NFS3ERR_NOENT
-            } else if error_string.contains("permission") || error_string.contains("Permission") {
-                nfsstat3::NFS3ERR_ACCES
-            } else if error_string.contains("directory") || error_string.contains("Is a directory")
-            {
-                nfsstat3::NFS3ERR_ISDIR
-            } else {
-                // Try to get std::io::Error from anyhow::Error
-                if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
-                    match io_err.kind() {
-                        std::io::ErrorKind::NotFound => nfsstat3::NFS3ERR_NOENT,
-                        std::io::ErrorKind::PermissionDenied => nfsstat3::NFS3ERR_ACCES,
-                        _ => nfsstat3::NFS3ERR_IO,
-                    }
-                } else {
-                    nfsstat3::NFS3ERR_IO
-                }
-            };
+            // The kind of OS error decides, not what the message says. A
+            // directory comes out as NFS3ERR_ISDIR, the answer of unlink(2),
+            // which RFC 1813 does not list among REMOVE's errors.
+            let status = super::error::backend_error_status(&e);
 
             // Try to get current directory attributes for wcc_data
             let dir_after = filesystem
@@ -122,134 +86,315 @@ pub async fn handle_remove(
                 .ok()
                 .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
 
-            create_remove_response(xid, status, dir_after)
+            reply(status, dir_after)
         }
     }
 }
 
-/// Create REMOVE response
-fn create_remove_response(
-    xid: u32,
-    status: nfsstat3,
-    dir_attr: Option<crate::protocol::v3::nfs::fattr3>,
-) -> Result<BytesMut> {
-    use xdr_codec::Pack;
-
-    let mut buf = Vec::new();
-
-    // 1. nfsstat3 status
-    (status as i32).pack(&mut buf)?;
-
-    // 2. wcc_data (dir_wcc)
-    // wcc_data = pre_op_attr + post_op_attr
-
-    // 2.1 pre_op_attr (before the operation) - we don't track this, so send FALSE
-    false.pack(&mut buf)?; // pre_op_attr: attributes_follow = FALSE
-
-    // 2.2 post_op_attr (after the operation)
-    match dir_attr {
-        Some(attr) => {
-            true.pack(&mut buf)?; // post_op_attr: attributes_follow = TRUE
-            attr.pack(&mut buf)?;
-        }
-        None => {
-            false.pack(&mut buf)?; // post_op_attr: attributes_follow = FALSE
-        }
-    }
-
-    let res_data = BytesMut::from(&buf[..]);
-
-    debug!(
-        "REMOVE response: status={:?}, response size: {} bytes",
+/// The reply for `status`. The directory's attributes from before the call
+/// are never reported, only those from after it when they are known.
+fn reply(status: nfsstat3, dir_after: Option<fattr3>) -> RemoveReply {
+    RemoveReply {
         status,
-        res_data.len()
-    );
-
-    RpcMessage::create_success_reply_with_data(xid, res_data)
+        dir_wcc: WccData {
+            before: None,
+            after: dir_after,
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsal::faulty::{FaultyBackend, Op};
     use crate::fsal::local::LocalFilesystem;
+    use crate::fsal::{FileHandle, Filesystem};
+    use crate::protocol::v3::nfs::{fhandle3, filename3};
     use std::fs;
-    use std::path::PathBuf;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::time::{Duration, SystemTime};
+    use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn test_remove_file() {
-        // Create test directory
-        let test_dir = PathBuf::from("/tmp/nfs_test_remove");
-        let _ = fs::remove_dir_all(&test_dir);
-        fs::create_dir_all(&test_dir).unwrap();
+    /// An export rooted in a fresh temporary directory.
+    fn export() -> (TempDir, LocalFilesystem) {
+        let root = TempDir::new().unwrap();
+        let fs = LocalFilesystem::new(root.path().to_str().unwrap().to_string(), 1).unwrap();
+        (root, fs)
+    }
 
-        // Create test file
-        let test_file = test_dir.join("test_file.txt");
-        fs::write(&test_file, "test content").unwrap();
+    /// REMOVE of `name` in the directory `dir` names.
+    fn remove_args(dir: Vec<u8>, name: &str) -> REMOVE3args {
+        REMOVE3args {
+            dir: fhandle3(dir),
+            name: filename3(name.to_string()),
+        }
+    }
 
-        // Create filesystem
-        let fs = LocalFilesystem::new("/tmp/nfs_test_remove".to_string(), 1).unwrap();
+    async fn remove_in_root(fs: &LocalFilesystem, name: &str) -> RemoveReply {
+        let args = remove_args(fs.root_file_handle(), name);
+        handle_remove(&args, fs, &Credentials::root()).await
+    }
 
-        // Get root handle
-        let root_handle = fs.root_file_handle();
+    /// What `handle` names, as a client would be shown it now.
+    async fn attributes(fs: &LocalFilesystem, handle: &FileHandle) -> fattr3 {
+        NfsMessage::fsal_to_fattr3(&fs.getattr(handle).await.unwrap())
+    }
 
-        // Create REMOVE3args manually
-        use xdr_codec::Pack;
-        let mut args_buf = Vec::new();
+    /// The export's root as a client would be shown it now.
+    async fn root_attributes(fs: &LocalFilesystem) -> fattr3 {
+        attributes(fs, &fs.root_file_handle()).await
+    }
 
-        // dir (fhandle3)
-        let fhandle = crate::protocol::v3::nfs::fhandle3(root_handle.clone());
-        fhandle.pack(&mut args_buf).unwrap();
-
-        // name (filename3)
-        let filename = crate::protocol::v3::nfs::filename3("test_file.txt".to_string());
-        filename.pack(&mut args_buf).unwrap();
-
-        // Verify file exists before removal
-        assert!(test_file.exists());
-
-        // Call REMOVE
-        let result = handle_remove(12345, &args_buf, &fs, &Credentials::root()).await;
-        assert!(result.is_ok(), "REMOVE should succeed");
-
-        // Verify file was removed
-        assert!(!test_file.exists(), "File should be removed");
-
-        // Cleanup
-        fs::remove_dir_all(&test_dir).unwrap();
+    /// The names in the export's root, sorted. Listing a directory may move
+    /// its access time, so read `root_attributes` first.
+    fn entries(root: &TempDir) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 
     #[tokio::test]
-    async fn test_remove_nonexistent_file() {
-        // Create test directory
-        let test_dir = PathBuf::from("/tmp/nfs_test_remove_nonexistent");
-        let _ = fs::remove_dir_all(&test_dir);
-        fs::create_dir_all(&test_dir).unwrap();
+    async fn removes_the_file_and_nothing_else() {
+        let (root, fs) = export();
+        fs::write(root.path().join("file"), "data").unwrap();
+        fs::write(root.path().join("other"), "data").unwrap();
+        // Last changed long ago, so that the removal visibly changes it.
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::open(root.path())
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        let parent_before = root_attributes(&fs).await;
 
-        // Create filesystem (file does NOT exist)
-        let fs = LocalFilesystem::new("/tmp/nfs_test_remove_nonexistent".to_string(), 1).unwrap();
+        let reply = remove_in_root(&fs, "file").await;
 
-        // Get root handle
-        let root_handle = fs.root_file_handle();
+        assert_eq!(reply.status, nfsstat3::NFS3_OK);
+        // The parent as it is once the entry is gone, for the client's cache.
+        let parent_after = root_attributes(&fs).await;
+        assert_ne!(parent_after.mtime, parent_before.mtime);
+        assert_eq!(reply.dir_wcc.after, Some(parent_after));
+        assert_eq!(reply.dir_wcc.before, None);
+        assert_eq!(entries(&root), ["other"]);
+    }
 
-        // Create REMOVE3args manually
-        use xdr_codec::Pack;
-        let mut args_buf = Vec::new();
+    #[tokio::test]
+    async fn a_missing_file_is_noent() {
+        let (root, fs) = export();
+        fs::write(root.path().join("other"), "data").unwrap();
+        let parent = root_attributes(&fs).await;
 
-        // dir (fhandle3)
-        let fhandle = crate::protocol::v3::nfs::fhandle3(root_handle.clone());
-        fhandle.pack(&mut args_buf).unwrap();
+        let reply = remove_in_root(&fs, "does_not_exist").await;
 
-        // name (filename3) - nonexistent file
-        let filename = crate::protocol::v3::nfs::filename3("does_not_exist.txt".to_string());
-        filename.pack(&mut args_buf).unwrap();
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_NOENT);
+        // RFC 1813: wcc_data comes back on failure too.
+        assert_eq!(reply.dir_wcc.after, Some(parent));
+        assert_eq!(entries(&root), ["other"]);
+    }
 
-        // Call REMOVE - should fail with NOENT
-        let result = handle_remove(12345, &args_buf, &fs, &Credentials::root()).await;
-        assert!(result.is_ok(), "REMOVE should return response (not crash)");
+    #[tokio::test]
+    async fn the_name_of_a_missing_file_does_not_decide_the_status() {
+        let (_root, fs) = export();
 
-        // TODO: Parse response and verify status is NFS3ERR_NOENT
+        // Nothing by these names exists. What they spell must not matter.
+        let mut statuses = Vec::new();
+        for name in [
+            "Permission denied",
+            "permission.txt",
+            "Is a directory",
+            "directory",
+        ] {
+            statuses.push(remove_in_root(&fs, name).await.status);
+        }
 
-        // Cleanup
-        fs::remove_dir_all(&test_dir).unwrap();
+        assert_eq!(statuses, [nfsstat3::NFS3ERR_NOENT; 4]);
+    }
+
+    /// RFC 1813 leaves it to the server whether REMOVE takes a directory.
+    /// This one refuses, as `unlink(2)` does, and says why with a status
+    /// the RFC does not list for REMOVE.
+    #[tokio::test]
+    async fn a_directory_is_isdir_and_stays() {
+        let (root, fs) = export();
+
+        // The second name must not turn the answer into "no such entry".
+        let mut statuses = Vec::new();
+        for name in ["dir", "not found"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+            let parent = root_attributes(&fs).await;
+
+            let reply = remove_in_root(&fs, name).await;
+
+            statuses.push(reply.status);
+            // The parent did not change, and the client is shown that.
+            assert_eq!(reply.dir_wcc.after, Some(parent), "{name:?}");
+        }
+
+        assert_eq!(statuses, [nfsstat3::NFS3ERR_ISDIR; 2]);
+        assert_eq!(entries(&root), ["dir", "not found"]);
+    }
+
+    #[tokio::test]
+    async fn a_name_longer_than_the_filesystem_allows_is_nametoolong() {
+        let (root, fs) = export();
+        let parent = root_attributes(&fs).await;
+
+        let reply = remove_in_root(&fs, &"x".repeat(256)).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_NAMETOOLONG);
+        assert_eq!(reply.dir_wcc.after, Some(parent));
+        assert!(entries(&root).is_empty());
+    }
+
+    /// Pins one thing: when a removal reaches the backend with a regular
+    /// file as its parent, the "not a directory" of the OS comes back as
+    /// NFS3ERR_NOTDIR, with the attributes of what the handle names.
+    ///
+    /// It does not say that a parent which is not a directory is always
+    /// NFS3ERR_NOTDIR. The permission check runs first and never looks at
+    /// the parent's type: it reads a regular file's x bit as search
+    /// permission. The request gets as far as the backend here only because
+    /// the file is made 0755. With an ordinary 0644 file the same request is
+    /// answered NFS3ERR_ACCES today, which this test leaves unpinned.
+    #[tokio::test]
+    async fn a_regular_file_with_an_x_bit_as_the_parent_is_notdir() {
+        let (root, fs) = export();
+        fs::write(root.path().join("file"), "data").unwrap();
+        fs::set_permissions(root.path().join("file"), fs::Permissions::from_mode(0o755)).unwrap();
+        let file = fs.lookup(&fs.root_file_handle(), "file").await.unwrap();
+        let file_attributes = attributes(&fs, &file).await;
+
+        let args = remove_args(file, "anything");
+        let reply = handle_remove(&args, &fs, &Credentials::root()).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_NOTDIR);
+        // dir_wcc describes the object the request called its directory.
+        assert_eq!(reply.dir_wcc.after, Some(file_attributes));
+        assert_eq!(entries(&root), ["file"]);
+    }
+
+    #[tokio::test]
+    async fn a_caller_without_write_and_search_permission_on_the_parent_is_denied() {
+        let (root, fs) = export();
+        fs::write(root.path().join("file"), "data").unwrap();
+        let owner = fs::metadata(root.path()).unwrap().uid();
+        let stranger = Credentials::sys(owner + 1, owner + 1);
+        let args = remove_args(fs.root_file_handle(), "file");
+
+        // What is left for others: search without write, write without search.
+        for mode in [0o755, 0o752] {
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(mode)).unwrap();
+
+            let reply = handle_remove(&args, &fs, &stranger).await;
+
+            assert_eq!(reply.status, nfsstat3::NFS3ERR_ACCES, "{mode:o}");
+            assert_eq!(entries(&root), ["file"], "{mode:o}");
+        }
+    }
+
+    /// The status is the one `unlink(2)` gives. RFC 1813 does not list it
+    /// for REMOVE.
+    #[tokio::test]
+    async fn in_a_sticky_directory_a_stranger_cannot_remove_the_owners_file() {
+        let (root, fs) = export();
+        fs::write(root.path().join("file"), "data").unwrap();
+        // Anyone may change the entries, but only their own.
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o1777)).unwrap();
+        let owner = fs::metadata(root.path()).unwrap().uid();
+        let stranger = Credentials::sys(owner + 1, owner + 1);
+        let parent = root_attributes(&fs).await;
+
+        let args = remove_args(fs.root_file_handle(), "file");
+        let reply = handle_remove(&args, &fs, &stranger).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_PERM);
+        assert_eq!(reply.dir_wcc.after, Some(parent));
+        assert_eq!(entries(&root), ["file"]);
+    }
+
+    #[tokio::test]
+    async fn an_export_configured_read_only_is_rofs() {
+        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig};
+        use crate::fsal::{ExportRegistry, MultiExportFilesystem};
+
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join("file"), "data").unwrap();
+        let backend = MultiExportFilesystem::build_from_config(&[ExportConfig {
+            name: "/data".to_string(),
+            uid: 1,
+            read_only: true,
+            squash: Default::default(),
+            anonuid: DEFAULT_ANON_ID,
+            anongid: DEFAULT_ANON_ID,
+            backend: BackendConfig::Local {
+                path: root.path().to_path_buf(),
+            },
+        }])
+        .unwrap();
+
+        let args = remove_args(backend.root_handle_for("/data").unwrap(), "file");
+        let reply = handle_remove(&args, &backend, &Credentials::root()).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_ROFS);
+        assert_eq!(entries(&root), ["file"]);
+    }
+
+    /// REMOVE of the existing `file`, with the backend failing the removal
+    /// itself with an OS error of `kind`. Comes with the parent's
+    /// attributes, which a removal that never happened leaves as they were.
+    async fn remove_when_the_backend_fails(kind: ErrorKind) -> (TempDir, fattr3, RemoveReply) {
+        let (root, fs) = export();
+        fs::write(root.path().join("file"), "data").unwrap();
+        let parent = root_attributes(&fs).await;
+        let args = remove_args(fs.root_file_handle(), "file");
+        let backend = FaultyBackend::new(fs);
+        backend.fail(Op::Remove, kind);
+
+        let reply = handle_remove(&args, &backend, &Credentials::root()).await;
+        (root, parent, reply)
+    }
+
+    #[tokio::test]
+    async fn the_os_refusing_the_removal_is_acces() {
+        let (root, parent, reply) =
+            remove_when_the_backend_fails(ErrorKind::PermissionDenied).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_ACCES);
+        // The parent did not change, and the client is shown that.
+        assert_eq!(reply.dir_wcc.after, Some(parent));
+        assert_eq!(entries(&root), ["file"]);
+    }
+
+    #[tokio::test]
+    async fn a_failing_disk_is_io() {
+        let (root, parent, reply) = remove_when_the_backend_fails(ErrorKind::Other).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_IO);
+        assert_eq!(reply.dir_wcc.after, Some(parent));
+        assert_eq!(entries(&root), ["file"]);
+    }
+
+    #[tokio::test]
+    async fn a_filesystem_mounted_read_only_is_rofs() {
+        let (root, parent, reply) =
+            remove_when_the_backend_fails(ErrorKind::ReadOnlyFilesystem).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_ROFS);
+        assert_eq!(reply.dir_wcc.after, Some(parent));
+        assert_eq!(entries(&root), ["file"]);
+    }
+
+    #[tokio::test]
+    async fn a_parent_handle_nobody_issued_is_stale() {
+        let (_root, fs) = export();
+        let args = remove_args(vec![0xAB; 32], "anything");
+
+        let reply = handle_remove(&args, &fs, &Credentials::root()).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_STALE);
+        assert_eq!(reply.dir_wcc.after, None);
     }
 }
