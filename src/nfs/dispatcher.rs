@@ -191,8 +191,14 @@ mod tests {
     /// through `deserialize_call` so the test stays independent of the
     /// xdrgen field naming (mirrors `mount::mnt`'s `make_mnt_call`).
     fn make_nfs_call(proc_: u32) -> rpc_call_msg {
+        make_nfs_call_with_xid(0, proc_)
+    }
+
+    /// [`make_nfs_call`] numbered `xid`, for the tests that look for the
+    /// call's xid in the reply.
+    fn make_nfs_call_with_xid(xid: u32, proc_: u32) -> rpc_call_msg {
         let mut buf = Vec::with_capacity(48);
-        buf.extend_from_slice(&0u32.to_be_bytes()); // xid
+        buf.extend_from_slice(&xid.to_be_bytes());
         buf.extend_from_slice(&0u32.to_be_bytes()); // mtype = CALL
         buf.extend_from_slice(&2u32.to_be_bytes()); // rpcvers
         buf.extend_from_slice(&100003u32.to_be_bytes()); // NFS program
@@ -204,6 +210,9 @@ mod tests {
         }
         RpcMessage::deserialize_call(&buf).expect("synthetic call must deserialize")
     }
+
+    /// An xid no reply carries by accident: not zero, and no two bytes alike.
+    const XID: u32 = 0x0a0b_0c0d;
 
     /// A real single-export `MultiExportFilesystem` rooted at a tempdir. The
     /// per-op counter is bumped before the handler runs, so the handlers can
@@ -277,7 +286,7 @@ mod tests {
         .unwrap();
 
         let reply = dispatch(
-            &make_nfs_call(13),
+            &make_nfs_call_with_xid(XID, 13),
             &args,
             &backend,
             &Metrics::new(),
@@ -286,6 +295,7 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(reply[..4], XID.to_be_bytes(), "the xid of the call");
         assert_eq!(reply[24..28], [0, 0, 0, 0], "NFS3_OK after the RPC header");
         assert!(!dir.path().join("empty").exists());
     }
