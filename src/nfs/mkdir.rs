@@ -221,17 +221,16 @@ mod tests {
     use super::*;
     use crate::fsal::local::LocalFilesystem;
     use std::fs;
-    use std::path::PathBuf;
 
     #[tokio::test]
     async fn test_mkdir() {
         // Create test directory
-        let test_dir = PathBuf::from("/tmp/nfs_test_mkdir");
-        let _ = fs::remove_dir_all(&test_dir);
+        let temp = tempfile::TempDir::new().unwrap();
+        let test_dir = temp.path().join("nfs_test_mkdir");
         fs::create_dir_all(&test_dir).unwrap();
 
         // Create filesystem
-        let fs = LocalFilesystem::new("/tmp/nfs_test_mkdir".to_string(), 1).unwrap();
+        let fs = LocalFilesystem::new(&test_dir, 1).unwrap();
 
         // Get root handle
         let root_handle = fs.root_file_handle();
@@ -285,15 +284,15 @@ mod tests {
     #[tokio::test]
     async fn test_mkdir_already_exists() {
         // Create test directory
-        let test_dir = PathBuf::from("/tmp/nfs_test_mkdir_exists");
-        let _ = fs::remove_dir_all(&test_dir);
+        let temp = tempfile::TempDir::new().unwrap();
+        let test_dir = temp.path().join("nfs_test_mkdir_exists");
         fs::create_dir_all(&test_dir).unwrap();
 
         // Create the directory beforehand
         fs::create_dir(test_dir.join("existingdir")).unwrap();
 
         // Create filesystem
-        let fs = LocalFilesystem::new("/tmp/nfs_test_mkdir_exists".to_string(), 1).unwrap();
+        let fs = LocalFilesystem::new(&test_dir, 1).unwrap();
 
         // Get root handle
         let root_handle = fs.root_file_handle();

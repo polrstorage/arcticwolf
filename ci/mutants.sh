@@ -59,7 +59,8 @@ else
   echo "mutants: source lines changed since ${base_ref}"
 fi
 
-if ! "${EARTHLY}" --secret-file "mutants_diff=${change}" +mutants --ARGS="${args}" \
+# -P: the RUN that executes the tests is privileged (see the Earthfile).
+if ! "${EARTHLY}" -P --secret-file "mutants_diff=${change}" +mutants --ARGS="${args}" \
   >"${log}" 2>&1; then
   echo "mutants: the build failed" >&2
   sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "${log}" | tail -n 30 >&2

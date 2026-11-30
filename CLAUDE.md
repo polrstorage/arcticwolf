@@ -20,6 +20,12 @@ make mutants  # changes to the code that no unit test would notice
 make nfstest  # Full NFS integration test on Apple `container`
 ```
 
+The tests (`make test`, `make verify`, `make mutants`) run in a privileged
+Earthly `RUN` (`earthly -P`), and each test binary gets a `TMPDIR` on a tmpfs.
+Opening a file by its kernel handle (`open_by_handle_at(2)`) needs
+`CAP_DAC_READ_SEARCH`, and the container's overlayfs cannot decode handles.
+In a test build an export elsewhere is not built, and the error says why.
+
 ### Integration test (Apple `container`)
 
 `make nfstest` runs the end-to-end NFSv3 test entirely on Apple's `container`

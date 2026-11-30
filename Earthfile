@@ -32,16 +32,41 @@ common:
     # Copy Rust integration tests
     COPY tests ./tests
 
+# TEST_RUN_NOTE: the RUNs that execute the tests (+test, +mutants) are
+# `--privileged` and give every test binary a TMPDIR on a tmpfs. Files are
+# to be named by their kernel handle (name_to_handle_at(2) and
+# open_by_handle_at(2)): opening one needs CAP_DAC_READ_SEARCH, which
+# Earthly cannot grant alone, and a filesystem that can decode handles,
+# which the container's overlayfs cannot. Every export a test creates is a
+# tempfile::TempDir, which follows TMPDIR. Only the test binaries get it,
+# through a cargo runner: rustc and cargo-mutants' copies of the tree stay
+# on disk, where they do not fill the tmpfs (memory). Earthly runs
+# `--privileged` only with `-P`, which `make test` and ci/mutants.sh pass.
+# +build and +lint stay unprivileged; +test compiles unprivileged too.
+# In a test build an export is not built where handles do not work
+# (src/fsal/local/handle_probe.rs), and test_environment.rs there checks
+# the environment; both name what is missing.
+test-env:
+    FROM +common
+    RUN printf '%s\n' '[target."cfg(all())"]' \
+            'runner = ["env", "TMPDIR=/run/test-tmp"]' \
+            >>"${CARGO_HOME}/config.toml"
+
 # earthly +build
 build:
     FROM +common
     RUN cargo build --release
     SAVE ARTIFACT target/release/arcticwolf AS LOCAL build/release/arcticwolf
 
-# earthly +test
+# earthly -P +test
+# Privileged, with TMPDIR on a tmpfs: see TEST_RUN_NOTE above.
 test:
-    FROM +common
-    RUN cargo test
+    FROM +test-env
+    # Compiled unprivileged: build scripts and proc macros run without
+    # capabilities. The privileged RUN runs what is built (and rustdoc,
+    # which gathers the doctests; no build script runs there).
+    RUN cargo test --no-run
+    RUN --privileged --mount=type=tmpfs,target=/run/test-tmp cargo test
 
 # earthly +lint
 lint:
@@ -50,18 +75,23 @@ lint:
     RUN cargo fmt -- --check
     RUN cargo clippy -- -D warnings
 
-# earthly --secret-file mutants_diff=<diff> +mutants --ARGS="--in-diff /tmp/mutants.diff"
+# earthly -P --secret-file mutants_diff=<diff> +mutants --ARGS="--in-diff /tmp/mutants.diff"
 # Mutation testing. Run it through `make mutants` (ci/mutants.sh), which
 # prepares the diff and trims the output.
 mutants:
-    FROM +common
+    FROM +test-env
     RUN cargo install cargo-mutants --locked --version 27.1.0
     COPY --if-exists .cargo/mutants.toml .cargo/mutants.toml
     ARG ARGS=""
     # Each mutant meets the unit tests only: they take a second, the
     # integration suites far longer. cargo-mutants exits non-zero when a
     # mutant survives; ci/mutants.sh takes the verdict from the output.
-    RUN --no-cache --mount=type=secret,id=mutants_diff,target=/tmp/mutants.diff \
+    # Privileged, with TMPDIR on a tmpfs, like +test (see TEST_RUN_NOTE).
+    # Unlike +test it cannot compile unprivileged first: cargo-mutants
+    # builds and tests every mutant in this one command, so the build
+    # scripts and proc macros of each mutant's build run privileged too.
+    RUN --no-cache --privileged --mount=type=tmpfs,target=/run/test-tmp \
+        --mount=type=secret,id=mutants_diff,target=/tmp/mutants.diff \
         cargo mutants $ARGS --no-shuffle -j 2 -- --lib || true
 
 # earthly +lockfile
