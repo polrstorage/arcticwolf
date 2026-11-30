@@ -70,9 +70,12 @@ fi
 report="$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "${log}" | sed -nE 's/^ *\+mutants \| //p')"
 summary="$(printf '%s\n' "${report}" | grep -E '^[0-9]+ mutants? tested' || true)"
 found="$(printf '%s\n' "${report}" | grep -E '^Found [0-9]+ mutants? to test' || true)"
+# What cargo-mutants 27.1.0 prints, with no "Found" line, for a change under
+# src that is test code only.
+unmutable="$(printf '%s\n' "${report}" | grep -E '^ *INFO No mutants to filter$' || true)"
 
 if [ -z "${summary}" ]; then
-  if printf '%s\n' "${found}" | grep -q '^Found 0 '; then
+  if [ -n "${unmutable}" ] || printf '%s\n' "${found}" | grep -q '^Found 0 '; then
     echo "mutants: nothing in this change can be mutated"
     exit 0
   fi
