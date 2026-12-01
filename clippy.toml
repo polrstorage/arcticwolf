@@ -1,0 +1,12 @@
+# The process umask is set once, at startup (`startup::clear_umask`, which
+# expects this lint), and nowhere else: it is process-global, and set while
+# requests are served it cuts the mode of whatever another thread creates.
+# `tests/test_architecture.rs` holds test code to the same rule.
+# `allow-invalid`: `nix::sys::stat::umask` exists only with nix's `fs`
+# feature, which this crate does not enable; it stays listed for the day
+# it does.
+disallowed-methods = [
+    { path = "libc::umask", reason = "the umask is set only by startup::clear_umask" },
+    { path = "nix::sys::stat::umask", reason = "the umask is set only by startup::clear_umask", allow-invalid = true },
+    { path = "rustix::process::umask", reason = "the umask is set only by startup::clear_umask" },
+]

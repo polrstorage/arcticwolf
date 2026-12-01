@@ -23,6 +23,9 @@ common:
     # Copy build script for XDR type generation
     COPY build.rs ./
 
+    # Clippy's configuration (the calls shipping code may not make)
+    COPY clippy.toml ./
+
     # Copy XDR protocol specifications
     COPY xdr ./xdr
 

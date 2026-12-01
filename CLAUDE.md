@@ -284,6 +284,17 @@ Optional fields:
 and the server then refuses to start when the handle key cannot be read, or
 an export's handles cannot be served.
 
+### The umask the daemon is started under is ignored
+
+The first thing the daemon does is clear its umask (`startup::clear_umask`),
+as Linux nfsd's threads do (fs/nfsd/nfssvc.c): a client's new file, directory
+or device gets the mode the client asked for (its own umask already applied),
+not one cut by the umask of whoever started the server. The audit log is made
+`0640` and the admin socket gets `socket_mode`, whatever that umask was. A
+umask set before `exec` (as `nfstest/server/Dockerfile` does) still applies to
+what the shell makes before it, such as the handle key file. Nothing else sets
+the umask: clippy (`clippy.toml`) and `tests/test_architecture.rs` refuse it.
+
 ### Removed: `[fsal]`
 
 The single-export `[fsal]` section from earlier versions has been removed. Because the

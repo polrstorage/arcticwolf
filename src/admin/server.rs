@@ -32,10 +32,19 @@ use crate::shutdown::{InFlight, InFlightGuard};
 /// MUST not let a blocked `send` keep the connection task alive forever.
 const ERROR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Bind the admin Unix domain socket described by `socket_path` and apply
-/// `socket_mode` via `chmod(2)`. Fails fast if the parent directory does
-/// not exist or is not writable so the operator sees a clear startup
-/// error rather than a vague "bind failed" deep in the listener.
+/// Bind the admin Unix domain socket at `socket_path` with the mode
+/// `socket_mode`. Fails fast if the parent directory does not exist, so
+/// the operator sees a clear startup error rather than a vague "bind
+/// failed" deep in the listener; one the daemon may not write to fails the
+/// bind, whose error names the socket's path and says "Permission denied".
+///
+/// The socket file is made with `socket_mode` and never has another mode:
+/// `bind(2)` makes it with the mode of the socket's own inode less the
+/// umask (net/unix/af_unix.c, `unix_bind_bsd`), that inode is given
+/// `socket_mode` before the bind ([`bind_with_mode`]), and the daemon runs
+/// with no umask (`startup::clear_umask`). No `chmod(2)` follows, so there
+/// is no moment with any other mode. Nothing here reads or changes the
+/// umask.
 pub fn bind_admin_socket(socket_path: &Path, socket_mode: u32) -> Result<UnixListener> {
     let parent = socket_path.parent().ok_or_else(|| {
         anyhow::anyhow!(
@@ -49,28 +58,6 @@ pub fn bind_admin_socket(socket_path: &Path, socket_mode: u32) -> Result<UnixLis
             "admin socket parent directory {} does not exist (refusing to start with [admin] enabled = true)",
             parent.display(),
         );
-    }
-
-    // Probe writability by attempting to create a tempfile-like path next
-    // to the target socket. This catches the common "directory exists but
-    // daemon user lacks write permission" case before bind() returns a
-    // less informative EACCES.
-    if !parent.as_os_str().is_empty() {
-        let writability_probe =
-            parent.join(format!(".arcticwolf-admin-probe-{}", std::process::id()));
-        match std::fs::File::create(&writability_probe) {
-            Ok(_) => {
-                let _ = std::fs::remove_file(&writability_probe);
-            }
-            Err(err) => {
-                anyhow::bail!(
-                    "admin socket parent directory {} is not writable: {} \
-                     (refusing to start with [admin] enabled = true)",
-                    parent.display(),
-                    err,
-                );
-            }
-        }
     }
 
     // Remove a stale socket file from a previous run, if any. We only
@@ -100,40 +87,8 @@ pub fn bind_admin_socket(socket_path: &Path, socket_mode: u32) -> Result<UnixLis
         }
     }
 
-    // Close the bind→chmod race window. `UnixListener::bind` creates the
-    // socket file using the process umask, which on a typical system leaves
-    // a brief window where the socket is reachable by other local users
-    // before `set_permissions` tightens it down to `socket_mode`. Saving the
-    // umask, narrowing it to 0o077 for just the bind, and restoring it
-    // afterwards bounds that window to a no-op for non-owner principals.
-    // The subsequent `set_permissions` is still required: umask only
-    // *removes* bits, so any non-default `socket_mode` (e.g. 0o640 with
-    // group access) still needs an explicit chmod to set the exact mode.
-    //
-    // SAFETY: `umask(2)` is a process-global syscall. We capture the prior
-    // value and restore it immediately after `bind` returns, so any
-    // concurrent thread observes the relaxed mask only for the duration of
-    // a single `bind` call. There is no other safe wrapper in `libc`/`nix`
-    // for this; the operation is inherently `unsafe` because it mutates
-    // process state visible to all threads.
-    let saved_umask = unsafe { libc::umask(0o077) };
-    let listener_result = UnixListener::bind(socket_path);
-    // SAFETY: restores the mask captured above; same reasoning applies.
-    unsafe {
-        libc::umask(saved_umask);
-    }
-    let listener = listener_result
+    let listener = bind_with_mode(socket_path, socket_mode)
         .with_context(|| format!("failed to bind admin socket at {}", socket_path.display()))?;
-
-    use std::os::unix::fs::PermissionsExt;
-    let permissions = std::fs::Permissions::from_mode(socket_mode);
-    std::fs::set_permissions(socket_path, permissions).with_context(|| {
-        format!(
-            "failed to chmod admin socket {} to {:o}",
-            socket_path.display(),
-            socket_mode,
-        )
-    })?;
 
     info!(
         "admin socket bound at {} (mode {:o})",
@@ -141,6 +96,28 @@ pub fn bind_admin_socket(socket_path: &Path, socket_mode: u32) -> Result<UnixLis
         socket_mode,
     );
     Ok(listener)
+}
+
+/// A Unix stream socket bound at `path` and listening, whose file is made
+/// with `mode` less the umask: the socket's inode is given `mode`
+/// (`fchmod(2)`) before `bind(2)` makes the file from it. The path is
+/// held to the same limit as a plain bind's (`sun_path`, 107 bytes).
+fn bind_with_mode(path: &Path, mode: u32) -> std::io::Result<UnixListener> {
+    use nix::sys::socket::{
+        AddressFamily, Backlog, SockFlag, SockType, UnixAddr, bind, listen, socket,
+    };
+    use std::os::fd::AsRawFd;
+    let socket = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        // Non-blocking, as tokio takes it.
+        SockFlag::SOCK_CLOEXEC.union(SockFlag::SOCK_NONBLOCK),
+        None,
+    )?;
+    rustix::fs::fchmod(&socket, rustix::fs::Mode::from_raw_mode(mode))?;
+    bind(socket.as_raw_fd(), &UnixAddr::new(path)?)?;
+    listen(&socket, Backlog::MAXCONN)?;
+    UnixListener::from_std(std::os::unix::net::UnixListener::from(socket))
 }
 
 /// Best-effort RAII unlink of the admin socket file. Removing the socket on
@@ -502,42 +479,124 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn bind_admin_socket_applies_mode_even_under_permissive_umask() {
-        // The bind→chmod sequence has a microsecond race window: between
-        // `UnixListener::bind` (which creates the socket file using the
-        // process umask) and `set_permissions` (which tightens it down),
-        // any other local process could `connect(2)` to it. To shrink that
-        // window we tighten the umask to 0o077 across the bind. This test
-        // pins the operator-facing invariant: with an artificially
-        // permissive umask (0o000 — every bit allowed) the resulting
-        // socket must still end up at the requested mode rather than the
-        // umask-derived `0o777`.
-        //
-        // SAFETY: `umask` is process-global; `cargo test` may run other
-        // tests in parallel threads. We save the prior value and restore
-        // it on the way out. Concurrent calls in `bind_admin_socket` from
-        // other test threads also save+restore around their own bind, so
-        // the only observable effect on this test is at most a brief
-        // intermediate change; the post-bind `chmod` ensures the final
-        // mode is precise regardless.
+    /// What inotify says happened in a directory: each event's mask and
+    /// the name it is about.
+    struct Watch {
+        fd: std::os::fd::OwnedFd,
+    }
+
+    impl Watch {
+        fn new(dir: &Path) -> Self {
+            use std::os::fd::FromRawFd;
+            use std::os::unix::ffi::OsStrExt;
+            // SAFETY: inotify_init1 takes no pointer; a negative result is
+            // checked before the descriptor is owned.
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: `fd` is a new descriptor no one else owns.
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+            use std::os::fd::AsRawFd;
+            // SAFETY: `path` is a NUL-terminated string that outlives the call.
+            let watch = unsafe {
+                libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), libc::IN_ALL_EVENTS)
+            };
+            assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+            Self { fd }
+        }
+
+        /// The events so far, in order.
+        fn events(&self) -> Vec<(u32, String)> {
+            use std::io::Read;
+            let mut file = std::fs::File::from(self.fd.try_clone().unwrap());
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("reading inotify events: {error}"),
+                }
+            }
+            let mut events = Vec::new();
+            let mut at = 0;
+            while at < bytes.len() {
+                let word =
+                    |from: usize| u32::from_ne_bytes(bytes[from..from + 4].try_into().unwrap());
+                let (mask, len) = (word(at + 4), word(at + 12) as usize);
+                let name = &bytes[at + 16..at + 16 + len];
+                let name = name.split(|byte| *byte == 0).next().unwrap();
+                events.push((mask, String::from_utf8_lossy(name).into_owned()));
+                at += 16 + len;
+            }
+            events
+        }
+    }
+
+    /// The admin socket file is made with `socket_mode` and has no other
+    /// mode, ever: at its path inotify sees it made (`IN_CREATE`) and
+    /// nothing else, no `IN_ATTRIB`, so the mode it has afterwards, 0640, is
+    /// the mode it was made with. In a daemon started under a permissive
+    /// and under a restrictive umask alike (0640 is asked for, which 077
+    /// would cut): each child is started under its umask and clears it as
+    /// the daemon does (`test_children::under_umasks`); this process's
+    /// umask is not changed.
+    #[test]
+    fn the_admin_socket_is_made_with_its_mode_under_any_umask() {
+        let test = "admin::server::tests::the_admin_socket_is_made_with_its_mode_under_any_umask";
+        let Some(mask) = crate::test_children::under_umasks(test, &["000", "077"]) else {
+            return;
+        };
         use std::os::unix::fs::PermissionsExt;
-        let saved_umask = unsafe { libc::umask(0o000) };
-        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
         let socket_path = dir.path().join("admin.sock");
-        let bind_result = bind_admin_socket(&socket_path, 0o600);
+        let watch = Watch::new(dir.path());
+        let _listener = bind_admin_socket(&socket_path, 0o640).unwrap();
+        let events = watch.events();
+        let at_its_path: Vec<u32> = events
+            .iter()
+            .filter(|(_, name)| name == "admin.sock")
+            .map(|(event, _)| *event)
+            .collect();
+        assert_eq!(at_its_path, vec![libc::IN_CREATE], "{events:?}");
         let mode = std::fs::metadata(&socket_path)
-            .expect("stat socket")
+            .unwrap()
             .permissions()
             .mode()
-            & 0o777;
-        unsafe {
-            libc::umask(saved_umask);
-        }
-        let _listener = bind_result.expect("bind admin sock");
-        assert_eq!(
-            mode, 0o600,
-            "socket mode must match `socket_mode`, not be derived from the relaxed process umask; got {mode:o}",
+            & 0o7777;
+        assert_eq!(mode, 0o640, "started under umask {mask:03o}");
+        std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+    }
+
+    /// A socket path as long as a plain `bind(2)` takes (107 bytes, the
+    /// size of `sun_path` less its NUL) binds; one byte longer fails, as a
+    /// plain bind does, and the error names the path.
+    #[tokio::test]
+    async fn bind_admin_socket_takes_the_paths_a_plain_bind_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        // A path of `length` bytes in `dir`, its name made of `letter`.
+        let path = |length: usize, letter: &str| {
+            dir.path()
+                .join(letter.repeat(length - dir.path().as_os_str().len() - 1))
+        };
+        assert_eq!(path(107, "s").as_os_str().len(), 107);
+
+        let _plain = std::os::unix::net::UnixListener::bind(path(107, "p")).unwrap();
+        let _listener = bind_admin_socket(&path(107, "s"), 0o600).unwrap();
+        std::os::unix::net::UnixStream::connect(path(107, "s")).unwrap();
+
+        std::os::unix::net::UnixListener::bind(path(108, "p")).unwrap_err();
+        let too_long = path(108, "s");
+        let error = bind_admin_socket(&too_long, 0o600).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&too_long.display().to_string()),
+            "{error:#}"
         );
     }
 
@@ -545,10 +604,9 @@ mod tests {
     async fn bind_admin_socket_sets_requested_mode() {
         // The chmod step is what gives operators the `0o600` permission
         // they configured. Round-trip the mode through `stat(2)` so a
-        // future refactor (eg. moving to `bind_with_mode`) can't silently
-        // drop the chmod. `bind_admin_socket` is itself synchronous but
-        // it calls `tokio::net::UnixListener::bind` which requires an
-        // active Tokio reactor — `#[tokio::test]` supplies one.
+        // future refactor can't silently drop it. `bind_admin_socket` is
+        // itself synchronous but it registers the listener with the Tokio
+        // reactor, which `#[tokio::test]` supplies.
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let socket_path = dir.path().join("admin.sock");
@@ -583,6 +641,7 @@ mod tests {
         );
         let _listener = bind_admin_socket(&socket_path, 0o600)
             .expect("bind_admin_socket must recover from a stale socket file");
+        std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
     }
 
     #[tokio::test]
@@ -609,6 +668,28 @@ mod tests {
             contents, b"hello",
             "daemon must leave the existing non-socket file untouched",
         );
+    }
+
+    /// A symbolic link at the socket's path is refused, the link and what
+    /// it points at left as they are; a dangling one too, by the bind,
+    /// which does not follow it.
+    #[tokio::test]
+    async fn bind_admin_socket_refuses_a_symbolic_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"hello").unwrap();
+        for (name, to) in [
+            ("link", target.clone()),
+            ("dangling", dir.path().join("nowhere")),
+        ] {
+            let socket_path = dir.path().join(name);
+            std::os::unix::fs::symlink(&to, &socket_path).unwrap();
+            bind_admin_socket(&socket_path, 0o600).unwrap_err();
+            let link = std::fs::symlink_metadata(&socket_path).unwrap();
+            assert!(link.file_type().is_symlink(), "{name}");
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+        assert!(!dir.path().join("nowhere").exists());
     }
 
     /// End-to-end wire test: bind a socket in a tempdir, connect a client,

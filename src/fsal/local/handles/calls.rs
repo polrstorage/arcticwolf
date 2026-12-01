@@ -40,9 +40,8 @@ const CREATE_NEW: OFlags = OFlags::WRONLY
     .union(OFlags::EXCL)
     .union(OFlags::CLOEXEC);
 
-/// How a directory is opened to be listed, or a new one to have its owner
-/// and mode set: for reading, as the directory it has to be, the entry
-/// itself and never what a link there points at.
+/// How a directory is opened to be listed: for reading, as the directory
+/// it has to be, the entry itself and never what a link there points at.
 const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -70,37 +69,124 @@ pub(in crate::fsal::local) fn meta(dir: &Pinned, name: &EntryName) -> io::Result
     open(dir, name, HOLD)?.metadata()
 }
 
-/// Owner, then mode, through the descriptor of an object just made.
-fn settle(file: &fs::File, mode: u32, owner: Option<Owner>) -> io::Result<()> {
-    if let Some(owner) = owner {
-        chown_new(file, owner);
+// The mode of a new object
+//
+// Each object is made with the mode the client asked for, in the call
+// that makes it (`openat`, `mkdirat`, `mknodat`), and the kernel decides
+// the rest as it does for any process: what `mkdir(2)` drops, the set-gid
+// a directory inherits, a default ACL. That is what nfsd does: the mode
+// goes into `vfs_create` / `vfs_mkdir` / `vfs_mknod` (fs/nfsd/vfs.c,
+// `nfsd_create_locked`; fs/nfsd/nfs3proc.c, `nfsd3_create_file`) and is
+// never set again: "Mode has already been set by file creation"
+// (`nfsd_create_setattr`). The daemon's umask is none
+// (`startup::clear_umask`), as nfsd's threads' is, so nothing cuts it.
+//
+// Where we differ from nfsd: nfsd makes the object as the client (its
+// fsuid and fsgid), we make it as the daemon and then give it to the
+// client (`chown_new`). Two things follow, for what is not a directory:
+//
+// - giving it to another owner clears its set-uid bit, and its set-gid
+//   bit when it is group-executable (fs/open.c, `chown_common`;
+//   fs/attr.c, `setattr_should_drop_sgid`); made as the client it would
+//   have kept them;
+// - made with them, it would be, until the chown, set-id to the daemon's
+//   user (root): a probe saw a new `CREATE 04755` as root's and set-uid
+//   688 times in 2000.
+//
+// So a file or a special file is made with the mode asked for less its
+// set-uid and set-gid bits, given to its owner, and only then given those
+// bits ([`hand_over`]), on top of whatever mode the kernel gave it (a
+// default ACL's mask included). A directory takes the whole mode: mkdir(2)
+// drops set-id bits itself and a chown leaves a directory's mode alone.
+// Not matched: a client that is not in the group of a set-gid directory,
+// making a group-executable set-gid file in it, has the set-gid dropped by
+// nfsd's kernel (fs/inode.c, `mode_strip_sgid`: nfsd drops CAP_FSETID for
+// a client that is not root, fs/nfsd/auth.c); here it is kept.
+//
+// Until the chown the object is the daemon's user's, with the permission
+// bits it ends with.
+//
+// When a step after the making fails, the object stays and the error is
+// the reply, as nfsd leaves it: it does not undo the `vfs_create` when
+// `nfsd_create_setattr` fails (fs/nfsd/vfs.c, `nfsd_create_locked`).
+//
+// NFSv4 (RFC 8881) sends `mode` in CREATE and OPEN as an attribute, which
+// carries over unchanged. `mode_umask` (RFC 8275, section 5) also sends
+// the client's umask, to be applied only where the parent directory has
+// no inheritable ACEs: nfsd sets its thread's umask to the client's
+// around the create and lets the kernel decide (fs/nfsd/nfs4proc.c,
+// `do_open_lookup` and `nfsd4_create`). A process-global umask cannot be
+// set per request, so an NFSv4 front end has to work that out itself and
+// pass the mode it comes to.
+
+/// The set-uid and set-gid bits.
+const SET_ID: Mode = Mode::SUID.union(Mode::SGID);
+
+/// The bits of a client's mode that a creating call takes: permissions,
+/// sticky, set-uid and set-gid, never a file type.
+fn asked(mode: u32) -> Mode {
+    Mode::from_raw_mode(mode)
+}
+
+/// What a file or a special file is made with: the mode asked for less
+/// its set-id bits, which [`hand_over`] gives it.
+fn made_with(mode: u32) -> Mode {
+    asked(mode).difference(SET_ID)
+}
+
+/// Give the object just made, `made`, to `owner`, then the set-id bits of
+/// `mode`, through `set_mode`, when it asked for any.
+///
+/// Only an object that was handed over gets them. Without an owner, or
+/// when the chown fails (a daemon without `CAP_CHOWN`, which `main` warns
+/// of), the object stays the daemon's user's, and set-id bits on it would
+/// make it set-id to that user, which no client asked for: it keeps the
+/// mode it was made with, less those bits, and the call succeeds, its
+/// reply showing the owner and mode the object has. nfsd has no such
+/// case: it makes the object as the client, and cannot be run without the
+/// capabilities.
+fn hand_over(
+    made: &fs::File,
+    mode: u32,
+    owner: Option<Owner>,
+    set_mode: fn(&fs::File, u32) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    if !chown_new(made, owner) {
+        return Ok(());
     }
+    let now = Mode::from_raw_mode(made.metadata()?.mode());
+    let wanted = now.union(asked(mode).intersection(SET_ID));
+    if wanted != now {
+        set_mode(made, wanted.bits())?;
+    }
+    Ok(())
+}
+
+/// Set the mode of a regular file through the descriptor that made it.
+fn set_file_mode(file: &fs::File, mode: u32) -> io::Result<()> {
     file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
-/// A new regular file `name` in `dir`, made with `O_EXCL` and settled
-/// through the descriptor that made it: what was there is an error
-/// (`AlreadyExists`) and is left as it is.
+/// A new regular file `name` in `dir`, made with `O_EXCL` and `mode`, and
+/// handed over through the descriptor that made it: what was there is an
+/// error (`AlreadyExists`) and is left as it is.
 pub(in crate::fsal::local) fn create(
     dir: &Pinned,
     name: &EntryName,
     mode: u32,
     owner: Option<Owner>,
 ) -> io::Result<Reached> {
-    let file = create_new(dir, name)?;
-    settle(&file, mode, owner)?;
+    let file = create_new(dir, name, mode)?;
+    hand_over(&file, mode, owner, set_file_mode)?;
     Ok(Reached(file.into()))
 }
 
-/// The file `name` of `dir`, made with `O_EXCL`; mode 0666 less the umask,
-/// as `File::create_new` makes it, until it is settled.
-fn create_new(dir: &Pinned, name: &EntryName) -> io::Result<fs::File> {
-    let fd = rustix::fs::openat(
-        dir.fd(),
-        name.as_str(),
-        CREATE_NEW,
-        Mode::from_raw_mode(0o666),
-    )?;
+/// The file `name` of `dir`, made with `O_EXCL` and `mode`.
+fn create_new(dir: &Pinned, name: &EntryName, mode: u32) -> io::Result<fs::File> {
+    let fd = rustix::fs::openat(dir.fd(), name.as_str(), CREATE_NEW, made_with(mode))?;
     Ok(fs::File::from(fd))
 }
 
@@ -112,23 +198,28 @@ pub(in crate::fsal::local) enum Exclusive {
     Found(Reached),
 }
 
-/// CREATE EXCLUSIVE of `name` in `dir`: a new empty file with mode 0644
-/// and the verifier `(mtime, atime)` in its times; or, when the name is
-/// taken by an empty regular file that carries the same verifier, that
-/// file, as an earlier request whose reply was lost left it. Anything else
-/// at the name, and any other failure, is the error it was.
+/// CREATE EXCLUSIVE of `name` in `dir`: a new empty file with mode 0 and
+/// the verifier `(mtime, atime)` in its times; or, when the name is taken
+/// by an empty regular file that carries the same verifier, that file, as
+/// an earlier request whose reply was lost left it. Anything else at the
+/// name, and any other failure, is the error it was.
+///
+/// Mode 0: EXCLUSIVE carries no attributes, the client sets them with a
+/// SETATTR once it has the file (RFC 1813, 3.3.8); nfsd makes it with the
+/// mode a request without one gets, 0 (fs/nfsd/nfs3xdr.c decodes no
+/// `sattr3` for it, fs/nfsd/nfs3proc.c `nfsd3_create_file` then takes 0).
 pub(in crate::fsal::local) fn create_exclusive(
     dir: &Pinned,
     name: &EntryName,
     owner: Option<Owner>,
     (mtime, atime): (u32, u32),
 ) -> io::Result<Exclusive> {
-    let taken = match create_new(dir, name) {
+    let taken = match create_new(dir, name, 0) {
         Ok(file) => {
             let times = fs::FileTimes::new()
                 .set_accessed(SystemTime::UNIX_EPOCH + Duration::from_secs(atime.into()))
                 .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime.into()));
-            settle(&file, 0o644, owner)?;
+            hand_over(&file, 0, owner, set_file_mode)?;
             file.set_times(times)?;
             return Ok(Exclusive::Made(Reached(file.into())));
         }
@@ -148,19 +239,12 @@ pub(in crate::fsal::local) fn create_exclusive(
     }
 }
 
-/// Hold the object just made as the entry `name` of `dir`, without
-/// following anything, and make sure it is still the one made: the daemon
-/// makes it as itself, so an entry of another type or owner was swapped
-/// in by a concurrent rename and must not be touched. A directory gets a
-/// real descriptor (its mode is set through it too); anything else an
-/// `O_PATH` one.
+/// Hold the object just made as the entry `name` of `dir`, itself (an
+/// `O_PATH` descriptor, following nothing), and make sure it is still the
+/// one made: the daemon makes it as itself, so an entry of another type or
+/// owner was swapped in by a concurrent rename and must not be touched.
 fn hold_new(dir: &Pinned, name: &EntryName, want: FileType) -> io::Result<fs::File> {
-    let flags = if want == FileType::Directory {
-        OPEN_DIRECTORY
-    } else {
-        HOLD
-    };
-    let file = open(dir, name, flags)?;
+    let file = open(dir, name, HOLD)?;
     let meta = file.metadata()?;
     if ftype_of(meta.file_type()) != want || meta.uid() != nix::unistd::geteuid().as_raw() {
         return Err(io::Error::other(
@@ -170,17 +254,20 @@ fn hold_new(dir: &Pinned, name: &EntryName, want: FileType) -> io::Result<fs::Fi
     Ok(file)
 }
 
-/// A new directory `name` in `dir`, settled through a descriptor of it:
-/// made with mode 0777 less the umask, as `fs::create_dir` makes it.
+/// A new directory `name` in `dir`, made with `mode`, held and given to
+/// `owner`. A directory given to another owner keeps its mode: nothing to
+/// put back.
 pub(in crate::fsal::local) fn make_directory(
     dir: &Pinned,
     name: &EntryName,
     mode: u32,
     owner: Option<Owner>,
 ) -> io::Result<Reached> {
-    rustix::fs::mkdirat(dir.fd(), name.as_str(), Mode::from_raw_mode(0o777))?;
+    rustix::fs::mkdirat(dir.fd(), name.as_str(), asked(mode))?;
     let made = hold_new(dir, name, FileType::Directory)?;
-    settle(&made, mode, owner)?;
+    if let Some(owner) = owner {
+        chown_new(&made, owner);
+    }
     Ok(Reached(made.into()))
 }
 
@@ -200,7 +287,8 @@ pub(in crate::fsal::local) fn make_symlink(
     Ok(Reached(made.into()))
 }
 
-/// A new special file `name` in `dir` of the kind `kind`.
+/// A new special file `name` in `dir` of the kind `kind`, made with
+/// `mode` less its set-id bits, which [`hold_node`] gives it.
 pub(in crate::fsal::local) fn make_node(
     dir: &Pinned,
     name: &EntryName,
@@ -208,28 +296,23 @@ pub(in crate::fsal::local) fn make_node(
     mode: u32,
     dev: Dev,
 ) -> io::Result<()> {
-    rustix::fs::mknodat(
-        dir.fd(),
-        name.as_str(),
-        kind,
-        Mode::from_raw_mode(mode),
-        dev,
-    )?;
+    rustix::fs::mknodat(dir.fd(), name.as_str(), kind, made_with(mode), dev)?;
     Ok(())
 }
 
 /// The special file [`make_node`] just made as `name` in `dir`, of the
-/// kind `want`, held and given to `owner`.
+/// kind `want`, held and handed over to `owner` with the set-id bits of
+/// `mode`. It is held by an `O_PATH` descriptor, which `fchmod(2)`
+/// refuses, so those bits are set through `/proc/self/fd` (`proc_fd`).
 pub(in crate::fsal::local) fn hold_node(
     dir: &Pinned,
     name: &EntryName,
     want: FileType,
+    mode: u32,
     owner: Option<Owner>,
 ) -> io::Result<Reached> {
     let made = hold_new(dir, name, want)?;
-    if let Some(owner) = owner {
-        chown_new(&made, owner);
-    }
+    hand_over(&made, mode, owner, proc_fd::set_new_mode)?;
     Ok(Reached(made.into()))
 }
 
@@ -377,10 +460,11 @@ pub(in crate::fsal::local) fn chown(
 /// `file` is the descriptor that made it, or one [`hold_new`] has
 /// checked, so a concurrent rename in the parent cannot redirect the
 /// chown to another user's object. It runs before any chmod, because
-/// chown clears set-id bits. Failure is logged, not returned: the object
-/// exists, and the usual cause is a daemon without `CAP_CHOWN`, which
-/// main.rs warns about at startup.
-fn chown_new(file: &fs::File, owner: Owner) {
+/// chown clears set-id bits. Whether it was given, `true` when it was.
+/// Failure is logged, not returned: the object exists, and the usual
+/// cause is a daemon without `CAP_CHOWN`, which main.rs warns about at
+/// startup.
+fn chown_new(file: &fs::File, owner: Owner) -> bool {
     let done = rustix::fs::chownat(
         file,
         "",
@@ -388,13 +472,17 @@ fn chown_new(file: &fs::File, owner: Owner) {
         Some(Gid::from_raw_unchecked(owner.gid)),
         AtFlags::EMPTY_PATH,
     );
-    if let Err(error) = done {
-        warn!(
-            "could not set owner {}:{} on a new object: {}",
-            owner.uid,
-            owner.gid,
-            io::Error::from(error)
-        );
+    match done {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(
+                "could not set owner {}:{} on a new object: {}",
+                owner.uid,
+                owner.gid,
+                io::Error::from(error)
+            );
+            false
+        }
     }
 }
 
