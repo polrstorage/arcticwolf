@@ -64,7 +64,8 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fsal::handle::HANDLE_LEN;
+    /// The length of the made-up root handles of `FakeRegistry`.
+    const HANDLE_LEN: usize = 32;
     use crate::fsal::{ExportInfo, FileHandle, SquashPolicy};
     use std::collections::HashMap;
 

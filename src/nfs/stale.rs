@@ -1,0 +1,680 @@
+// A handle the client sent whose object is gone is NFS3ERR_STALE,
+// wherever in a handler that turns out
+//
+// RFC 1813 2.6: NFS3ERR_STALE, "The file referred to by that file handle
+// no longer exists or access to it has been revoked"; nfsd's `nfserrno`
+// answers `ESTALE` with it. The backend says a gone object by an OS error
+// of kind `StaleNetworkFileHandle` (`ESTALE` from `open_by_handle_at(2)`),
+// at whatever call of a request meets it: the handler's first GETATTR,
+// or the operation itself when the object is removed in between. Each
+// handler chooses its own status for a failure, many by the words of the
+// error, and would answer that IO or NOENT. So the dispatcher watches the
+// backend calls of the request instead (`Watched`), and when one of them
+// failed that way ON A HANDLE THE CLIENT SENT (one that is in the
+// request's arguments), and the handler answered with an error status,
+// that status is NFS3ERR_STALE. A handle the handler made itself (the
+// handle of an entry it looked up) is not the client's: its object going
+// away says nothing of the handles the client holds, and STALE would make
+// a client drop a good one. One place, for every procedure. A handle
+// counts as sent when its bytes are found in the raw arguments, so a
+// client that appends a handle after its real arguments can change the
+// status of its own reply, and of nothing else.
+//
+// Every NFSv3 result is a union on its status whose error arms all have
+// the same shape (`default: ...resfail`), so the status word of an error
+// reply can be changed without changing what follows it. A reply that
+// answered NFS3_OK is never touched.
+//
+// This is an NFSv3-only device, and it exists because eighteen handlers
+// still choose their status by the words of an error. An NFSv4 front end
+// cannot rewrite a status by its place in a finished reply: NFSv4 results
+// are not uniform (SETATTR4res carries `attrsset` in every arm, LOCK4res
+// has a DENIED arm with data, and a COMPOUND carries the failing status
+// twice, in the operation's result and in the COMPOUND's own). There the
+// operation's status has to be chosen when it is made. The same result
+// without rewriting bytes would come from the backend's error saying
+// which handle argument was gone (a typed error, the FSAL's own, carried
+// from `pin`), which every handler would then answer STALE by kind; that
+// is the conversion of the handlers this file stands in for.
+
+use anyhow::Result;
+use async_trait::async_trait;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::fsal::name::{EntryName, LookupName};
+use crate::fsal::{
+    DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType, Filesystem,
+    FsStats, NfsBackend, Owner, SquashPolicy,
+};
+use crate::protocol::v3::nfs::nfsstat3;
+
+/// `backend`, with a note of whether a call of the request met a gone
+/// object through a handle the client sent.
+pub(crate) struct Watched<'a> {
+    backend: &'a dyn NfsBackend,
+    /// The request's arguments, as they came: what tells a handle the
+    /// client sent from one a handler made.
+    arguments: &'a [u8],
+    met_gone: AtomicBool,
+}
+
+impl<'a> Watched<'a> {
+    pub(crate) fn new(backend: &'a dyn NfsBackend, arguments: &'a [u8]) -> Self {
+        Self {
+            backend,
+            arguments,
+            met_gone: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether `handle` is one the client sent: its XDR encoding (its
+    /// length, then its bytes) is in the arguments. A handle a handler
+    /// made is in them only when it is the very handle the client sent.
+    fn sent(&self, handle: &FileHandle) -> bool {
+        let Ok(length) = u32::try_from(handle.len()) else {
+            return false;
+        };
+        let encoded = [&length.to_be_bytes()[..], handle].concat();
+        self.arguments
+            .windows(encoded.len())
+            .any(|window| window == encoded.as_slice())
+    }
+
+    /// `done`, a call on `handles`, noting whether it failed because an
+    /// object is gone, when one of `handles` is a handle the client sent.
+    fn note<T>(&self, done: Result<T>, handles: &[&FileHandle]) -> Result<T> {
+        if let Err(error) = &done
+            && super::error::gone(error).is_some()
+            && handles.iter().any(|handle| self.sent(handle))
+        {
+            self.met_gone.store(true, Ordering::Relaxed);
+        }
+        done
+    }
+
+    /// `reply`, a whole RPC reply as a handler made it, with its status
+    /// made NFS3ERR_STALE when a call of the request met a gone object and
+    /// the handler answered an error.
+    pub(crate) fn answer(&self, mut reply: bytes::BytesMut) -> bytes::BytesMut {
+        if self.met_gone.load(Ordering::Relaxed) {
+            restale(&mut reply);
+        }
+        reply
+    }
+}
+
+/// The words of an accepted, successful RPC reply with an empty verifier,
+/// before the procedure's result: xid, REPLY (1), MSG_ACCEPTED (0), the
+/// verifier's flavor (AUTH_NONE, 0) and length (0), SUCCESS (0). What
+/// `RpcMessage::create_success_reply_with_data` writes.
+const HEADER_WORDS: usize = 6;
+
+/// Make the status of `reply` NFS3ERR_STALE, if it is a reply of the shape
+/// above whose status is an error. Anything else is left as it is.
+fn restale(reply: &mut [u8]) {
+    let word = |reply: &[u8], at: usize| {
+        reply
+            .get(at * 4..at * 4 + 4)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map(u32::from_be_bytes)
+    };
+    let accepted = (1..HEADER_WORDS)
+        .map(|at| word(reply, at))
+        .collect::<Vec<_>>();
+    if accepted != [Some(1), Some(0), Some(0), Some(0), Some(0)] {
+        return;
+    }
+    match word(reply, HEADER_WORDS) {
+        Some(0) | None => {}
+        Some(_) => {
+            let stale = (nfsstat3::NFS3ERR_STALE as u32).to_be_bytes();
+            if let Some(status) = reply.get_mut(HEADER_WORDS * 4..HEADER_WORDS * 4 + 4) {
+                status.copy_from_slice(&stale);
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Filesystem for Watched<'_> {
+    async fn lookup(&self, dir_handle: &FileHandle, name: &LookupName) -> Result<FileHandle> {
+        self.note(self.backend.lookup(dir_handle, name).await, &[dir_handle])
+    }
+
+    async fn getattr(&self, handle: &FileHandle) -> Result<FileAttributes> {
+        self.note(self.backend.getattr(handle).await, &[handle])
+    }
+
+    async fn read(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Vec<u8>> {
+        self.note(self.backend.read(handle, offset, count).await, &[handle])
+    }
+
+    async fn readdir(
+        &self,
+        dir_handle: &FileHandle,
+        cookie: u64,
+        count: u32,
+    ) -> Result<(Vec<DirEntry>, bool)> {
+        self.note(
+            self.backend.readdir(dir_handle, cookie, count).await,
+            &[dir_handle],
+        )
+    }
+
+    async fn write(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<u32> {
+        self.note(self.backend.write(handle, offset, data).await, &[handle])
+    }
+
+    async fn setattr_size(&self, handle: &FileHandle, size: u64) -> Result<()> {
+        self.note(self.backend.setattr_size(handle, size).await, &[handle])
+    }
+
+    async fn setattr_mode(&self, handle: &FileHandle, mode: u32) -> Result<()> {
+        self.note(self.backend.setattr_mode(handle, mode).await, &[handle])
+    }
+
+    async fn setattr_owner(
+        &self,
+        handle: &FileHandle,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<()> {
+        self.note(
+            self.backend.setattr_owner(handle, uid, gid).await,
+            &[handle],
+        )
+    }
+
+    async fn create(
+        &self,
+        dir_handle: &FileHandle,
+        name: &EntryName,
+        mode: u32,
+        owner: Option<Owner>,
+    ) -> Result<FileHandle> {
+        self.note(
+            self.backend.create(dir_handle, name, mode, owner).await,
+            &[dir_handle],
+        )
+    }
+
+    async fn create_exclusive(
+        &self,
+        dir_handle: &FileHandle,
+        name: &EntryName,
+        owner: Option<Owner>,
+        verifier: [u8; 8],
+    ) -> Result<FileHandle> {
+        let made = self
+            .backend
+            .create_exclusive(dir_handle, name, owner, verifier)
+            .await;
+        self.note(made, &[dir_handle])
+    }
+
+    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
+        self.note(self.backend.remove(dir_handle, name).await, &[dir_handle])
+    }
+
+    async fn mkdir(
+        &self,
+        dir_handle: &FileHandle,
+        name: &EntryName,
+        mode: u32,
+        owner: Option<Owner>,
+    ) -> Result<FileHandle> {
+        self.note(
+            self.backend.mkdir(dir_handle, name, mode, owner).await,
+            &[dir_handle],
+        )
+    }
+
+    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
+        self.note(self.backend.rmdir(dir_handle, name).await, &[dir_handle])
+    }
+
+    async fn rename(
+        &self,
+        from_dir_handle: &FileHandle,
+        from_name: &EntryName,
+        to_dir_handle: &FileHandle,
+        to_name: &EntryName,
+    ) -> Result<()> {
+        let done = self
+            .backend
+            .rename(from_dir_handle, from_name, to_dir_handle, to_name)
+            .await;
+        self.note(done, &[from_dir_handle, to_dir_handle])
+    }
+
+    async fn symlink(
+        &self,
+        dir_handle: &FileHandle,
+        name: &EntryName,
+        target: &str,
+        owner: Option<Owner>,
+    ) -> Result<FileHandle> {
+        self.note(
+            self.backend.symlink(dir_handle, name, target, owner).await,
+            &[dir_handle],
+        )
+    }
+
+    async fn readlink(&self, handle: &FileHandle) -> Result<String> {
+        self.note(self.backend.readlink(handle).await, &[handle])
+    }
+
+    async fn link(
+        &self,
+        file_handle: &FileHandle,
+        dir_handle: &FileHandle,
+        name: &EntryName,
+    ) -> Result<FileHandle> {
+        self.note(
+            self.backend.link(file_handle, dir_handle, name).await,
+            &[file_handle, dir_handle],
+        )
+    }
+
+    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<()> {
+        self.note(self.backend.commit(handle, offset, count).await, &[handle])
+    }
+
+    async fn mknod(
+        &self,
+        dir_handle: &FileHandle,
+        name: &EntryName,
+        file_type: FileType,
+        mode: u32,
+        rdev: (u32, u32),
+        owner: Option<Owner>,
+    ) -> Result<FileHandle> {
+        let made = self
+            .backend
+            .mknod(dir_handle, name, file_type, mode, rdev, owner)
+            .await;
+        self.note(made, &[dir_handle])
+    }
+
+    async fn fs_stats(&self, handle: &FileHandle) -> Result<FsStats> {
+        self.note(self.backend.fs_stats(handle).await, &[handle])
+    }
+}
+
+impl ExportRegistry for Watched<'_> {
+    fn root_handle_for(&self, name: &str) -> Option<FileHandle> {
+        self.backend.root_handle_for(name)
+    }
+
+    fn list_exports(&self) -> Vec<ExportInfo> {
+        self.backend.list_exports()
+    }
+
+    fn is_read_only(&self, handle: &FileHandle) -> bool {
+        self.backend.is_read_only(handle)
+    }
+
+    fn squash_policy(&self, handle: &FileHandle) -> SquashPolicy {
+        self.backend.squash_policy(handle)
+    }
+
+    fn export_for_handle(&self, handle: &FileHandle) -> Option<u32> {
+        self.backend.export_for_handle(handle)
+    }
+
+    fn retired_uids(&self) -> Vec<u32> {
+        self.backend.retired_uids()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_be_bytes()).collect()
+    }
+
+    /// Only the status of an accepted, successful reply with an empty
+    /// verifier and an error status is made STALE; what follows it, an OK
+    /// reply, and a reply of any other shape are left as they are.
+    #[test]
+    fn only_an_error_status_is_made_stale() {
+        let mut io = reply(&[7, 1, 0, 0, 0, 0, 5, 0xabcd]);
+        restale(&mut io);
+        assert_eq!(io, reply(&[7, 1, 0, 0, 0, 0, 70, 0xabcd]));
+        for kept in [
+            reply(&[7, 1, 0, 0, 0, 0, 0, 0xabcd]),
+            reply(&[7, 1, 1, 0, 0, 0, 5]),
+            reply(&[7, 0, 0, 0, 0, 0, 5]),
+            reply(&[7, 1, 0, 1, 0, 0, 5]),
+            reply(&[7, 1, 0, 0, 4, 0, 5]),
+            reply(&[7, 1, 0, 0, 0, 2, 5]),
+            reply(&[7, 1, 0, 0, 0, 0]),
+            reply(&[7, 1, 0]),
+        ] {
+            let mut same = kept.clone();
+            restale(&mut same);
+            assert_eq!(same, kept);
+        }
+    }
+
+    /// What the watched backend says of its exports is what the backend
+    /// says: every question is passed on as it is.
+    #[test]
+    fn the_exports_are_the_backends() {
+        use crate::config::{BackendConfig, ExportConfig, Handles};
+        use crate::fsal::MultiExportFilesystem;
+        let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+        let export = |uid: u32, dir: &TempDir| ExportConfig {
+            name: format!("/e{uid}"),
+            uid,
+            read_only: uid == 2,
+            squash: Default::default(),
+            anonuid: 7,
+            anongid: 8,
+            backend: BackendConfig::Local {
+                path: dir.path().to_path_buf(),
+                handles: Handles::Kernel,
+            },
+        };
+        let backend = MultiExportFilesystem::build_from_config(
+            &[
+                export(1, &dirs[0]),
+                export(2, &dirs[1]),
+                export(3, &dirs[1]),
+            ],
+            HandleKey::for_test(),
+        )
+        .unwrap();
+        backend
+            .remove_export(&crate::fsal::multi_export::ExportSelector::Uid(3))
+            .unwrap();
+        let watched = Watched::new(&backend, &[]);
+        let root = backend.root_handle_for("/e2").unwrap();
+        assert_eq!(watched.root_handle_for("/e2"), Some(root.clone()));
+        assert_eq!(watched.root_handle_for("/none"), None);
+        let names =
+            |exports: Vec<ExportInfo>| exports.into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(watched.list_exports()), ["/e1", "/e2"]);
+        assert!(watched.is_read_only(&root));
+        assert_eq!(watched.squash_policy(&root), backend.squash_policy(&root));
+        assert_eq!(watched.squash_policy(&root).anonuid, 7);
+        assert_eq!(watched.export_for_handle(&root), Some(2));
+        assert_eq!(watched.retired_uids(), [3]);
+    }
+
+    // ===== Every operation, the object gone when it runs =====
+
+    use crate::fsal::faulty::{FaultyBackend, Op};
+    use crate::fsal::name::checked_lookup;
+    use crate::fsal::{HandleKey, LocalFilesystem};
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+    use xdr_codec::Pack;
+
+    /// An export with a file `file`, a link `link`, a directory `dir`
+    /// with a file `entry` and a directory `sub` in it, behind a backend
+    /// that fails what it is told to.
+    struct Stage {
+        _export: TempDir,
+        path: PathBuf,
+        backend: FaultyBackend<LocalFilesystem>,
+        file: FileHandle,
+        dir: FileHandle,
+        link: FileHandle,
+    }
+
+    impl Stage {
+        async fn new() -> Self {
+            let export = TempDir::new().unwrap();
+            let path = export.path().to_path_buf();
+            std::fs::write(path.join("file"), b"content").unwrap();
+            std::fs::create_dir_all(path.join("dir/sub")).unwrap();
+            std::fs::write(path.join("dir/entry"), b"").unwrap();
+            std::os::unix::fs::symlink("file", path.join("link")).unwrap();
+            let local = LocalFilesystem::new(&path, 1, HandleKey::for_test()).unwrap();
+            let root = local.root_file_handle();
+            let file = local.lookup(&root, &checked_lookup("file")).await.unwrap();
+            let dir = local.lookup(&root, &checked_lookup("dir")).await.unwrap();
+            let link = local.lookup(&root, &checked_lookup("link")).await.unwrap();
+            Self {
+                _export: export,
+                path,
+                backend: FaultyBackend::new(local),
+                file,
+                dir,
+                link,
+            }
+        }
+
+        /// The status of one request of `procedure` with `arguments`.
+        async fn status(&self, procedure: u32, arguments: &[u8]) -> u32 {
+            let root = crate::rpc::auth::Credentials::root();
+            self.status_as(procedure, arguments, &root).await
+        }
+
+        /// The status of one request of `procedure` with `arguments`, from
+        /// the caller `cred`.
+        async fn status_as(
+            &self,
+            procedure: u32,
+            arguments: &[u8],
+            cred: &crate::rpc::auth::Credentials,
+        ) -> u32 {
+            use crate::metrics::Metrics;
+            use crate::protocol::v3::rpc::RpcMessage;
+            let words = [0x0a0b_0c0d_u32, 0, 2, 100_003, 3, procedure, 0, 0, 0, 0];
+            let header: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+            let call = RpcMessage::deserialize_call(&header).unwrap();
+            let reply =
+                crate::nfs::dispatch(&call, arguments, &self.backend, &Metrics::new(), cred)
+                    .await
+                    .unwrap();
+            u32::from_be_bytes(reply[24..28].try_into().unwrap())
+        }
+    }
+
+    /// Arguments in wire order.
+    #[derive(Default)]
+    struct Wire(Vec<u8>);
+
+    impl Wire {
+        fn fh(mut self, handle: &FileHandle) -> Self {
+            xdr_codec::pack_opaque_flex(handle, None, &mut self.0).unwrap();
+            self
+        }
+        fn name(mut self, name: &str) -> Self {
+            xdr_codec::pack_opaque_flex(name.as_bytes(), None, &mut self.0).unwrap();
+            self
+        }
+        fn word(mut self, value: u32) -> Self {
+            value.pack(&mut self.0).unwrap();
+            self
+        }
+        fn long(mut self, value: u64) -> Self {
+            value.pack(&mut self.0).unwrap();
+            self
+        }
+        /// An sattr3 that sets nothing but the arms given: mode, uid, size.
+        fn sattr(self, mode: Option<u32>, uid: Option<u32>, size: Option<u64>) -> Self {
+            let mut wire = self;
+            for value in [mode, uid] {
+                wire = match value {
+                    Some(value) => wire.word(1).word(value),
+                    None => wire.word(0),
+                };
+            }
+            wire = wire.word(0);
+            wire = match size {
+                Some(size) => wire.word(1).long(size),
+                None => wire.word(0),
+            };
+            wire.word(0).word(0)
+        }
+    }
+
+    /// The request whose handler calls `op` of the backend (after its
+    /// gate), and the object that request is about, by its path in the
+    /// export. A match with no catch-all: an operation added to the
+    /// backend is one this does not compile without.
+    fn request_for(op: Op, s: &Stage) -> (u32, Vec<u8>, &'static str) {
+        let (file, dir, link) = (&s.file, &s.dir, &s.link);
+        let w = Wire::default;
+        let (procedure, wire, object) = match op {
+            Op::Lookup => (3, w().fh(dir).name("entry"), "dir"),
+            Op::Getattr => (1, w().fh(file), "file"),
+            Op::Read => (6, w().fh(file).long(0).word(100), "file"),
+            Op::Readdir => (16, w().fh(dir).long(0).long(0).word(4096), "dir"),
+            Op::Write => (7, w().fh(file).long(0).word(4).word(2).name("data"), "file"),
+            Op::SetattrSize => (2, w().fh(file).sattr(None, None, Some(1)).word(0), "file"),
+            Op::SetattrMode => (
+                2,
+                w().fh(file).sattr(Some(0o600), None, None).word(0),
+                "file",
+            ),
+            Op::SetattrOwner => (2, w().fh(file).sattr(None, Some(0), None).word(0), "file"),
+            Op::Create => (
+                8,
+                w().fh(dir).name("new").word(0).sattr(None, None, None),
+                "dir",
+            ),
+            Op::CreateExclusive => (8, w().fh(dir).name("new").word(2).long(7), "dir"),
+            Op::Remove => (12, w().fh(dir).name("entry"), "dir"),
+            Op::Mkdir => (9, w().fh(dir).name("new").sattr(None, None, None), "dir"),
+            Op::Rmdir => (13, w().fh(dir).name("sub"), "dir"),
+            Op::Rename => (14, w().fh(dir).name("entry").fh(dir).name("moved"), "dir"),
+            Op::Symlink => (
+                10,
+                w().fh(dir).name("new").sattr(None, None, None).name("x"),
+                "dir",
+            ),
+            Op::Readlink => (5, w().fh(link), "link"),
+            Op::Link => (15, w().fh(file).fh(dir).name("second"), "file"),
+            Op::Commit => (21, w().fh(file).long(0).word(0), "file"),
+            Op::Mknod => (
+                11,
+                w().fh(dir).name("new").word(7).sattr(None, None, None),
+                "dir",
+            ),
+            Op::FsStats => (18, w().fh(file), "file"),
+        };
+        (procedure, wire.0, object)
+    }
+
+    /// Take away what is at `path`, whatever it is.
+    fn take_away(path: &Path) {
+        if std::fs::symlink_metadata(path).unwrap().is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Every operation of the backend, failing because the object it acts
+    /// on is gone (the backend says so with ESTALE), is answered
+    /// NFS3ERR_STALE by the request that calls it; and so is every request
+    /// whose object is removed between the handler's gate and the
+    /// operation itself, by a real removal.
+    #[tokio::test]
+    async fn a_gone_object_is_stale_whatever_call_meets_it() {
+        let stale = nfsstat3::NFS3ERR_STALE as u32;
+        let mut failures = Vec::new();
+        let after = crate::fsal::faulty::operation_after;
+        let mut next = after(None);
+        let mut cases = 0;
+        while let Some(op) = next {
+            next = after(Some(op));
+            cases += 1;
+
+            let s = Stage::new().await;
+            s.backend
+                .fail(op, std::io::ErrorKind::StaleNetworkFileHandle);
+            let (procedure, arguments, object) = request_for(op, &s);
+            let status = s.status(procedure, &arguments).await;
+            if status != stale {
+                failures.push(format!("{op:?} failing ESTALE: status {status}"));
+            }
+
+            // GETATTR is the gate itself, and FSSTAT has none before
+            // its operation: neither leaves a moment to remove in.
+            if matches!(op, Op::Getattr | Op::FsStats) {
+                continue;
+            }
+            let s = Stage::new().await;
+            let (procedure, arguments, object_again) = request_for(op, &s);
+            assert_eq!(object, object_again);
+            let gone = s.path.join(object);
+            let removed = gone.clone();
+            s.backend
+                .after_next(Op::Getattr, move || take_away(&removed));
+            let status = s.status(procedure, &arguments).await;
+            if std::fs::symlink_metadata(&gone).is_ok() {
+                failures.push(format!("{op:?}: no GETATTR before the operation"));
+            } else if status != stale {
+                failures.push(format!(
+                    "{op:?}, {object} removed after the gate: status {status}"
+                ));
+            }
+        }
+        assert_eq!(cases, 20);
+        assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
+    }
+
+    /// A handle a handler made itself is not the client's: an entry removed
+    /// between a handler's own LOOKUP of it and its next call on the
+    /// entry's handle is not answered STALE, since the directory handle
+    /// the client sent is good (and a client told STALE drops it). Each
+    /// request answers what its handler answers of such a failure, as it
+    /// did before the dispatcher watched the backend: LOOKUP IO, REMOVE
+    /// and RENAME by someone who does not own the entry in a sticky
+    /// directory NOENT, READDIRPLUS the listing (the entry without its
+    /// handle). The directory handle sent still names its directory.
+    #[tokio::test]
+    async fn a_handle_the_handler_made_is_not_the_clients() {
+        use crate::rpc::auth::Credentials;
+        use std::os::unix::fs::PermissionsExt;
+        let stranger = Credentials::sys(1000, 1000);
+        let root = Credentials::root();
+        let cases: [(&str, u32, nfsstat3, &Credentials); 4] = [
+            ("LOOKUP victim", 3, nfsstat3::NFS3ERR_IO, &root),
+            ("REMOVE victim", 12, nfsstat3::NFS3ERR_NOENT, &stranger),
+            ("RENAME victim", 14, nfsstat3::NFS3ERR_NOENT, &stranger),
+            ("READDIRPLUS", 17, nfsstat3::NFS3_OK, &root),
+        ];
+        let mut failures = Vec::new();
+        for (what, procedure, wanted, cred) in cases {
+            let s = Stage::new().await;
+            let victim = s.path.join("dir/victim");
+            std::fs::write(&victim, b"").unwrap();
+            let sticky = std::fs::Permissions::from_mode(0o1777);
+            std::fs::set_permissions(s.path.join("dir"), sticky).unwrap();
+            let dir = &s.dir;
+            let arguments = match procedure {
+                3 | 12 => Wire::default().fh(dir).name("victim"),
+                14 => Wire::default().fh(dir).name("victim").fh(dir).name("moved"),
+                _ => Wire::default()
+                    .fh(dir)
+                    .long(0)
+                    .long(0)
+                    .word(4096)
+                    .word(4096),
+            };
+            let removed = victim.clone();
+            s.backend.after_next(Op::Lookup, move || {
+                let _ = std::fs::remove_file(&removed);
+            });
+            let status = s.status_as(procedure, &arguments.0, cred).await;
+            if status != wanted as u32 {
+                failures.push(format!("{what}: status {status}, not {wanted:?}"));
+            }
+            let after = s.status(1, &Wire::default().fh(dir).0).await;
+            if after != 0 {
+                failures.push(format!(
+                    "{what}: the directory handle then answered {after}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
+    }
+}

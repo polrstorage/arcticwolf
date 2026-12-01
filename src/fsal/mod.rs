@@ -21,14 +21,69 @@ pub mod name;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::Serialize;
-use std::path::PathBuf;
 
 use crate::config::{DEFAULT_ANON_ID, Squash};
 
 pub use handle::{FileHandle, FileHandleExt};
-pub use local::LocalFilesystem;
+pub use local::{HandleKey, LocalFilesystem};
 pub use multi_export::MultiExportFilesystem;
 pub use name::{EntryName, LookupName, NameRefused, Refusal};
+
+/// A boundary of the export that a request met, as a value a front end
+/// can act on: the backend says it as the error inside an OS error of kind
+/// `PermissionDenied` ([`boundary`] finds it). What each protocol answers
+/// is the protocol layer's to decide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boundary {
+    /// The parent of the export root was asked for. NFSv3's LOOKUP of
+    /// `..` answers the root itself (nfsd's convention); NFSv4's LOOKUPP
+    /// would answer the pseudo filesystem's directory above it, or
+    /// NFS4ERR_NOENT at the top (RFC 8881 18.14.3).
+    ExportRoot,
+    /// What a name leads to is on another mounted filesystem (a mount
+    /// point inside the export, or a bind mount). RFC 1813 3.3.3: LOOKUP
+    /// does not cross a mount point; RFC 8881 7.7 has NFSv4 answer the
+    /// mounted filesystem's root. It carries nothing of what was reached;
+    /// an NFSv4 front end, which answers that root, will need it to.
+    OtherFilesystem,
+    /// The parent of a directory that is not under the export root (moved
+    /// out of it, or out of a bind-mounted root's subtree).
+    OutsideExport,
+    /// The parent of a directory deeper below the export root than one
+    /// request may walk (`MAX_STEPS_UP` in the local backend).
+    TooDeep,
+}
+
+impl std::fmt::Display for Boundary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Boundary::ExportRoot => "The parent of the export root is above the export",
+            Boundary::OtherFilesystem => "Refused to reach an object across a mount point",
+            Boundary::OutsideExport => {
+                "Refused to reach the parent of a directory outside the export"
+            }
+            Boundary::TooDeep => {
+                "Refused to reach the parent of a directory deeper than one request may walk"
+            }
+        })
+    }
+}
+
+impl std::error::Error for Boundary {}
+
+/// The [`Boundary`] `error` met, if one is somewhere in its chain: on its
+/// own, or as the error inside an OS error.
+pub fn boundary(error: &anyhow::Error) -> Option<Boundary> {
+    error.chain().find_map(|cause| {
+        cause.downcast_ref::<Boundary>().copied().or_else(|| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .and_then(|inner| inner.downcast_ref::<Boundary>())
+                .copied()
+        })
+    })
+}
 
 /// File attributes
 ///
@@ -604,13 +659,17 @@ impl<T: Filesystem + ExportRegistry> NfsBackend for T {}
 ///
 /// Phase 3 moved the production translation into
 /// [`MultiExportFilesystem::build_from_config`], so this enum is now
-/// referenced only from the per-operation NFS unit tests in `src/nfs/*.rs`.
+/// referenced only from the per-operation NFS unit tests in `src/nfs/*.rs`,
+/// and is in test builds alone: its backends sign their handles with the
+/// tests' key ([`HandleKey::for_test`]).
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub enum BackendConfig {
     /// Local filesystem backend rooted at `path`.
-    Local { path: PathBuf },
+    Local { path: std::path::PathBuf },
 }
 
+#[cfg(test)]
 impl BackendConfig {
     /// Build the backend for this configuration, binding it to `export_uid`
     /// so every file handle it produces carries that uid in its prefix.
@@ -625,7 +684,7 @@ impl BackendConfig {
     pub fn create_filesystem(&self, export_uid: u32) -> Result<Box<LocalFilesystem>> {
         match self {
             BackendConfig::Local { path } => {
-                let fs = LocalFilesystem::new(path, export_uid)?;
+                let fs = LocalFilesystem::new(path, export_uid, HandleKey::for_test())?;
                 Ok(Box::new(fs))
             }
         }

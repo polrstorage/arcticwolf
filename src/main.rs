@@ -256,9 +256,10 @@ async fn main() -> Result<()> {
     // The concrete `MultiExportFilesystem` is shared with both the RPC
     // servers (as `Arc<dyn NfsBackend>`) and the admin context (as the
     // concrete type, so admin handlers can call the inherent mutators).
-    let multi_export = Arc::new(fsal::MultiExportFilesystem::build_from_config(
-        &config.exports,
-    )?);
+    // The handle key is read, and every export built, in the library
+    // (`arcticwolf::startup`), which says what to print of them.
+    let started = arcticwolf::startup::exports(&config)?;
+    let multi_export = started.filesystem;
     let filesystem: Arc<dyn fsal::NfsBackend> = multi_export.clone();
 
     // Phase 7: single in-memory metrics registry, constructed once and
@@ -267,30 +268,11 @@ async fn main() -> Result<()> {
     // router, so they are not threaded through here.
     let metrics = Arc::new(Metrics::new());
 
-    let exports = filesystem.list_exports();
-    for export in &exports {
-        // Backend type/path live in `config.exports` (the FSAL view via
-        // `ExportInfo` is intentionally backend-agnostic). Cross-reference
-        // by uid so the banner stays accurate as we add backends.
-        let source = config
-            .exports
-            .iter()
-            .find(|e| e.uid == export.uid)
-            .with_context(|| format!("export uid {} has no config entry", export.uid))?;
-        let backend_path = match &source.backend {
-            config::BackendConfig::Local { path } => path.display().to_string(),
-        };
-        println!(
-            "  Export: {} (uid {}, {}, squash={}, anon={}:{}, backend={}, path={})",
-            export.name,
-            export.uid,
-            if export.read_only { "ro" } else { "rw" },
-            export.squash.as_str(),
-            export.anonuid,
-            export.anongid,
-            source.backend.name(),
-            backend_path,
-        );
+    for line in &started.said {
+        println!("{line}");
+    }
+    for warning in &started.warnings {
+        eprintln!("{warning}");
     }
     println!();
 

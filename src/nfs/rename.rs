@@ -319,7 +319,7 @@ mod tests {
         file.write_all(b"test content").unwrap();
 
         // Create filesystem
-        let fs = LocalFilesystem::new(&test_dir, 1).unwrap();
+        let fs = LocalFilesystem::new(&test_dir, 1, crate::fsal::HandleKey::for_test()).unwrap();
 
         // Get root handle
         let root_handle = fs.root_file_handle();
@@ -372,7 +372,7 @@ mod tests {
         fs::create_dir(test_dir.join("olddir")).unwrap();
 
         // Create filesystem
-        let fs = LocalFilesystem::new(&test_dir, 1).unwrap();
+        let fs = LocalFilesystem::new(&test_dir, 1, crate::fsal::HandleKey::for_test()).unwrap();
 
         // Get root handle
         let root_handle = fs.root_file_handle();
@@ -444,7 +444,7 @@ mod tests {
             let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
             assert_eq!(unsafe { libc::chown(c.as_ptr(), uid, uid) }, 0);
         }
-        let fs = LocalFilesystem::new(dir, 1).unwrap();
+        let fs = LocalFilesystem::new(dir, 1, crate::fsal::HandleKey::for_test()).unwrap();
         let root_handle = fs.root_file_handle();
         let cred = Credentials::sys(1000, 1000);
 

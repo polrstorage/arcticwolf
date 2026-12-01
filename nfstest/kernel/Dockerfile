@@ -1,5 +1,10 @@
 # Builds a Linux kernel Image (arm64) with the in-kernel NFS client enabled.
 #
+# DEPRECATED, with the rest of the Apple-container flow (see CLAUDE.md,
+# "Integration test (Apple `container`)"): not run since the server's file
+# handles became the kernel's. The supported client-level test is
+# `make verify` on a Linux host.
+#
 # Apple's `container` runtime ships a minimal kernel that has
 # `CONFIG_NFS_FS` disabled, so a client container cannot `mount -t nfs`.
 # We rebuild the *same* kernel version from Apple's own extracted config

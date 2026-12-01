@@ -133,7 +133,7 @@ mod tests {
     /// was removed, a directory on the way to it became something else,
     /// or the handle was never issued.
     #[tokio::test]
-    async fn a_handle_whose_path_no_longer_leads_to_its_object_is_stale() {
+    async fn a_handle_whose_object_is_gone_is_stale() {
         use crate::fsal::Filesystem;
         use crate::protocol::v3::nfs::nfsstat3;
 
@@ -158,15 +158,16 @@ mod tests {
         let stale = nfsstat3::NFS3ERR_STALE as i32;
         assert_eq!(getattr_status(fs.as_ref(), file).await, stale);
 
-        // The directory it was in is a regular file now: the path of the
-        // handle leads through what is no directory. That is no
-        // "non-directory in a directory operation" of the caller's.
+        // The directory and its entry are removed, and a regular file is
+        // made at the directory's name: both handles are stale, the new
+        // file is another object. That is no "non-directory in a
+        // directory operation" of the caller's.
         std::fs::remove_dir_all(path("dir")).unwrap();
         std::fs::write(path("dir"), b"a file now").unwrap();
         assert_eq!(getattr_status(fs.as_ref(), entry).await, stale);
-        // What is at the path of the directory's own handle is described
-        // as what it is.
-        assert_eq!(getattr_status(fs.as_ref(), dir).await, ok);
+        assert_eq!(getattr_status(fs.as_ref(), dir).await, stale);
+        let now = fs.lookup(&root, &checked_lookup("dir")).await.unwrap();
+        assert_eq!(getattr_status(fs.as_ref(), now).await, ok);
 
         // The handle was never issued.
         assert_eq!(getattr_status(fs.as_ref(), vec![0xAB; 32]).await, stale);

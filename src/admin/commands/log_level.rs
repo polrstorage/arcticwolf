@@ -360,13 +360,17 @@ mod tests {
                 anongid: crate::config::DEFAULT_ANON_ID,
                 backend: BackendConfig::Local {
                     path: tmp.path().to_path_buf(),
+                    handles: crate::config::Handles::Kernel,
                 },
             }],
             ..Config::default()
         };
         let filesystem: Arc<MultiExportFilesystem> = Arc::new(
-            MultiExportFilesystem::build_from_config(&config.exports)
-                .expect("build test filesystem"),
+            MultiExportFilesystem::build_from_config(
+                &config.exports,
+                crate::fsal::HandleKey::for_test(),
+            )
+            .expect("build test filesystem"),
         );
         let metadata = Arc::new(ServerMetadata {
             nfs_port: 2049,

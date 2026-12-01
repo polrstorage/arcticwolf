@@ -196,7 +196,8 @@ mod tests {
         let root = TempDir::new().unwrap();
         std::fs::write(root.path().join("file"), b"data").unwrap();
         std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
-        let local = LocalFilesystem::new(root.path(), 1).unwrap();
+        let local =
+            LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
         let top = local.root_file_handle();
         let file = local.lookup(&top, &checked_lookup("file")).await.unwrap();
         let link = local.lookup(&top, &checked_lookup("link")).await.unwrap();

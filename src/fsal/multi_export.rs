@@ -22,11 +22,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::config::{BackendConfig as ConfigBackend, ExportConfig};
+use crate::config::{BackendConfig as ConfigBackend, ExportConfig, Handles};
 use crate::metrics::{ExportMetrics, ExportMetricsSnapshot};
 
 use super::handle::{FileHandle, FileHandleExt};
-use super::local::LocalFilesystem;
+use super::local::{HandleKey, LocalFilesystem};
 use super::name::{EntryName, LookupName};
 use super::{
     DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem, FsStats,
@@ -83,7 +83,7 @@ fn validate_input_invariants(config: &ExportConfig) -> Result<()> {
         );
     }
     match &config.backend {
-        ConfigBackend::Local { path } => {
+        ConfigBackend::Local { path, .. } => {
             if !path.is_absolute() {
                 bail!(
                     "Export '{}' local backend path '{}' must be absolute",
@@ -101,19 +101,23 @@ fn validate_input_invariants(config: &ExportConfig) -> Result<()> {
 /// `dry_run_add` (which drops it immediately) so both paths agree on
 /// whether a given input *can* initialize a backend.
 ///
-/// The handle scheme allocation inside `LocalFilesystem::new` is cheap and
-/// invisible — the value lies in catching path-doesn't-exist and
-/// path-not-a-directory in the dry-run before a real `add` is attempted.
-fn build_backend(config: &ExportConfig) -> Result<LocalFilesystem> {
+/// Building one runs the startup check of its handles (the export root
+/// named by its kernel handle and opened again by it), so the dry-run
+/// catches what a real `add` would fail at: a path that does not exist or
+/// is no directory, a filesystem that cannot decode handles, a daemon
+/// without the capability. Its handles are signed with `key`, the
+/// server's one setting.
+fn build_backend(config: &ExportConfig, key: &HandleKey) -> Result<LocalFilesystem> {
     match &config.backend {
-        ConfigBackend::Local { path } => {
-            LocalFilesystem::new(path, config.uid).with_context(|| {
-                format!(
-                    "Failed to initialize local backend for export '{}' at {:?}",
-                    config.name, path
-                )
-            })
-        }
+        ConfigBackend::Local {
+            path,
+            handles: Handles::Kernel,
+        } => LocalFilesystem::new(path, config.uid, key.clone()).with_context(|| {
+            format!(
+                "Failed to initialize local backend for export '{}' at {:?}",
+                config.name, path
+            )
+        }),
     }
 }
 
@@ -160,10 +164,13 @@ struct ExportsSnapshot {
     /// name → uid, used by MOUNT MNT to resolve a path to its root handle.
     by_name: HashMap<String, u32>,
     /// Export uids that were live and then removed during this daemon's
-    /// lifetime. `add_export` refuses to reuse one, because in-flight client
-    /// handles encoded with the old uid would silently re-route to a new
-    /// (different!) backend if the slot were recycled. Cleared on restart,
-    /// since the configuration file is re-read fresh on startup.
+    /// lifetime. `add_export` refuses to reuse one, because client handles
+    /// encoded with the old uid would re-route to the new backend if the
+    /// slot were recycled. Not kept across a restart: handles do outlive a
+    /// restart (they are the kernel's), so what protects them then is the
+    /// signature, which covers the export's root as well as its uid: a
+    /// uid given to another directory refuses the old export's signed
+    /// handles (see `local::handles::kernel`).
     retired_uids: HashSet<u32>,
 }
 
@@ -266,6 +273,9 @@ pub struct MultiExportFilesystem {
     /// fully synchronous (snapshot clone + `LocalFilesystem::new`, both sync)
     /// and never crosses an `.await`.
     write_lock: Mutex<()>,
+    /// The key the handles of every export are signed with: the server's
+    /// one key, for the exports added later too.
+    key: HandleKey,
 }
 
 impl MultiExportFilesystem {
@@ -275,7 +285,24 @@ impl MultiExportFilesystem {
     /// `uid`/`name` and rejected `uid == 0`; this method only constructs
     /// the per-export `LocalFilesystem` instances and asserts the
     /// invariants defensively.
-    pub fn build_from_config(exports: &[ExportConfig]) -> Result<Self> {
+    /// The identity of the filesystem the export `uid` is on (see
+    /// [`LocalFilesystem::volume`]), if there is such an export.
+    pub fn volume_of(&self, uid: u32) -> Option<String> {
+        let snapshot = self.state.load();
+        snapshot.by_uid.get(&uid).map(|entry| entry.fs.volume())
+    }
+
+    /// What to warn of at startup about the identity of the export `uid`
+    /// (see [`LocalFilesystem::volume_warning`]).
+    pub fn volume_warning_of(&self, uid: u32) -> Option<String> {
+        let snapshot = self.state.load();
+        snapshot
+            .by_uid
+            .get(&uid)
+            .and_then(|entry| entry.fs.volume_warning())
+    }
+
+    pub fn build_from_config(exports: &[ExportConfig], key: HandleKey) -> Result<Self> {
         if exports.is_empty() {
             return Err(anyhow!(
                 "MultiExportFilesystem requires at least one export"
@@ -293,15 +320,7 @@ impl MultiExportFilesystem {
                 ));
             }
 
-            let fs = match &export.backend {
-                ConfigBackend::Local { path } => LocalFilesystem::new(path, export.uid)
-                    .with_context(|| {
-                        format!(
-                            "Failed to initialize local backend for export '{}' at {:?}",
-                            export.name, path
-                        )
-                    })?,
-            };
+            let fs = build_backend(export, &key)?;
 
             let entry = ExportEntry {
                 name: export.name.clone(),
@@ -335,6 +354,7 @@ impl MultiExportFilesystem {
         Ok(Self {
             state: ArcSwap::new(Arc::new(snapshot)),
             write_lock: Mutex::new(()),
+            key,
         })
     }
 
@@ -476,7 +496,7 @@ impl MultiExportFilesystem {
         // initialization failure (path doesn't exist, not a directory, etc.)
         // surfaces with the operator's input still rejected and the live
         // snapshot unchanged.
-        let fs = build_backend(config)?;
+        let fs = build_backend(config, &self.key)?;
 
         let entry = ExportEntry {
             name: config.name.clone(),
@@ -576,7 +596,7 @@ impl MultiExportFilesystem {
         // Exercise the same backend-init path `add_export` will take. The
         // returned `LocalFilesystem` is dropped immediately; only the
         // existence/dir checks inside `LocalFilesystem::new` matter here.
-        let _ = build_backend(config)?;
+        let _ = build_backend(config, &self.key)?;
         Ok(())
     }
 
@@ -978,7 +998,9 @@ impl Filesystem for MultiExportFilesystem {
 mod tests {
     use super::*;
     use crate::config::{BackendConfig as ConfigBackend, DEFAULT_ANON_ID, Squash};
-    use crate::fsal::handle::HANDLE_LEN;
+    use crate::fsal::handle::MAX_HANDLE_LEN;
+    /// The length of the handles made up here, which no export issued.
+    const HANDLE_LEN: usize = 32;
     use crate::fsal::name::{checked_entry, checked_lookup};
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -991,7 +1013,10 @@ mod tests {
             squash: Default::default(),
             anonuid: crate::config::DEFAULT_ANON_ID,
             anongid: crate::config::DEFAULT_ANON_ID,
-            backend: ConfigBackend::Local { path },
+            backend: ConfigBackend::Local {
+                path,
+                handles: crate::config::Handles::Kernel,
+            },
         }
     }
 
@@ -1004,8 +1029,9 @@ mod tests {
             export("/data", 1, data_dir.path().to_path_buf(), false),
             export("/backup", 2, backup_dir.path().to_path_buf(), true),
         ];
-        let router = MultiExportFilesystem::build_from_config(&exports)
-            .expect("build_from_config must succeed for valid exports");
+        let router =
+            MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
+                .expect("build_from_config must succeed for valid exports");
         (router, data_dir, backup_dir)
     }
 
@@ -1024,7 +1050,8 @@ mod tests {
         // `expect_err` would force `Debug` on MultiExportFilesystem just for
         // this one negative test; match on the Err arm instead so the
         // production type stays `Debug`-free.
-        let result = MultiExportFilesystem::build_from_config(&[]);
+        let result =
+            MultiExportFilesystem::build_from_config(&[], crate::fsal::HandleKey::for_test());
         match result {
             Ok(_) => panic!("empty exports must fail"),
             Err(err) => assert!(err.to_string().contains("at least one"), "got: {err}"),
@@ -1037,7 +1064,7 @@ mod tests {
         let h = router
             .root_handle_for("/data")
             .expect("known name must resolve");
-        assert_eq!(h.len(), HANDLE_LEN);
+        assert!(h.len() <= MAX_HANDLE_LEN, "{}", h.len());
         assert_eq!(h.as_slice().export_uid(), Some(1));
     }
 
@@ -1113,24 +1140,31 @@ mod tests {
     /// Two exports, one rooted inside the other (the configuration takes
     /// that). Through the outer one the inner root is renamed away and
     /// made again; through the inner one, `..` of its root is its root,
-    /// the new directory, and nothing of the outer export is reached.
+    /// the directory the inner export holds (the one renamed away, not the
+    /// new one), and nothing of the outer export is reached.
     #[tokio::test]
     async fn the_parent_of_a_nested_export_root_is_that_root() {
         let base = TempDir::new().unwrap();
         let outer = base.path().join("outer");
         std::fs::create_dir_all(outer.join("inner")).unwrap();
         std::fs::write(outer.join("kept"), b"of the outer export").unwrap();
-        let router = MultiExportFilesystem::build_from_config(&[
-            export("/outer", 1, outer.clone(), false),
-            export("/inner", 2, outer.join("inner"), false),
-        ])
+        let router = MultiExportFilesystem::build_from_config(
+            &[
+                export("/outer", 1, outer.clone(), false),
+                export("/inner", 2, outer.join("inner"), false),
+            ],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
         let (outer_root, inner_root) = (
             router.root_handle_for("/outer").unwrap(),
             router.root_handle_for("/inner").unwrap(),
         );
         let up = checked_lookup("..");
-        assert_eq!(router.lookup(&inner_root, &up).await.unwrap(), inner_root);
+        let at_root = |answer: anyhow::Result<FileHandle>| {
+            crate::fsal::boundary(&answer.unwrap_err()) == Some(crate::fsal::Boundary::ExportRoot)
+        };
+        assert!(at_root(router.lookup(&inner_root, &up).await));
 
         let (inner, was) = (checked_entry("inner"), checked_entry("inner-was"));
         router
@@ -1142,20 +1176,18 @@ mod tests {
             .await
             .unwrap();
 
-        let parent = router.lookup(&inner_root, &up).await.unwrap();
-        assert_eq!(parent, inner_root);
+        assert!(at_root(router.lookup(&inner_root, &up).await));
+        let parent = inner_root.clone();
         let attributes = router.getattr(&parent).await.unwrap();
-        let made = std::fs::metadata(outer.join("inner")).unwrap();
+        let held = std::fs::metadata(outer.join("inner-was")).unwrap();
         assert_eq!(
             attributes.fileid,
-            std::os::unix::fs::MetadataExt::ino(&made)
+            std::os::unix::fs::MetadataExt::ino(&held)
         );
         let (listed, _) = router.readdir(&parent, 0, 100).await.unwrap();
         assert!(listed.is_empty(), "{listed:?}");
         let kept = router.lookup(&parent, &checked_lookup("kept")).await;
         assert!(kept.is_err());
-        // And a second step up is the root again.
-        assert_eq!(router.lookup(&parent, &up).await.unwrap(), inner_root);
     }
 
     #[tokio::test]

@@ -37,7 +37,11 @@ serde_ignored = "0.1"
 serde_json = "1"
 toml = "0.8"
 clap = { version = "4", features = ["derive"] }
-getrandom = "0.3"
+# The local backend signs every file handle it issues with HMAC-SHA256
+# under the server's key (`fsal::local::handles::wire`); signing is always
+# on, and cannot be turned off.
+hmac = "0.13"
+sha2 = "0.11"
 tokio-util = { version = "0.7", features = ["codec"] }
 # Needed for the `Sink`/`Stream` extension traits used on the admin
 # `Framed` connection. `default-features = false` keeps the build to just

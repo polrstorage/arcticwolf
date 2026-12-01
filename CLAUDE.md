@@ -6,6 +6,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Arctic Wolf is a Rust-based NFSv3 server implementing RFC 1813 (NFSv3), RFC 5531 (RPC), and RFC 1833 (PORTMAP). It provides a clean, layered architecture with a Filesystem Abstraction Layer (FSAL) for different storage backends.
 
+## Direction: NFSv4
+
+The server implements NFSv3 today; the goal is to support NFSv4 as well.
+A design decision, in particular anything about file handles, the FSAL
+trait, exports, identity or state the server keeps, says how it stands
+with NFSv4 (RFC 7530, RFC 8881): what carries over and what would have
+to change. A change that would have to be undone for NFSv4 says so in
+its pull request.
+
 ## Build Commands
 
 **Important:** Always use `make` commands for building and testing. Do not run `cargo` or `earthly` directly.
@@ -17,16 +26,26 @@ make lint     # Run clippy + rustfmt (Earthly)
 make verify   # lint + test + ci/nfstest.sh on a Linux host: one verdict per stage
 make guards   # what the current change does to the checks themselves
 make mutants  # changes to the code that no unit test would notice
-make nfstest  # Full NFS integration test on Apple `container`
+make nfstest  # DEPRECATED: NFS integration test on Apple `container`
 ```
 
 The tests (`make test`, `make verify`, `make mutants`) run in a privileged
 Earthly `RUN` (`earthly -P`), and each test binary gets a `TMPDIR` on a tmpfs.
 Opening a file by its kernel handle (`open_by_handle_at(2)`) needs
 `CAP_DAC_READ_SEARCH`, and the container's overlayfs cannot decode handles.
-In a test build an export elsewhere is not built, and the error says why.
+The server's startup check refuses an export elsewhere, and says why.
 
 ### Integration test (Apple `container`)
+
+**Deprecated.** This flow has not been run since the server's file handles
+became the kernel's: the server now needs `CAP_DAC_READ_SEARCH` and its
+exports on a filesystem that decodes kernel file handles. The flow asks for
+the capability (not for a volume: the exports stay on the image's root
+filesystem) and makes a handle key when its server container starts,
+unverified; whoever runs it repairs it. Every `make nfstest*` target and `nfstest.py` print this notice
+first. The supported client-level test is `make verify` on a Linux host
+(`ci/nfstest.sh`). `nfstest/client/Dockerfile` is shared with that test and is
+not deprecated.
 
 `make nfstest` runs the end-to-end NFSv3 test entirely on Apple's `container`
 runtime — no Docker, Earthly, or QEMU. It boots the Arctic Wolf server and an
@@ -118,11 +137,102 @@ The schema is enforced by three layers:
   and so cannot use `deny_unknown_fields`. `serde_ignored` cannot see flatten
   leftovers, so it complements rather than replaces the cascade above.
 - `Config::validate()` then enforces invariants (uid != 0, unique uid, unique
-  name, name starts with `/`, local backend path is absolute) before the server
-  starts.
+  name, name starts with `/`, local backend path is absolute, handle key file
+  path is absolute) before the server starts.
 
 Any of these layers rejecting input causes a fail-fast startup error rather
 than silent fallback.
+
+### `[server]`: file handles
+
+Every handle the server issues is the kernel's handle for the object
+(`name_to_handle_at(2)`) behind the export's uid, opened again with
+`open_by_handle_at(2)`: handles last across renames and restarts. The server
+needs `CAP_DAC_READ_SEARCH` (in the initial user namespace) and exports on a
+filesystem that decodes handles and has a stable identity (ext4, XFS, btrfs,
+tmpfs; not overlayfs). When an export is built its root is named by its
+handle and opened again by it, and its filesystem's identity is read (see
+`src/fsal/local/handles/volume.rs`); otherwise the export is refused, saying
+why (no capability, or only in a user namespace; a filesystem that cannot
+decode handles, or that gives no identity, named with what was tried; a
+handle too long). At startup each export line shows the identity its
+handles are bound to, and which is which: for XFS and btrfs the UUID
+`blkid` shows; for ext4 its `statfs` `f_fsid`, 8 bytes the kernel folds
+from that UUID, with the UUID beside it where the kernel gives it whole.
+The layout is described in `src/fsal/local/handles/kernel.rs`.
+
+What each filesystem needs of the kernel (the one place this is said;
+`volume.rs` has the sources): ext4 and tmpfs, nothing beyond `statfs`, so
+an ext4 export works on 5.x kernels and keeps its identity, and its
+handles, across a kernel upgrade; XFS, nothing (`XFS_IOC_FSGEOMETRY`,
+asked as the older request 124 where the kernel predates 5.2: the same
+UUID); btrfs, nothing (`BTRFS_IOC_FS_INFO`), and from 6.7 on the
+temporary identity below is checked. A call too new for the kernel is
+named in the refusal, with the version that has it. An ext4 whose UUID has
+two equal halves folds to an identity of zero and is refused, saying so:
+give it another UUID (`tune2fs -U random`, unmounted).
+
+Every handle is signed, with one key for the server: 16 bytes of
+HMAC-SHA256 over the handle, the identity of the export's filesystem and the
+export root's own kernel handle, checked before the kernel is asked anything;
+a handle the server did not issue is refused as never issued. There is one format. Why always: with
+`CAP_DAC_READ_SEARCH` an unsigned handle would open any object on the
+filesystem an export's directory is on, under whichever export's uid the
+sender wrote in it, so one export's `read_only` and `squash` would not
+protect it from another export on the same filesystem; ext4 and btrfs accept
+a generation of 0 for any inode, so no guessing would be needed; and a
+Kubernetes `emptyDir`, `hostPath` or `subPath` is a directory of the node's
+shared filesystem, not a volume of its own. Linux nfsd and NFS-Ganesha do not
+sign by default; they rely on restricting which hosts may mount, which this
+server does not have yet. (Linux mainline documents an opt-in `sign_fh`
+export option for nfsd, after v6.19: `Documentation/filesystems/nfs/exporting.rst`,
+"Signed Filehandles"; it is not in v6.19 itself.)
+
+- `handle_key_file` — the key, read at startup: the file's bytes, at least
+  32. Default `/etc/arcticwolf/handle.key`. Missing, unreadable, not a
+  regular file, too short or larger than 4096 bytes, the server refuses to
+  start; readable or writable by anyone but its owner, or owned by another
+  user than the server's, it starts and warns on standard error. Make one with `head -c 32 /dev/urandom > /etc/arcticwolf/handle.key`
+  and `chmod 0400` it. At startup the server prints which key file is in
+  effect (the path, never the key). Key generation and rotation are not the
+  server's: there is no fallback.
+
+What clients' handles survive:
+
+- A restart, with the same key: every handle.
+- Changing the key: none. Clients have to mount again.
+- Changing an export's `path`, or giving its `uid` to another export (two
+  exports swapping uids, an export removed and its uid reused): none of that
+  export's handles. They are refused as never issued, since the signature
+  covers the export's filesystem identity and root kernel handle as well as
+  the uid; they are never served under the new export's `read_only` and
+  `squash`.
+- Replacing the export's root directory (a new directory at the same path,
+  even with the same files moved into it): every handle of that export is
+  refused as stale at the next start, because the root directory itself is
+  under the signature.
+- The volume moved to another node, or mounted at another path with the
+  export's `path` following it: every handle (the identity and the kernel
+  handles travel with the volume).
+- The volume replaced by another (a new volume at the same path, another
+  filesystem of the same kind whose root has the same kernel handle): none.
+  They are refused as stale: the filesystem's identity is under the
+  signature.
+- The volume restored from a file-level backup into a new filesystem, or
+  re-formatted: none (another identity, other inodes).
+- The volume cloned or restored at block level (a disk snapshot, `dd`): every
+  handle, on the copy as on the original, since the copy keeps the UUID and
+  the inodes. On btrfs (Linux 6.7 and later), whichever of the two is
+  mounted SECOND runs under a temporary, random identity until it is
+  unmounted, even when it is the original: the server refuses to export it,
+  saying so (from `/sys/fs/btrfs/<fsid>/temp_fsid`) and naming the device
+  mounted first. Where the server cannot read `/sys/fs/btrfs`, it cannot
+  tell, serves the export, and says on its export line, and once in a
+  warning on standard error, that the check was not made; compare the
+  identity there with what `blkid` shows for the device.
+- The filesystem's UUID changed by an administrator (`tune2fs -U`,
+  `xfs_admin -U`, `btrfstune -u`): none.
+- A tmpfs export, remounted: none (everything on it is new anyway).
 
 ### `[[exports]]`
 
@@ -141,6 +251,9 @@ Required fields:
   S3/Ceph/etc. later only requires a new enum variant — the TOML shape stays the same.
 - backend-specific keys — sit alongside the keys above. For `backend = "local"`:
   - `path` — absolute path on the server's local filesystem.
+  - `handles` — how the export's file handles work: `"kernel"` (the default,
+    and for now the only value; see `[server]` above). Anything else is
+    rejected.
 
   The local backend needs `/proc` mounted where the daemon runs: it holds each
   object by a descriptor and reaches it through `/proc/self/fd`, so that a path
@@ -166,6 +279,10 @@ Optional fields:
 - duplicate `uid` across exports
 - duplicate `name` across exports
 - `name` not starting with `/`
+- a relative `handle_key_file`
+
+and the server then refuses to start when the handle key cannot be read, or
+an export's handles cannot be served.
 
 ### Removed: `[fsal]`
 
@@ -181,6 +298,7 @@ silently ignored.
 bind_address = "0.0.0.0"
 nfs_port = 2049
 mount_port = 0
+handle_key_file = "/etc/arcticwolf/handle.key"
 
 [[exports]]
 name = "/data"

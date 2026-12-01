@@ -379,7 +379,10 @@ fn export_config_from(args: &ExportsAddArgs) -> Result<ExportConfig, String> {
                 squash: args.squash.into(),
                 anonuid: args.anonuid,
                 anongid: args.anongid,
-                backend: BackendConfig::Local { path },
+                backend: BackendConfig::Local {
+                    path,
+                    handles: arcticwolf::config::Handles::Kernel,
+                },
             })
         }
     }

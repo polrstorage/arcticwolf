@@ -128,7 +128,12 @@ mod tests {
     /// An export rooted in a fresh temporary directory.
     fn export() -> (TempDir, LocalFilesystem) {
         let root = TempDir::new().unwrap();
-        let fs = LocalFilesystem::new(root.path().to_str().unwrap().to_string(), 1).unwrap();
+        let fs = LocalFilesystem::new(
+            root.path().to_str().unwrap().to_string(),
+            1,
+            crate::fsal::HandleKey::for_test(),
+        )
+        .unwrap();
         (root, fs)
     }
 
@@ -348,17 +353,21 @@ mod tests {
 
         let root = TempDir::new().unwrap();
         fs::write(root.path().join("file"), "data").unwrap();
-        let backend = MultiExportFilesystem::build_from_config(&[ExportConfig {
-            name: "/data".to_string(),
-            uid: 1,
-            read_only: true,
-            squash: Default::default(),
-            anonuid: DEFAULT_ANON_ID,
-            anongid: DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: root.path().to_path_buf(),
-            },
-        }])
+        let backend = MultiExportFilesystem::build_from_config(
+            &[ExportConfig {
+                name: "/data".to_string(),
+                uid: 1,
+                read_only: true,
+                squash: Default::default(),
+                anonuid: DEFAULT_ANON_ID,
+                anongid: DEFAULT_ANON_ID,
+                backend: BackendConfig::Local {
+                    path: root.path().to_path_buf(),
+                    handles: crate::config::Handles::Kernel,
+                },
+            }],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
 
         let args = remove_args(backend.root_handle_for("/data").unwrap(), "file");

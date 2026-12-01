@@ -38,6 +38,29 @@ pub struct ServerConfig {
     pub bind_address: String,
     pub nfs_port: u16,
     pub mount_port: u16,
+    /// The file the key every file handle is signed with is read from, at
+    /// startup: [`DEFAULT_HANDLE_KEY_FILE`] when not given. Every handle is
+    /// signed: the server does not start without the key.
+    pub handle_key_file: Option<PathBuf>,
+}
+
+/// Where the handle key is read from when `handle_key_file` is not given.
+pub const DEFAULT_HANDLE_KEY_FILE: &str = "/etc/arcticwolf/handle.key";
+
+impl ServerConfig {
+    /// The key file in effect: the one named, or the default.
+    pub fn handle_key_path(&self) -> PathBuf {
+        self.handle_key_file
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_HANDLE_KEY_FILE))
+    }
+
+    /// The key the handles are signed with, read from the key file in
+    /// effect. Fails, in plain words, when the file is missing, unreadable
+    /// or too short.
+    pub fn handle_key(&self) -> anyhow::Result<crate::fsal::HandleKey> {
+        crate::fsal::HandleKey::read(&self.handle_key_path())
+    }
 }
 
 /// Configuration for a single NFS export.
@@ -127,7 +150,35 @@ impl Squash {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
 pub enum BackendConfig {
-    Local { path: PathBuf },
+    Local {
+        path: PathBuf,
+        /// How the export's file handles work. `"kernel"`, the default and
+        /// for now the only one.
+        #[serde(default)]
+        handles: Handles,
+    },
+}
+
+/// How the file handles of a local export work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Handles {
+    /// The kernel's handles (`name_to_handle_at(2)`, `open_by_handle_at(2)`),
+    /// as Linux nfsd and NFS-Ganesha's VFS backend use: they last across
+    /// renames and restarts, and the server needs `CAP_DAC_READ_SEARCH`
+    /// and an export on a filesystem that decodes them (ext4, XFS, btrfs,
+    /// tmpfs; not overlayfs).
+    #[default]
+    Kernel,
+}
+
+impl Handles {
+    /// The name as written in `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Handles::Kernel => "kernel",
+        }
+    }
 }
 
 impl BackendConfig {
@@ -231,6 +282,7 @@ impl Default for ServerConfig {
             bind_address: "0.0.0.0".to_string(),
             nfs_port: 2049,
             mount_port: 0, // 0 = dynamic (OS-assigned)
+            handle_key_file: None,
         }
     }
 }
@@ -248,6 +300,7 @@ impl Default for Config {
                 anongid: crate::config::DEFAULT_ANON_ID,
                 backend: BackendConfig::Local {
                     path: PathBuf::from("/tmp/nfs_exports"),
+                    handles: Handles::Kernel,
                 },
             }],
             logging: LoggingConfig::default(),
@@ -280,22 +333,7 @@ impl Config {
 
         let config = if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)?;
-            // `Config` and `BackendConfig` carry `deny_unknown_fields`, but
-            // `ExportConfig` can't (it uses `#[serde(flatten)]`). Wrap the
-            // deserializer in `serde_ignored` so any key serde would have
-            // silently dropped at the export level is surfaced as an error.
-            let mut unknown_keys: Vec<String> = Vec::new();
-            let de = toml::Deserializer::new(&content);
-            let config: Config = serde_ignored::deserialize(de, |path| {
-                unknown_keys.push(path.to_string());
-            })?;
-            if !unknown_keys.is_empty() {
-                bail!(
-                    "Unknown configuration key(s) in {}: {}",
-                    config_path.display(),
-                    unknown_keys.join(", ")
-                );
-            }
+            let config = Self::parse(&content, &config_path)?;
             println!("  Config: {}", config_path.display());
             config
         } else if user_specified {
@@ -308,6 +346,28 @@ impl Config {
         };
 
         config.validate()?;
+        Ok(config)
+    }
+
+    /// The configuration in `content`, read from `origin`, refusing any key
+    /// it does not know. `Config` and `BackendConfig` carry
+    /// `deny_unknown_fields`, but `ExportConfig` can't (it uses
+    /// `#[serde(flatten)]`), and `[server]` and `[logging]` allow partial
+    /// sections. The deserializer is wrapped in `serde_ignored` so any key
+    /// serde would have silently dropped is surfaced as an error.
+    fn parse(content: &str, origin: &std::path::Path) -> anyhow::Result<Self> {
+        let mut unknown_keys: Vec<String> = Vec::new();
+        let de = toml::Deserializer::new(content);
+        let config: Config = serde_ignored::deserialize(de, |path| {
+            unknown_keys.push(path.to_string());
+        })?;
+        if !unknown_keys.is_empty() {
+            bail!(
+                "Unknown configuration key(s) in {}: {}",
+                origin.display(),
+                unknown_keys.join(", ")
+            );
+        }
         Ok(config)
     }
 
@@ -328,6 +388,15 @@ impl Config {
         // `0o7777` would lead to a surprising "I set 7777 but stat shows
         // 0777" mismatch. Validating up front gives the operator a clear
         // error pointing at the field they got wrong.
+        if let Some(path) = &self.server.handle_key_file
+            && !path.is_absolute()
+        {
+            bail!(
+                "server.handle_key_file '{}' must be absolute",
+                path.display()
+            );
+        }
+
         if self.admin.socket_mode > 0o777 {
             bail!(
                 "admin.socket_mode = {:o} is invalid; must be <= 0o777 (chmod silently masks higher bits)",
@@ -379,7 +448,7 @@ impl Config {
             }
             // Backend-specific validation.
             match &export.backend {
-                BackendConfig::Local { path } => {
+                BackendConfig::Local { path, .. } => {
                     if !path.is_absolute() {
                         bail!(
                             "Export '{}' local backend path '{}' must be absolute",
@@ -414,6 +483,7 @@ mod tests {
             anongid: crate::config::DEFAULT_ANON_ID,
             backend: BackendConfig::Local {
                 path: PathBuf::from(path),
+                handles: Handles::Kernel,
             },
         }
     }
@@ -446,7 +516,7 @@ mod tests {
         assert_eq!(export.uid, 1);
         assert!(!export.read_only);
         match &export.backend {
-            BackendConfig::Local { path } => {
+            BackendConfig::Local { path, .. } => {
                 assert_eq!(path, &PathBuf::from("/tmp/nfs_exports"));
             }
         }
@@ -525,14 +595,14 @@ mod tests {
         assert_eq!(config.exports[0].uid, 1);
         assert!(!config.exports[0].read_only);
         match &config.exports[0].backend {
-            BackendConfig::Local { path } => assert_eq!(path, &PathBuf::from("/srv/data")),
+            BackendConfig::Local { path, .. } => assert_eq!(path, &PathBuf::from("/srv/data")),
         }
 
         assert_eq!(config.exports[1].name, "/backup");
         assert_eq!(config.exports[1].uid, 2);
         assert!(config.exports[1].read_only);
         match &config.exports[1].backend {
-            BackendConfig::Local { path } => assert_eq!(path, &PathBuf::from("/srv/backup")),
+            BackendConfig::Local { path, .. } => assert_eq!(path, &PathBuf::from("/srv/backup")),
         }
     }
 
@@ -552,7 +622,7 @@ mod tests {
         config.validate().expect("validation should pass");
         assert_eq!(config.exports.len(), 1);
         match &config.exports[0].backend {
-            BackendConfig::Local { path } => assert_eq!(path, &PathBuf::from("/var/exp")),
+            BackendConfig::Local { path, .. } => assert_eq!(path, &PathBuf::from("/var/exp")),
         }
     }
 
@@ -752,6 +822,7 @@ path = "/srv/data"
             anongid: crate::config::DEFAULT_ANON_ID,
             backend: BackendConfig::Local {
                 path: PathBuf::from("relative/path"),
+                handles: Handles::Kernel,
             },
         }];
         let err = config.validate().unwrap_err().to_string();
@@ -1148,5 +1219,94 @@ path = "/srv/data"
             result.is_err(),
             "unknown field inside [audit] must fail to parse"
         );
+    }
+
+    /// A configuration with `[server]` lines `server` and one export with
+    /// the extra line `export`.
+    fn with(server: &str, export: &str) -> Result<Config, toml::de::Error> {
+        toml::from_str(&format!(
+            "[server]\n{server}\n[[exports]]\nname = \"/d\"\nuid = 1\nbackend = \"local\"\n\
+             path = \"/srv\"\n{export}\n"
+        ))
+    }
+
+    /// The key file is the default one unless named; a named one has to
+    /// be an absolute path.
+    #[test]
+    fn a_key_file_is_absolute() {
+        let config = with("", "").unwrap();
+        assert_eq!(config.server.handle_key_file, None);
+        assert_eq!(
+            config.server.handle_key_path(),
+            PathBuf::from(DEFAULT_HANDLE_KEY_FILE)
+        );
+        config.validate().unwrap();
+        let named = with("handle_key_file = \"/etc/key\"", "").unwrap();
+        named.validate().unwrap();
+        assert_eq!(named.server.handle_key_path(), PathBuf::from("/etc/key"));
+        let relative = with("handle_key_file = \"key\"", "").unwrap();
+        let error = relative.validate().unwrap_err().to_string();
+        assert!(error.contains("must be absolute"), "{error}");
+    }
+
+    /// The `handle_signature` key of earlier versions is gone (every handle
+    /// is signed): a configuration that still carries it does not load,
+    /// with the generic message for a key the server does not know.
+    #[test]
+    fn a_configuration_with_handle_signature_does_not_load() {
+        let origin = std::path::Path::new("/etc/arcticwolf/config.toml");
+        for value in ["\"hmac-sha256\"", "\"none\""] {
+            let text = format!(
+                "[server]\nhandle_signature = {value}\n\n[[exports]]\nname = \"/d\"\n\
+                 uid = 1\nbackend = \"local\"\npath = \"/srv\"\n"
+            );
+            let error = Config::parse(&text, origin).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                "Unknown configuration key(s) in /etc/arcticwolf/config.toml: \
+                 server.handle_signature"
+            );
+        }
+        let text = "[[exports]]\nname = \"/d\"\nuid = 1\nbackend = \"local\"\npath = \"/srv\"\n";
+        assert!(Config::parse(text, origin).is_ok());
+    }
+
+    /// What `handle_key` gives: the key from the file named, or the key
+    /// file refused in plain words when it is missing or too short.
+    #[test]
+    fn the_key_is_read_from_the_file_named() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = dir.path().join("key");
+        std::fs::write(&key, [5u8; 32]).unwrap();
+        let mut server = ServerConfig {
+            handle_key_file: Some(key.clone()),
+            ..ServerConfig::default()
+        };
+        assert!(server.handle_key().is_ok());
+        std::fs::write(&key, [5u8; 31]).unwrap();
+        let error = format!("{:#}", server.handle_key().unwrap_err());
+        assert!(error.contains("holds 31 bytes"), "{error}");
+        server.handle_key_file = Some(dir.path().join("missing"));
+        let error = format!("{:#}", server.handle_key().unwrap_err());
+        assert!(error.contains("there is no such file"), "{error}");
+        server.handle_key_file = None;
+        let error = format!("{:#}", server.handle_key().unwrap_err());
+        assert!(error.contains(DEFAULT_HANDLE_KEY_FILE), "{error}");
+    }
+
+    /// The local backend's `handles`: `"kernel"`, which is the default;
+    /// nothing else.
+    #[test]
+    fn handles_are_the_kernels_and_nothing_else() {
+        let kernel = |config: &Config| match &config.exports[0].backend {
+            BackendConfig::Local { handles, .. } => *handles,
+        };
+        assert_eq!(kernel(&with("", "").unwrap()), Handles::Kernel);
+        let config = with("", "handles = \"kernel\"").unwrap();
+        assert_eq!(kernel(&config), Handles::Kernel);
+        assert_eq!(Handles::Kernel.as_str(), "kernel");
+        for value in ["\"paths\"", "\"Kernel\"", "1"] {
+            assert!(with("", &format!("handles = {value}")).is_err(), "{value}");
+        }
     }
 }

@@ -43,11 +43,18 @@ common:
 # on disk, where they do not fill the tmpfs (memory). Earthly runs
 # `--privileged` only with `-P`, which `make test` and ci/mutants.sh pass.
 # +build and +lint stay unprivileged; +test compiles unprivileged too.
-# In a test build an export is not built where handles do not work
-# (src/fsal/local/handle_probe.rs), and test_environment.rs there checks
-# the environment; both name what is missing.
+# An export is not built where handles do not work: the server's own
+# startup check refuses it (src/fsal/local/handles/startup.rs), and
+# src/fsal/local/test_environment.rs checks the environment; both name
+# what is missing.
 test-env:
     FROM +common
+    # The filesystems' own tools, for the tests that make real volumes on
+    # loop devices (src/fsal/local/handles.rs) to see what identity each
+    # gives its file handles.
+    RUN apt-get update \
+        && apt-get install -y --no-install-recommends e2fsprogs xfsprogs btrfs-progs dosfstools \
+        && rm -rf /var/lib/apt/lists/*
     RUN printf '%s\n' '[target."cfg(all())"]' \
             'runner = ["env", "TMPDIR=/run/test-tmp"]' \
             >>"${CARGO_HOME}/config.toml"
@@ -83,8 +90,10 @@ mutants:
     RUN cargo install cargo-mutants --locked --version 27.1.0
     COPY --if-exists .cargo/mutants.toml .cargo/mutants.toml
     ARG ARGS=""
-    # Each mutant meets the unit tests only: they take a second, the
-    # integration suites far longer. cargo-mutants exits non-zero when a
+    # Each mutant meets the unit tests, and the one integration test that
+    # runs the server binary (tests/test_server_binary.rs): only it sees a
+    # change to `main`. The other integration suites take far longer and
+    # see nothing the unit tests do not. cargo-mutants exits non-zero when a
     # mutant survives; ci/mutants.sh takes the verdict from the output.
     # Privileged, with TMPDIR on a tmpfs, like +test (see TEST_RUN_NOTE).
     # Unlike +test it cannot compile unprivileged first: cargo-mutants
@@ -92,7 +101,7 @@ mutants:
     # scripts and proc macros of each mutant's build run privileged too.
     RUN --no-cache --privileged --mount=type=tmpfs,target=/run/test-tmp \
         --mount=type=secret,id=mutants_diff,target=/tmp/mutants.diff \
-        cargo mutants $ARGS --no-shuffle -j 2 -- --lib || true
+        cargo mutants $ARGS --no-shuffle -j 2 -- --lib --test test_server_binary || true
 
 # earthly +lockfile
 # Reconcile Cargo.lock with Cargo.toml — preserves existing pins when
@@ -128,7 +137,7 @@ image:
     ENTRYPOINT ["./target/release/arcticwolf"]
     SAVE IMAGE ${IMAGE_REPO}/arcticwolf:${IMAGE_TAG}
 
-# The local NFS integration test no longer uses Earthly. It runs entirely on
-# Apple `container` (server + nfstest client + custom NFS-enabled kernel) and
-# is driven by `make nfstest` -> nfstest/scripts/nfstest.py. See
-# nfstest/server, nfstest/client, and nfstest/kernel for the build inputs.
+# The client-level NFS test is `make verify` on a Linux host (ci/nfstest.sh:
+# the server image in a k3s pod, a real Linux NFS client). The Apple
+# `container` flow (`make nfstest`, nfstest/) is deprecated: it has not been
+# run since file handles became the kernel's.

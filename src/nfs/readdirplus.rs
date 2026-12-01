@@ -223,7 +223,7 @@ mod tests {
         fs::create_dir(test_dir.join("subdir")).unwrap();
 
         // Create filesystem
-        let fs = LocalFilesystem::new(&test_dir, 1).unwrap();
+        let fs = LocalFilesystem::new(&test_dir, 1, crate::fsal::HandleKey::for_test()).unwrap();
 
         // Get root handle
         let root_handle = fs.root_file_handle();
@@ -300,7 +300,8 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("f"), b"secret").unwrap();
         fs::set_permissions(&dir, PermissionsExt::from_mode(0o744)).unwrap();
-        let fs = LocalFilesystem::new(temp_dir.path(), 1).unwrap();
+        let fs =
+            LocalFilesystem::new(temp_dir.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
         let root = fs.root_file_handle();
         let dir_handle = fs.lookup(&root, &checked_lookup("listonly")).await.unwrap();
         let owner = fs::metadata(&dir).unwrap().uid();

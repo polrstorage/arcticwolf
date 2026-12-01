@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Shared configuration for the Apple-container NFS integration test.
 
+DEPRECATED, with the rest of the flow (see nfstest.py and CLAUDE.md): not
+run since the server's file handles became the kernel's.
+
 The test runs two Apple `container` instances on the default bridge
 (192.168.64.0/24): the Arctic Wolf server and an nfstest client. The client
 mounts the server's /data export and runs upstream `nfstest_posix`.

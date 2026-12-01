@@ -2,21 +2,25 @@
 //
 // File handles are opaque identifiers used by NFS to reference files/directories.
 // What a handle stands for is up to the backend that issued it (for the local
-// backend, `local::handles`); this module holds what every handle shares.
+// backend, `local::handles`, where its layout is described); this module holds
+// what every handle shares.
 //
-// Handle layout (32 bytes):
-//   bytes 0..4   : export uid (big-endian u32) — see issue #26
-//   bytes 4..32  : random opaque id
+// Every handle starts with the export uid (big-endian u32, see issue #26), which
+// the multi-export router dispatches by, and is at most `MAX_HANDLE_LEN` bytes
+// long: the smallest limit of the protocols the server serves, so that one
+// handle of an object is good in all of them.
 
 /// File handle type (opaque bytes)
 pub type FileHandle = Vec<u8>;
 
-/// Total handle size in bytes.
-pub const HANDLE_LEN: usize = 32;
+/// The most bytes a handle the server issues has: the smallest limit of the
+/// protocols it serves. NFSv3 allows 64 (`NFS3_FHSIZE`, RFC 1813 2.4);
+/// NFSv4 allows 128 (`NFS4_FHSIZE`, RFC 7530 and RFC 8881), so a handle
+/// that fits NFSv3 fits NFSv4 as well, and an NFSv4 front end could use the
+/// same handles as they are.
+pub const MAX_HANDLE_LEN: usize = 64;
 /// Length of the export-uid prefix.
 pub const EXPORT_UID_LEN: usize = 4;
-/// Length of the random opaque tail.
-pub const OPAQUE_LEN: usize = HANDLE_LEN - EXPORT_UID_LEN;
 
 /// Extension trait for parsing the export-uid prefix from a [`FileHandle`].
 ///
@@ -45,7 +49,7 @@ mod tests {
 
     #[test]
     fn test_export_uid_extension_on_raw_bytes() {
-        let mut bytes = [0u8; HANDLE_LEN];
+        let mut bytes = [0u8; 32];
         bytes[..EXPORT_UID_LEN].copy_from_slice(&42u32.to_be_bytes());
         assert_eq!(bytes.export_uid().unwrap(), 42);
     }

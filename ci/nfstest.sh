@@ -94,6 +94,15 @@ cmd_deploy() {
 
   log "Deploy arcticwolf into namespace ${NS}"
   kc_cluster create namespace "${NS}" --dry-run=client -o yaml | kc_cluster apply -f -
+  # The key the server signs its file handles with (deploy/k8s): made
+  # for this run, and gone with the namespace at cleanup.
+  if ! kc get secret arcticwolf-handle-key >/dev/null 2>&1; then
+    local key
+    key="$(mktemp)"
+    head -c 32 /dev/urandom > "${key}"
+    kc create secret generic arcticwolf-handle-key --from-file=handle.key="${key}"
+    rm -f "${key}"
+  fi
   render_manifest | kc apply -f -
   kc rollout status deployment/arcticwolf --timeout=120s
   kc wait --for=condition=Ready pod -l app=arcticwolf --timeout=120s
@@ -314,6 +323,56 @@ cmd_verify() {
   as_user chmod 600 /mnt/nfs_scratch/byuser
   must_fail sudo cat /mnt/nfs_scratch/byuser
   echo "root squash behaves as expected on /scratch"
+
+  # The server's file handles are the kernel's: what the client holds
+  # names the same objects after the server restarts, and after the
+  # objects are renamed. A process holds a directory (its working
+  # directory) and a file in it (open, read-write) across the deletion
+  # of the pod; once a new pod is up, it writes through the file it holds
+  # and makes a file in the directory it holds. Those go to the server by
+  # the handles the client has: a Linux client that gets ESTALE for a
+  # cached name walks the path again from the root, but it cannot do that
+  # for a file it holds open or a working directory.
+  # (/backup and /scratch are emptyDirs, made afresh with the pod: only
+  # /data, a PVC, is used after this.)
+  log "Verify handles outlive a server restart"
+  local holder_pid old new i
+  # Root-owned: with fs.protected_regular, root may not write a file
+  # another user owns in /tmp.
+  holder_pid="$(sudo mktemp)"
+  sudo mkdir -p /mnt/nfs_data/restart/dir
+  sudo bash -c 'echo before > /mnt/nfs_data/restart/dir/kept'
+  sudo bash -c "cd /mnt/nfs_data/restart/dir && exec 3<>kept && echo \$\$ > ${holder_pid} && exec sleep 600" &
+  for i in $(seq 50); do sudo test -s "${holder_pid}" && break; sleep 0.1; done
+  local holder
+  holder="$(sudo cat "${holder_pid}")"
+  old="$(kc get pods -l app=arcticwolf -o jsonpath='{.items[0].metadata.name}')"
+  kc delete pod "${old}" --wait=true
+  new=""
+  for i in $(seq 90); do
+    new="$(kc get pods -l app=arcticwolf \
+      -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].ready}{"\n"}{end}' \
+      | awk -v old="${old}" '$1 != old && $2 == "true" {print $1; exit}')"
+    [ -n "${new}" ] && break
+    sleep 2
+  done
+  if [ -z "${new}" ]; then
+    echo "FAILURE: no new arcticwolf pod became ready after ${old} was deleted" >&2
+    exit 1
+  fi
+  echo "pod ${old} replaced by ${new}"
+  # Through the file held open, and in the directory held.
+  sudo bash -c "printf held >> /proc/${holder}/fd/3"
+  sudo bash -c "echo made > /proc/${holder}/cwd/made-after"
+  test "$(sudo cat /proc/${holder}/fd/3)" = "$(printf 'before\nheld')"
+  test "$(sudo cat /mnt/nfs_data/restart/dir/made-after)" = "made"
+  sudo kill "${holder}"
+  sudo rm -f "${holder_pid}"
+  sudo mv /mnt/nfs_data/restart/dir /mnt/nfs_data/restart/moved
+  sudo bash -c 'echo after >> /mnt/nfs_data/restart/moved/kept'
+  test "$(sudo cat /mnt/nfs_data/restart/moved/kept)" = "$(printf 'before\nheldafter')"
+  sudo rm -r /mnt/nfs_data/restart
+  echo "handles outlive a server restart and a rename"
 }
 
 # The client image is built here instead of pulled: its recipe is in this

@@ -6,7 +6,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{NfsBackend, Requires};
+use crate::fsal::{Boundary, NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -71,13 +71,32 @@ pub async fn handle_lookup(
         return RpcMessage::create_success_reply_with_data(xid, res_data);
     }
 
-    // Look up the file in the directory
+    // Look up the file in the directory. `..` of the export root is the
+    // root itself: NFSv3's convention, as nfsd's LOOKUP of `..` at an
+    // export root answers. The backend says only that it is the root
+    // (`Boundary::ExportRoot`); the answer is this protocol's.
     let file_handle = match filesystem.lookup(&args.what_dir.0, &name).await {
         Ok(handle) => handle,
+        Err(e) if crate::fsal::boundary(&e) == Some(Boundary::ExportRoot) => {
+            args.what_dir.0.clone()
+        }
         Err(e) => {
             debug!("LOOKUP failed: {}", e);
-            // Return appropriate NFS error
-            let error_status = if e.to_string().contains("not found") {
+            // Return appropriate NFS error. What the export does not let
+            // a client reach is ACCES:
+            // - a name across a mount point. RFC 1813 3.3.3 says a server
+            //   "will not allow a LOOKUP operation to cross a mountpoint"
+            //   and answers with the directory under the mount point, as
+            //   nfsd does without `crossmnt`; a process cannot open the
+            //   directory a mount covers, so this server refuses instead.
+            // - `..` of a directory that is not under the export root (it
+            //   was moved out, or is deeper than the walk up goes). nfsd
+            //   without `subtree_check` gives the real parent, outside the
+            //   export; this server does not let a client climb out.
+            // ACCES is the RFC's status for a LOOKUP the server refuses.
+            let error_status = if crate::fsal::boundary(&e).is_some() {
+                nfsstat3::NFS3ERR_ACCES
+            } else if e.to_string().contains("not found") {
                 nfsstat3::NFS3ERR_NOENT
             } else if e.to_string().contains("Invalid filename") {
                 nfsstat3::NFS3ERR_INVAL
@@ -228,6 +247,149 @@ mod tests {
         assert!(
             result.is_ok(),
             "LOOKUP should return error response (not panic)"
+        );
+    }
+
+    /// A tmpfs mounted at a path, unmounted when this is dropped: on a
+    /// panic too.
+    struct Tmpfs(std::ffi::CString);
+
+    impl Tmpfs {
+        fn at(path: &std::path::Path) -> Self {
+            let target = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            // SAFETY: NUL-terminated strings, and no data.
+            let mounted = unsafe {
+                libc::mount(
+                    c"tmpfs".as_ptr(),
+                    target.as_ptr(),
+                    c"tmpfs".as_ptr(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(mounted, 0, "{}", std::io::Error::last_os_error());
+            Self(target)
+        }
+    }
+
+    impl Drop for Tmpfs {
+        fn drop(&mut self) {
+            // SAFETY: a NUL-terminated string.
+            unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
+        }
+    }
+
+    /// A caller without search permission on the directory is refused
+    /// the LOOKUP of a name in it: ACCES (POSIX: x on the directory).
+    #[tokio::test]
+    async fn a_caller_who_may_not_search_the_directory_is_refused() {
+        use crate::fsal::Filesystem;
+        use std::os::unix::fs::PermissionsExt;
+        let base = TempDir::new().unwrap();
+        fs::create_dir(base.path().join("closed")).unwrap();
+        fs::write(base.path().join("closed/entry"), b"").unwrap();
+        fs::set_permissions(
+            base.path().join("closed"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let config = BackendConfig::Local {
+            path: base.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let root = fs.root_file_handle();
+        let closed = fs
+            .lookup(&root, &crate::fsal::name::checked_lookup("closed"))
+            .await
+            .unwrap();
+        let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(base.path()).unwrap());
+        let stranger = Credentials::sys(owner + 1000, 4242);
+        use crate::protocol::v3::nfs::{LOOKUP3args, fhandle3, filename3};
+        use xdr_codec::{Pack, Unpack};
+        let args = LOOKUP3args {
+            what_dir: fhandle3(closed),
+            name: filename3("entry".to_string()),
+        };
+        let mut args_buf = Vec::new();
+        args.pack(&mut args_buf).unwrap();
+        let reply = handle_lookup(1, &args_buf, fs.as_ref(), &stranger)
+            .await
+            .unwrap();
+        let mut status = std::io::Cursor::new(&reply[24..28]);
+        assert_eq!(
+            nfsstat3::unpack(&mut status).unwrap().0,
+            nfsstat3::NFS3ERR_ACCES
+        );
+    }
+
+    /// The status of LOOKUP of `name` in `dir`.
+    async fn lookup_status(fs: &crate::fsal::LocalFilesystem, dir: &[u8], name: &str) -> nfsstat3 {
+        use crate::protocol::v3::nfs::{LOOKUP3args, fhandle3, filename3};
+        use xdr_codec::{Pack, Unpack};
+        let args = LOOKUP3args {
+            what_dir: fhandle3(dir.to_vec()),
+            name: filename3(name.to_string()),
+        };
+        let mut args_buf = Vec::new();
+        args.pack(&mut args_buf).unwrap();
+        let reply = handle_lookup(1, &args_buf, fs, &Credentials::root())
+            .await
+            .unwrap();
+        let mut status = std::io::Cursor::new(&reply[24..28]);
+        nfsstat3::unpack(&mut status).unwrap().0
+    }
+
+    /// What the export does not let a client reach is ACCES: a name across
+    /// a mount point (RFC 1813 3.3.3), and `..` of a directory that was
+    /// moved out of the export. What stays inside answers as it did.
+    #[tokio::test]
+    async fn what_the_export_does_not_reach_is_acces() {
+        use crate::fsal::Filesystem;
+        let base = TempDir::new().unwrap();
+        let export = base.path().join("export");
+        fs::create_dir_all(export.join("mnt")).unwrap();
+        fs::create_dir_all(export.join("dir")).unwrap();
+        let mounted = Tmpfs::at(&export.join("mnt"));
+        let config = BackendConfig::Local {
+            path: export.clone(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let root = fs.root_file_handle();
+        let dir = fs
+            .lookup(&root, &crate::fsal::name::checked_lookup("dir"))
+            .await
+            .unwrap();
+
+        let across = lookup_status(&fs, &root, "mnt").await;
+        drop(mounted);
+        assert_eq!(across, nfsstat3::NFS3ERR_ACCES);
+        assert_eq!(lookup_status(&fs, &root, "mnt").await, nfsstat3::NFS3_OK);
+
+        assert_eq!(lookup_status(&fs, &dir, "..").await, nfsstat3::NFS3_OK);
+        // `..` of the export root is the root itself: NFSv3's convention,
+        // this handler's to keep (the backend says only that it is the
+        // root).
+        {
+            use crate::protocol::v3::nfs::{LOOKUP3args, fhandle3, filename3};
+            use xdr_codec::Pack;
+            let args = LOOKUP3args {
+                what_dir: fhandle3(root.clone()),
+                name: filename3("..".to_string()),
+            };
+            let mut args_buf = Vec::new();
+            args.pack(&mut args_buf).unwrap();
+            let reply = handle_lookup(1, &args_buf, fs.as_ref(), &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(&reply[24..28], &[0, 0, 0, 0]);
+            let length = u32::from_be_bytes(reply[28..32].try_into().unwrap()) as usize;
+            assert_eq!(&reply[32..32 + length], root.as_slice());
+        }
+        fs::rename(export.join("dir"), base.path().join("dir")).unwrap();
+        assert_eq!(lookup_status(&fs, &dir, ".").await, nfsstat3::NFS3_OK);
+        assert_eq!(
+            lookup_status(&fs, &dir, "..").await,
+            nfsstat3::NFS3ERR_ACCES
         );
     }
 }

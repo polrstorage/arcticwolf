@@ -66,8 +66,14 @@ pub async fn dispatch(
     // dispatched invocation of that procedure.
     metrics.nfs_ops.record(procedure);
 
+    // Every backend call of the request is watched for an object that is
+    // gone, and an error answer to such a request is NFS3ERR_STALE
+    // (`super::stale`).
+    let watched = super::stale::Watched::new(backend, args_data);
+    let backend: &dyn NfsBackend = &watched;
+
     // Dispatch based on procedure number
-    match procedure {
+    let reply = match procedure {
         0 => {
             // NULL - test procedure
             null::handle_null(xid).await
@@ -168,7 +174,8 @@ pub async fn dispatch(
             warn!("Unknown NFS procedure: {}", procedure);
             create_notsupp_response(xid)
         }
-    }
+    };
+    reply.map(|reply| watched.answer(reply))
 }
 
 /// Create a NFS3ERR_NOTSUPP error response
@@ -231,9 +238,12 @@ mod tests {
             anongid: crate::config::DEFAULT_ANON_ID,
             backend: BackendConfig::Local {
                 path: dir.path().to_path_buf(),
+                handles: crate::config::Handles::Kernel,
             },
         }];
-        let fs = MultiExportFilesystem::build_from_config(&exports).expect("build backend");
+        let fs =
+            MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
+                .expect("build backend");
         (fs, dir)
     }
 

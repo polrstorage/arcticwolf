@@ -5,7 +5,8 @@ IMAGE_NAME ?= arcticwolf
 IMAGE_REPO ?= freezevicente
 IMAGE_TAG ?= latest
 
-# Integration test orchestration (Apple `container`)
+# Integration test orchestration (Apple `container`). DEPRECATED: see
+# nfstest-notice below.
 NFSTEST ?= ./nfstest/scripts/nfstest.py
 
 # Test configuration
@@ -15,7 +16,7 @@ TESTCASE ?= read,write
 .DEFAULT_GOAL := help
 
 .PHONY: help build test lint verify guards mutants image lockfile \
-        nfstest nfstest-build nfstest-kernel nfstest-up nfstest-down clean
+        nfstest nfstest-notice nfstest-build nfstest-kernel nfstest-up nfstest-down clean
 
 # Show available targets and their descriptions
 help:
@@ -27,11 +28,12 @@ help:
 	@echo "  guards          - list what the current change does to the checks themselves"
 	@echo "  mutants         - list changes to the code that no unit test would notice"
 	@echo "  lockfile        - Regenerate Cargo.lock from Cargo.toml"
-	@echo "  nfstest         - Run NFS integration test on Apple containers"
-	@echo "  nfstest-build   - Build server + client images"
-	@echo "  nfstest-kernel  - Build the NFS-enabled client kernel"
-	@echo "  nfstest-up      - Start the server container"
-	@echo "  nfstest-down    - Stop and remove test containers"
+	@echo "  nfstest         - DEPRECATED: NFS integration test on Apple containers"
+	@echo "                    (unverified since kernel file handles; use make verify)"
+	@echo "  nfstest-build   - DEPRECATED: build server + client images"
+	@echo "  nfstest-kernel  - DEPRECATED: build the NFS-enabled client kernel"
+	@echo "  nfstest-up      - DEPRECATED: start the server container"
+	@echo "  nfstest-down    - DEPRECATED: stop and remove test containers"
 	@echo "  clean           - Stop containers and remove build artifacts"
 	@echo ""
 	@echo "Examples:"
@@ -78,24 +80,35 @@ lockfile:
 image:
 	${EARTHLY} +image --IMAGE_REPO=$(IMAGE_REPO) --IMAGE_TAG=$(IMAGE_TAG)
 
+# The Apple-container flow is deprecated: say so before doing anything.
+nfstest-notice:
+	@echo "NOTICE: the Apple-container integration test is DEPRECATED. It has not been run"
+	@echo "since the server's file handles became the kernel's: the server now needs"
+	@echo "CAP_DAC_READ_SEARCH and its exports on a filesystem that decodes kernel file"
+	@echo "handles (not overlayfs). This flow asks for the capability only (the exports"
+	@echo "stay on the image's root filesystem) and makes a handle key when its server"
+	@echo "container starts, unverified; whoever runs it repairs it. The supported"
+	@echo "client-level test is 'make verify' on a Linux host."
+	@echo ""
+
 # Build the NFS-enabled kernel for the client container (cached after first run)
-nfstest-kernel:
+nfstest-kernel: nfstest-notice
 	@$(NFSTEST) build-kernel
 
 # Build server + client images
-nfstest-build:
+nfstest-build: nfstest-notice
 	@$(NFSTEST) build-images
 
 # Start the server container
-nfstest-up:
+nfstest-up: nfstest-notice
 	@$(NFSTEST) start-server
 
 # Stop and remove test containers
-nfstest-down:
+nfstest-down: nfstest-notice
 	@$(NFSTEST) stop
 
 # Run the full integration test on Apple containers
-nfstest: nfstest-kernel nfstest-build
+nfstest: nfstest-notice nfstest-kernel nfstest-build
 	@$(NFSTEST) test --testcase=$(TESTCASE)
 
 # Clean build artifacts and stop running test containers
