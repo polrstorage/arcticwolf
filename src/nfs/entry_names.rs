@@ -565,17 +565,21 @@ mod tests {
                 }
             }
 
-            let backend = MultiExportFilesystem::build_from_config(&[ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
-                read_only: false,
-                squash: Default::default(),
-                anonuid: DEFAULT_ANON_ID,
-                anongid: DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: at(Path::new(ROOT)),
-                },
-            }])
+            let backend = MultiExportFilesystem::build_from_config(
+                &[ExportConfig {
+                    name: "/data".to_string(),
+                    uid: 1,
+                    read_only: false,
+                    squash: Default::default(),
+                    anonuid: DEFAULT_ANON_ID,
+                    anongid: DEFAULT_ANON_ID,
+                    backend: BackendConfig::Local {
+                        path: at(Path::new(ROOT)),
+                        handles: crate::config::Handles::Kernel,
+                    },
+                }],
+                crate::fsal::HandleKey::for_test(),
+            )
             .unwrap();
             let root = backend.root_handle_for("/data").unwrap();
             let named = |name: &'static str| {
@@ -1588,15 +1592,21 @@ mod tests {
             fs::create_dir_all(root.join(word).join("taken")).unwrap();
             fs::create_dir_all(root.join(word).join("full/inside")).unwrap();
             fs::write(root.join(word).join("file"), b"file").unwrap();
-            let backend = MultiExportFilesystem::build_from_config(&[ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
-                read_only: false,
-                squash: crate::config::Squash::None,
-                anonuid: DEFAULT_ANON_ID,
-                anongid: DEFAULT_ANON_ID,
-                backend: BackendConfig::Local { path: root },
-            }])
+            let backend = MultiExportFilesystem::build_from_config(
+                &[ExportConfig {
+                    name: "/data".to_string(),
+                    uid: 1,
+                    read_only: false,
+                    squash: crate::config::Squash::None,
+                    anonuid: DEFAULT_ANON_ID,
+                    anongid: DEFAULT_ANON_ID,
+                    backend: BackendConfig::Local {
+                        path: root,
+                        handles: crate::config::Handles::Kernel,
+                    },
+                }],
+                crate::fsal::HandleKey::for_test(),
+            )
             .unwrap();
             let top = backend.root_handle_for("/data").unwrap();
             let dir = backend.lookup(&top, &checked_lookup(word)).await.unwrap();

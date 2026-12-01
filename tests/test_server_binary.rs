@@ -1,0 +1,278 @@
+//! The server binary itself: what only a working `main` does.
+//!
+//! Each test starts the real `arcticwolf` binary with a configuration of
+//! its own and watches its output:
+//!
+//! - with a key file that is missing, it exits with a failure, and what it
+//!   says names the key file and why;
+//! - with a valid configuration it prints the startup lines the library
+//!   makes (`arcticwolf::startup`): the key file in effect and each
+//!   export, with its handles; binds its ports; and on SIGTERM drains and
+//!   exits with status 0.
+//!
+//! The portmapper's port is fixed at 111, so each server runs in a network
+//! namespace of its own (`unshare(CLONE_NEWNET)` before exec): two runs,
+//! side by side (in `make mutants`, say), never meet on a port. That takes
+//! `CAP_SYS_ADMIN`, which the tests have (`make test` runs them
+//! privileged; see TEST_RUN_NOTE in the Earthfile). Every wait has a
+//! deadline that fails the test; nothing waits by sleeping.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+/// How long anything here is waited for before the test fails.
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// A directory with an export in it, a key (or not), and the configuration
+/// naming them.
+struct Setup {
+    dir: TempDir,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("export")).unwrap();
+        Self { dir }
+    }
+
+    fn key(&self) -> PathBuf {
+        self.dir.path().join("handle.key")
+    }
+
+    /// Write the key, readable by its owner alone.
+    fn with_key(self) -> Self {
+        self.with_key_of_mode(0o400)
+    }
+
+    /// Write the key, with `mode`.
+    fn with_key_of_mode(self, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(self.key(), [0x5a; 32]).unwrap();
+        std::fs::set_permissions(self.key(), std::fs::Permissions::from_mode(mode)).unwrap();
+        self
+    }
+
+    /// The configuration: the export, the key file, everything else as
+    /// the defaults have it (the admin socket off).
+    fn config(&self) -> PathBuf {
+        let path = self.dir.path().join("config.toml");
+        let text = format!(
+            "[server]\nbind_address = \"0.0.0.0\"\nhandle_key_file = \"{}\"\n\n\
+             [[exports]]\nname = \"/data\"\nuid = 1\nbackend = \"local\"\npath = \"{}\"\n\
+             handles = \"kernel\"\n\n[logging]\nlevel = \"warn\"\n",
+            self.key().display(),
+            self.dir.path().join("export").display()
+        );
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn export(&self) -> PathBuf {
+        self.dir.path().join("export")
+    }
+}
+
+/// The server, started with `config` in a network namespace of its own,
+/// its output read line by line on two threads.
+struct Server {
+    child: Child,
+    stdout: Receiver<String>,
+    stderr: Receiver<String>,
+}
+
+impl Server {
+    fn start(config: &Path) -> Self {
+        // In a network namespace of its own (portmap's port is fixed),
+        // made by `unshare(1)` after its exec: no `pre_exec` (see the
+        // library's `test_children`). `unshare` execs the server in its
+        // place, so the child's pid is the server's.
+        let mut command = Command::new("unshare");
+        command
+            .args(["--net", "--", env!("CARGO_BIN_EXE_arcticwolf")])
+            .args(["--config", config.to_str().unwrap()])
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let stdout = lines(child.stdout.take().unwrap());
+        let stderr = lines(child.stderr.take().unwrap());
+        Self {
+            child,
+            stdout,
+            stderr,
+        }
+    }
+
+    /// The lines of standard output up to and including the first that
+    /// holds `marker`; fails the test at the deadline, or when the output
+    /// ends without it.
+    fn until(&self, marker: &str) -> Vec<String> {
+        let end = Instant::now() + DEADLINE;
+        let mut seen = Vec::new();
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.stdout.recv_timeout(left) {
+                Ok(line) => {
+                    let found = line.contains(marker);
+                    seen.push(line);
+                    if found {
+                        return seen;
+                    }
+                }
+                Err(_) => panic!(
+                    "no {marker:?} from the server; it said:\n{}\n{}",
+                    seen.join("\n"),
+                    self.rest_of_stderr()
+                ),
+            }
+        }
+    }
+
+    /// Its exit status and all it wrote to standard error, waited for until
+    /// the deadline: the end of its standard error, then its exit.
+    fn exit(mut self) -> (std::process::ExitStatus, String) {
+        let end = Instant::now() + DEADLINE;
+        let mut said = Vec::new();
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.stderr.recv_timeout(left) {
+                Ok(line) => said.push(line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = self.child.kill();
+                    panic!("the server did not exit; stderr:\n{}", said.join("\n"));
+                }
+            }
+        }
+        // Standard error is closed: the process is exiting.
+        let status = self.child.wait().unwrap();
+        (status, said.join("\n"))
+    }
+
+    fn rest_of_stderr(&self) -> String {
+        self.stderr.try_iter().collect::<Vec<_>>().join("\n")
+    }
+
+    fn terminate(&self) {
+        let pid = libc::pid_t::try_from(self.child.id()).unwrap();
+        // SAFETY: kill(2) on our own child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    }
+}
+
+/// A server still running when its test ends, by a panic or otherwise, is
+/// killed and reaped: no test leaves a server behind.
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// The lines of `from`, as they come, on a thread of their own.
+fn lines(from: impl Read + Send + 'static) -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(from).lines() {
+            match line {
+                Ok(line) => {
+                    if sender.send(line).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    receiver
+}
+
+/// Without its key file the server does not start: it exits with a
+/// failure, and says which file and why.
+#[test]
+fn a_server_without_its_key_does_not_start() {
+    let setup = Setup::new();
+    let server = Server::start(&setup.config());
+    let (status, said) = server.exit();
+    assert!(!status.success(), "{status:?}\n{said}");
+    assert!(said.contains(&setup.key().display().to_string()), "{said}");
+    assert!(said.contains("there is no such file"), "{said}");
+}
+
+/// With a valid configuration the server says what it serves (the key
+/// file in effect, never the key; each export with its handles), binds
+/// its ports, and on SIGTERM drains and exits with status 0.
+#[test]
+fn a_server_starts_says_what_it_serves_and_stops_on_sigterm() {
+    let setup = Setup::new().with_key();
+    let server = Server::start(&setup.config());
+    let said = server.until("NFS v3 (TCP) on port").join("\n");
+    let key_line = format!(
+        "  File handles: signed (hmac-sha256), key file {}, each bound to its export's \
+         filesystem identity (shown with the export)",
+        setup.key().display()
+    );
+    assert!(said.lines().any(|line| line == key_line), "{said}");
+    // The export, then the identity of the filesystem it is on, which
+    // depends on where the test runs.
+    let export_line = format!(
+        "  Export: /data (uid 1, rw, squash=root, anon=65534:65534, backend=local, path={}, \
+         handles=kernel, filesystem ",
+        setup.export().display()
+    );
+    assert!(
+        said.lines().any(|line| line
+            .strip_prefix(&export_line)
+            .is_some_and(|volume| volume.len() > 1 && volume.ends_with(')'))),
+        "{said}"
+    );
+    assert!(!said.contains("Warning: the handle key file"), "{said}");
+    server.terminate();
+    let (status, stderr) = server.exit();
+    assert!(status.success(), "{status:?}\n{stderr}");
+    assert!(!stderr.contains("Warning: the handle key file"), "{stderr}");
+}
+
+/// A server dropped while it runs (as when its test panics) is killed and
+/// reaped: its process is gone once the drop returns.
+#[test]
+fn a_server_left_running_is_killed_when_dropped() {
+    let setup = Setup::new().with_key();
+    let server = Server::start(&setup.config());
+    server.until("NFS v3 (TCP) on port");
+    let pid = libc::pid_t::try_from(server.child.id()).unwrap();
+    drop(server);
+    // SAFETY: signal 0 only asks whether the process exists.
+    let alive = unsafe { libc::kill(pid, 0) };
+    assert_eq!(alive, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
+/// A key file others may read is warned about on standard error, where
+/// the other startup warnings go, and the server still starts.
+#[test]
+fn a_server_warns_of_a_key_file_others_can_read() {
+    let setup = Setup::new().with_key_of_mode(0o644);
+    let server = Server::start(&setup.config());
+    server.until("NFS v3 (TCP) on port");
+    server.terminate();
+    let (status, stderr) = server.exit();
+    assert!(status.success(), "{status:?}\n{stderr}");
+    let warning = format!(
+        "Warning: the handle key file {} can be read or written by group or others (mode 644)",
+        setup.key().display()
+    );
+    assert!(stderr.contains(&warning), "{stderr}");
+}

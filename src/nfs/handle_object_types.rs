@@ -542,17 +542,21 @@ mod tests {
             directory(outside.path(), OUTSIDE_DIRECTORY);
             file(outside.path(), OUTSIDE_FILE);
 
-            let backend = MultiExportFilesystem::build_from_config(&[ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
-                read_only: false,
-                squash: Default::default(),
-                anonuid: DEFAULT_ANON_ID,
-                anongid: DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: export.path().to_path_buf(),
-                },
-            }])
+            let backend = MultiExportFilesystem::build_from_config(
+                &[ExportConfig {
+                    name: "/data".to_string(),
+                    uid: 1,
+                    read_only: false,
+                    squash: Default::default(),
+                    anonuid: DEFAULT_ANON_ID,
+                    anongid: DEFAULT_ANON_ID,
+                    backend: BackendConfig::Local {
+                        path: export.path().to_path_buf(),
+                        handles: crate::config::Handles::Kernel,
+                    },
+                }],
+                crate::fsal::HandleKey::for_test(),
+            )
             .unwrap();
             let root = backend.root_handle_for("/data").unwrap();
 

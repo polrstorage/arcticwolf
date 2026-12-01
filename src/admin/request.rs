@@ -155,6 +155,7 @@ mod tests {
                     anongid: crate::config::DEFAULT_ANON_ID,
                     backend: BackendConfig::Local {
                         path: PathBuf::from("/srv/data"),
+                        handles: crate::config::Handles::Kernel,
                     },
                 },
                 dry_run: false,
@@ -215,6 +216,7 @@ mod tests {
                     anongid: crate::config::DEFAULT_ANON_ID,
                     backend: BackendConfig::Local {
                         path: PathBuf::from("/srv/data"),
+                        handles: crate::config::Handles::Kernel,
                     },
                 },
                 dry_run: false,

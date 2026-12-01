@@ -43,10 +43,44 @@ pub enum Op {
     FsStats,
 }
 
+/// The operation of the backend that comes after `op`: the first when
+/// `op` is none, none after the last. A match with no catch-all arm,
+/// so that an operation added to the backend is one this list does
+/// not compile without.
+pub fn operation_after(op: Option<Op>) -> Option<Op> {
+    match op {
+        None => Some(Op::Lookup),
+        Some(Op::Lookup) => Some(Op::Getattr),
+        Some(Op::Getattr) => Some(Op::Read),
+        Some(Op::Read) => Some(Op::Readdir),
+        Some(Op::Readdir) => Some(Op::Write),
+        Some(Op::Write) => Some(Op::SetattrSize),
+        Some(Op::SetattrSize) => Some(Op::SetattrMode),
+        Some(Op::SetattrMode) => Some(Op::SetattrOwner),
+        Some(Op::SetattrOwner) => Some(Op::Create),
+        Some(Op::Create) => Some(Op::CreateExclusive),
+        Some(Op::CreateExclusive) => Some(Op::Remove),
+        Some(Op::Remove) => Some(Op::Mkdir),
+        Some(Op::Mkdir) => Some(Op::Rmdir),
+        Some(Op::Rmdir) => Some(Op::Rename),
+        Some(Op::Rename) => Some(Op::Symlink),
+        Some(Op::Symlink) => Some(Op::Readlink),
+        Some(Op::Readlink) => Some(Op::Link),
+        Some(Op::Link) => Some(Op::Commit),
+        Some(Op::Commit) => Some(Op::Mknod),
+        Some(Op::Mknod) => Some(Op::FsStats),
+        Some(Op::FsStats) => None,
+    }
+}
+
+/// What to do once, after the next call of an operation.
+type After = (Op, Box<dyn FnOnce() + Send>);
+
 /// `inner`, with failures on demand.
 pub struct FaultyBackend<B> {
     inner: B,
     faults: Mutex<HashMap<Op, ErrorKind>>,
+    after: Mutex<Option<After>>,
 }
 
 impl<B> FaultyBackend<B> {
@@ -54,6 +88,25 @@ impl<B> FaultyBackend<B> {
         Self {
             inner,
             faults: Mutex::new(HashMap::new()),
+            after: Mutex::new(None),
+        }
+    }
+
+    /// Once the next call of `op` (GETATTR or LOOKUP) has answered, do
+    /// `then` (once): to change the filesystem between a handler's call
+    /// and the next one it makes (its gate and its operation; a LOOKUP of
+    /// an entry and its use of the entry's handle).
+    pub fn after_next(&self, op: Op, then: impl FnOnce() + Send + 'static) {
+        *self.after.lock().unwrap() = Some((op, Box::new(then)));
+    }
+
+    /// Do what is to be done after `op`, if it is.
+    fn done(&self, op: Op) {
+        let mut after = self.after.lock().unwrap();
+        if after.as_ref().is_some_and(|(when, _)| *when == op) {
+            let (_, then) = after.take().unwrap();
+            drop(after);
+            then();
         }
     }
 
@@ -82,12 +135,16 @@ impl<B> FaultyBackend<B> {
 impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     async fn lookup(&self, dir_handle: &FileHandle, name: &LookupName) -> Result<FileHandle> {
         self.check(Op::Lookup)?;
-        self.inner.lookup(dir_handle, name).await
+        let answer = self.inner.lookup(dir_handle, name).await;
+        self.done(Op::Lookup);
+        answer
     }
 
     async fn getattr(&self, handle: &FileHandle) -> Result<FileAttributes> {
         self.check(Op::Getattr)?;
-        self.inner.getattr(handle).await
+        let answer = self.inner.getattr(handle).await;
+        self.done(Op::Getattr);
+        answer
     }
 
     async fn read(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Vec<u8>> {
@@ -277,7 +334,12 @@ mod tests {
     async fn only_the_operation_told_to_fail_fails() {
         let root = TempDir::new().unwrap();
         std::fs::create_dir(root.path().join("dir")).unwrap();
-        let local = LocalFilesystem::new(root.path().to_str().unwrap().to_string(), 1).unwrap();
+        let local = LocalFilesystem::new(
+            root.path().to_str().unwrap().to_string(),
+            1,
+            crate::fsal::HandleKey::for_test(),
+        )
+        .unwrap();
         let top = local.root_file_handle();
         let backend = FaultyBackend::new(local);
         backend.fail(Op::Rmdir, ErrorKind::StorageFull);

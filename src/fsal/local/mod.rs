@@ -29,7 +29,9 @@ use super::{DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, O
 
 mod handles;
 use handles::calls::{self, Access, Exclusive};
-use handles::{Change, HandleScheme, NOT_ISSUED, ObjectId, PathHandles, Pinned, Step, ftype_of};
+use handles::kernel::KernelHandles;
+pub use handles::wire::{HandleKey, MIN_KEY_LEN};
+use handles::{Change, HandleScheme, NOT_ISSUED, ObjectId, Pinned, ftype_of};
 
 /// What the backend says of a handle the scheme refused as [`NOT_ISSUED`],
 /// whatever words the scheme used. The NFS handlers answer it by this
@@ -39,11 +41,6 @@ use handles::{Change, HandleScheme, NOT_ISSUED, ObjectId, PathHandles, Pinned, S
 /// is the text the backend has always given, and changing it changes
 /// those answers.
 const NEVER_ISSUED: &str = "Invalid handle: not found in handle manager";
-
-// Test builds only: every export a test builds must be where kernel file
-// handles work (see `LocalFilesystem::new`).
-#[cfg(any(test, feature = "test-util"))]
-mod handle_probe;
 
 #[cfg(test)]
 use super::handle::FileHandleExt;
@@ -74,9 +71,16 @@ impl LocalFilesystem {
     /// * `export_uid` - Non-zero export uid embedded in every file handle this
     ///   filesystem produces. The Phase-3 multi-export router uses the prefix
     ///   to dispatch operations to the right backend.
-    pub fn new<P: AsRef<Path>>(root_path: P, export_uid: u32) -> Result<Self> {
+    /// * `key` - what its handles are signed with.
+    ///
+    /// Its handles are the kernel's (`handles::kernel`). The export is
+    /// refused, saying why, where they cannot be served: without
+    /// `CAP_DAC_READ_SEARCH`, on a filesystem that cannot decode them, or
+    /// with a root handle too long to fit.
+    pub fn new<P: AsRef<Path>>(root_path: P, export_uid: u32, key: HandleKey) -> Result<Self> {
         Self::with_handles(root_path, |root| {
-            let scheme: Arc<dyn HandleScheme> = Arc::new(PathHandles::new(export_uid, root)?);
+            let scheme: Arc<dyn HandleScheme> =
+                Arc::new(KernelHandles::new(export_uid, root, key)?);
             Ok(scheme)
         })
     }
@@ -85,7 +89,7 @@ impl LocalFilesystem {
     /// `scheme` makes for it from the canonical path of the export root.
     fn with_handles<P: AsRef<Path>>(
         root_path: P,
-        scheme: impl FnOnce(&Path) -> io::Result<Arc<dyn HandleScheme>>,
+        scheme: impl FnOnce(&Path) -> Result<Arc<dyn HandleScheme>>,
     ) -> Result<Self> {
         let root_path = root_path.as_ref().canonicalize().context(format!(
             "Failed to canonicalize root path: {:?}",
@@ -119,14 +123,6 @@ impl LocalFilesystem {
             )
         })?;
 
-        // In a test build, an export goes where kernel file handles can be
-        // obtained and opened, or is not built: a test that put it on the
-        // container's overlayfs, or ran without the capability, would
-        // otherwise pass on something the server cannot do. After the
-        // /proc check, whose failure the chroot tests pin.
-        #[cfg(any(test, feature = "test-util"))]
-        handle_probe::ensure_kernel_handles(&root_path)?;
-
         debug!("LocalFilesystem created with root: {:?}", root_path);
 
         Ok(Self {
@@ -145,6 +141,19 @@ impl LocalFilesystem {
     /// callers go through [`ExportRegistry::root_handle_for`] by name.
     pub fn root_file_handle(&self) -> FileHandle {
         self.handles.root()
+    }
+
+    /// The identity of the filesystem the export is on, which its handles
+    /// are bound to, as a person can compare it with `blkid`, and how it
+    /// was had.
+    pub fn volume(&self) -> String {
+        self.handles.volume()
+    }
+
+    /// What to warn of at startup about that identity: one that could not
+    /// be checked to be the volume's own.
+    pub fn volume_warning(&self) -> Option<String> {
+        self.handles.volume_warning()
     }
 
     /// The object `handle` names, held open: the one way from a handle to
@@ -231,22 +240,20 @@ impl Filesystem for LocalFilesystem {
         // kind the OS gave it, in words the handler finds nothing in.
         blocking(move || {
             let found = match &name {
-                LookupName::Itself => {
-                    calls::itself(&dir).and_then(|fd| handles.reached(&dir, Step::Itself, fd))
-                }
+                LookupName::Itself => calls::itself(&dir).and_then(|fd| handles.reached(fd)),
                 LookupName::Parent => handles.parent(&dir),
-                LookupName::Entry(entry) => calls::hold(&dir, entry)
-                    .and_then(|fd| handles.reached(&dir, Step::Entry(entry), fd)),
+                LookupName::Entry(entry) => {
+                    calls::hold(&dir, entry).and_then(|fd| handles.reached(fd))
+                }
             };
-            // For `..`, today's scheme opens the parent by its path. When
-            // nothing is there any more (`NotFound`) LOOKUP answers NOENT,
-            // as for any name that leads nowhere. When something other
-            // than a directory is (`NotADirectory`) the failure keeps its
-            // kind and LOOKUP answers IO, as for every failure that is not
-            // a missing entry: the parent asked for cannot be reached, and
-            // no status of RFC 1813 says that of a parent (STALE is about
-            // the handle given, which is good). A scheme that holds the
-            // root and reaches a parent by descriptor does not meet this.
+            // For `..`, the scheme answers from the directory held: the
+            // root's parent is the export root's boundary, and the parent
+            // of a directory not
+            // under the root is refused with the boundary met, as is an entry
+            // across a mount point when its handle is asked for. Those
+            // keep their kind and words, which the LOOKUP handler answers
+            // ACCES by, but for the export root's own, which it answers with
+            // the root (`fsal::boundary`).
             let object = found.map_err(|error| {
                 let shown = format!("{name:?}");
                 let failed = if error.kind() == io::ErrorKind::NotFound {
@@ -425,7 +432,7 @@ impl Filesystem for LocalFilesystem {
         // handle is that of the object the creating open holds.
         let made = blocking(move || {
             let made = at(calls::create(&dir, &name, mode, owner), &name)?;
-            let new = handles.reached(&dir, Step::Entry(&name), made)?;
+            let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("CREATE: {:?} in {} mode={:o}", name, dir.id(), mode);
             Ok::<_, anyhow::Error>(handles.handle(&new)?)
@@ -448,7 +455,7 @@ impl Filesystem for LocalFilesystem {
         let made = blocking(move || {
             let held = match at(calls::create_exclusive(&dir, &name, owner, times), &name)? {
                 Exclusive::Made(made) => {
-                    let new = handles.reached(&dir, Step::Entry(&name), made)?;
+                    let new = handles.reached(made)?;
                     created(&*handles, &dir, &name, &new);
                     new
                 }
@@ -460,7 +467,7 @@ impl Filesystem for LocalFilesystem {
                         name,
                         dir.id()
                     );
-                    handles.reached(&dir, Step::Entry(&name), found)?
+                    handles.reached(found)?
                 }
             };
             Ok::<_, anyhow::Error>(handles.handle(&held)?)
@@ -493,7 +500,7 @@ impl Filesystem for LocalFilesystem {
         // else; the handle is that of the directory it holds.
         let made = blocking(move || {
             let made = at(calls::make_directory(&dir, &name, mode, owner), &name)?;
-            let new = handles.reached(&dir, Step::Entry(&name), made)?;
+            let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("MKDIR: {:?} in {} mode={:o}", name, dir.id(), mode);
             Ok::<_, anyhow::Error>(handles.handle(&new)?)
@@ -582,7 +589,7 @@ impl Filesystem for LocalFilesystem {
         let text = target.to_string();
         let made = blocking(move || {
             let made = at(calls::make_symlink(&dir, &name, &text, owner), &name)?;
-            let new = handles.reached(&dir, Step::Entry(&name), made)?;
+            let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("SYMLINK: {:?} in {} -> {}", name, dir.id(), text);
             Ok::<_, anyhow::Error>(handles.handle(&new)?)
@@ -741,7 +748,7 @@ impl Filesystem for LocalFilesystem {
                 return Err(anyhow::Error::from(error).context(said));
             }
             let node = calls::hold_node(&dir, &name, file_type, owner)?;
-            let new = handles.reached(&dir, Step::Entry(&name), node)?;
+            let new = handles.reached(node)?;
             created(&*handles, &dir, &name, &new);
             Ok(handles.handle(&new)?)
         })
@@ -932,7 +939,8 @@ mod tests {
     /// Helper: Create a test filesystem with a temporary directory
     fn create_test_fs() -> (LocalFilesystem, TempDir) {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
-        let fs = LocalFilesystem::new(temp_dir.path(), 1).expect("Failed to create filesystem");
+        let fs = LocalFilesystem::new(temp_dir.path(), 1, crate::fsal::HandleKey::for_test())
+            .expect("Failed to create filesystem");
         (fs, temp_dir)
     }
 
@@ -978,7 +986,8 @@ mod tests {
         let (fs, _temp_dir) = create_test_fs();
         let root = fs.root_file_handle();
         assert!(!root.is_empty(), "Root handle should not be empty");
-        assert_eq!(root.len(), 32, "Root handle should be 32 bytes");
+        // A signed handle of tmpfs: 25 bytes and the kernel's 12.
+        assert_eq!(root.len(), 37, "Root handle should be 37 bytes on tmpfs");
     }
 
     #[tokio::test]
@@ -1010,7 +1019,7 @@ mod tests {
         let err = fs.write(&file, 0, b"late").await.unwrap_err();
         assert_eq!(
             err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
-            Some(std::io::ErrorKind::NotFound)
+            Some(std::io::ErrorKind::StaleNetworkFileHandle)
         );
         assert!(!temp_dir.path().join("gone").exists());
     }
@@ -1217,7 +1226,8 @@ mod tests {
     }
 
     /// `.` is the directory itself, `..` its parent, and `..` of the
-    /// export root the root again: nothing above the export has a handle.
+    /// export root the export root's boundary: nothing above the export
+    /// has a handle (NFSv3's LOOKUP answers the root itself for it).
     #[tokio::test]
     async fn lookup_of_dot_and_dot_dot_stays_in_the_export() {
         let (fs, temp_dir) = create_test_fs();
@@ -1230,48 +1240,50 @@ mod tests {
         assert_eq!(fs.lookup(&sub, &checked_lookup("..")).await.unwrap(), dir);
         assert_eq!(fs.lookup(&dir, &checked_lookup("..")).await.unwrap(), root);
         assert_eq!(fs.lookup(&root, &checked_lookup(".")).await.unwrap(), root);
-        let above = fs.lookup(&root, &checked_lookup("..")).await.unwrap();
-        assert_eq!(above, root);
-        let attributes = fs.getattr(&above).await.unwrap();
-        let export = std::fs::metadata(temp_dir.path()).unwrap();
-        assert_eq!(attributes.fileid, export.ino());
+        let above = fs.lookup(&root, &checked_lookup("..")).await.unwrap_err();
+        assert_eq!(
+            crate::fsal::boundary(&above),
+            Some(crate::fsal::Boundary::ExportRoot)
+        );
     }
 
-    /// The export root's `..` is the root whatever object stands at the
-    /// root's place: renamed away and made again, `..` of the root is the
-    /// new directory, and nothing beside the export is listed, read or
-    /// made through it.
+    /// The export root is the root the backend holds, whatever stands at
+    /// the root's path: renamed away and another directory made there,
+    /// `..` of the root handle is still the export root's boundary, and
+    /// nothing beside the export, at its old place or at its new, is
+    /// listed, read or made through the root handle.
     #[tokio::test]
-    async fn lookup_of_dot_dot_stays_in_a_root_that_was_replaced() {
+    async fn lookup_of_dot_dot_stays_in_the_root_held() {
         let base = TempDir::new().unwrap();
         let path = base.path().join("export");
         std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"inside").unwrap();
         std::fs::write(base.path().join("secret"), b"beside the export").unwrap();
-        let fs = LocalFilesystem::new(&path, 1).unwrap();
+        let fs = LocalFilesystem::new(&path, 1, crate::fsal::HandleKey::for_test()).unwrap();
         let root = fs.root_file_handle();
+        let held = std::fs::metadata(&path).unwrap().ino();
 
         std::fs::rename(&path, base.path().join("export-was")).unwrap();
         std::fs::create_dir(&path).unwrap();
 
         let up = checked_lookup("..");
-        let parent = fs.lookup(&root, &up).await.unwrap();
-        assert_eq!(parent, root);
-        let made = std::fs::metadata(&path).unwrap();
-        assert_eq!(fs.getattr(&parent).await.unwrap().fileid, made.ino());
+        let above = fs.lookup(&root, &up).await.unwrap_err();
+        assert_eq!(
+            crate::fsal::boundary(&above),
+            Some(crate::fsal::Boundary::ExportRoot)
+        );
+        let parent = root.clone();
+        assert_eq!(fs.getattr(&parent).await.unwrap().fileid, held);
         let (listed, _) = fs.readdir(&parent, 0, 100).await.unwrap();
-        assert!(listed.is_empty(), "{listed:?}");
+        let names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["inside"]);
         assert!(fs.lookup(&parent, &checked_lookup("secret")).await.is_err());
         fs.create(&parent, &checked_entry("planted"), 0o644, None)
             .await
             .unwrap();
-        assert!(path.join("planted").exists());
+        assert!(base.path().join("export-was/planted").exists());
+        assert!(!path.join("planted").exists());
         assert!(!base.path().join("planted").exists());
-        // However many steps up.
-        let mut at = parent;
-        for _ in 0..4 {
-            at = fs.lookup(&at, &up).await.unwrap();
-            assert_eq!(at, root);
-        }
     }
 
     /// Which operations sync the file to stable storage, and how often,
@@ -1571,7 +1583,8 @@ mod tests {
                 std::fs::create_dir(tree.join("dir/sub")).unwrap();
                 std::fs::write(tree.join("file"), b"content").unwrap();
             }
-            let fs = LocalFilesystem::new(export.path(), 1).unwrap();
+            let fs =
+                LocalFilesystem::new(export.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
             let root = fs.root_file_handle();
             Self {
                 fs,
@@ -2058,11 +2071,11 @@ mod tests {
     /// of the same test.
     fn in_a_process_of_its_own(name: &str, jail: &Path) {
         let test = format!("fsal::local::tests::{name}");
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"])
-            .env(JAIL, jail)
-            .output()
-            .unwrap();
+        let child = crate::test_children::rerun(
+            &test,
+            crate::test_children::Setup::Plain,
+            &[(JAIL, jail.as_os_str())],
+        );
         assert!(
             child.status.success(),
             "{test} in a process of its own:\n{}\n{}",
@@ -2095,7 +2108,7 @@ mod tests {
         std::env::set_current_dir("/").unwrap();
         assert!(!Path::new("/proc").exists());
 
-        let error = LocalFilesystem::new("/export", 1)
+        let error = LocalFilesystem::new("/export", 1, crate::fsal::HandleKey::for_test())
             .err()
             .expect("an export was built without /proc");
 
@@ -2133,7 +2146,7 @@ mod tests {
         std::os::unix::fs::chroot(&jail).unwrap();
         std::env::set_current_dir("/").unwrap();
 
-        let error = LocalFilesystem::new("/export", 1)
+        let error = LocalFilesystem::new("/export", 1, crate::fsal::HandleKey::for_test())
             .err()
             .expect("an export was built on a /proc that leads elsewhere");
 
@@ -2145,42 +2158,66 @@ mod tests {
         );
     }
 
+    /// `..` of a directory moved out of the export is refused even where
+    /// the walk up from it meets the top of the filesystem tree it can
+    /// see without leaving its filesystem: in a process whose root
+    /// directory is on the export's filesystem, `..` of that root is the
+    /// root itself.
+    #[test]
+    fn a_directory_moved_out_is_refused_its_parent_at_the_top() {
+        let Some(jail) = std::env::var_os(JAIL) else {
+            if !running_as_root() {
+                eprintln!("skipping: needs root to change the root directory");
+                return;
+            }
+            let jail = TempDir::new().unwrap();
+            std::fs::create_dir_all(jail.path().join("export/dir")).unwrap();
+            in_a_process_of_its_own(
+                "a_directory_moved_out_is_refused_its_parent_at_the_top",
+                jail.path(),
+            );
+            return;
+        };
+
+        // The child: the export is built while /proc is there, then the
+        // root directory is the jail, on the same filesystem.
+        let jail = PathBuf::from(jail);
+        let fs = LocalFilesystem::new(jail.join("export"), 1, crate::fsal::HandleKey::for_test())
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let root = fs.root_file_handle();
+        let dir = runtime
+            .block_on(fs.lookup(&root, &checked_lookup("dir")))
+            .unwrap();
+        std::os::unix::fs::chroot(&jail).unwrap();
+        std::env::set_current_dir("/").unwrap();
+        std::fs::rename("/export/dir", "/dir").unwrap();
+
+        // On a thread of its own, so that a walk up that never ends fails
+        // the test instead of hanging it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let up = runtime.block_on(fs.lookup(&dir, &checked_lookup("..")));
+            let _ = sender.send(up.map_err(|error| crate::fsal::boundary(&error)));
+        });
+        let answer = receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the walk up from the directory did not end");
+        assert_eq!(
+            answer.err(),
+            Some(Some(crate::fsal::Boundary::OutsideExport))
+        );
+    }
+
     // ===== What stands at the path once the object is held =====
 
     use crate::fsal::faulty::Op;
+    pub(super) use crate::fsal::faulty::operation_after;
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    /// The operation of the backend that comes after `op`: the first when
-    /// `op` is none, none after the last. A match with no catch-all arm,
-    /// so that an operation added to the backend is one this list does
-    /// not compile without.
-    pub(super) fn operation_after(op: Option<Op>) -> Option<Op> {
-        match op {
-            None => Some(Op::Lookup),
-            Some(Op::Lookup) => Some(Op::Getattr),
-            Some(Op::Getattr) => Some(Op::Read),
-            Some(Op::Read) => Some(Op::Readdir),
-            Some(Op::Readdir) => Some(Op::Write),
-            Some(Op::Write) => Some(Op::SetattrSize),
-            Some(Op::SetattrSize) => Some(Op::SetattrMode),
-            Some(Op::SetattrMode) => Some(Op::SetattrOwner),
-            Some(Op::SetattrOwner) => Some(Op::Create),
-            Some(Op::Create) => Some(Op::CreateExclusive),
-            Some(Op::CreateExclusive) => Some(Op::Remove),
-            Some(Op::Remove) => Some(Op::Mkdir),
-            Some(Op::Mkdir) => Some(Op::Rmdir),
-            Some(Op::Rmdir) => Some(Op::Rename),
-            Some(Op::Rename) => Some(Op::Symlink),
-            Some(Op::Symlink) => Some(Op::Readlink),
-            Some(Op::Readlink) => Some(Op::Link),
-            Some(Op::Link) => Some(Op::Commit),
-            Some(Op::Commit) => Some(Op::Mknod),
-            Some(Op::Mknod) => Some(Op::FsStats),
-            Some(Op::FsStats) => None,
-        }
-    }
 
     /// The object of the stage an operation takes hold of.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2358,7 +2395,7 @@ mod tests {
             std::fs::write(decoys.join("Link-AnotherKind"), b"a file where a link was").unwrap();
             std::os::unix::fs::symlink("/proc", decoys.join("File-LinkToOtherFilesystem")).unwrap();
 
-            let fs = LocalFilesystem::new(e, 1).unwrap();
+            let fs = LocalFilesystem::new(e, 1, crate::fsal::HandleKey::for_test()).unwrap();
             let root = fs.root_file_handle();
             Self {
                 file: fs.lookup(&root, &checked_lookup("file")).await.unwrap(),

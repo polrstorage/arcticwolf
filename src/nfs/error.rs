@@ -55,11 +55,13 @@ pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
 /// any kind of object, which is how GETATTR answers and how every gate
 /// first meets a handle.
 ///
-/// `NFS3ERR_STALE` when the path the handle stands for no longer leads to
-/// the object: "The file referred to by that file handle no longer exists
-/// or access to it has been revoked" (RFC 1813 section 2.6). That is
-/// `NotFound`, and `NotADirectory` as well: something on the way that was
-/// a directory is one no more. These fetches ask for no kind of object,
+/// `NFS3ERR_STALE` when the object the handle names is gone: "The file
+/// referred to by that file handle no longer exists or access to it has
+/// been revoked" (RFC 1813 section 2.6). The kernel's handles say that
+/// with `ESTALE` (`StaleNetworkFileHandle`, from `open_by_handle_at(2)`);
+/// `NotFound`, and `NotADirectory` as well (something on the way that was
+/// a directory is one no more), are what a backend that reaches objects
+/// by their names would say. These fetches ask for no kind of object,
 /// so "not a directory" cannot be about the object itself here. Where an
 /// operation does ask for a kind, its refusal is not classified here: it
 /// goes through [`backend_error_status`] and is `NFS3ERR_NOTDIR`, which
@@ -85,7 +87,9 @@ pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
     for cause in e.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             return match io_err.kind() {
-                ErrorKind::NotFound | ErrorKind::NotADirectory => nfsstat3::NFS3ERR_STALE,
+                ErrorKind::NotFound
+                | ErrorKind::NotADirectory
+                | ErrorKind::StaleNetworkFileHandle => nfsstat3::NFS3ERR_STALE,
                 _ => nfsstat3::NFS3ERR_IO,
             };
         }
@@ -96,6 +100,21 @@ pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
     } else {
         nfsstat3::NFS3ERR_IO
     }
+}
+
+/// `NFS3ERR_STALE` when the backend failed because the object a handle
+/// names is gone (`ESTALE`, the OS error kind `StaleNetworkFileHandle`,
+/// which `open_by_handle_at(2)` gives for it), and `None` for any other
+/// failure. The dispatcher answers every request that met one with it
+/// (`super::stale`): "The file referred to by that file handle no longer
+/// exists or access to it has been revoked" (RFC 1813 section 2.6);
+/// nfsd's `nfserrno` answers `ESTALE` with `nfserr_stale`.
+pub(crate) fn gone(e: &anyhow::Error) -> Option<nfsstat3> {
+    let gone = e
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|io| io.kind() == ErrorKind::StaleNetworkFileHandle);
+    gone.then_some(nfsstat3::NFS3ERR_STALE)
 }
 
 /// The procedures that take the name of an entry (RFC 1813 section 3.2).
@@ -286,7 +305,11 @@ mod tests {
             anyhow::Error::from(io::Error::from(kind)).context("Cannot use \"/export/dir/entry\"")
         };
 
-        for kind in [ErrorKind::NotFound, ErrorKind::NotADirectory] {
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::NotADirectory,
+            ErrorKind::StaleNetworkFileHandle,
+        ] {
             assert_eq!(
                 classify_handle_error(&through_context(kind)),
                 nfsstat3::NFS3ERR_STALE,

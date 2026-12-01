@@ -121,7 +121,12 @@ mod tests {
     /// An export rooted in a fresh temporary directory.
     fn export() -> (TempDir, LocalFilesystem) {
         let root = TempDir::new().unwrap();
-        let fs = LocalFilesystem::new(root.path().to_str().unwrap().to_string(), 1).unwrap();
+        let fs = LocalFilesystem::new(
+            root.path().to_str().unwrap().to_string(),
+            1,
+            crate::fsal::HandleKey::for_test(),
+        )
+        .unwrap();
         (root, fs)
     }
 

@@ -15,6 +15,11 @@ pub mod portmap;
 pub mod protocol;
 pub mod rpc;
 pub mod shutdown;
+pub mod startup;
+#[cfg(test)]
+pub(crate) mod test_children;
+#[cfg(test)]
+pub(crate) mod test_volumes;
 
 // Re-export commonly used types
 pub use fsal::{FileHandle, Filesystem, LocalFilesystem, MultiExportFilesystem, NfsBackend};

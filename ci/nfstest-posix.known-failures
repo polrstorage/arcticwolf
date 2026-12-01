@@ -5,6 +5,3 @@
 # ci/nfstest-posix-check.py fails the run on a failure that is not listed
 # here, and also when a listed one stops failing: delete its line in the
 # change that fixes it.
-
-# close(2) on a file that was unlinked while open gets ESTALE.
-unlink | Traceback: OSError: [Errno 116] Stale file handle

@@ -388,10 +388,12 @@ mod tests {
             anongid: crate::config::DEFAULT_ANON_ID,
             backend: BackendConfig::Local {
                 path: tmp.path().to_path_buf(),
+                handles: crate::config::Handles::Kernel,
             },
         }];
         let filesystem: Arc<dyn NfsBackend> = Arc::new(
-            MultiExportFilesystem::build_from_config(&exports).expect("build_from_config"),
+            MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
+                .expect("build_from_config"),
         );
         let registry = Registry::new();
         let metrics = Metrics::new();
@@ -428,10 +430,12 @@ mod tests {
             anongid: crate::config::DEFAULT_ANON_ID,
             backend: BackendConfig::Local {
                 path: tmp.path().to_path_buf(),
+                handles: crate::config::Handles::Kernel,
             },
         }];
         let filesystem: Arc<dyn NfsBackend> = Arc::new(
-            MultiExportFilesystem::build_from_config(&exports).expect("build_from_config"),
+            MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
+                .expect("build_from_config"),
         );
         let registry = Registry::new();
         let metrics = Metrics::new();
@@ -475,10 +479,12 @@ mod tests {
             anongid: crate::config::DEFAULT_ANON_ID,
             backend: BackendConfig::Local {
                 path: tmp.path().to_path_buf(),
+                handles: crate::config::Handles::Kernel,
             },
         }];
         let filesystem: Arc<dyn NfsBackend> = Arc::new(
-            MultiExportFilesystem::build_from_config(&exports).expect("build_from_config"),
+            MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
+                .expect("build_from_config"),
         );
         let registry = Registry::new();
         let metrics = Metrics::new();

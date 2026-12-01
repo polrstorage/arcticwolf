@@ -245,7 +245,10 @@ mod tests {
             squash: Default::default(),
             anonuid: crate::config::DEFAULT_ANON_ID,
             anongid: crate::config::DEFAULT_ANON_ID,
-            backend: ConfigBackend::Local { path },
+            backend: ConfigBackend::Local {
+                path,
+                handles: crate::config::Handles::Kernel,
+            },
         }
     }
 
@@ -267,10 +270,13 @@ mod tests {
     fn check_writable_allows_rw_handle() {
         let data = TempDir::new().unwrap();
         let backup = TempDir::new().unwrap();
-        let router = MultiExportFilesystem::build_from_config(&[
-            export("/data", 1, data.path().to_path_buf(), false),
-            export("/backup", 2, backup.path().to_path_buf(), true),
-        ])
+        let router = MultiExportFilesystem::build_from_config(
+            &[
+                export("/data", 1, data.path().to_path_buf(), false),
+                export("/backup", 2, backup.path().to_path_buf(), true),
+            ],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
 
         let rw = router.root_handle_for("/data").unwrap();
@@ -281,10 +287,13 @@ mod tests {
     fn check_writable_rejects_ro_handle_with_rofs() {
         let data = TempDir::new().unwrap();
         let backup = TempDir::new().unwrap();
-        let router = MultiExportFilesystem::build_from_config(&[
-            export("/data", 1, data.path().to_path_buf(), false),
-            export("/backup", 2, backup.path().to_path_buf(), true),
-        ])
+        let router = MultiExportFilesystem::build_from_config(
+            &[
+                export("/data", 1, data.path().to_path_buf(), false),
+                export("/backup", 2, backup.path().to_path_buf(), true),
+            ],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
 
         let ro = router.root_handle_for("/backup").unwrap();
@@ -298,12 +307,10 @@ mod tests {
         // when the backend can't resolve it; the read-only gate should not
         // also masquerade an unknown handle as NFS3ERR_ROFS.
         let data = TempDir::new().unwrap();
-        let router = MultiExportFilesystem::build_from_config(&[export(
-            "/data",
-            1,
-            data.path().to_path_buf(),
-            false,
-        )])
+        let router = MultiExportFilesystem::build_from_config(
+            &[export("/data", 1, data.path().to_path_buf(), false)],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
 
         let bogus: FileHandle = vec![0xff; 32];
@@ -315,11 +322,14 @@ mod tests {
         let r = TempDir::new().unwrap();
         let a = TempDir::new().unwrap();
         let n = TempDir::new().unwrap();
-        let router = MultiExportFilesystem::build_from_config(&[
-            export_with_squash("/root", 1, r.path().to_path_buf(), Squash::Root),
-            export_with_squash("/all", 2, a.path().to_path_buf(), Squash::All),
-            export_with_squash("/none", 3, n.path().to_path_buf(), Squash::None),
-        ])
+        let router = MultiExportFilesystem::build_from_config(
+            &[
+                export_with_squash("/root", 1, r.path().to_path_buf(), Squash::Root),
+                export_with_squash("/all", 2, a.path().to_path_buf(), Squash::All),
+                export_with_squash("/none", 3, n.path().to_path_buf(), Squash::None),
+            ],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
         let root_h = router.root_handle_for("/root").unwrap();
         let all_h = router.root_handle_for("/all").unwrap();
@@ -378,12 +388,10 @@ mod tests {
     #[test]
     fn identity_for_unknown_handle_is_root_squashed_nobody() {
         let data = TempDir::new().unwrap();
-        let router = MultiExportFilesystem::build_from_config(&[export(
-            "/data",
-            1,
-            data.path().to_path_buf(),
-            false,
-        )])
+        let router = MultiExportFilesystem::build_from_config(
+            &[export("/data", 1, data.path().to_path_buf(), false)],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
         let bogus: FileHandle = vec![0xff; 32];
         let who = identity_for(&router, &bogus, &Credentials::root());
@@ -401,12 +409,15 @@ mod tests {
             std::os::unix::fs::PermissionsExt::from_mode(0o600),
         )
         .unwrap();
-        let router = MultiExportFilesystem::build_from_config(&[export_with_squash(
-            "/data",
-            1,
-            data.path().to_path_buf(),
-            Squash::None,
-        )])
+        let router = MultiExportFilesystem::build_from_config(
+            &[export_with_squash(
+                "/data",
+                1,
+                data.path().to_path_buf(),
+                Squash::None,
+            )],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
         let root_h = router.root_handle_for("/data").unwrap();
         let f = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("f"))
@@ -520,12 +531,15 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink("f", data.path().join("l")).unwrap();
-        let router = MultiExportFilesystem::build_from_config(&[export_with_squash(
-            "/data",
-            1,
-            data.path().to_path_buf(),
-            Squash::None,
-        )])
+        let router = MultiExportFilesystem::build_from_config(
+            &[export_with_squash(
+                "/data",
+                1,
+                data.path().to_path_buf(),
+                Squash::None,
+            )],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
         let root_h = router.root_handle_for("/data").unwrap();
         let f = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("f"))
@@ -607,12 +621,15 @@ mod tests {
         let c = std::ffi::CString::new(data.path().join("sgid").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::chown(c.as_ptr(), 0, 4242) }, 0);
 
-        let router = MultiExportFilesystem::build_from_config(&[export_with_squash(
-            "/data",
-            1,
-            data.path().to_path_buf(),
-            Squash::None,
-        )])
+        let router = MultiExportFilesystem::build_from_config(
+            &[export_with_squash(
+                "/data",
+                1,
+                data.path().to_path_buf(),
+                Squash::None,
+            )],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
         let root_h = router.root_handle_for("/data").unwrap();
         let cred = Credentials::Sys {
@@ -659,22 +676,26 @@ mod tests {
         assert_eq!((m.uid(), m.gid()), (1000, 4242));
     }
 
-    /// A handle whose path no longer leads to its object is stale at
-    /// every gate, whatever kind the gate asks for: nothing is there to
-    /// be of a kind. An object that is there and of another kind is a
-    /// different matter, and keeps the status of its kind.
+    /// A handle whose object is gone is stale at every gate, whatever
+    /// kind the gate asks for: nothing is there to be of a kind. An object
+    /// that is there and of another kind is a different matter, and keeps
+    /// the status of its kind.
     #[tokio::test]
-    async fn a_handle_whose_path_no_longer_leads_to_its_object_is_stale_at_every_gate() {
+    async fn a_handle_whose_object_is_gone_is_stale_at_every_gate() {
         let serves = ReadOnly::Serves;
         let data = TempDir::new().unwrap();
         std::fs::create_dir(data.path().join("dir")).unwrap();
         std::fs::write(data.path().join("dir/entry"), b"x").unwrap();
-        let router = MultiExportFilesystem::build_from_config(&[export_with_squash(
-            "/data",
-            1,
-            data.path().to_path_buf(),
-            Squash::None,
-        )])
+        std::fs::write(data.path().join("file"), b"x").unwrap();
+        let router = MultiExportFilesystem::build_from_config(
+            &[export_with_squash(
+                "/data",
+                1,
+                data.path().to_path_buf(),
+                Squash::None,
+            )],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
         let root_h = router.root_handle_for("/data").unwrap();
         let dir = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("dir"))
@@ -683,42 +704,47 @@ mod tests {
         let entry = crate::fsal::Filesystem::lookup(&router, &dir, &checked_lookup("entry"))
             .await
             .unwrap();
+        let file = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("file"))
+            .await
+            .unwrap();
         let root = Credentials::root();
 
-        // The directory becomes a regular file: the path of `entry` now
-        // leads through what is no directory.
+        // The directory and its entry are removed, and a regular file
+        // takes the directory's name: neither handle names anything now.
         std::fs::remove_dir_all(data.path().join("dir")).unwrap();
         std::fs::write(data.path().join("dir"), b"a file now").unwrap();
 
         let stale = nfsstat3::NFS3ERR_STALE;
-        for kind in [Requires::Any, Requires::Directory, Requires::RegularFile] {
-            assert_eq!(
-                attributes(&router, &entry, kind, serves).await.unwrap_err(),
-                stale,
-                "{kind:?}"
-            );
-            assert_eq!(
-                require(&router, &entry, &root, kind, serves, perm::READ)
-                    .await
-                    .unwrap_err(),
-                stale,
-                "{kind:?}"
-            );
-            assert_eq!(
-                require_io(&router, &entry, &root, kind, serves, perm::READ)
-                    .await
-                    .unwrap_err(),
-                stale,
-                "{kind:?}"
-            );
+        for handle in [&entry, &dir] {
+            for kind in [Requires::Any, Requires::Directory, Requires::RegularFile] {
+                assert_eq!(
+                    attributes(&router, handle, kind, serves).await.unwrap_err(),
+                    stale,
+                    "{kind:?}"
+                );
+                assert_eq!(
+                    require(&router, handle, &root, kind, serves, perm::READ)
+                        .await
+                        .unwrap_err(),
+                    stale,
+                    "{kind:?}"
+                );
+                assert_eq!(
+                    require_io(&router, handle, &root, kind, serves, perm::READ)
+                        .await
+                        .unwrap_err(),
+                    stale,
+                    "{kind:?}"
+                );
+            }
         }
 
-        // The handle of the directory still leads to an object: a file,
-        // where a directory is asked for.
+        // A handle that names an object: a file, where a directory is
+        // asked for.
         assert_eq!(
             require(
                 &router,
-                &dir,
+                &file,
                 &root,
                 Requires::Directory,
                 serves,
@@ -815,10 +841,13 @@ mod tests {
         std::fs::create_dir(path("dir/sub")).unwrap();
         std::fs::set_permissions(path("dir"), PermissionsExt::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink("file", path("link")).unwrap();
-        let router = MultiExportFilesystem::build_from_config(&[ExportConfig {
-            squash: Squash::None,
-            ..export("/data", 1, data.path().to_path_buf(), true)
-        }])
+        let router = MultiExportFilesystem::build_from_config(
+            &[ExportConfig {
+                squash: Squash::None,
+                ..export("/data", 1, data.path().to_path_buf(), true)
+            }],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
         let root = router.root_handle_for("/data").unwrap();
         let (file, dir, link) = (

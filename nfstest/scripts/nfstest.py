@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """NFS integration test orchestration using Apple `container`.
 
+DEPRECATED: not run since the server's file handles became the kernel's.
+The server now needs CAP_DAC_READ_SEARCH and its exports on a filesystem
+that decodes kernel file handles; this flow asks for the capability and
+makes a handle key when its server container starts (nfstest/server/Dockerfile),
+unverified.
+Whoever runs it repairs it. The supported client-level test is `make
+verify` on a Linux host (ci/nfstest.sh).
+
 Replaces the previous Earthly + Docker + QEMU pipeline. Everything runs as
 Apple containers:
 
@@ -160,9 +168,15 @@ def start_server():
     # Clean any stale instance first so we always boot a fresh server.
     remove_container(SERVER_CONTAINER)
 
+    # The server opens every file handle with open_by_handle_at(2), which
+    # needs CAP_DAC_READ_SEARCH. Unverified on this runtime (deprecated
+    # flow): whether `container` takes this spelling of the capability, and
+    # whether the image's root filesystem, where the exports are, decodes
+    # kernel file handles (an ext4 one does; an overlayfs does not).
     run([
         CONTAINER, "run", "-d",
         "--name", SERVER_CONTAINER,
+        "--cap-add", "CAP_DAC_READ_SEARCH",
         SERVER_IMAGE,
     ])
 
@@ -273,7 +287,19 @@ def stop():
 # CLI
 # --------------------------------------------------------------------------
 
+DEPRECATION_NOTICE = (
+    "NOTICE: the Apple-container integration test is DEPRECATED. It has not been "
+    "run since the server's file handles became the kernel's: the server now needs "
+    "CAP_DAC_READ_SEARCH and its exports on a filesystem that decodes kernel file "
+    "handles (not overlayfs). This flow asks for the capability only and makes a "
+    "handle key when its server container starts, unverified; whoever runs it "
+    "repairs it. The supported "
+    "client-level test is 'make verify' on a Linux host."
+)
+
+
 def main():
+    print(DEPRECATION_NOTICE, file=sys.stderr)
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command")

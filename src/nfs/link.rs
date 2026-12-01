@@ -235,7 +235,7 @@ mod tests {
     async fn a_taken_name_is_exist_whatever_the_directory_is_called() {
         let root = TempDir::new().unwrap();
         std::fs::write(root.path().join("file"), b"data").unwrap();
-        let fs = LocalFilesystem::new(root.path(), 1).unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
         let top = fs.root_file_handle();
         let file = fs.lookup(&top, &checked_lookup("file")).await.unwrap();
 
@@ -279,7 +279,7 @@ mod tests {
         std::fs::create_dir(root.path().join("closed")).unwrap();
         let closed = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(root.path().join("closed"), closed).unwrap();
-        let fs = LocalFilesystem::new(root.path(), 1).unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
         let top = fs.root_file_handle();
         let file = fs.lookup(&top, &checked_lookup("file")).await.unwrap();
         let dir = fs.lookup(&top, &checked_lookup("closed")).await.unwrap();
@@ -305,7 +305,7 @@ mod tests {
     async fn a_name_that_is_no_name_is_refused() {
         let root = TempDir::new().unwrap();
         std::fs::write(root.path().join("file"), b"data").unwrap();
-        let fs = LocalFilesystem::new(root.path(), 1).unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
         let top = fs.root_file_handle();
         let file = fs.lookup(&top, &checked_lookup("file")).await.unwrap();
 
@@ -336,12 +336,13 @@ mod tests {
             anongid: DEFAULT_ANON_ID,
             backend: BackendConfig::Local {
                 path: dir.path().to_path_buf(),
+                handles: crate::config::Handles::Kernel,
             },
         };
-        let router = MultiExportFilesystem::build_from_config(&[
-            export("/data", 1, &data),
-            export("/backup", 2, &backup),
-        ])
+        let router = MultiExportFilesystem::build_from_config(
+            &[export("/data", 1, &data), export("/backup", 2, &backup)],
+            crate::fsal::HandleKey::for_test(),
+        )
         .unwrap();
         let file = router
             .lookup(

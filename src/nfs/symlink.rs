@@ -243,7 +243,7 @@ mod tests {
             // A link to nothing has its name as much as a file has.
             std::os::unix::fs::symlink("nothing", dir.join("dangling")).unwrap();
         }
-        let fs = LocalFilesystem::new(root.path(), 1).unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
         let top = fs.root_file_handle();
         let directories = [
             top.clone(),

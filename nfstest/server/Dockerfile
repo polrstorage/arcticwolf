@@ -1,5 +1,11 @@
 # Arctic Wolf NFS server image, built with Apple `container build`.
 #
+# DEPRECATED, with the rest of the Apple-container flow (see CLAUDE.md,
+# "Integration test (Apple `container`)"): not run since file handles
+# became the kernel's. The server needs CAP_DAC_READ_SEARCH (nfstest.py
+# asks for it) and its exports on a filesystem that decodes kernel file
+# handles; they are on the image's root filesystem here. Unverified.
+#
 # Replaces the Earthly `server-docker` target for the local integration
 # test. Build from the repo root:
 #
@@ -32,4 +38,6 @@ COPY nfstest/config/arcticwolf.test.toml /etc/arcticwolf/config.toml
 
 EXPOSE 111 2049
 
-ENTRYPOINT ["/usr/local/bin/arcticwolf"]
+# Every file handle is signed: a key is made for each container when it
+# starts, at the path the configuration names, readable by root alone.
+ENTRYPOINT ["/bin/sh", "-c", "umask 077 && mkdir -p /run/arcticwolf && head -c 32 /dev/urandom > /run/arcticwolf/handle.key && exec /usr/local/bin/arcticwolf"]

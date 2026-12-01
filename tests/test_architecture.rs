@@ -136,3 +136,48 @@ mod tests {
         ]
     );
 }
+
+/// No child of a test binary runs code of the test's between its fork and
+/// its exec (`pre_exec`): while it does, it holds a copy of every
+/// descriptor of the test binary, and a test that closed and removed an
+/// object finds it still opening. A child needing a uid or a namespace of
+/// its own gets it from `setpriv(1)` or `unshare(1)` after their exec. And
+/// the library's tests start the test binary again only through
+/// `src/test_children.rs`, which starts children so that none is between
+/// fork and exec while a test opens by handle.
+#[test]
+fn no_child_runs_code_between_fork_and_exec() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Spelled in two parts, so that this file does not name them.
+    let pre_exec = concat!("pre_", "exec(");
+    let current_exe = concat!("current_", "exe()");
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    rust_files(&root.join("tests"), &mut files);
+    let mut violations = Vec::new();
+    for file in files {
+        let source = fs::read_to_string(&file).unwrap();
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        for (index, line) in source.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if line.contains(pre_exec) {
+                violations.push(format!(
+                    "{shown}:{}: `pre_exec`: do what the child needs after its exec \
+                     (setpriv(1), unshare(1)); see src/test_children.rs",
+                    index + 1
+                ));
+            }
+            let library = shown.starts_with("src/") && shown != "src/test_children.rs";
+            if line.contains(current_exe) && library {
+                violations.push(format!(
+                    "{shown}:{}: the test binary started again outside \
+                     src/test_children.rs: use its `rerun`",
+                    index + 1
+                ));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "\n{}\n", violations.join("\n"));
+}

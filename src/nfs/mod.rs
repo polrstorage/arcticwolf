@@ -27,6 +27,7 @@ mod remove;
 mod rename;
 mod rmdir;
 mod setattr;
+mod stale;
 mod symlink;
 mod write;
 
@@ -38,3 +39,5 @@ pub use dispatcher::dispatch;
 mod entry_names;
 #[cfg(test)]
 mod handle_object_types;
+#[cfg(test)]
+mod handle_promises;

@@ -10,6 +10,51 @@ nfs_port = 2049
 # Portmapper is always on port 111 (RFC 1833)
 mount_port = 0
 
+# File handles. Every handle the server issues is the kernel's handle for
+# the object (name_to_handle_at(2)), with the export's uid in front; the
+# server opens it again with open_by_handle_at(2). That needs the
+# capability CAP_DAC_READ_SEARCH (Kubernetes:
+# securityContext.capabilities.add: [DAC_READ_SEARCH]) and exports on a
+# filesystem that decodes handles and has a stable identity (ext4, XFS,
+# btrfs, tmpfs; not a container's overlayfs). The server refuses to start,
+# saying why, when either is missing.
+#
+# Every handle is signed: 16 bytes of HMAC-SHA256 under the key below,
+# over the handle, the identity of the export's filesystem (printed at
+# startup: the UUID blkid shows, or for ext4 the f_fsid the kernel folds
+# from it) and the export root's own kernel
+# handle, checked before anything is opened; a handle the server did not
+# issue is refused. Why
+# always: with CAP_DAC_READ_SEARCH an unsigned handle would open ANY object
+# on the filesystem an export's directory is on, under whichever export's
+# uid the sender wrote in it, so one export's read_only and squash would
+# not protect it from another export on the same filesystem; ext4 and btrfs
+# accept a generation of 0 for any inode, so no guessing would be needed;
+# and a Kubernetes emptyDir, hostPath or subPath is a directory of the
+# node's shared filesystem, not a volume of its own. Linux nfsd and
+# NFS-Ganesha do not sign by default; they rely on restricting which hosts
+# may mount, which this server does not have yet. (Linux mainline documents
+# an opt-in sign_fh export option for nfsd after v6.19, in
+# Documentation/filesystems/nfs/exporting.rst.)
+#
+# handle_key_file - the key, read at startup (default:
+#                   "/etc/arcticwolf/handle.key"): the file's bytes, at
+#                   least 32. The server refuses to start when the file is
+#                   missing, unreadable or too short, says which key file is
+#                   in effect (never the key), and warns when group or others
+#                   can read it. Make one with
+#                       head -c 32 /dev/urandom > /etc/arcticwolf/handle.key
+#                       chmod 0400 /etc/arcticwolf/handle.key
+#
+# Changing the key makes every handle a client holds stale: clients have to
+# mount again. So does changing an export's path, or giving its uid to
+# another export (the signature covers the export's root as well as its
+# uid): the old handles are refused, never served under the new export's
+# read_only and squash. So does replacing the export's root directory (a new
+# directory at the same path, even with the same files moved in): the root
+# directory itself is under the signature.
+handle_key_file = "/etc/arcticwolf/handle.key"
+
 # Each [[exports]] entry defines one NFS export.
 #
 # Required keys:
@@ -27,7 +72,9 @@ mount_port = 0
 #   anongid    - gid for squashed/anonymous callers (default: 65534)
 #
 # Backend-specific keys (sit alongside the keys above):
-#   local backend: path - absolute path on the server's local filesystem
+#   local backend: path    - absolute path on the server's local filesystem
+#                  handles - how its file handles work: "kernel" (default,
+#                            and for now the only one; see [server] above)
 
 [[exports]]
 name = "/data"
@@ -39,6 +86,7 @@ anonuid = 65534
 anongid = 65534
 backend = "local"
 path = "/srv/nfs/data"
+handles = "kernel"
 
 [[exports]]
 name = "/backup"
@@ -46,6 +94,7 @@ uid = 2
 read_only = true
 backend = "local"
 path = "/srv/nfs/backup"
+handles = "kernel"
 
 [logging]
 # Log level: "error", "warn", "info", "debug", "trace" (default: "info")
