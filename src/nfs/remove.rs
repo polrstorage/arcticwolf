@@ -26,6 +26,15 @@ pub async fn handle_remove(
         args.name.0
     );
 
+    // The name first, before the handle is looked at.
+    let name = match super::error::entry_name(&args.name.0, super::error::NameIn::Remove) {
+        Ok(name) => name,
+        Err(status) => {
+            debug!("REMOVE refused the name: {:?}", status);
+            return reply(status, None);
+        }
+    };
+
     // Removing an entry needs a directory, in an export that is not
     // read-only, write + search permission on it, asked in that order,
     // and ownership of the entry or directory when the sticky bit is set.
@@ -46,15 +55,14 @@ pub async fn handle_remove(
         }
     };
     if let Err(status) =
-        super::access_check::check_sticky(filesystem, &args.dir.0, &dir_attrs, &args.name.0, cred)
-            .await
+        super::access_check::check_sticky(filesystem, &args.dir.0, &dir_attrs, &name, cred).await
     {
         debug!("REMOVE denied by sticky bit");
         return reply(status, Some(NfsMessage::fsal_to_fattr3(&dir_attrs)));
     }
 
     // Perform remove operation
-    match filesystem.remove(&args.dir.0, &args.name.0).await {
+    match filesystem.remove(&args.dir.0, &name).await {
         Ok(()) => {
             debug!("REMOVE OK: removed file '{}'", args.name.0);
 
@@ -76,7 +84,8 @@ pub async fn handle_remove(
             // The kind of OS error decides, not what the message says. A
             // directory comes out as NFS3ERR_ISDIR, the answer of unlink(2),
             // which RFC 1813 does not list among REMOVE's errors.
-            let status = super::error::backend_error_status(&e);
+            let status = super::error::too_long(&e)
+                .unwrap_or_else(|| super::error::backend_error_status(&e));
 
             // Try to get current directory attributes for wcc_data
             let dir_after = filesystem
@@ -107,6 +116,7 @@ mod tests {
     use super::*;
     use crate::fsal::faulty::{FaultyBackend, Op};
     use crate::fsal::local::LocalFilesystem;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use crate::fsal::{FileHandle, Filesystem};
     use crate::protocol::v3::nfs::{fhandle3, filename3};
     use std::fs;
@@ -258,7 +268,10 @@ mod tests {
     async fn a_regular_file_as_the_parent_is_notdir_whatever_its_mode() {
         let (root, fs) = export();
         fs::write(root.path().join("file"), "data").unwrap();
-        let file = fs.lookup(&fs.root_file_handle(), "file").await.unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
         let owner = fs::metadata(root.path()).unwrap().uid();
         let callers = [Credentials::root(), Credentials::sys(owner + 1, owner + 1)];
 

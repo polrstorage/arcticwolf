@@ -172,6 +172,7 @@ mod tests {
     use crate::fsal::Filesystem;
     use crate::fsal::faulty::{FaultyBackend, Op};
     use crate::fsal::local::LocalFilesystem;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use crate::protocol::v3::nfs::fhandle3;
     use tempfile::TempDir;
     use xdr_codec::Pack;
@@ -197,8 +198,8 @@ mod tests {
         std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
         let local = LocalFilesystem::new(root.path(), 1).unwrap();
         let top = local.root_file_handle();
-        let file = local.lookup(&top, "file").await.unwrap();
-        let link = local.lookup(&top, "link").await.unwrap();
+        let file = local.lookup(&top, &checked_lookup("file")).await.unwrap();
+        let link = local.lookup(&top, &checked_lookup("link")).await.unwrap();
         let backend = FaultyBackend::new(local);
         backend.fail(Op::Readlink, std::io::ErrorKind::Other);
 

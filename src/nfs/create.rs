@@ -6,7 +6,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{FileHandle, FileType, NfsBackend, Requires};
+use crate::fsal::{EntryName, FileHandle, FileType, LookupName, NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, createhow3, nfsstat3, sattr3, set_mode3, set_size3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -47,6 +47,16 @@ pub async fn handle_create(
         filename
     );
 
+    // The name first, before the handle is looked at.
+    let filename = match super::error::entry_name(filename, super::error::NameIn::Create) {
+        Ok(name) => name,
+        Err(status) => {
+            debug!("CREATE refused the name: {:?}", status);
+            let res_data = NfsMessage::create_create_error_response(status)?;
+            return RpcMessage::create_success_reply_with_data(xid, res_data);
+        }
+    };
+
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
     // order. The attributes double as the pre-op view for ownership
@@ -81,14 +91,14 @@ pub async fn handle_create(
                 _ => 0o644, // Default mode
             };
             filesystem
-                .create(&args.where_dir.0, filename, mode, Some(owner))
+                .create(&args.where_dir.0, &filename, mode, Some(owner))
                 .await
         }
         // EXCLUSIVE stores the verifier in the file's times, so a
         // retransmit with the same verifier finds its file and succeeds.
         createhow3::EXCLUSIVE(verf) => {
             filesystem
-                .create_exclusive(&args.where_dir.0, filename, Some(owner), verf.0)
+                .create_exclusive(&args.where_dir.0, &filename, Some(owner), verf.0)
                 .await
         }
     };
@@ -100,7 +110,7 @@ pub async fn handle_create(
         Ok(handle) => handle,
         Err(e) if is_exists(&e) => match &args.how {
             createhow3::UNCHECKED(attrs) => {
-                match reuse_existing(filesystem, &args.where_dir.0, filename, attrs, cred).await {
+                match reuse_existing(filesystem, &args.where_dir.0, &filename, attrs, cred).await {
                     Ok(handle) => handle,
                     Err(status) => {
                         debug!("CREATE (UNCHECKED) on existing file denied: {:?}", status);
@@ -110,7 +120,7 @@ pub async fn handle_create(
                 }
             }
             createhow3::GUARDED(_) | createhow3::EXCLUSIVE(_) => {
-                debug!("CREATE failed: {} exists", filename);
+                debug!("CREATE failed: {:?} exists", filename);
                 let res_data = NfsMessage::create_create_error_response(nfsstat3::NFS3ERR_EXIST)?;
                 return RpcMessage::create_success_reply_with_data(xid, res_data);
             }
@@ -130,6 +140,9 @@ pub async fn handle_create(
             } else {
                 nfsstat3::NFS3ERR_IO
             };
+            // A name too long for the filesystem is NAMETOOLONG, whatever
+            // the message says.
+            let error_status = super::error::too_long(&e).unwrap_or(error_status);
             let res_data = NfsMessage::create_create_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
         }
@@ -218,12 +231,13 @@ fn is_exists(e: &anyhow::Error) -> bool {
 async fn reuse_existing(
     filesystem: &dyn NfsBackend,
     dir_handle: &FileHandle,
-    name: &str,
+    name: &EntryName,
     attrs: &sattr3,
     cred: &Credentials,
 ) -> Result<FileHandle, nfsstat3> {
-    let handle = filesystem.lookup(dir_handle, name).await.map_err(|e| {
-        debug!("CREATE: {} vanished after reporting EEXIST: {}", name, e);
+    let found = LookupName::Entry(name.clone());
+    let handle = filesystem.lookup(dir_handle, &found).await.map_err(|e| {
+        debug!("CREATE: {:?} vanished after reporting EEXIST: {}", name, e);
         nfsstat3::NFS3ERR_IO
     })?;
     let set_size3::SET_SIZE(size) = &attrs.size else {
@@ -239,7 +253,7 @@ async fn reuse_existing(
     let who = super::access_check::identity_for(filesystem, &handle, cred);
     super::perm::permit_io(&existing, &who, Requires::RegularFile, super::perm::WRITE)?;
     filesystem.setattr_size(&handle, *size).await.map_err(|e| {
-        debug!("CREATE: failed to truncate existing {}: {}", name, e);
+        debug!("CREATE: failed to truncate existing {:?}: {}", name, e);
         nfsstat3::NFS3ERR_IO
     })?;
     Ok(handle)

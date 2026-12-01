@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use anyhow::Result;
 use async_trait::async_trait;
 
+use super::name::{EntryName, LookupName};
 use super::{
     DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType, Filesystem,
     FsStats, Owner, SquashPolicy,
@@ -79,7 +80,7 @@ impl<B> FaultyBackend<B> {
 
 #[async_trait]
 impl<B: Filesystem> Filesystem for FaultyBackend<B> {
-    async fn lookup(&self, dir_handle: &FileHandle, name: &str) -> Result<FileHandle> {
+    async fn lookup(&self, dir_handle: &FileHandle, name: &LookupName) -> Result<FileHandle> {
         self.check(Op::Lookup)?;
         self.inner.lookup(dir_handle, name).await
     }
@@ -132,7 +133,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     async fn create(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
@@ -143,7 +144,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     async fn create_exclusive(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         owner: Option<Owner>,
         verifier: [u8; 8],
     ) -> Result<FileHandle> {
@@ -153,7 +154,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
             .await
     }
 
-    async fn remove(&self, dir_handle: &FileHandle, name: &str) -> Result<()> {
+    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
         self.check(Op::Remove)?;
         self.inner.remove(dir_handle, name).await
     }
@@ -161,7 +162,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     async fn mkdir(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
@@ -169,7 +170,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         self.inner.mkdir(dir_handle, name, mode, owner).await
     }
 
-    async fn rmdir(&self, dir_handle: &FileHandle, name: &str) -> Result<()> {
+    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
         self.check(Op::Rmdir)?;
         self.inner.rmdir(dir_handle, name).await
     }
@@ -177,9 +178,9 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     async fn rename(
         &self,
         from_dir_handle: &FileHandle,
-        from_name: &str,
+        from_name: &EntryName,
         to_dir_handle: &FileHandle,
-        to_name: &str,
+        to_name: &EntryName,
     ) -> Result<()> {
         self.check(Op::Rename)?;
         self.inner
@@ -190,7 +191,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     async fn symlink(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         target: &str,
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
@@ -207,7 +208,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         &self,
         file_handle: &FileHandle,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
     ) -> Result<FileHandle> {
         self.check(Op::Link)?;
         self.inner.link(file_handle, dir_handle, name).await
@@ -221,7 +222,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     async fn mknod(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         file_type: FileType,
         mode: u32,
         rdev: (u32, u32),
@@ -269,6 +270,7 @@ impl<B: ExportRegistry> ExportRegistry for FaultyBackend<B> {
 mod tests {
     use super::*;
     use crate::fsal::local::LocalFilesystem;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -280,7 +282,10 @@ mod tests {
         let backend = FaultyBackend::new(local);
         backend.fail(Op::Rmdir, ErrorKind::StorageFull);
 
-        let error = backend.rmdir(&top, "dir").await.unwrap_err();
+        let error = backend
+            .rmdir(&top, &checked_entry("dir"))
+            .await
+            .unwrap_err();
         let os_error = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<std::io::Error>())
@@ -292,6 +297,6 @@ mod tests {
         );
 
         // Everything else still goes through.
-        backend.lookup(&top, "dir").await.unwrap();
+        backend.lookup(&top, &checked_lookup("dir")).await.unwrap();
     }
 }

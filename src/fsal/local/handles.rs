@@ -1,25 +1,42 @@
-// How the handles of a local export work
+// How the handles of a local export work, and what is done to the objects
+// they name
 //
 // The line between the local backend and its file handles. Everything the
 // backend does that concerns a handle goes through [`HandleScheme`]: the
-// handle of the export root, from a handle to the object it names, the
-// handle of an entry it has reached, and the changes to the export's names
-// that a scheme keeping a table of where objects are would want to hear
-// of. How a scheme gets from a handle to an object, and from an object to
-// a handle, is its own business: nothing outside this module knows that
-// today's handles stand for paths.
+// handle of the export root, from a handle to the object it names, from an
+// object the backend has reached to its handle, the parent of a directory
+// held, and the changes to the export's names that a scheme keeping a
+// table of where objects are would want to hear of. How a scheme gets
+// from a handle to an object, and from an object to a handle, is its own
+// business: nothing outside this module knows that today's handles stand
+// for paths.
+//
+// The object held ([`Pinned`]) is defined here for that reason: what a
+// scheme remembers of an object is in it, out of reach of the operations,
+// and only a scheme makes one. Its descriptor is private to this module
+// and the two below it, which make every call there is on a descriptor:
+// `calls`, the calls on an object held and on the entries of a directory
+// held, and `proc_fd`, the three that have to go through /proc. The
+// operations (`super`) compose the functions of `calls`, and never have a
+// descriptor to make a call of their own with.
+
+pub(super) mod calls;
+mod proc_fd;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use super::Pinned;
-use crate::fsal::Requires;
+use rustix::fs::OFlags;
+
 use crate::fsal::handle::{FileHandle, HANDLE_LEN, OPAQUE_LEN};
+use crate::fsal::name::EntryName;
+use crate::fsal::{FileType, Requires};
 
 /// The kind of the error [`HandleScheme::open`] gives for a handle that is
 /// malformed or that the scheme never issued: nothing can be said about an
@@ -38,6 +55,13 @@ use crate::fsal::handle::{FileHandle, HANDLE_LEN, OPAQUE_LEN};
 /// there), so a scheme that says it otherwise changes the answers.
 pub(super) const NOT_ISSUED: io::ErrorKind = io::ErrorKind::InvalidData;
 
+/// How an object is held: `O_PATH`, which holds the object itself without
+/// reading, writing or waiting on it (a FIFO does not block, a device is
+/// not touched) and needs no permission on it; `O_NOFOLLOW`, so that a
+/// symbolic link is held as the link it is. `calls::tests` holds what
+/// each set of flags does.
+const HOLD: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
 /// What a scheme that keeps a table can key an object by: the filesystem
 /// it is on and its number there, as `stat(2)` gives them.
 ///
@@ -51,12 +75,131 @@ pub(super) struct ObjectId {
 }
 
 impl ObjectId {
+    /// The identity `meta` gives: the one place an identity is made.
     pub(super) fn of(meta: &fs::Metadata) -> Self {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
         }
     }
+}
+
+/// How messages and logs name an object: by its identity, which is true
+/// of it whatever the scheme and wherever its names are. Never a path.
+impl fmt::Display for ObjectId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "object {}:{}", self.dev, self.ino)
+    }
+}
+
+/// Map an `std` file type onto the FSAL's.
+pub(super) fn ftype_of(ft: fs::FileType) -> FileType {
+    use std::os::unix::fs::FileTypeExt;
+    if ft.is_dir() {
+        FileType::Directory
+    } else if ft.is_file() {
+        FileType::RegularFile
+    } else if ft.is_symlink() {
+        FileType::SymbolicLink
+    } else if ft.is_fifo() {
+        FileType::NamedPipe
+    } else if ft.is_char_device() {
+        FileType::CharDevice
+    } else if ft.is_block_device() {
+        FileType::BlockDevice
+    } else if ft.is_socket() {
+        FileType::Socket
+    } else {
+        FileType::RegularFile // Default
+    }
+}
+
+/// An object of the export, held open: what every operation acts on.
+///
+/// A handle names an object, and the scheme gives the backend that object
+/// held ([`HandleScheme::open`]); an entry the backend reaches from a
+/// directory it holds, `calls` holds by the descriptor it reached it with
+/// ([`Reached`]), and the scheme makes a `Pinned` of it
+/// ([`HandleScheme::reached`]); the parent of a directory is the scheme's
+/// to say ([`HandleScheme::parent`]). Nothing else makes one: there is no
+/// way from a path to a `Pinned` outside this module, no way to read a
+/// path out of one, and no way to its descriptor outside this module and
+/// the two below it.
+///
+/// The descriptor is opened with [`HOLD`], or is the descriptor that made
+/// the object (a new file's, opened to write it; a new directory's, opened
+/// to list it). What it says the object is ([`meta`](Self::meta)) is read
+/// from it once, when it is held. Whatever is put at the object's names
+/// meanwhile is another object the operation never sees.
+pub(super) struct Pinned {
+    /// The descriptor.
+    file: fs::File,
+    /// What the descriptor says the object is.
+    meta: fs::Metadata,
+    /// What the scheme remembers of the object, for itself: today the
+    /// path its handle stands for. Nothing is done with it here.
+    remembered: PathBuf,
+}
+
+impl Pinned {
+    /// Hold `fd`, remembering `remembered` for the scheme.
+    fn from_fd(fd: OwnedFd, remembered: PathBuf) -> io::Result<Self> {
+        let file = fs::File::from(fd);
+        let meta = file.metadata()?;
+        Ok(Self {
+            file,
+            meta,
+            remembered,
+        })
+    }
+
+    /// Hold what is at `path` with [`HOLD`], which has to be of the kind
+    /// `requires`: anything else is refused with the kind of error
+    /// [`Requires::check`] names, and nothing has been done to it. For
+    /// today's scheme only, whose handles stand for paths.
+    fn open(path: PathBuf, requires: Requires) -> io::Result<Self> {
+        let fd = rustix::fs::open(path.as_path(), HOLD, rustix::fs::Mode::empty())?;
+        let held = Self::from_fd(fd, path)?;
+        requires.check(ftype_of(held.meta.file_type()))?;
+        Ok(held)
+    }
+
+    /// The descriptor, for the calls of this module and the two below it:
+    /// on the object, or on its entries. Nothing above has it.
+    fn fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+
+    /// What the descriptor said the object is when it was held.
+    pub(super) fn meta(&self) -> &fs::Metadata {
+        &self.meta
+    }
+
+    /// The identity of the object.
+    pub(super) fn id(&self) -> ObjectId {
+        ObjectId::of(&self.meta)
+    }
+
+    /// For tests of the backend: hold what is at `path`.
+    #[cfg(test)]
+    pub(super) fn open_for_test(path: &Path, requires: Requires) -> io::Result<Self> {
+        Self::open(path.to_path_buf(), requires)
+    }
+}
+
+/// An object `calls` reached from a directory held, by the descriptor it
+/// was reached with: for the scheme to make a [`Pinned`] of
+/// ([`HandleScheme::reached`]). Nobody above this module can open the
+/// descriptor or make a call on it.
+pub(super) struct Reached(OwnedFd);
+
+/// How the backend reached an object from a directory it holds.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Step<'a> {
+    /// The directory itself (`.`).
+    Itself,
+    /// The entry of this name.
+    Entry(&'a EntryName),
 }
 
 /// A change to the names of the export, told to the scheme after the
@@ -70,20 +213,22 @@ impl ObjectId {
 ///
 /// What is exact. The directory of every change is read from the
 /// descriptor of the directory the operation holds, so it is always the
-/// directory the change was made in. The object is exact in three of
-/// them:
+/// directory the change was made in. The object is exact in six of them:
 ///
 /// - CREATE and CREATE EXCLUSIVE read the new object from the descriptor
 ///   the creating `open(2)` returned;
+/// - MKDIR, SYMLINK and MKNOD read it from the descriptor they take of
+///   the object just after the call, through the directory held, and
+///   check that it is of the kind made and the daemon's;
 /// - LINK reads it from the descriptor the operation took hold of.
 ///
-/// What is read by name. Everywhere else the object is read by the name,
-/// through the directory held, just before or just after the call:
+/// (A MKDIR, SYMLINK or MKNOD whose name another request takes away and
+/// gives to an object of the same kind of the daemon's, between the call
+/// and the descriptor, tells of that object.)
 ///
-/// - MKDIR, SYMLINK and MKNOD read the new object by its name just after
-///   the call (MKDIR opens it and checks it is a directory of the
-///   daemon's, which a directory made meanwhile by another request also
-///   is);
+/// What is read by name. Everywhere else the object is read by the name,
+/// through the directory held, just before the call:
+///
 /// - REMOVE and RMDIR read the object, and its link count, by its name
 ///   just before the call;
 /// - RENAME reads `object` and `replaced` by the two names just before the
@@ -107,8 +252,7 @@ impl ObjectId {
 ///   is not what the rename replaced.
 ///
 /// Names given or taken outside the server are never told: a scheme
-/// learns of those objects when [`HandleScheme::entry_handle`] reaches
-/// them.
+/// learns of those objects when [`HandleScheme::reached`] is given them.
 ///
 /// So a scheme that keeps a table can take a notification as a hint and
 /// not as the whole truth. Whenever it uses a record, it has to check that
@@ -166,12 +310,11 @@ pub(super) enum Change {
 ///
 /// The backend holds an object open ([`Pinned`]) for everything it does,
 /// so the scheme is given and gives held objects, never paths. Where each
-/// method runs today: [`open`](Self::open) on tokio's blocking pool;
-/// [`entry_handle`](Self::entry_handle) and [`changed`](Self::changed) on
-/// the runtime thread of the request, after the operation's blocking work;
-/// [`root`](Self::root) wherever the backend's root handle is asked for,
-/// which is synchronous code. Only `open` may block: a scheme that blocks
-/// in the others holds up a runtime thread and every request on it.
+/// method runs: [`root`](Self::root) wherever the backend's root handle is
+/// asked for, which is synchronous code, and so has to be at hand without
+/// a system call; every other method on tokio's blocking pool, in the
+/// same task as the operation's own calls, so a scheme may make system
+/// calls in them (the kernel's file handles take one for each).
 pub(super) trait HandleScheme: Send + Sync {
     /// The handle of the export root.
     fn root(&self) -> FileHandle;
@@ -182,13 +325,29 @@ pub(super) trait HandleScheme: Send + Sync {
     /// error is about the object, by the kind the OS gave.
     fn open(&self, handle: &FileHandle, requires: Requires) -> io::Result<Pinned>;
 
-    /// The handle of the entry `name` of the directory `dir` held: an
-    /// object the backend has just found or made there.
-    fn entry_handle(&self, dir: &Pinned, name: &str) -> io::Result<FileHandle>;
+    /// The object the backend reached from the directory `dir` by `step`,
+    /// held by `reached`, which `calls` opened through `dir` without
+    /// following a link: as a [`Pinned`], with what the scheme remembers
+    /// of it. Fails when the descriptor cannot say what it holds, or when
+    /// what the scheme would remember of it is not in the export.
+    fn reached(&self, dir: &Pinned, step: Step<'_>, reached: Reached) -> io::Result<Pinned>;
+
+    /// The parent of the directory `dir`, held: what LOOKUP of `..`
+    /// answers. The export root's parent is the export root, whatever
+    /// object stands at the root's place now; no other directory's
+    /// parent is above it. Which object is the root, and which is a
+    /// directory's parent, is the scheme's to know (by the root's path
+    /// today; by the root it holds, for a scheme of the kernel's handles),
+    /// so it is the scheme's to answer, not the operation's.
+    fn parent(&self, dir: &Pinned) -> io::Result<Pinned>;
+
+    /// The handle of `object`, an object the backend holds.
+    fn handle(&self, object: &Pinned) -> io::Result<FileHandle>;
 
     /// `change` has been made to the names of the export. See [`Change`]
-    /// for what that does and does not say.
-    fn changed(&self, change: Change);
+    /// for what that does and does not say. A scheme that fails to take
+    /// note says so; the change stays made, and the backend logs it.
+    fn changed(&self, change: Change) -> io::Result<()>;
 }
 
 /// Today's scheme: a handle is the export's uid and random bytes, and
@@ -200,17 +359,50 @@ pub(super) trait HandleScheme: Send + Sync {
 /// or to something else), and why a path used again by a new object gives
 /// back the old object's handle, which then names the new object. Nothing
 /// survives a restart.
+///
+/// What it remembers of an object held is that path: the path its handle
+/// was opened from, or the path of the directory the object was reached
+/// from with the step taken. It never remembers, and so never hands out a
+/// handle for, a path that is not the root's or below it: every `Pinned`
+/// it makes goes through [`remember`](Self::remember), which refuses any
+/// other.
 pub(super) struct PathHandles {
     manager: HandleManager,
     root: FileHandle,
+    /// The canonical path of the export root.
+    root_path: PathBuf,
 }
 
 impl PathHandles {
-    /// The scheme for the export whose root is `root`, held.
-    pub(super) fn new(export_uid: u32, root: &Pinned) -> io::Result<Self> {
+    /// The scheme for the export whose root is at `root`, a canonical
+    /// path.
+    pub(super) fn new(export_uid: u32, root: &Path) -> io::Result<Self> {
         let manager = HandleManager::new(export_uid);
-        let root = manager.create_handle(root.path.clone())?;
-        Ok(Self { manager, root })
+        let root_path = root.to_path_buf();
+        let root = manager.create_handle(root_path.clone())?;
+        Ok(Self {
+            manager,
+            root,
+            root_path,
+        })
+    }
+
+    /// `path`, if it is one to remember: the root's, or below it by
+    /// names alone (no `.`, no `..`). Anything else is refused, with the
+    /// kind of an object out of reach.
+    fn remember(&self, path: PathBuf) -> io::Result<PathBuf> {
+        let below = path.strip_prefix(&self.root_path).is_ok_and(|rest| {
+            rest.components()
+                .all(|step| matches!(step, Component::Normal(_)))
+        });
+        if below {
+            Ok(path)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refused to remember an object outside the export",
+            ))
+        }
     }
 }
 
@@ -223,15 +415,45 @@ impl HandleScheme for PathHandles {
         let path = self.manager.lookup_path(handle).ok_or_else(|| {
             io::Error::new(NOT_ISSUED, "Invalid handle: not found in handle manager")
         })?;
-        let context = format!("Cannot use {:?} where {:?} is required", path, requires);
-        Pinned::open(path, requires).map_err(|error| Within::wrap(context, error))
+        let context = format!(
+            "Cannot use the object of the handle where {:?} is required",
+            requires
+        );
+        self.remember(path)
+            .and_then(|path| Pinned::open(path, requires))
+            .map_err(|error| Within::wrap(context, error))
     }
 
-    fn entry_handle(&self, dir: &Pinned, name: &str) -> io::Result<FileHandle> {
-        self.manager.create_handle(dir.path.join(name))
+    fn reached(&self, dir: &Pinned, step: Step<'_>, reached: Reached) -> io::Result<Pinned> {
+        let path = &dir.remembered;
+        let remembered = match step {
+            Step::Itself => path.clone(),
+            Step::Entry(name) => path.join(name.as_str()),
+        };
+        Pinned::from_fd(reached.0, self.remember(remembered)?)
     }
 
-    fn changed(&self, _change: Change) {}
+    /// The directory at the parent path of `dir`'s, opened by that path,
+    /// as every object of this scheme is; at the root, the root, opened by
+    /// the root's path.
+    fn parent(&self, dir: &Pinned) -> io::Result<Pinned> {
+        let path = if dir.remembered == self.root_path {
+            self.root_path.clone()
+        } else {
+            let parent = dir.remembered.parent().unwrap_or(&dir.remembered);
+            self.remember(parent.to_path_buf())?
+        };
+        Pinned::open(path, Requires::Directory)
+    }
+
+    fn handle(&self, object: &Pinned) -> io::Result<FileHandle> {
+        let path = self.remember(object.remembered.clone())?;
+        self.manager.create_handle(path)
+    }
+
+    fn changed(&self, _change: Change) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// An OS error with what was being done when it came: what `anyhow`'s
@@ -348,6 +570,7 @@ impl HandleManager {
 mod tests {
     use super::*;
     use crate::fsal::handle::{EXPORT_UID_LEN, FileHandleExt};
+    use crate::fsal::name::{checked_entry, checked_lookup};
 
     #[test]
     fn test_create_and_lookup() {
@@ -408,9 +631,17 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::TempDir;
 
-    /// The export root of `export`, held.
-    fn held_root(export: &TempDir) -> Pinned {
-        Pinned::open(export.path().canonicalize().unwrap(), Requires::Directory).unwrap()
+    /// The handle of the entry `name` of the directory `dir`, as the
+    /// backend gets it: the entry held through the directory, given to
+    /// the scheme.
+    fn entry_handle(scheme: &PathHandles, dir: &Pinned, name: &str) -> FileHandle {
+        let name = EntryName::new(name).unwrap();
+        let fd =
+            rustix::fs::openat(dir.fd(), name.as_str(), HOLD, rustix::fs::Mode::empty()).unwrap();
+        let held = scheme
+            .reached(dir, Step::Entry(&name), Reached(fd))
+            .unwrap();
+        scheme.handle(&held).unwrap()
     }
 
     /// A handle the scheme never issued is told from one whose object is
@@ -422,17 +653,17 @@ mod tests {
         std::fs::write(export.path().join("file"), b"").unwrap();
         std::fs::create_dir(export.path().join("dir")).unwrap();
         std::fs::write(export.path().join("dir/entry"), b"").unwrap();
-        let root = held_root(&export);
-        let scheme = PathHandles::new(7, &root).unwrap();
-        let other = PathHandles::new(8, &root).unwrap();
+        let path = export.path().canonicalize().unwrap();
+        let scheme = PathHandles::new(7, &path).unwrap();
+        let other = PathHandles::new(8, &path).unwrap();
 
         // What it issued, it opens.
-        let held = scheme.open(&scheme.root(), Requires::Directory).unwrap();
-        assert_eq!(ObjectId::of(&held.meta), ObjectId::of(&root.meta));
-        let file = scheme.entry_handle(&root, "file").unwrap();
+        let root = scheme.open(&scheme.root(), Requires::Directory).unwrap();
+        assert_eq!(root.id(), identity_at(&path).unwrap());
+        let file = entry_handle(&scheme, &root, "file");
         let held = scheme.open(&file, Requires::RegularFile).unwrap();
         let at = identity_at(&export.path().join("file")).unwrap();
-        assert_eq!(ObjectId::of(&held.meta), at);
+        assert_eq!(held.id(), at);
 
         // Malformed, or never issued by this scheme.
         let mut unknown = 7u32.to_be_bytes().to_vec();
@@ -444,14 +675,14 @@ mod tests {
         }
 
         // Issued, for an object of another kind.
-        let dir = scheme.entry_handle(&root, "dir").unwrap();
+        let dir = entry_handle(&scheme, &root, "dir");
         let error = scheme.open(&dir, Requires::RegularFile).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
 
         // Issued, for an object that is gone; or whose directory is a
         // directory no more.
         let held_dir = scheme.open(&dir, Requires::Directory).unwrap();
-        let entry = scheme.entry_handle(&held_dir, "entry").unwrap();
+        let entry = entry_handle(&scheme, &held_dir, "entry");
         drop(held_dir);
         std::fs::remove_file(export.path().join("file")).unwrap();
         let error = scheme.open(&file, Requires::Any).err().unwrap();
@@ -460,6 +691,86 @@ mod tests {
         std::fs::write(export.path().join("dir"), b"").unwrap();
         let error = scheme.open(&entry, Requires::Any).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::NotADirectory, "{error}");
+    }
+
+    /// Messages name an object by its identity, and by nothing else.
+    #[test]
+    fn an_object_is_named_by_its_identity() {
+        let id = ObjectId {
+            dev: 64769,
+            ino: 42,
+        };
+        assert_eq!(id.to_string(), "object 64769:42");
+    }
+
+    /// What the scheme remembers of an object it is given is what its
+    /// handle stands for: the object reached by each step has the handle
+    /// of what is at that place.
+    #[test]
+    fn an_object_reached_has_the_handle_of_what_it_is() {
+        let export = TempDir::new().unwrap();
+        std::fs::create_dir_all(export.path().join("dir/sub")).unwrap();
+        let path = export.path().canonicalize().unwrap();
+        let scheme = PathHandles::new(7, &path).unwrap();
+        let root = scheme.open(&scheme.root(), Requires::Directory).unwrap();
+        let dir_handle = entry_handle(&scheme, &root, "dir");
+        let dir = scheme.open(&dir_handle, Requires::Directory).unwrap();
+        let sub = entry_handle(&scheme, &dir, "sub");
+        let held_sub = scheme.open(&sub, Requires::Directory).unwrap();
+        assert_eq!(held_sub.id(), identity_at(&path.join("dir/sub")).unwrap());
+
+        let again = |held: &Pinned| Reached(held.fd().try_clone_to_owned().unwrap());
+        let itself = scheme.reached(&dir, Step::Itself, again(&dir)).unwrap();
+        assert_eq!(scheme.handle(&itself).unwrap(), dir_handle);
+        let parent = |held: &Pinned| {
+            let parent = scheme.parent(held).unwrap();
+            (scheme.handle(&parent).unwrap(), parent.id())
+        };
+        assert_eq!(parent(&held_sub), (dir_handle.clone(), dir.id()));
+        assert_eq!(parent(&dir), (scheme.root(), root.id()));
+        // The root is its own parent.
+        assert_eq!(parent(&root), (scheme.root(), root.id()));
+    }
+
+    /// The root's parent is the root, whatever object stands at the root's
+    /// place by now: renamed away and made again, the new one; and no
+    /// path outside the root is ever remembered, so no handle for one is
+    /// ever handed out.
+    #[test]
+    fn nothing_above_the_root_is_reached() {
+        let base = TempDir::new().unwrap();
+        let path = base.path().canonicalize().unwrap().join("export");
+        std::fs::create_dir_all(path.join("dir")).unwrap();
+        std::fs::write(base.path().join("beside"), b"beside").unwrap();
+        let scheme = PathHandles::new(7, &path).unwrap();
+        let root = scheme.open(&scheme.root(), Requires::Directory).unwrap();
+
+        std::fs::rename(&path, base.path().join("was-export")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let parent = scheme.parent(&root).unwrap();
+        assert_eq!(scheme.handle(&parent).unwrap(), scheme.root());
+        assert_eq!(parent.id(), identity_at(&path).unwrap());
+
+        // Nothing outside is remembered, however it is asked for.
+        let beside = base.path().canonicalize().unwrap();
+        for outside in [
+            beside.clone(),
+            beside.join("beside"),
+            path.join(".."),
+            path.join("dir/../.."),
+            PathBuf::from("/"),
+        ] {
+            let error = scheme.remember(outside.clone()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{outside:?}");
+        }
+        assert_eq!(scheme.remember(path.join("dir")).unwrap(), path.join("dir"));
+        assert_eq!(scheme.remember(path.clone()).unwrap(), path);
+        // A held object whose remembered path is outside has no handle.
+        let outside = Pinned::open(beside.clone(), Requires::Directory).unwrap();
+        assert!(scheme.handle(&outside).is_err());
+        assert!(scheme.parent(&outside).is_err());
+        let fd = Reached(outside.fd().try_clone_to_owned().unwrap());
+        assert!(scheme.reached(&outside, Step::Itself, fd).is_err());
     }
 
     /// At the backend, a handle never issued keeps the message it has
@@ -472,7 +783,7 @@ mod tests {
         std::fs::write(export.path().join("file"), b"").unwrap();
         let fs = LocalFilesystem::new(export.path(), 1).unwrap();
         let root = fs.root_file_handle();
-        let file = fs.lookup(&root, "file").await.unwrap();
+        let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
 
         let mut unknown = 1u32.to_be_bytes().to_vec();
         unknown.extend_from_slice(&[0xAA; OPAQUE_LEN]);
@@ -515,13 +826,21 @@ mod tests {
             self.inner.open(handle, requires)
         }
 
-        fn entry_handle(&self, dir: &Pinned, name: &str) -> io::Result<FileHandle> {
-            self.inner.entry_handle(dir, name)
+        fn reached(&self, dir: &Pinned, step: Step<'_>, fd: Reached) -> io::Result<Pinned> {
+            self.inner.reached(dir, step, fd)
         }
 
-        fn changed(&self, change: Change) {
+        fn parent(&self, dir: &Pinned) -> io::Result<Pinned> {
+            self.inner.parent(dir)
+        }
+
+        fn handle(&self, object: &Pinned) -> io::Result<FileHandle> {
+            self.inner.handle(object)
+        }
+
+        fn changed(&self, change: Change) -> io::Result<()> {
             self.told.lock().unwrap().push(change.clone());
-            self.inner.changed(change);
+            self.inner.changed(change)
         }
     }
 
@@ -566,9 +885,9 @@ mod tests {
             .unwrap();
             let root = fs.root_file_handle();
             Self {
-                file: fs.lookup(&root, "file").await.unwrap(),
-                dir: fs.lookup(&root, "dir").await.unwrap(),
-                link: fs.lookup(&root, "link").await.unwrap(),
+                file: fs.lookup(&root, &checked_lookup("file")).await.unwrap(),
+                dir: fs.lookup(&root, &checked_lookup("dir")).await.unwrap(),
+                link: fs.lookup(&root, &checked_lookup("link")).await.unwrap(),
                 root,
                 fs,
                 export,
@@ -649,8 +968,8 @@ mod tests {
         Ok(match op {
             Op::Lookup => (
                 nothing,
-                t.worked(fs.lookup(root, "file").await)?,
-                t.failed(fs.lookup(root, "missing").await)?,
+                t.worked(fs.lookup(root, &checked_lookup("file")).await)?,
+                t.failed(fs.lookup(root, &checked_lookup("missing")).await)?,
             ),
             Op::Getattr => (
                 nothing,
@@ -688,22 +1007,33 @@ mod tests {
                 t.failed(fs.setattr_owner(&never_issued, Some(uid), Some(gid)).await)?,
             ),
             Op::Create => {
-                let worked = t.worked(fs.create(root, "new", 0o644, None).await)?;
+                let worked = t.worked(fs.create(root, &checked_entry("new"), 0o644, None).await)?;
                 (
                     vec![created(t.id("."), "new", t.id("new"))],
                     worked,
-                    t.failed(fs.create(root, "file", 0o644, None).await)?,
+                    t.failed(fs.create(root, &checked_entry("file"), 0o644, None).await)?,
                 )
             }
             Op::CreateExclusive => {
                 let verifier = [7; 8];
-                let mut worked = t.worked(fs.create_exclusive(dir, "new", None, verifier).await)?;
+                let mut worked = t.worked(
+                    fs.create_exclusive(dir, &checked_entry("new"), None, verifier)
+                        .await,
+                )?;
                 // A retransmit makes nothing, and tells nothing.
-                worked.extend(t.worked(fs.create_exclusive(dir, "new", None, verifier).await)?);
+                worked.extend(
+                    t.worked(
+                        fs.create_exclusive(dir, &checked_entry("new"), None, verifier)
+                            .await,
+                    )?,
+                );
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
-                    t.failed(fs.create_exclusive(root, "file", None, verifier).await)?,
+                    t.failed(
+                        fs.create_exclusive(root, &checked_entry("file"), None, verifier)
+                            .await,
+                    )?,
                 )
             }
             Op::Remove => {
@@ -719,16 +1049,20 @@ mod tests {
                     links_before,
                 };
                 let wanted = vec![removed("entry", 2), removed("again", 1)];
-                let mut worked = t.worked(fs.remove(dir, "entry").await)?;
-                worked.extend(t.worked(fs.remove(dir, "again").await)?);
-                (wanted, worked, t.failed(fs.remove(root, "missing").await)?)
+                let mut worked = t.worked(fs.remove(dir, &checked_entry("entry")).await)?;
+                worked.extend(t.worked(fs.remove(dir, &checked_entry("again")).await)?);
+                (
+                    wanted,
+                    worked,
+                    t.failed(fs.remove(root, &checked_entry("missing")).await)?,
+                )
             }
             Op::Mkdir => {
-                let worked = t.worked(fs.mkdir(dir, "new", 0o755, None).await)?;
+                let worked = t.worked(fs.mkdir(dir, &checked_entry("new"), 0o755, None).await)?;
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
-                    t.failed(fs.mkdir(root, "dir", 0o755, None).await)?,
+                    t.failed(fs.mkdir(root, &checked_entry("dir"), 0o755, None).await)?,
                 )
             }
             Op::Rmdir => {
@@ -744,14 +1078,22 @@ mod tests {
                             .unwrap()
                             .nlink(),
                     }],
-                    t.worked(fs.rmdir(root, "empty").await)?,
-                    t.failed(fs.rmdir(root, "dir").await)?,
+                    t.worked(fs.rmdir(root, &checked_entry("empty")).await)?,
+                    t.failed(fs.rmdir(root, &checked_entry("dir")).await)?,
                 )
             }
             Op::Rename => {
                 let (moved, entry, other) = (t.id("file"), t.id("dir/entry"), t.id("other"));
-                let mut worked = t.worked(fs.rename(root, "file", dir, "moved").await)?;
-                worked.extend(t.worked(fs.rename(dir, "entry", root, "other").await)?);
+                let mut worked = t.worked(
+                    fs.rename(root, &checked_entry("file"), dir, &checked_entry("moved"))
+                        .await,
+                )?;
+                worked.extend(
+                    t.worked(
+                        fs.rename(dir, &checked_entry("entry"), root, &checked_entry("other"))
+                            .await,
+                    )?,
+                );
                 (
                     vec![
                         Change::Renamed {
@@ -772,15 +1114,29 @@ mod tests {
                         },
                     ],
                     worked,
-                    t.failed(fs.rename(root, "missing", dir, "moved").await)?,
+                    t.failed(
+                        fs.rename(
+                            root,
+                            &checked_entry("missing"),
+                            dir,
+                            &checked_entry("moved"),
+                        )
+                        .await,
+                    )?,
                 )
             }
             Op::Symlink => {
-                let worked = t.worked(fs.symlink(dir, "new", "anywhere", None).await)?;
+                let worked = t.worked(
+                    fs.symlink(dir, &checked_entry("new"), "anywhere", None)
+                        .await,
+                )?;
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
-                    t.failed(fs.symlink(root, "file", "anywhere", None).await)?,
+                    t.failed(
+                        fs.symlink(root, &checked_entry("file"), "anywhere", None)
+                            .await,
+                    )?,
                 )
             }
             Op::Readlink => (
@@ -798,8 +1154,8 @@ mod tests {
                         dir: t.id("dir"),
                         name: "second".to_string(),
                     }],
-                    t.worked(fs.link(file, dir, "second").await)?,
-                    t.failed(fs.link(file, dir, &too_long).await)?,
+                    t.worked(fs.link(file, dir, &checked_entry("second")).await)?,
+                    t.failed(fs.link(file, dir, &checked_entry(&too_long)).await)?,
                 )
             }
             Op::Commit => (
@@ -808,11 +1164,17 @@ mod tests {
                 t.failed(fs.commit(dir, 0, 0).await)?,
             ),
             Op::Mknod => {
-                let worked = t.worked(fs.mknod(dir, "new", fifo, 0o644, (0, 0), None).await)?;
+                let worked = t.worked(
+                    fs.mknod(dir, &checked_entry("new"), fifo, 0o644, (0, 0), None)
+                        .await,
+                )?;
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
-                    t.failed(fs.mknod(root, "file", fifo, 0o644, (0, 0), None).await)?,
+                    t.failed(
+                        fs.mknod(root, &checked_entry("file"), fifo, 0o644, (0, 0), None)
+                            .await,
+                    )?,
                 )
             }
             Op::FsStats => (
@@ -887,23 +1249,32 @@ mod tests {
             | Op::Commit
             | Op::FsStats => return Ok(None),
             Op::Create => {
-                let told = t.worked(fs.create(dir, "new", 0o644, None).await)?;
+                let told = t.worked(fs.create(dir, &checked_entry("new"), 0o644, None).await)?;
                 (vec![made(&t)], told)
             }
             Op::CreateExclusive => {
-                let told = t.worked(fs.create_exclusive(dir, "new", None, [7; 8]).await)?;
+                let told = t.worked(
+                    fs.create_exclusive(dir, &checked_entry("new"), None, [7; 8])
+                        .await,
+                )?;
                 (vec![made(&t)], told)
             }
             Op::Mkdir => {
-                let told = t.worked(fs.mkdir(dir, "new", 0o755, None).await)?;
+                let told = t.worked(fs.mkdir(dir, &checked_entry("new"), 0o755, None).await)?;
                 (vec![made(&t)], told)
             }
             Op::Symlink => {
-                let told = t.worked(fs.symlink(dir, "new", "anywhere", None).await)?;
+                let told = t.worked(
+                    fs.symlink(dir, &checked_entry("new"), "anywhere", None)
+                        .await,
+                )?;
                 (vec![made(&t)], told)
             }
             Op::Mknod => {
-                let told = t.worked(fs.mknod(dir, "new", fifo, 0o644, (0, 0), None).await)?;
+                let told = t.worked(
+                    fs.mknod(dir, &checked_entry("new"), fifo, 0o644, (0, 0), None)
+                        .await,
+                )?;
                 (vec![made(&t)], told)
             }
             Op::Remove => (
@@ -913,7 +1284,7 @@ mod tests {
                     object: entry,
                     links_before: 1,
                 }],
-                t.worked(fs.remove(dir, "entry").await)?,
+                t.worked(fs.remove(dir, &checked_entry("entry")).await)?,
             ),
             Op::Rmdir => (
                 vec![Change::Removed {
@@ -922,19 +1293,27 @@ mod tests {
                     object: empty,
                     links_before: empty_links,
                 }],
-                t.worked(fs.rmdir(dir, "empty").await)?,
+                t.worked(fs.rmdir(dir, &checked_entry("empty")).await)?,
             ),
             Op::Rename => {
                 // From the directory held; then, on an export of its own,
                 // onto a name in it.
-                let mut told = t.worked(fs.rename(dir, "entry", root, "moved").await)?;
+                let mut told = t.worked(
+                    fs.rename(dir, &checked_entry("entry"), root, &checked_entry("moved"))
+                        .await,
+                )?;
                 let onto = Told::new().await;
                 let (onto_held, onto_entry) = (onto.id("dir"), onto.id("dir/entry"));
                 let other = onto.id("other");
                 let onto_exchanged = onto.exchange_dir_once_held();
                 let done = onto
                     .fs
-                    .rename(&onto.root, "other", &onto.dir, "entry")
+                    .rename(
+                        &onto.root,
+                        &checked_entry("other"),
+                        &onto.dir,
+                        &checked_entry("entry"),
+                    )
                     .await;
                 told.extend(onto.worked(done)?);
                 if !onto_exchanged.load(std::sync::atomic::Ordering::SeqCst) {
@@ -968,7 +1347,7 @@ mod tests {
                     dir: held,
                     name: "second".to_string(),
                 }],
-                t.worked(fs.link(file, dir, "second").await)?,
+                t.worked(fs.link(file, dir, &checked_entry("second")).await)?,
             ),
         };
         if !exchanged.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1026,12 +1405,20 @@ mod tests {
             })
         }
 
-        fn entry_handle(&self, dir: &Pinned, name: &str) -> io::Result<FileHandle> {
-            self.0.entry_handle(dir, name)
+        fn reached(&self, dir: &Pinned, step: Step<'_>, fd: Reached) -> io::Result<Pinned> {
+            self.0.reached(dir, step, fd)
         }
 
-        fn changed(&self, change: Change) {
-            self.0.changed(change);
+        fn parent(&self, dir: &Pinned) -> io::Result<Pinned> {
+            self.0.parent(dir)
+        }
+
+        fn handle(&self, object: &Pinned) -> io::Result<FileHandle> {
+            self.0.handle(object)
+        }
+
+        fn changed(&self, change: Change) -> io::Result<()> {
+            self.0.changed(change)
         }
     }
 

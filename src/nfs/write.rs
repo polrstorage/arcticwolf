@@ -153,6 +153,7 @@ pub async fn handle_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use crate::fsal::{BackendConfig, Filesystem};
     use std::fs;
     use tempfile::TempDir;
@@ -172,7 +173,10 @@ mod tests {
 
         // Get file handle
         let root_handle = fs.root_file_handle();
-        let file_handle = fs.lookup(&root_handle, "writetest.txt").await.unwrap();
+        let file_handle = fs
+            .lookup(&root_handle, &checked_lookup("writetest.txt"))
+            .await
+            .unwrap();
 
         // Serialize WRITE3args
         use crate::protocol::v3::nfs::{WRITE3args, fhandle3, stable_how};
@@ -215,7 +219,10 @@ mod tests {
 
         // Get file handle
         let root_handle = fs.root_file_handle();
-        let file_handle = fs.lookup(&root_handle, "offset.txt").await.unwrap();
+        let file_handle = fs
+            .lookup(&root_handle, &checked_lookup("offset.txt"))
+            .await
+            .unwrap();
 
         // Write at offset 5
         use crate::protocol::v3::nfs::{WRITE3args, fhandle3, stable_how};
@@ -296,7 +303,7 @@ mod tests {
         let fifo = fs
             .mknod(
                 &fs.root_file_handle(),
-                "fifo",
+                &checked_entry("fifo"),
                 FileType::NamedPipe,
                 0o666,
                 (0, 0),

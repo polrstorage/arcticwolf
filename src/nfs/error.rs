@@ -8,6 +8,7 @@
 
 use std::io::ErrorKind;
 
+use crate::fsal::{EntryName, LookupName, NameRefused, Refusal};
 use crate::protocol::v3::nfs::nfsstat3;
 
 /// The status for an operation the backend could not carry out.
@@ -95,6 +96,99 @@ pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
     } else {
         nfsstat3::NFS3ERR_IO
     }
+}
+
+/// The procedures that take the name of an entry (RFC 1813 section 3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NameIn {
+    Create,
+    Mkdir,
+    Symlink,
+    Mknod,
+    Remove,
+    Rmdir,
+    /// Either name: the two are answered alike.
+    Rename,
+    Link,
+}
+
+/// The name of an entry `procedure` was given, checked; or, when it is no
+/// name of an entry, the status `procedure` answers for it. Every handler
+/// that takes a name calls this (or [`lookup_name`]) first, before it
+/// looks at a handle: the backend is only ever given a checked name. That
+/// is nfsd's order too: it refuses a name while decoding the arguments,
+/// or with `isdotent` before `fh_verify`; RFC 1813 gives no order.
+///
+/// What a refused name is answered, with its basis. The project's rule is
+/// RFC 1813 first, and Linux nfsd (v6.12) where the RFC is silent.
+///
+/// - Empty, `/` or a NUL byte: `NFS3ERR_ACCES` in every procedure. RFC
+///   1813 section 3.2, item 1 for the empty name ("The server should
+///   return the error, NFS3ERR_ACCES"), item 5 for "characters that it can
+///   not handle" ("the error, NFS3ERR_EACCES, should be returned"). nfsd
+///   refuses all three while decoding (`svcxdr_decode_filename3` in
+///   nfs3xdr.c, a GARBAGE_ARGS reply), and `lookup_one_len` (fs/namei.c)
+///   with `EACCES`.
+/// - `.` or `..` where an entry is made: `NFS3ERR_EXIST`. For MKDIR that
+///   is RFC 3.3.9 ("Many server implementations will not allow the
+///   filenames, "." or "..", to be used as targets in a MKDIR operation.
+///   In this case, the server should return NFS3ERR_EXIST"). For CREATE,
+///   SYMLINK and MKNOD the RFC is silent, and the basis is nfsd alone:
+///   `nfsd3_create_file`, `nfsd_symlink` and `nfsd_create` (MKNOD's
+///   path) answer `isdotent` with `nfserr_exist`.
+/// - `.` or `..` in REMOVE: `NFS3ERR_ACCES`. The RFC is silent; nfsd's
+///   `nfsd_unlink` answers `isdotent` with `nfserr_acces`.
+/// - In RMDIR: `NFS3ERR_INVAL` for `.` and `NFS3ERR_EXIST` for `..`, as
+///   RFC 3.3.13 says of the servers on which they are illegal. nfsd goes
+///   through `nfsd_unlink` and answers `NFS3ERR_ACCES` for both.
+/// - In RENAME, either name: `NFS3ERR_INVAL`, as RFC 3.3.14 says of the
+///   servers on which they are illegal "as either from.name or to.name".
+///   nfsd: `nfsd_rename` answers `nfserr_perm`.
+/// - In LINK: `NFS3ERR_INVAL`. RFC 3.3.15: "The comments regarding the
+///   target name applies as well", those of RENAME. nfsd: `nfsd_link`
+///   answers `nfserr_exist`.
+///
+/// A name too long for the filesystem is not refused here: the call that
+/// uses it fails with `ENAMETOOLONG`, and [`too_long`] answers that.
+pub(crate) fn entry_name(name: &str, procedure: NameIn) -> Result<EntryName, nfsstat3> {
+    EntryName::new(name).map_err(|NameRefused(refusal)| match (refusal, procedure) {
+        (Refusal::Empty | Refusal::Slash | Refusal::Nul, _) => nfsstat3::NFS3ERR_ACCES,
+        (_, NameIn::Create | NameIn::Mkdir | NameIn::Symlink | NameIn::Mknod) => {
+            nfsstat3::NFS3ERR_EXIST
+        }
+        (_, NameIn::Remove) => nfsstat3::NFS3ERR_ACCES,
+        (Refusal::Dot, NameIn::Rmdir) => nfsstat3::NFS3ERR_INVAL,
+        (Refusal::DotDot, NameIn::Rmdir) => nfsstat3::NFS3ERR_EXIST,
+        (_, NameIn::Rename | NameIn::Link) => nfsstat3::NFS3ERR_INVAL,
+    })
+}
+
+/// What LOOKUP is asked for, checked; or `NFS3ERR_ACCES` for a name that
+/// is empty or holds a `/` or a NUL byte, as [`entry_name`] says. LOOKUP
+/// takes `.` and `..` (RFC 1813 sections 3.2 and 3.3.3).
+pub(crate) fn lookup_name(name: &str) -> Result<LookupName, nfsstat3> {
+    LookupName::new(name).map_err(|_| nfsstat3::NFS3ERR_ACCES)
+}
+
+/// `NFS3ERR_NAMETOOLONG` when the backend failed because a name was too
+/// long for the filesystem (`ENAMETOOLONG`, the OS error kind
+/// `InvalidFilename`), and `None` for any other failure, which the
+/// handler answers as it always has. Every handler that takes a name asks
+/// this first.
+///
+/// RFC 1813 section 3.2, item 4: with PATHCONF's `no_trunc` TRUE, which
+/// is what this server reports, the operation "will fail with the error,
+/// NFS3ERR_NAMETOOLONG". nfsd refuses a name longer than `NFS3_MAXNAMLEN`
+/// (255) while decoding the arguments, like a slash (`svcxdr_decode_filename3`,
+/// the length check: a GARBAGE_ARGS reply); a shorter name too long for the
+/// filesystem gets `ENAMETOOLONG` from it, which `nfserrno` answers
+/// NAMETOOLONG.
+pub(crate) fn too_long(e: &anyhow::Error) -> Option<nfsstat3> {
+    let too_long = e
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|io| io.kind() == ErrorKind::InvalidFilename);
+    too_long.then_some(nfsstat3::NFS3ERR_NAMETOOLONG)
 }
 
 #[cfg(test)]

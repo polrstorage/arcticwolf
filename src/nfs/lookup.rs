@@ -45,6 +45,16 @@ pub async fn handle_lookup(
         name
     );
 
+    // The name first, before the handle is looked at.
+    let name = match super::error::lookup_name(name) {
+        Ok(name) => name,
+        Err(status) => {
+            debug!("LOOKUP refused the name: {:?}", status);
+            let res_data = NfsMessage::create_lookup_error_response(status)?;
+            return RpcMessage::create_success_reply_with_data(xid, res_data);
+        }
+    };
+
     // A directory, and search permission on it (POSIX: x bit).
     if let Err(status) = super::access_check::require(
         filesystem,
@@ -62,7 +72,7 @@ pub async fn handle_lookup(
     }
 
     // Look up the file in the directory
-    let file_handle = match filesystem.lookup(&args.what_dir.0, name).await {
+    let file_handle = match filesystem.lookup(&args.what_dir.0, &name).await {
         Ok(handle) => handle,
         Err(e) => {
             debug!("LOOKUP failed: {}", e);
@@ -76,6 +86,9 @@ pub async fn handle_lookup(
             } else {
                 nfsstat3::NFS3ERR_IO
             };
+            // A name too long for the filesystem is NAMETOOLONG, whatever
+            // the message says.
+            let error_status = super::error::too_long(&e).unwrap_or(error_status);
 
             let res_data = NfsMessage::create_lookup_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
@@ -106,7 +119,7 @@ pub async fn handle_lookup(
     };
 
     debug!(
-        "LOOKUP success: {} -> handle, type={:?}, size={}",
+        "LOOKUP success: {:?} -> handle, type={:?}, size={}",
         name, obj_attrs.ftype, obj_attrs.size
     );
 

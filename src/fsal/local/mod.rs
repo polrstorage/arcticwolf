@@ -1,27 +1,35 @@
 // Local Filesystem Backend
 //
 // Implements the Filesystem trait for local filesystem access.
+//
+// Every operation acts on objects it holds (`handles::Pinned`), never on a
+// path, and composes the calls of `handles::calls`, which alone have the
+// descriptors. An operation on an entry is "the directory held, plus one
+// name": the name is an `EntryName`, checked when the request was decoded
+// (`crate::fsal::name`), and the call on it is made relative to the
+// descriptor of the directory, never following a link in the last place.
+// That is where containment comes from (see `handles::calls`). LOOKUP of
+// `..` is the one step upwards, and the handle scheme answers it: never
+// above the export root.
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
-use tokio::fs as tokio_fs;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::{debug, warn};
 
+use rustix::fs::AtFlags;
+
 use super::handle::FileHandle;
+use super::name::{EntryName, LookupName};
 use super::{DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner, Requires};
 
 mod handles;
-use handles::{Change, HandleScheme, NOT_ISSUED, ObjectId, PathHandles};
+use handles::calls::{self, Access, Exclusive};
+use handles::{Change, HandleScheme, NOT_ISSUED, ObjectId, PathHandles, Pinned, Step, ftype_of};
 
 /// What the backend says of a handle the scheme refused as [`NOT_ISSUED`],
 /// whatever words the scheme used. The NFS handlers answer it by this
@@ -42,115 +50,8 @@ use super::handle::FileHandleExt;
 #[cfg(test)]
 use super::{ExportInfo, ExportRegistry, SquashPolicy};
 
-/// The object a file handle names, held open.
-///
-/// A handle stands for a path, and a path names whatever is there at the
-/// moment it is used: something else after a rename, and with a symbolic
-/// link in the last place most calls go on to what the link points at. So
-/// no operation acts on the path. [`LocalFilesystem::pin`] opens it once,
-/// `O_PATH | O_NOFOLLOW`: that holds the object itself, a link included,
-/// without reading, writing or waiting on it (a FIFO does not block, a
-/// device is not touched). What the descriptor says the object is decides
-/// whether the operation takes it, and everything the operation then does
-/// goes through the descriptor: [`itself`](Self::itself) and
-/// [`entry`](Self::entry) are paths the kernel resolves from the object
-/// held, [`reopen`](Self::reopen) opens that object, and what is put at
-/// the path meanwhile is another object the operation never sees.
-///
-/// Those paths are made of the descriptor's number, which means something
-/// only while the descriptor is open. They are therefore used on the
-/// blocking pool by a closure that owns the `Pinned`: the descriptor then
-/// outlives every call on them, whatever becomes of the request that
-/// asked.
-struct Pinned {
-    /// The path the handle stands for: for messages, for `validate_path`,
-    /// and for today's handle scheme, which keeps handles against paths.
-    /// No call is made on it.
-    path: PathBuf,
-    /// The `O_PATH | O_NOFOLLOW` descriptor.
-    file: fs::File,
-    /// What the descriptor says the object is.
-    meta: fs::Metadata,
-}
-
-/// What [`Pinned::reopen`] opens a regular file for.
-enum Access {
-    Read,
-    Write,
-}
-
-impl Pinned {
-    /// Hold what is at `path`, which has to be of the kind `requires`:
-    /// anything else is refused with the kind of error [`Requires::check`]
-    /// names, and nothing has been done to it.
-    fn open(path: PathBuf, requires: Requires) -> io::Result<Self> {
-        // With `O_PATH` the access mode means nothing: nothing is read or
-        // written through this descriptor, and no permission on the object
-        // is needed to get it. It is `write` so that an open that ever came
-        // without `O_PATH` would fail on the first directory it met
-        // (`EISDIR`), and with it every request, rather than turn into an
-        // ordinary open, which waits forever on a FIFO whose other end
-        // nobody holds.
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-            .open(&path)?;
-        let meta = file.metadata()?;
-        requires.check(ftype_of(meta.file_type()))?;
-        Ok(Self { path, file, meta })
-    }
-
-    /// The object, as a path for the calls that take one. The kernel does
-    /// not walk `/proc/self/fd/N` like a path: it goes straight to the
-    /// object the descriptor holds, and stops there even when that is a
-    /// symbolic link, so a call that would follow a link in the last place
-    /// of an ordinary path acts on the object itself here.
-    fn itself(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
-    }
-
-    /// The entry `name` of this directory: resolved from the directory
-    /// held, wherever its path leads by now.
-    fn entry(&self, name: &str) -> PathBuf {
-        self.itself().join(name)
-    }
-
-    /// Make sure the path [`itself`](Self::itself) gives is the object
-    /// held: that `/proc` is mounted here and its `fd` entries lead where
-    /// they say. Everything this backend does to an object rests on that.
-    fn check_itself(&self) -> io::Result<()> {
-        let reached = fs::metadata(self.itself())?;
-        if (reached.dev(), reached.ino()) != (self.meta.dev(), self.meta.ino()) {
-            return Err(io::Error::other(format!(
-                "{:?} is not the object it was opened for",
-                self.itself()
-            )));
-        }
-        Ok(())
-    }
-
-    /// Open the object held for reading or for writing. For a regular
-    /// file, which [`LocalFilesystem::pin`] has made sure of: nothing else
-    /// is opened this way.
-    async fn reopen(self, access: Access) -> io::Result<tokio_fs::File> {
-        let file = tokio::task::spawn_blocking(move || {
-            let mut options = fs::OpenOptions::new();
-            match access {
-                Access::Read => options.read(true),
-                Access::Write => options.write(true),
-            };
-            options.open(self.itself())
-        })
-        .await
-        .map_err(io::Error::other)??;
-        Ok(tokio_fs::File::from_std(file))
-    }
-}
-
 /// Local filesystem implementation
 pub struct LocalFilesystem {
-    /// Root directory for exports
-    root_path: PathBuf,
     /// How the handles of this export work: everything that concerns a
     /// handle goes through it.
     handles: Arc<dyn HandleScheme>,
@@ -181,10 +82,10 @@ impl LocalFilesystem {
     }
 
     /// The backend for the export at `root_path`, with the handle scheme
-    /// `scheme` makes for it from the export root, held.
+    /// `scheme` makes for it from the canonical path of the export root.
     fn with_handles<P: AsRef<Path>>(
         root_path: P,
-        scheme: impl FnOnce(&Pinned) -> io::Result<Arc<dyn HandleScheme>>,
+        scheme: impl FnOnce(&Path) -> io::Result<Arc<dyn HandleScheme>>,
     ) -> Result<Self> {
         let root_path = root_path.as_ref().canonicalize().context(format!(
             "Failed to canonicalize root path: {:?}",
@@ -199,18 +100,21 @@ impl LocalFilesystem {
             return Err(anyhow!("Root path is not a directory: {:?}", root_path));
         }
 
-        // Every operation reaches its object through `/proc/self/fd` (see
-        // `Pinned`). Where that does not lead to the object, nothing this
-        // backend does would work, and the statuses a client got would not
-        // say why: so the export root is tried here, and a daemon without
-        // `/proc` does not start.
-        let root = Pinned::open(root_path.clone(), Requires::Directory)
+        let handles = scheme(&root_path)?;
+        let root = handles
+            .open(&handles.root(), Requires::Directory)
             .with_context(|| format!("Failed to open root path: {:?}", root_path))?;
-        root.check_itself().with_context(|| {
+
+        // Opening a file for I/O, setting a mode and making a hard link go
+        // through `/proc/self/fd` (see `handles::proc_fd`). Where that does
+        // not lead to the object, those would not work, and the statuses a
+        // client got would not say why: so the export root is tried here,
+        // and a daemon without `/proc` does not start.
+        calls::check_proc(&root).with_context(|| {
             format!(
-                "The local backend needs /proc: it reaches every object of an export through \
-                 /proc/self/fd, and here that does not lead to the export root {:?}. \
-                 Mount /proc where the daemon runs",
+                "The local backend needs /proc: it reads, writes, sets the mode of and links \
+                 the objects of an export through /proc/self/fd, and here that does not lead \
+                 to the export root {:?}. Mount /proc where the daemon runs",
                 root_path
             )
         })?;
@@ -223,12 +127,9 @@ impl LocalFilesystem {
         #[cfg(any(test, feature = "test-util"))]
         handle_probe::ensure_kernel_handles(&root_path)?;
 
-        let handles = scheme(&root)?;
-
         debug!("LocalFilesystem created with root: {:?}", root_path);
 
         Ok(Self {
-            root_path,
             handles,
             #[cfg(test)]
             pinned_hook: std::sync::Mutex::new(None),
@@ -275,116 +176,18 @@ impl LocalFilesystem {
             })?;
 
         #[cfg(test)]
-        self.just_pinned(ObjectId::of(&pinned.meta));
+        self.just_pinned(pinned.id());
 
         Ok(pinned)
     }
 
-    /// Tell the handle scheme that `name` in `dir` is the object just
-    /// made there, as `made` read it. When it could not be read (from the
-    /// new descriptor, or by the name, which may stand for nothing by
-    /// then) the scheme is not told, and the operation still succeeds as
-    /// it did.
-    fn created(&self, dir: &Pinned, name: &str, made: io::Result<ObjectId>) {
-        match made {
-            Ok(object) => self.handles.changed(Change::Created {
-                dir: ObjectId::of(&dir.meta),
-                name: name.to_string(),
-                object,
-            }),
-            Err(error) => warn!(
-                "{:?} was made, but not told to the handle scheme: {}",
-                name, error
-            ),
-        }
-    }
-
-    /// Tell the handle scheme that `name` in `dir`, which was the object
-    /// `removed` read with its link count, is gone. Not told when that
-    /// could not be read, as for [`created`](Self::created).
-    fn removed(&self, dir: &Pinned, name: &str, removed: io::Result<(ObjectId, u64)>) {
-        match removed {
-            Ok((object, links_before)) => self.handles.changed(Change::Removed {
-                dir: ObjectId::of(&dir.meta),
-                name: name.to_string(),
-                object,
-                links_before,
-            }),
-            Err(error) => warn!(
-                "{:?} was removed, but not told to the handle scheme: {}",
-                name, error
-            ),
-        }
-    }
-
-    /// Validate that a path is within the export root
-    ///
-    /// This prevents path traversal attacks (e.g., "../../../etc/passwd")
-    fn validate_path(&self, path: &Path) -> Result<()> {
-        // For paths that don't exist yet, we need to validate the parent directory
-        // and then check if the final component would be safe
-        let absolute_path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            // This shouldn't happen in our code, but handle it defensively
-            self.root_path.join(path)
-        };
-
-        // Check if path exists - if yes, canonicalize it
-        // If not, canonicalize the parent and validate the final component
-        let canonical = if absolute_path.exists() {
-            absolute_path
-                .canonicalize()
-                .context(format!("Failed to canonicalize existing path: {:?}", path))?
-        } else {
-            // Get parent and canonicalize that
-            let parent = absolute_path
-                .parent()
-                .ok_or_else(|| anyhow!("Path has no parent: {:?}", absolute_path))?;
-
-            let canonical_parent = parent
-                .canonicalize()
-                .context(format!("Failed to canonicalize parent path: {:?}", parent))?;
-
-            // Check if parent is within root
-            if !canonical_parent.starts_with(&self.root_path) {
-                warn!(
-                    "Path traversal attempt: parent {:?} is outside root {:?}",
-                    canonical_parent, self.root_path
-                );
-                return Err(anyhow!("Path is outside export root"));
-            }
-
-            // Get final component and validate it doesn't contain traversal attempts
-            if let Some(file_name) = absolute_path.file_name() {
-                let file_name_str = file_name
-                    .to_str()
-                    .ok_or_else(|| anyhow!("Invalid filename encoding"))?;
-
-                if file_name_str.contains("..") || file_name_str.contains('/') {
-                    return Err(anyhow!("Invalid filename: {}", file_name_str));
-                }
-
-                // Return the would-be canonical path
-                canonical_parent.join(file_name)
-            } else {
-                return Err(anyhow!("Path has no filename component"));
-            }
-        };
-
-        if !canonical.starts_with(&self.root_path) {
-            warn!(
-                "Path traversal attempt: {:?} is outside root {:?}",
-                canonical, self.root_path
-            );
-            return Err(anyhow!("Path is outside export root"));
-        }
-
-        Ok(())
+    /// The handle scheme, for work on the blocking pool.
+    fn scheme(&self) -> Arc<dyn HandleScheme> {
+        Arc::clone(&self.handles)
     }
 
     /// Convert std::fs::Metadata to FileAttributes
-    fn metadata_to_attr(&self, metadata: &fs::Metadata, _path: &Path) -> FileAttributes {
+    fn metadata_to_attr(&self, metadata: &fs::Metadata) -> FileAttributes {
         let ftype = ftype_of(metadata.file_type());
 
         FileAttributes {
@@ -416,32 +219,47 @@ impl LocalFilesystem {
 
 #[async_trait]
 impl Filesystem for LocalFilesystem {
-    async fn lookup(&self, dir_handle: &FileHandle, name: &str) -> Result<FileHandle> {
+    async fn lookup(&self, dir_handle: &FileHandle, name: &LookupName) -> Result<FileHandle> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let (handles, name) = (self.scheme(), name.clone());
 
-        // Security: prevent path traversal
-        if name.contains('/') || name.contains("..") {
-            return Err(anyhow!("Invalid filename: {}", name));
-        }
-
-        let full_path = dir.path.join(name);
-
-        // Validate path is within export root
-        self.validate_path(&full_path)?;
-
-        // Check the entry exists without following it: a dangling symlink
-        // is still an entry the client may READLINK, chown or remove.
-        let entry = name.to_string();
-        let (dir, found) = with_held(dir, move |dir| fs::symlink_metadata(dir.entry(&entry)))
-            .await
-            .context("spawn_blocking failed")?;
-        if found.is_err() {
-            return Err(anyhow!("File not found: {}", name));
-        }
-
-        debug!("LOOKUP: {:?} -> handle", full_path);
-
-        Ok(self.handles.entry_handle(&dir, name)?)
+        // The name is resolved once, to a descriptor of what it names,
+        // without following it: a dangling symlink is still an entry the
+        // client may READLINK, chown or remove. The handle is that of the
+        // object held. That there is no such entry is "not found", which
+        // the LOOKUP handler answers NOENT by; any other failure keeps the
+        // kind the OS gave it, in words the handler finds nothing in.
+        blocking(move || {
+            let found = match &name {
+                LookupName::Itself => {
+                    calls::itself(&dir).and_then(|fd| handles.reached(&dir, Step::Itself, fd))
+                }
+                LookupName::Parent => handles.parent(&dir),
+                LookupName::Entry(entry) => calls::hold(&dir, entry)
+                    .and_then(|fd| handles.reached(&dir, Step::Entry(entry), fd)),
+            };
+            // For `..`, today's scheme opens the parent by its path. When
+            // nothing is there any more (`NotFound`) LOOKUP answers NOENT,
+            // as for any name that leads nowhere. When something other
+            // than a directory is (`NotADirectory`) the failure keeps its
+            // kind and LOOKUP answers IO, as for every failure that is not
+            // a missing entry: the parent asked for cannot be reached, and
+            // no status of RFC 1813 says that of a parent (STALE is about
+            // the handle given, which is good). A scheme that holds the
+            // root and reaches a parent by descriptor does not meet this.
+            let object = found.map_err(|error| {
+                let shown = format!("{name:?}");
+                let failed = if error.kind() == io::ErrorKind::NotFound {
+                    format!("File not found in {}", dir.id())
+                } else {
+                    format!("Could not hold an entry of {}", dir.id())
+                };
+                anyhow::Error::from(error).context(shown).context(failed)
+            })?;
+            debug!("LOOKUP: {:?} in {} -> {}", name, dir.id(), object.id());
+            Ok(handles.handle(&object)?)
+        })
+        .await?
     }
 
     async fn getattr(&self, handle: &FileHandle) -> Result<FileAttributes> {
@@ -451,36 +269,31 @@ impl Filesystem for LocalFilesystem {
         // check SETATTR against.
         let object = self.pin(handle, Requires::Any).await?;
 
-        Ok(self.metadata_to_attr(&object.meta, &object.path))
+        Ok(self.metadata_to_attr(object.meta()))
     }
 
     async fn read(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Vec<u8>> {
         let object = self.pin(handle, Requires::RegularFile).await?;
-        let path = object.path.clone();
+        let id = object.id();
 
-        let mut file = object
-            .reopen(Access::Read)
-            .await
-            .context(format!("Failed to open file: {:?}", path))?;
-
-        // Seek to offset
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .context("Failed to seek")?;
-
-        // Read up to count bytes
-        let mut buffer = vec![0u8; count as usize];
-        let bytes_read = file
-            .read(&mut buffer)
-            .await
-            .context("Failed to read file")?;
+        // Up to count bytes from offset, through the file held, opened.
+        let (mut buffer, bytes_read) = blocking(move || {
+            let file = calls::open_regular(&object, Access::Read)
+                .context(format!("Failed to open file: {id}"))?;
+            let mut buffer = vec![0u8; count as usize];
+            let bytes_read = file
+                .read_at(&mut buffer, offset)
+                .context("Failed to read file")?;
+            Ok::<_, anyhow::Error>((buffer, bytes_read))
+        })
+        .await??;
 
         // Truncate buffer to actual bytes read
         buffer.truncate(bytes_read);
 
         debug!(
-            "READ: {:?} offset={} count={} -> {} bytes",
-            path, offset, count, bytes_read
+            "READ: {} offset={} count={} -> {} bytes",
+            id, offset, count, bytes_read
         );
 
         Ok(buffer)
@@ -493,16 +306,15 @@ impl Filesystem for LocalFilesystem {
         count: u32,
     ) -> Result<(Vec<DirEntry>, bool)> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let dir_path = dir.path.clone();
+        let id = dir.id();
 
-        let (entries, eof) = tokio::task::spawn_blocking(move || list(&dir, cookie, count))
-            .await
-            .context("spawn_blocking failed")?
-            .context(format!("Failed to read directory: {:?}", dir_path))?;
+        let (entries, eof) = blocking(move || calls::list(&dir, cookie, count))
+            .await?
+            .context(format!("Failed to read directory: {id}"))?;
 
         debug!(
-            "READDIR: {:?} cookie={} count={} -> {} entries (eof={})",
-            dir_path,
+            "READDIR: {} cookie={} count={} -> {} entries (eof={})",
+            id,
             cookie,
             count,
             entries.len(),
@@ -514,34 +326,30 @@ impl Filesystem for LocalFilesystem {
 
     async fn write(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<u32> {
         let object = self.pin(handle, Requires::RegularFile).await?;
-        let path = object.path.clone();
+        let id = object.id();
 
         // No O_CREAT: the handle names a file that exists, and a file that
         // vanished must fail rather than reappear owned by the daemon.
         // O_CREAT would also trip fs.protected_regular, which refuses it
         // to root on another user's file in a world-writable sticky dir.
-        let mut file = object
-            .reopen(Access::Write)
-            .await
-            .context(format!("Failed to open file for writing: {:?}", path))?;
-
-        // Seek to offset
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .context("Failed to seek")?;
-
-        // Write data
-        let bytes_written = file.write(data).await.context("Failed to write file")?;
-
-        // Flush to disk
-        file.sync_all().await.context("Failed to sync file")?;
+        let length = data.len();
+        let data = data.to_vec();
+        let bytes_written = blocking(move || {
+            let file = calls::open_regular(&object, Access::Write)
+                .context(format!("Failed to open file for writing: {id}"))?;
+            // Write data, at offset
+            let bytes_written = file
+                .write_at(&data, offset)
+                .context("Failed to write file")?;
+            // Flush to disk
+            file.sync_all().context("Failed to sync file")?;
+            Ok::<_, anyhow::Error>(bytes_written)
+        })
+        .await??;
 
         debug!(
-            "WRITE: {:?} offset={} count={} -> {} bytes",
-            path,
-            offset,
-            data.len(),
-            bytes_written
+            "WRITE: {} offset={} count={} -> {} bytes",
+            id, offset, length, bytes_written
         );
 
         Ok(bytes_written as u32)
@@ -549,18 +357,16 @@ impl Filesystem for LocalFilesystem {
 
     async fn setattr_size(&self, handle: &FileHandle, size: u64) -> Result<()> {
         let object = self.pin(handle, Requires::RegularFile).await?;
-        let path = object.path.clone();
+        let id = object.id();
 
-        let file = object
-            .reopen(Access::Write)
-            .await
-            .context(format!("Failed to open file for setattr: {:?}", path))?;
+        blocking(move || {
+            let file = calls::open_regular(&object, Access::Write)
+                .context(format!("Failed to open file for setattr: {id}"))?;
+            file.set_len(size).context("Failed to set file size")
+        })
+        .await??;
 
-        file.set_len(size)
-            .await
-            .context("Failed to set file size")?;
-
-        debug!("SETATTR: {:?} size={}", path, size);
+        debug!("SETATTR: {} size={}", id, size);
 
         Ok(())
     }
@@ -569,15 +375,13 @@ impl Filesystem for LocalFilesystem {
         // A link has no mode of its own that Linux would set, and the mode
         // of what it points at is not what the handle names.
         let object = self.pin(handle, Requires::NotSymbolicLink).await?;
-        let path = object.path.clone();
+        let id = object.id();
 
-        let permissions = fs::Permissions::from_mode(mode);
-        tokio::task::spawn_blocking(move || fs::set_permissions(object.itself(), permissions))
-            .await
-            .context("spawn_blocking failed")?
-            .context(format!("Failed to set permissions: {:?}", path))?;
+        blocking(move || calls::set_mode(&object, mode))
+            .await?
+            .context(format!("Failed to set permissions: {id}"))?;
 
-        debug!("SETATTR: {:?} mode={:o}", path, mode);
+        debug!("SETATTR: {} mode={:o}", id, mode);
 
         Ok(())
     }
@@ -589,19 +393,18 @@ impl Filesystem for LocalFilesystem {
         gid: Option<u32>,
     ) -> Result<()> {
         let object = self.pin(handle, Requires::Any).await?;
-        let path = object.path.clone();
+        let id = object.id();
 
         // On the object held, so a symlink's own owner changes rather than
         // its target's. `None` leaves the respective id untouched. Changing
         // the owner needs CAP_CHOWN, so this fails with EPERM when the
         // daemon is not running as root; the handler maps that to
         // NFS3ERR_PERM.
-        tokio::task::spawn_blocking(move || std::os::unix::fs::chown(object.itself(), uid, gid))
-            .await
-            .context("spawn_blocking failed")?
-            .context(format!("Failed to chown {:?} to {:?}:{:?}", path, uid, gid))?;
+        blocking(move || calls::chown(&object, uid, gid))
+            .await?
+            .context(format!("Failed to chown {} to {:?}:{:?}", id, uid, gid))?;
 
-        debug!("SETATTR: {:?} uid={:?} gid={:?}", path, uid, gid);
+        debug!("SETATTR: {} uid={:?} gid={:?}", id, uid, gid);
 
         Ok(())
     }
@@ -609,335 +412,198 @@ impl Filesystem for LocalFilesystem {
     async fn create(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
-        // Security: prevent path traversal
-        if name.contains('/') || name.contains("..") {
-            return Err(anyhow!("Invalid filename: {}", name));
-        }
-
-        let full_path = dir.path.join(name);
-
-        // Validate path is within export root
-        self.validate_path(&full_path)?;
-
-        // Create file. O_EXCL turns an existing entry into an error
-        // instead of truncating it, so the caller can tell a file it just
-        // made (and may hand to the client) from one that was already there.
-        let entry = name.to_string();
-        let path = full_path.clone();
-        let (dir, made) = with_held(dir, move |dir| {
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dir.entry(&entry))?;
-            settle_new_file(&file, &path, mode, owner)?;
-            Ok::<_, io::Error>(file.metadata().map(|meta| ObjectId::of(&meta)))
+        // O_EXCL turns an existing entry into an error instead of
+        // truncating it, so the caller can tell a file it just made (and
+        // may hand to the client) from one that was already there. The
+        // handle is that of the object the creating open holds.
+        let made = blocking(move || {
+            let made = at(calls::create(&dir, &name, mode, owner), &name)?;
+            let new = handles.reached(&dir, Step::Entry(&name), made)?;
+            created(&*handles, &dir, &name, &new);
+            debug!("CREATE: {:?} in {} mode={:o}", name, dir.id(), mode);
+            Ok::<_, anyhow::Error>(handles.handle(&new)?)
         })
-        .await
-        .context("spawn_blocking failed")?;
-        let made = made.context(format!("Failed to create file: {:?}", full_path))?;
-        self.created(&dir, name, made);
-
-        let handle = self.handles.entry_handle(&dir, name)?;
-
-        debug!("CREATE: {:?} mode={:o} -> handle", full_path, mode);
-
-        Ok(handle)
+        .await?;
+        made.context(format!("Failed to create file in {id}"))
     }
 
     async fn create_exclusive(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         owner: Option<Owner>,
         verifier: [u8; 8],
     ) -> Result<FileHandle> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
-        // Security: prevent path traversal
-        if name.contains('/') || name.contains("..") {
-            return Err(anyhow!("Invalid filename: {}", name));
-        }
-
-        let full_path = dir.path.join(name);
-
-        // Validate path is within export root
-        self.validate_path(&full_path)?;
-
-        let (v_mtime, v_atime) = verifier_times(verifier);
-        let entry = name.to_string();
-        let path = full_path.clone();
-        // What was made, when this request made it; `None` for a
-        // retransmit, which finds what the first request made.
-        let (dir, made) = with_held(dir, move |dir| {
-            let entry = dir.entry(&entry);
-            let taken = match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&entry)
-            {
-                Ok(file) => {
-                    settle_new_file(&file, &path, 0o644, owner)?;
-                    let times = fs::FileTimes::new()
-                        .set_accessed(SystemTime::UNIX_EPOCH + Duration::from_secs(v_atime.into()))
-                        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(v_mtime.into()));
-                    file.set_times(times)?;
-                    return Ok(Some(file.metadata().map(|meta| ObjectId::of(&meta))));
+        let times = verifier_times(verifier);
+        let made = blocking(move || {
+            let held = match at(calls::create_exclusive(&dir, &name, owner, times), &name)? {
+                Exclusive::Made(made) => {
+                    let new = handles.reached(&dir, Step::Entry(&name), made)?;
+                    created(&*handles, &dir, &name, &new);
+                    new
                 }
-                Err(e) => e,
+                // A retransmit of a create that did succeed: what the first
+                // request made, held, and told nothing of.
+                Exclusive::Found(found) => {
+                    debug!(
+                        "CREATE EXCLUSIVE: {:?} in {} carries the verifier, retransmit",
+                        name,
+                        dir.id()
+                    );
+                    handles.reached(&dir, Step::Entry(&name), found)?
+                }
             };
-            // A retransmit of a create that did succeed finds an empty
-            // regular file still carrying the verifier. Anything else at
-            // the name, and any other failure, is the error it was.
-            if carries_verifier(&entry, v_mtime, v_atime) {
-                debug!(
-                    "CREATE EXCLUSIVE: {:?} carries the verifier, retransmit",
-                    path
-                );
-                Ok(None)
-            } else {
-                Err(taken)
-            }
+            Ok::<_, anyhow::Error>(handles.handle(&held)?)
         })
-        .await
-        .context("spawn_blocking failed")?;
-        let made = made.context(format!("Failed to create file: {:?}", full_path))?;
-        if let Some(made) = made {
-            self.created(&dir, name, made);
-        }
-
-        Ok(self.handles.entry_handle(&dir, name)?)
+        .await?;
+        made.context(format!("Failed to create file in {id}"))
     }
 
-    async fn remove(&self, dir_handle: &FileHandle, name: &str) -> Result<()> {
+    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
-        // Security: prevent path traversal
-        if name.contains('/') || name.contains("..") {
-            return Err(anyhow!("Invalid filename: {}", name));
-        }
-
-        let full_path = dir.path.join(name);
-
-        // Validate path is within export root
-        self.validate_path(&full_path)?;
-
-        // Remove file
-        let entry = name.to_string();
-        let (dir, removed) = with_held(dir, move |dir| {
-            take_away(&dir.entry(&entry), |entry| fs::remove_file(entry))
-        })
-        .await
-        .context("spawn_blocking failed")?;
-        let object = removed.context(format!("Failed to remove file: {:?}", full_path))?;
-        self.removed(&dir, name, object);
-
-        debug!("REMOVE: {:?}", full_path);
-
-        Ok(())
+        blocking(move || take_away(&*handles, &dir, &name, AtFlags::empty()))
+            .await?
+            .context(format!("Failed to remove file in {id}"))
     }
 
     async fn mkdir(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
-        // Security: prevent path traversal
-        if name.contains('/') || name.contains("..") {
-            return Err(anyhow!("Invalid directory name: {}", name));
-        }
-
-        let full_path = dir.path.join(name);
-
-        // Validate path is within export root
-        self.validate_path(&full_path)?;
-
-        // Create directory. Owner and mode go through a descriptor of the
-        // directory we just made, so a concurrent rename cannot point them
-        // at something else.
-        let entry = name.to_string();
-        let path = full_path.clone();
-        let (dir, made) = with_held(dir, move |dir| {
-            let entry = dir.entry(&entry);
-            fs::create_dir(&entry)?;
-            let made = pin_new_object(&entry, FileType::Directory)?;
-            settle_new_file(&made, &path, mode, owner)?;
-            Ok::<_, io::Error>(made.metadata().map(|meta| ObjectId::of(&meta)))
+        // Owner and mode go through a descriptor of the directory just
+        // made, so a concurrent rename cannot point them at something
+        // else; the handle is that of the directory it holds.
+        let made = blocking(move || {
+            let made = at(calls::make_directory(&dir, &name, mode, owner), &name)?;
+            let new = handles.reached(&dir, Step::Entry(&name), made)?;
+            created(&*handles, &dir, &name, &new);
+            debug!("MKDIR: {:?} in {} mode={:o}", name, dir.id(), mode);
+            Ok::<_, anyhow::Error>(handles.handle(&new)?)
         })
-        .await
-        .context("spawn_blocking failed")?;
-        let made = made.context(format!("Failed to create directory: {:?}", full_path))?;
-        self.created(&dir, name, made);
-
-        let handle = self.handles.entry_handle(&dir, name)?;
-
-        debug!("MKDIR: {:?} mode={:o} -> handle", full_path, mode);
-
-        Ok(handle)
+        .await?;
+        made.context(format!("Failed to create directory in {id}"))
     }
 
-    async fn rmdir(&self, dir_handle: &FileHandle, name: &str) -> Result<()> {
+    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
-        // Security: prevent path traversal
-        if name.contains('/') || name.contains("..") {
-            return Err(anyhow!("Invalid directory name: {}", name));
-        }
-
-        let full_path = dir.path.join(name);
-
-        // Validate path is within export root
-        self.validate_path(&full_path)?;
-
-        // Remove directory
-        let entry = name.to_string();
-        let (dir, removed) = with_held(dir, move |dir| {
-            take_away(&dir.entry(&entry), |entry| fs::remove_dir(entry))
-        })
-        .await
-        .context("spawn_blocking failed")?;
-        let object = removed.context(format!("Failed to remove directory: {:?}", full_path))?;
-        self.removed(&dir, name, object);
-
-        debug!("RMDIR: {:?}", full_path);
-
-        Ok(())
+        blocking(move || take_away(&*handles, &dir, &name, AtFlags::REMOVEDIR))
+            .await?
+            .context(format!("Failed to remove directory in {id}"))
     }
 
     async fn rename(
         &self,
         from_dir_handle: &FileHandle,
-        from_name: &str,
+        from_name: &EntryName,
         to_dir_handle: &FileHandle,
-        to_name: &str,
+        to_name: &EntryName,
     ) -> Result<()> {
         let from_dir = self.pin(from_dir_handle, Requires::Directory).await?;
         let to_dir = self.pin(to_dir_handle, Requires::Directory).await?;
+        let (from, to) = (from_name.clone(), to_name.clone());
+        let handles = self.scheme();
+        let (from_id, to_id) = (from_dir.id(), to_dir.id());
 
-        // Security: prevent path traversal
-        if from_name.contains('/') || from_name.contains("..") {
-            return Err(anyhow!("Invalid source name: {}", from_name));
-        }
-        if to_name.contains('/') || to_name.contains("..") {
-            return Err(anyhow!("Invalid target name: {}", to_name));
-        }
-
-        let from_full_path = from_dir.path.join(from_name);
-        let to_full_path = to_dir.path.join(to_name);
-
-        // Validate both paths are within export root
-        self.validate_path(&from_full_path)?;
-        self.validate_path(&to_full_path)?;
-
-        // Rename/move the file or directory. What moves, and what it
-        // replaces, are read just before: once moved, the old name says
-        // nothing and the new one no longer says what was there.
-        let (from, to) = (from_name.to_string(), to_name.to_string());
-        let held = (from_dir, to_dir);
-        let ((from_dir, to_dir), renamed) = with_held(held, move |(from_dir, to_dir)| {
-            let (from, to) = (from_dir.entry(&from), to_dir.entry(&to));
-            let object = identity_at(&from);
-            let replaced = identity_at(&to).ok();
-            fs::rename(&from, &to).map(|()| (object, replaced))
+        // What moves, and what it replaces, are read just before: once
+        // moved, the old name says nothing and the new one no longer says
+        // what was there.
+        blocking(move || {
+            let object = calls::meta(&from_dir, &from).map(|meta| ObjectId::of(&meta));
+            let replaced = calls::meta(&to_dir, &to)
+                .ok()
+                .map(|meta| ObjectId::of(&meta));
+            calls::rename(&from_dir, &from, &to_dir, &to)
+                .with_context(|| format!("{:?} to {:?}", from.as_str(), to.as_str()))?;
+            match object {
+                Ok(object) => tell(
+                    &*handles,
+                    Change::Renamed {
+                        from_dir: from_dir.id(),
+                        from_name: from.as_str().to_string(),
+                        to_dir: to_dir.id(),
+                        to_name: to.as_str().to_string(),
+                        object,
+                        replaced,
+                    },
+                ),
+                Err(error) => warn!(
+                    "{:?} was renamed {:?}, but not told to the handle scheme: {}",
+                    from, to, error
+                ),
+            }
+            debug!(
+                "RENAME: {:?} in {} -> {:?} in {}",
+                from,
+                from_dir.id(),
+                to,
+                to_dir.id()
+            );
+            Ok::<_, anyhow::Error>(())
         })
-        .await
-        .context("spawn_blocking failed")?;
-        let (object, replaced) = renamed.context(format!(
-            "Failed to rename {:?} to {:?}",
-            from_full_path, to_full_path
-        ))?;
-        match object {
-            Ok(object) => self.handles.changed(Change::Renamed {
-                from_dir: ObjectId::of(&from_dir.meta),
-                from_name: from_name.to_string(),
-                to_dir: ObjectId::of(&to_dir.meta),
-                to_name: to_name.to_string(),
-                object,
-                replaced,
-            }),
-            Err(error) => warn!(
-                "{:?} was renamed {:?}, but not told to the handle scheme: {}",
-                from_name, to_name, error
-            ),
-        }
-
-        debug!("RENAME: {:?} -> {:?}", from_full_path, to_full_path);
-
-        Ok(())
+        .await?
+        .context(format!(
+            "Failed to rename an entry of {from_id} to an entry of {to_id}"
+        ))
     }
 
     async fn symlink(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         target: &str,
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
-        // Security: prevent path traversal in symlink name
-        if name.contains('/') || name.contains("..") {
-            return Err(anyhow!("Invalid symlink name: {}", name));
-        }
-
-        let symlink_path = dir.path.join(name);
-
-        // Validate symlink path is within export root
-        self.validate_path(&symlink_path)?;
-
-        // Create symbolic link. A name that is taken, by a dangling link
-        // too, fails with `AlreadyExists` and is left as it is.
-        let entry = name.to_string();
+        // A name that is taken, by a dangling link too, fails with
+        // `AlreadyExists` and is left as it is. The text is stored as it
+        // is given: it is no name, and nothing here follows it.
         let text = target.to_string();
-        let path = symlink_path.clone();
-        let (dir, made) = with_held(dir, move |dir| {
-            let entry = dir.entry(&entry);
-            std::os::unix::fs::symlink(&text, &entry)?;
-            if let Some(owner) = owner {
-                let link = pin_new_object(&entry, FileType::SymbolicLink)?;
-                chown_fd(&link, &path, owner);
-            }
-            Ok::<_, io::Error>(identity_at(&entry))
+        let made = blocking(move || {
+            let made = at(calls::make_symlink(&dir, &name, &text, owner), &name)?;
+            let new = handles.reached(&dir, Step::Entry(&name), made)?;
+            created(&*handles, &dir, &name, &new);
+            debug!("SYMLINK: {:?} in {} -> {}", name, dir.id(), text);
+            Ok::<_, anyhow::Error>(handles.handle(&new)?)
         })
-        .await
-        .context("spawn_blocking failed")?;
-        let made = made.context(format!(
-            "Failed to create symlink {:?} -> {}",
-            symlink_path, target
-        ))?;
-        self.created(&dir, name, made);
-
-        debug!("SYMLINK: {:?} -> {}", symlink_path, target);
-
-        // Create handle for the new symlink
-        let handle = self.handles.entry_handle(&dir, name)?;
-        Ok(handle)
+        .await?;
+        made.context(format!("Failed to create symlink in {id}"))
     }
 
     async fn readlink(&self, handle: &FileHandle) -> Result<String> {
         // Anything but a symbolic link is `InvalidInput`, which is also
         // what readlink(2) says of one.
         let link = self.pin(handle, Requires::SymbolicLink).await?;
-        let path = link.path.clone();
+        let id = link.id();
 
-        // Read the symlink target
-        let target = tokio::task::spawn_blocking(move || read_link_held(&link))
-            .await
-            .context("spawn_blocking failed")?
-            .context(format!("Failed to read symlink {:?}", path))?;
+        let target = blocking(move || calls::read_link(&link))
+            .await?
+            .context(format!("Failed to read symlink {id}"))?;
 
         let target_str = target.to_string_lossy().to_string();
 
-        debug!("READLINK: {:?} -> {}", path, target_str);
+        debug!("READLINK: {} -> {}", id, target_str);
 
         Ok(target_str)
     }
@@ -946,57 +612,46 @@ impl Filesystem for LocalFilesystem {
         &self,
         file_handle: &FileHandle,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
     ) -> Result<FileHandle> {
         // Cannot create hard link to a directory (POSIX restriction).
         // Anything else gets the second name itself: a symbolic link is
         // not followed to what it points at.
         let file = self.pin(file_handle, Requires::NotDirectory).await?;
         let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let (handles, name) = (self.scheme(), name.clone());
+        let (file_id, dir_id) = (file.id(), dir.id());
 
-        // Security: prevent path traversal in link name. The refusal has
-        // the kind of an invalid argument: LINK takes its status from the
-        // kind, never from a message with the client's name in it.
-        if name.contains('/') || name.contains("..") {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput))
-                .context(format!("Invalid link name: {}", name));
-        }
-
-        let file_path = file.path.clone();
-        let link_path = dir.path.join(name);
-
-        // Validate link path is within export root
-        self.validate_path(&link_path)?;
-
-        let entry = name.to_string();
-        let (shown_link, shown_file) = (link_path.clone(), file_path.clone());
-        let ((file, dir), linked) = with_held((file, dir), move |(file, dir)| {
-            let entry = dir.entry(&entry);
-
+        blocking(move || {
             // Check if target already exists, without following it: a
             // dangling link has the name as well. Refused with the kind
             // link(2) itself would give.
-            if fs::symlink_metadata(&entry).is_ok() {
+            if calls::meta(&dir, &name).is_ok() {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists))
-                    .context(format!("File already exists: {:?}", shown_link));
+                    .with_context(|| format!("{:?}", name.as_str()))
+                    .context(format!("File already exists in {}", dir.id()));
             }
 
-            // Create hard link
-            link_held(file, &entry).context(format!(
-                "Failed to create hard link {:?} -> {:?}",
-                shown_link, shown_file
-            ))
+            calls::link(&file, &dir, &name)
+                .with_context(|| format!("{:?}", name.as_str()))
+                .context(format!(
+                    "Failed to create hard link in {} to {}",
+                    dir.id(),
+                    file.id()
+                ))?;
+            tell(
+                &*handles,
+                Change::Linked {
+                    object: file.id(),
+                    dir: dir.id(),
+                    name: name.as_str().to_string(),
+                },
+            );
+            Ok(())
         })
-        .await
-        .context("spawn_blocking failed")?;
-        linked?;
-        self.handles.changed(Change::Linked {
-            object: ObjectId::of(&file.meta),
-            dir: ObjectId::of(&dir.meta),
-            name: name.to_string(),
-        });
+        .await??;
 
-        debug!("LINK: {:?} -> {:?}", link_path, file_path);
+        debug!("LINK: an entry of {} -> {}", dir_id, file_id);
 
         // Return the same file handle (hard links share the same inode)
         Ok(file_handle.clone())
@@ -1004,13 +659,7 @@ impl Filesystem for LocalFilesystem {
 
     async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<()> {
         let object = self.pin(handle, Requires::RegularFile).await?;
-        let path = object.path.clone();
-
-        // Open file for syncing
-        let file = object
-            .reopen(Access::Write)
-            .await
-            .context(format!("Failed to open file for commit: {:?}", path))?;
+        let id = object.id();
 
         // Sync data to disk
         // Note: For a more sophisticated implementation, we could:
@@ -1019,11 +668,15 @@ impl Filesystem for LocalFilesystem {
         // 3. Track UNSTABLE writes and only sync those
         //
         // For now, we sync all data in the file for simplicity
-        file.sync_all()
-            .await
-            .context(format!("Failed to sync file: {:?}", path))?;
+        blocking(move || {
+            let file = calls::open_regular(&object, Access::Write)
+                .context(format!("Failed to open file for commit: {id}"))?;
+            file.sync_all()
+                .context(format!("Failed to sync file: {id}"))
+        })
+        .await??;
 
-        debug!("COMMIT: {:?} (offset={}, count={})", path, offset, count);
+        debug!("COMMIT: {} (offset={}, count={})", id, offset, count);
 
         Ok(())
     }
@@ -1034,317 +687,136 @@ impl Filesystem for LocalFilesystem {
 
         // statvfs/pathconf are synchronous syscalls; run them on the blocking
         // pool so they don't stall the tokio reactor under load.
-        tokio::task::spawn_blocking(move || query_fs_stats(&object))
-            .await
-            .context("spawn_blocking failed")?
+        blocking(move || calls::fs_stats(&object)).await?
     }
 
     async fn mknod(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         file_type: FileType,
         mode: u32,
         rdev: (u32, u32),
         owner: Option<Owner>,
     ) -> Result<FileHandle> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
+        let (handles, name) = (self.scheme(), name.clone());
 
         debug!(
-            "MKNOD: {:?}/{} type={:?} mode={:o} rdev=({}, {})",
-            dir.path, name, file_type, mode, rdev.0, rdev.1
+            "MKNOD: {:?} in {} type={:?} mode={:o} rdev=({}, {})",
+            name,
+            dir.id(),
+            file_type,
+            mode,
+            rdev.0,
+            rdev.1
         );
 
-        // Create special files using libc on Linux; blocking operations are wrapped in spawn_blocking.
-        let entry = name.to_string();
-        let file_type_clone = file_type;
-
-        let (dir, made) = with_held(dir, move |dir| {
-            // The new node, as an entry of the directory held.
-            let file_path_clone = dir.entry(&entry);
-            match file_type_clone {
-                FileType::NamedPipe => {
-                    use std::ffi::CString;
-                    let c_path = CString::new(file_path_clone.as_os_str().as_encoded_bytes())?;
-                    // SAFETY: `c_path` is NUL-terminated and outlives the call.
-                    let result = unsafe { libc::mkfifo(c_path.as_ptr(), mode as libc::mode_t) };
-                    if result != 0 {
-                        return Err(anyhow::anyhow!(
-                            "Failed to create FIFO: {}",
-                            std::io::Error::last_os_error()
-                        ));
-                    }
-                }
+        // The new node, as an entry of the directory held. What the node
+        // could not be made for keeps the words of the OS error in its
+        // message, which the MKNOD handler answers by.
+        blocking(move || {
+            let (kind, dev, failed) = match file_type {
+                FileType::NamedPipe => (rustix::fs::FileType::Fifo, 0, "Failed to create FIFO"),
+                FileType::CharDevice => (
+                    rustix::fs::FileType::CharacterDevice,
+                    rustix::fs::makedev(rdev.0, rdev.1),
+                    "Failed to create device",
+                ),
+                FileType::BlockDevice => (
+                    rustix::fs::FileType::BlockDevice,
+                    rustix::fs::makedev(rdev.0, rdev.1),
+                    "Failed to create device",
+                ),
                 FileType::Socket => {
                     // Unix domain sockets are typically created by bind(), not mknod
-                    return Err(anyhow::anyhow!(
-                        "Socket creation via MKNOD not fully supported"
-                    ));
-                }
-                FileType::CharDevice | FileType::BlockDevice => {
-                    use std::ffi::CString;
-                    let c_path = CString::new(file_path_clone.as_os_str().as_encoded_bytes())?;
-                    let dev = libc::makedev(rdev.0, rdev.1);
-                    let mode_with_type = (mode as libc::mode_t)
-                        | match file_type_clone {
-                            FileType::CharDevice => libc::S_IFCHR as libc::mode_t,
-                            FileType::BlockDevice => libc::S_IFBLK as libc::mode_t,
-                            _ => 0,
-                        };
-                    // SAFETY: `c_path` is NUL-terminated and outlives the call.
-                    let result = unsafe { libc::mknod(c_path.as_ptr(), mode_with_type, dev) };
-                    if result != 0 {
-                        return Err(anyhow::anyhow!(
-                            "Failed to create device: {}",
-                            std::io::Error::last_os_error()
-                        ));
-                    }
+                    return Err(anyhow!("Socket creation via MKNOD not fully supported"));
                 }
                 _ => {
-                    return Err(anyhow::anyhow!(
-                        "Invalid file type for MKNOD: {:?}",
-                        file_type_clone
-                    ));
+                    return Err(anyhow!("Invalid file type for MKNOD: {:?}", file_type));
                 }
+            };
+            if let Err(error) = calls::make_node(&dir, &name, kind, mode, dev) {
+                let said = format!("{failed}: {error}");
+                return Err(anyhow::Error::from(error).context(said));
             }
-            if let Some(owner) = owner {
-                let node = pin_new_object(&file_path_clone, file_type_clone)?;
-                chown_fd(&node, &file_path_clone, owner);
-            }
-            Ok(identity_at(&file_path_clone))
+            let node = calls::hold_node(&dir, &name, file_type, owner)?;
+            let new = handles.reached(&dir, Step::Entry(&name), node)?;
+            created(&*handles, &dir, &name, &new);
+            Ok(handles.handle(&new)?)
         })
+        .await?
+    }
+}
+
+/// Run `work` on the blocking pool, where every call on a descriptor and
+/// every call of the handle scheme but `root` is made. Whatever `work`
+/// holds stays open for every call it makes.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work)
         .await
-        .context("spawn_blocking failed")?;
-        self.created(&dir, name, made?);
+        .context("spawn_blocking failed")
+}
 
-        // Create handle for the new special file
-        let handle = self.handles.entry_handle(&dir, name)?;
-        Ok(handle)
+/// `done`, with the name of the entry it was about in its error.
+fn at<T>(done: io::Result<T>, name: &EntryName) -> Result<T> {
+    done.with_context(|| format!("{:?}", name.as_str()))
+}
+
+/// Tell the handle scheme of `change`; if it fails to take note, say so.
+/// The change stays made either way.
+fn tell(handles: &dyn HandleScheme, change: Change) {
+    if let Err(error) = handles.changed(change) {
+        warn!("The handle scheme did not take note of a change: {}", error);
     }
 }
 
-/// Run `work` on the blocking pool with what is `held`, and have it back
-/// with what `work` gave: the descriptors stay open for every call `work`
-/// makes on their paths, and after, for the handle scheme.
-async fn with_held<H, T>(
-    held: H,
-    work: impl FnOnce(&H) -> T + Send + 'static,
-) -> std::result::Result<(H, T), tokio::task::JoinError>
-where
-    H: Send + 'static,
-    T: Send + 'static,
-{
-    tokio::task::spawn_blocking(move || {
-        let done = work(&held);
-        (held, done)
-    })
-    .await
+/// Tell the handle scheme that `name` in `dir` is `made`, the object just
+/// made there.
+fn created(handles: &dyn HandleScheme, dir: &Pinned, name: &EntryName, made: &Pinned) {
+    tell(
+        handles,
+        Change::Created {
+            dir: dir.id(),
+            name: name.as_str().to_string(),
+            object: made.id(),
+        },
+    );
 }
 
-/// The identity of what is at `entry` itself, a link included.
-fn identity_at(entry: &Path) -> io::Result<ObjectId> {
-    fs::symlink_metadata(entry).map(|meta| ObjectId::of(&meta))
-}
-
-/// Take the name `entry` away with `remove`, and say what it was and how
-/// many names it had: read by the name just before, as nothing can be
-/// read of it after, so another request on the name in between can make
-/// that another object.
+/// Take the entry `name` of `dir` away with `unlinkat(2)` and `flags`, and
+/// tell the handle scheme what it was and how many names it had: read by
+/// the name just before, as nothing can be read of it after, so another
+/// request on the name in between can make that another object. When that
+/// could not be read the scheme is not told, and the removal still
+/// succeeds as it did.
 fn take_away(
-    entry: &Path,
-    remove: fn(&Path) -> io::Result<()>,
-) -> io::Result<io::Result<(ObjectId, u64)>> {
-    let object = fs::symlink_metadata(entry).map(|meta| (ObjectId::of(&meta), meta.nlink()));
-    remove(entry).map(|()| object)
-}
-
-/// Up to `count` entries of the directory `dir`, starting after the first
-/// `cookie` of them, and whether that reaches the end of the directory.
-///
-/// The entries are those of the directory held, and each is described as
-/// it is itself: a link among them is reported as a link.
-fn list(dir: &Pinned, cookie: u64, count: u32) -> io::Result<(Vec<DirEntry>, bool)> {
-    let mut entries = Vec::new();
-    let mut index: u64 = 0;
-    for entry in fs::read_dir(dir.itself())? {
-        let entry = entry?;
-
-        // Skip the entries already listed: the cookie of an entry is its
-        // place in the listing, counted from one.
-        index += 1;
-        if index <= cookie {
-            continue;
-        }
-
-        let metadata = entry.metadata()?;
-        entries.push(DirEntry {
-            fileid: metadata.ino(),
-            name: entry.file_name().to_string_lossy().to_string(),
-            file_type: ftype_of(metadata.file_type()),
-        });
-
-        // Check if we've reached the requested count
-        if entries.len() >= count as usize {
-            return Ok((entries, false)); // Not EOF, more entries available
-        }
+    handles: &dyn HandleScheme,
+    dir: &Pinned,
+    name: &EntryName,
+    flags: AtFlags,
+) -> Result<()> {
+    let object = calls::meta(dir, name).map(|meta| (ObjectId::of(&meta), meta.nlink()));
+    at(calls::unlink(dir, name, flags), name)?;
+    match object {
+        Ok((object, links_before)) => tell(
+            handles,
+            Change::Removed {
+                dir: dir.id(),
+                name: name.as_str().to_string(),
+                object,
+                links_before,
+            },
+        ),
+        Err(error) => warn!(
+            "{:?} was removed from {}, but not told to the handle scheme: {}",
+            name,
+            dir.id(),
+            error
+        ),
     }
-    Ok((entries, true)) // EOF reached
-}
-
-/// Give the object `file` holds the second name `new`.
-///
-/// `linkat(2)` on the descriptor's own path, with `AT_SYMLINK_FOLLOW` so
-/// that the kernel goes from that path to the object held. It does not go
-/// on from there: when the object is a symbolic link, the link gets the
-/// name, not what it points at. (`AT_EMPTY_PATH` on the descriptor itself
-/// would say the same, but needs `CAP_DAC_READ_SEARCH`.)
-fn link_held(file: &Pinned, new: &Path) -> io::Result<()> {
-    let old = std::ffi::CString::new(file.itself().into_os_string().into_vec())?;
-    let new = std::ffi::CString::new(new.as_os_str().as_encoded_bytes())?;
-    // SAFETY: both paths are NUL-terminated and outlive the call.
-    let rc = unsafe {
-        libc::linkat(
-            libc::AT_FDCWD,
-            old.as_ptr(),
-            libc::AT_FDCWD,
-            new.as_ptr(),
-            libc::AT_SYMLINK_FOLLOW,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// The text stored in the symbolic link `link` holds.
-///
-/// `readlinkat(2)` with an empty path reads the link the descriptor holds.
-/// `read_link` on [`Pinned::itself`] would not do: it reads where the
-/// descriptor's own path points, which is the path of the link.
-fn read_link_held(link: &Pinned) -> io::Result<OsString> {
-    // A link holds less than PATH_MAX bytes.
-    let mut text = vec![0u8; libc::PATH_MAX as usize];
-    // SAFETY: the descriptor is open, the path is a NUL-terminated literal,
-    // and the kernel writes at most `text.len()` bytes to `text`.
-    let length = unsafe {
-        libc::readlinkat(
-            link.file.as_raw_fd(),
-            c"".as_ptr(),
-            text.as_mut_ptr().cast(),
-            text.len(),
-        )
-    };
-    // Negative on failure, with the reason in errno.
-    let length = usize::try_from(length).map_err(|_| io::Error::last_os_error())?;
-    text.truncate(length);
-    Ok(OsString::from_vec(text))
-}
-
-/// Whether `entry` is what a CREATE EXCLUSIVE with this verifier left: an
-/// empty regular file with the verifier in its times. The entry itself is
-/// looked at, never what a link there points at.
-fn carries_verifier(entry: &Path, v_mtime: u32, v_atime: u32) -> bool {
-    fs::symlink_metadata(entry).is_ok_and(|meta| {
-        meta.file_type().is_file()
-            && meta.len() == 0
-            && meta.mtime() == i64::from(v_mtime)
-            && meta.atime() == i64::from(v_atime)
-    })
-}
-
-/// Map an `std` file type onto the FSAL's.
-fn ftype_of(ft: fs::FileType) -> FileType {
-    use std::os::unix::fs::FileTypeExt;
-    if ft.is_dir() {
-        FileType::Directory
-    } else if ft.is_file() {
-        FileType::RegularFile
-    } else if ft.is_symlink() {
-        FileType::SymbolicLink
-    } else if ft.is_fifo() {
-        FileType::NamedPipe
-    } else if ft.is_char_device() {
-        FileType::CharDevice
-    } else if ft.is_block_device() {
-        FileType::BlockDevice
-    } else if ft.is_socket() {
-        FileType::Socket
-    } else {
-        FileType::RegularFile // Default
-    }
-}
-
-/// Give the object behind `file` to `owner`.
-///
-/// `file` is the descriptor `create` got from `O_EXCL`, or an `O_NOFOLLOW`
-/// open [`pin_new_object`] has checked, so a concurrent rename in the
-/// parent cannot redirect the chown to another user's object. It runs
-/// before any chmod, because chown clears set-id bits. Failure is logged,
-/// not returned: the object exists, and the usual cause is a daemon
-/// without `CAP_CHOWN`, which main.rs warns about at startup.
-fn chown_fd(file: &fs::File, path: &Path, owner: Owner) {
-    // SAFETY: `file` stays open across the call and the path argument is a
-    // NUL-terminated literal.
-    let rc = unsafe {
-        libc::fchownat(
-            file.as_raw_fd(),
-            c"".as_ptr(),
-            owner.uid,
-            owner.gid,
-            libc::AT_EMPTY_PATH,
-        )
-    };
-    if rc != 0 {
-        warn!(
-            "could not set owner {}:{} on new object {:?}: {}",
-            owner.uid,
-            owner.gid,
-            path,
-            std::io::Error::last_os_error()
-        );
-    }
-}
-
-/// Owner, then mode, through the descriptor of a file we just created.
-fn settle_new_file(
-    file: &fs::File,
-    path: &Path,
-    mode: u32,
-    owner: Option<Owner>,
-) -> std::io::Result<()> {
-    if let Some(owner) = owner {
-        chown_fd(file, path, owner);
-    }
-    file.set_permissions(fs::Permissions::from_mode(mode))
-}
-
-/// Open the object just created at `path` for [`chown_fd`] without
-/// following anything, and make sure it is still the one we made: the
-/// daemon creates as itself, so an entry of another type or owner was
-/// swapped in by a concurrent rename and must not be touched. A directory
-/// gets a real descriptor (its mode is set through it too); anything else
-/// an `O_PATH` one.
-fn pin_new_object(path: &Path, want: FileType) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let flags = if want == FileType::Directory {
-        libc::O_DIRECTORY
-    } else {
-        libc::O_PATH
-    } | libc::O_NOFOLLOW;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if ftype_of(meta.file_type()) != want || meta.uid() != nix::unistd::geteuid().as_raw() {
-        return Err(std::io::Error::other(format!(
-            "{:?} was replaced before it could be handed over",
-            path
-        )));
-    }
-    Ok(file)
+    debug!("REMOVE: {:?} in {}", name, dir.id());
+    Ok(())
 }
 
 /// The mtime and atime seconds a CREATE EXCLUSIVE verifier is stored as:
@@ -1355,92 +827,6 @@ fn verifier_times(verifier: [u8; 8]) -> (u32, u32) {
         u32::from_be_bytes([m0, m1, m2, m3]),
         u32::from_be_bytes([a0, a1, a2, a3]),
     )
-}
-
-/// Query `fstatvfs(3)` and `fpathconf(3)` to assemble [`FsStats`] for the
-/// filesystem `object` is on.
-///
-/// Both ask through the descriptor, so the answer is about the object
-/// held: for a symbolic link, the filesystem the link is on, whether or
-/// not it points at anything.
-///
-/// Runs entirely from synchronous syscalls so callers can dispatch it on the
-/// blocking pool. The fallback defaults for `_PC_*` queries match what NFSv3
-/// servers typically advertise when the underlying filesystem doesn't expose
-/// a meaningful value (255 char names, 32k hard links).
-fn query_fs_stats(object: &Pinned) -> Result<FsStats> {
-    let fd = object.file.as_raw_fd();
-
-    // SAFETY: zero-initialized libc::statvfs is a valid POD per POSIX; the
-    // syscall fills it on success and the caller only reads fields on rc==0.
-    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `object` keeps `fd` open and `sv` is a writable statvfs.
-    let rc = unsafe { libc::fstatvfs(fd, &mut sv) };
-    if rc != 0 {
-        return Err(anyhow!(
-            "statvfs({:?}) failed: {}",
-            object.path,
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    // statvfs reports block counts in units of f_frsize; multiply through so
-    // FsStats fields are always raw bytes regardless of the underlying fs.
-    // The fsblkcnt_t / fsfilcnt_t fields are already u64 on the Linux
-    // targets we compile for, so no `as u64` cast is needed.
-    // POSIX permits f_frsize == 0; fall back to f_bsize and then 4096
-    // so total/free/avail never silently collapse to 0 and break df.
-    let frsize = if sv.f_frsize > 0 {
-        sv.f_frsize
-    } else if sv.f_bsize > 0 {
-        sv.f_bsize
-    } else {
-        4096
-    };
-    let total_bytes = sv.f_blocks * frsize;
-    let free_bytes = sv.f_bfree * frsize;
-    let avail_bytes = sv.f_bavail * frsize;
-    let block_size = if sv.f_bsize > 0 {
-        sv.f_bsize as u32
-    } else {
-        4096
-    };
-
-    // SAFETY: `object` keeps `fd` open for as long as this closure is used.
-    let pathconf = |name| unsafe { libc::fpathconf(fd, name) };
-
-    // pathconf returns -1 for "unknown / no limit"; substitute a sensible
-    // default so wire reply fields are never garbage.
-    let name_max = pathconf(libc::_PC_NAME_MAX);
-    let max_name_len = if name_max > 0 { name_max as u32 } else { 255 };
-
-    let link_max = pathconf(libc::_PC_LINK_MAX);
-    let link_max = if link_max > 0 { link_max as u32 } else { 32000 };
-
-    // _PC_NO_TRUNC > 0 means the filesystem rejects oversize names. Treat
-    // an "unknown" answer (-1) as "rejects" — matches Linux ext4 default
-    // and is the safer fsstat advertisement.
-    let no_truncate_pc = pathconf(libc::_PC_NO_TRUNC);
-    let no_truncate = no_truncate_pc != 0;
-
-    Ok(FsStats {
-        total_bytes,
-        free_bytes,
-        avail_bytes,
-        total_files: sv.f_files,
-        free_files: sv.f_ffree,
-        avail_files: sv.f_favail,
-        block_size,
-        max_name_len,
-        link_max,
-        no_truncate,
-        // POSIX filesystems on Linux are case-sensitive and case-preserving.
-        // The pathconf table doesn't carry case behavior, so hardcode the
-        // common-case answer; a future case-insensitive backend would
-        // override this on its own ExportRegistry impl.
-        case_insensitive: false,
-        case_preserving: true,
-    })
 }
 
 /// For a test that hands a FIFO to something that has to refuse it
@@ -1454,6 +840,8 @@ fn query_fs_stats(object: &Pinned) -> Result<FsStats> {
 #[cfg(test)]
 pub(crate) async fn answer_without_opening<T>(fifo: &Path, request: impl Future<Output = T>) -> T {
     use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::time::Duration;
 
     let answer = tokio::time::timeout(Duration::from_secs(5), request).await;
     let mut other_end = fs::OpenOptions::new()
@@ -1483,6 +871,12 @@ impl LocalFilesystem {
             hook(object);
         }
     }
+}
+
+/// For tests: the identity of what is at `entry` itself, a link included.
+#[cfg(test)]
+fn identity_at(entry: &Path) -> io::Result<ObjectId> {
+    fs::symlink_metadata(entry).map(|meta| ObjectId::of(&meta))
 }
 
 /// Degenerate [`ExportRegistry`] impl so a bare `LocalFilesystem` satisfies
@@ -1530,6 +924,9 @@ mod test_environment;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsal::name::{checked_entry, checked_lookup};
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     /// Helper: Create a test filesystem with a temporary directory
@@ -1553,8 +950,14 @@ mod tests {
         }
         let (fs, temp_dir) = create_test_fs();
         let root = fs.root_file_handle();
-        let file = fs.create(&root, "owned", 0o644, None).await.unwrap();
-        let link = fs.symlink(&root, "link", "owned", None).await.unwrap();
+        let file = fs
+            .create(&root, &checked_entry("owned"), 0o644, None)
+            .await
+            .unwrap();
+        let link = fs
+            .symlink(&root, &checked_entry("link"), "owned", None)
+            .await
+            .unwrap();
 
         fs.setattr_owner(&file, Some(1000), Some(1001))
             .await
@@ -1598,7 +1001,10 @@ mod tests {
     async fn test_write_does_not_recreate_removed_file() {
         let (fs, temp_dir) = create_test_fs();
         let root = fs.root_file_handle();
-        let file = fs.create(&root, "gone", 0o644, None).await.unwrap();
+        let file = fs
+            .create(&root, &checked_entry("gone"), 0o644, None)
+            .await
+            .unwrap();
         std::fs::remove_file(temp_dir.path().join("gone")).unwrap();
 
         let err = fs.write(&file, 0, b"late").await.unwrap_err();
@@ -1617,7 +1023,10 @@ mod tests {
         std::fs::write(&taken, b"keep me").unwrap();
         std::fs::set_permissions(&taken, fs::Permissions::from_mode(0o644)).unwrap();
 
-        let err = fs.create(&root, "taken", 0o600, None).await.unwrap_err();
+        let err = fs
+            .create(&root, &checked_entry("taken"), 0o600, None)
+            .await
+            .unwrap_err();
         assert_eq!(
             err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
             Some(std::io::ErrorKind::AlreadyExists)
@@ -1634,13 +1043,13 @@ mod tests {
 
         // Create a file
         let file_handle = fs
-            .create(&root, "test.txt", 0o644, None)
+            .create(&root, &checked_entry("test.txt"), 0o644, None)
             .await
             .expect("Failed to create file");
 
         // Lookup the file
         let lookup_handle = fs
-            .lookup(&root, "test.txt")
+            .lookup(&root, &checked_lookup("test.txt"))
             .await
             .expect("Failed to lookup file");
 
@@ -1666,7 +1075,7 @@ mod tests {
 
         // Create file
         let file_handle = fs
-            .create(&root, "data.txt", 0o644, None)
+            .create(&root, &checked_entry("data.txt"), 0o644, None)
             .await
             .expect("Failed to create file");
 
@@ -1700,13 +1109,13 @@ mod tests {
 
         // Create directory
         let dir_handle = fs
-            .mkdir(&root, "subdir", 0o755, None)
+            .mkdir(&root, &checked_entry("subdir"), 0o755, None)
             .await
             .expect("Failed to create directory");
 
         // Lookup directory
         let lookup_handle = fs
-            .lookup(&root, "subdir")
+            .lookup(&root, &checked_lookup("subdir"))
             .await
             .expect("Failed to lookup directory");
 
@@ -1727,18 +1136,18 @@ mod tests {
 
         // Create nested directory structure
         let dir1 = fs
-            .mkdir(&root, "dir1", 0o755, None)
+            .mkdir(&root, &checked_entry("dir1"), 0o755, None)
             .await
             .expect("Failed to create dir1");
 
         let dir2 = fs
-            .mkdir(&dir1, "dir2", 0o755, None)
+            .mkdir(&dir1, &checked_entry("dir2"), 0o755, None)
             .await
             .expect("Failed to create dir2");
 
         // Create file in nested directory
         let file = fs
-            .create(&dir2, "nested.txt", 0o644, None)
+            .create(&dir2, &checked_entry("nested.txt"), 0o644, None)
             .await
             .expect("Failed to create nested file");
 
@@ -1757,16 +1166,16 @@ mod tests {
         let root = fs.root_file_handle();
 
         // Create and remove file
-        fs.create(&root, "temp.txt", 0o644, None)
+        fs.create(&root, &checked_entry("temp.txt"), 0o644, None)
             .await
             .expect("Failed to create file");
 
-        fs.remove(&root, "temp.txt")
+        fs.remove(&root, &checked_entry("temp.txt"))
             .await
             .expect("Failed to remove file");
 
         // Lookup should fail
-        let result = fs.lookup(&root, "temp.txt").await;
+        let result = fs.lookup(&root, &checked_lookup("temp.txt")).await;
         assert!(result.is_err(), "Lookup should fail after removal");
     }
 
@@ -1776,33 +1185,26 @@ mod tests {
         let root = fs.root_file_handle();
 
         // Create and remove directory
-        fs.mkdir(&root, "tempdir", 0o755, None)
+        fs.mkdir(&root, &checked_entry("tempdir"), 0o755, None)
             .await
             .expect("Failed to create directory");
 
-        fs.rmdir(&root, "tempdir")
+        fs.rmdir(&root, &checked_entry("tempdir"))
             .await
             .expect("Failed to remove directory");
 
         // Lookup should fail
-        let result = fs.lookup(&root, "tempdir").await;
+        let result = fs.lookup(&root, &checked_lookup("tempdir")).await;
         assert!(result.is_err(), "Lookup should fail after rmdir");
     }
 
-    #[tokio::test]
-    async fn test_path_traversal_prevention() {
-        let (fs, _temp_dir) = create_test_fs();
-        let root = fs.root_file_handle();
-
-        // Try to create file with path traversal
-        let result = fs.create(&root, "../etc/passwd", 0o644, None).await;
-        assert!(result.is_err(), "Should prevent path traversal with ..");
-
-        let result = fs.create(&root, "subdir/../file", 0o644, None).await;
-        assert!(result.is_err(), "Should prevent .. in filename");
-
-        let result = fs.create(&root, "dir/file", 0o644, None).await;
-        assert!(result.is_err(), "Should prevent / in filename");
+    /// A path is no name: the backend cannot be given one to create, as
+    /// no `EntryName` holds it.
+    #[test]
+    fn test_path_traversal_prevention() {
+        for path in ["../etc/passwd", "subdir/../file", "dir/file", ".."] {
+            assert!(EntryName::new(path).is_err(), "{path}");
+        }
     }
 
     #[tokio::test]
@@ -1810,8 +1212,139 @@ mod tests {
         let (fs, _temp_dir) = create_test_fs();
         let root = fs.root_file_handle();
 
-        let result = fs.lookup(&root, "nonexistent.txt").await;
+        let result = fs.lookup(&root, &checked_lookup("nonexistent.txt")).await;
         assert!(result.is_err(), "Lookup should fail for nonexistent file");
+    }
+
+    /// `.` is the directory itself, `..` its parent, and `..` of the
+    /// export root the root again: nothing above the export has a handle.
+    #[tokio::test]
+    async fn lookup_of_dot_and_dot_dot_stays_in_the_export() {
+        let (fs, temp_dir) = create_test_fs();
+        std::fs::create_dir_all(temp_dir.path().join("dir/sub")).unwrap();
+        let root = fs.root_file_handle();
+        let dir = fs.lookup(&root, &checked_lookup("dir")).await.unwrap();
+        let sub = fs.lookup(&dir, &checked_lookup("sub")).await.unwrap();
+
+        assert_eq!(fs.lookup(&dir, &checked_lookup(".")).await.unwrap(), dir);
+        assert_eq!(fs.lookup(&sub, &checked_lookup("..")).await.unwrap(), dir);
+        assert_eq!(fs.lookup(&dir, &checked_lookup("..")).await.unwrap(), root);
+        assert_eq!(fs.lookup(&root, &checked_lookup(".")).await.unwrap(), root);
+        let above = fs.lookup(&root, &checked_lookup("..")).await.unwrap();
+        assert_eq!(above, root);
+        let attributes = fs.getattr(&above).await.unwrap();
+        let export = std::fs::metadata(temp_dir.path()).unwrap();
+        assert_eq!(attributes.fileid, export.ino());
+    }
+
+    /// The export root's `..` is the root whatever object stands at the
+    /// root's place: renamed away and made again, `..` of the root is the
+    /// new directory, and nothing beside the export is listed, read or
+    /// made through it.
+    #[tokio::test]
+    async fn lookup_of_dot_dot_stays_in_a_root_that_was_replaced() {
+        let base = TempDir::new().unwrap();
+        let path = base.path().join("export");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(base.path().join("secret"), b"beside the export").unwrap();
+        let fs = LocalFilesystem::new(&path, 1).unwrap();
+        let root = fs.root_file_handle();
+
+        std::fs::rename(&path, base.path().join("export-was")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let up = checked_lookup("..");
+        let parent = fs.lookup(&root, &up).await.unwrap();
+        assert_eq!(parent, root);
+        let made = std::fs::metadata(&path).unwrap();
+        assert_eq!(fs.getattr(&parent).await.unwrap().fileid, made.ino());
+        let (listed, _) = fs.readdir(&parent, 0, 100).await.unwrap();
+        assert!(listed.is_empty(), "{listed:?}");
+        assert!(fs.lookup(&parent, &checked_lookup("secret")).await.is_err());
+        fs.create(&parent, &checked_entry("planted"), 0o644, None)
+            .await
+            .unwrap();
+        assert!(path.join("planted").exists());
+        assert!(!base.path().join("planted").exists());
+        // However many steps up.
+        let mut at = parent;
+        for _ in 0..4 {
+            at = fs.lookup(&at, &up).await.unwrap();
+            assert_eq!(at, root);
+        }
+    }
+
+    /// Which operations sync the file to stable storage, and how often,
+    /// before they answer: WRITE once for each write (it answers
+    /// FILE_SYNC, RFC 1813 3.3.7), COMMIT once (3.3.21); READ, and
+    /// SETATTR of the size as it is today, not at all.
+    #[tokio::test]
+    async fn write_and_commit_sync_before_they_answer() {
+        use super::handles::calls::syncs;
+
+        let (fs, temp_dir) = create_test_fs();
+        let root = fs.root_file_handle();
+        let file = fs
+            .create(&root, &checked_entry("synced"), 0o644, None)
+            .await
+            .unwrap();
+        let id = identity_at(&temp_dir.path().join("synced")).unwrap();
+        assert_eq!(syncs::of(id), 0);
+
+        fs.write(&file, 0, b"one").await.unwrap();
+        assert_eq!(syncs::of(id), 1);
+        fs.write(&file, 3, b"two").await.unwrap();
+        assert_eq!(syncs::of(id), 2);
+        fs.commit(&file, 0, 0).await.unwrap();
+        assert_eq!(syncs::of(id), 3);
+        fs.read(&file, 0, 16).await.unwrap();
+        fs.setattr_size(&file, 2).await.unwrap();
+        assert_eq!(syncs::of(id), 3);
+        assert_eq!(
+            std::fs::read(temp_dir.path().join("synced")).unwrap(),
+            b"on"
+        );
+    }
+
+    /// Each kind of node MKNOD makes is made as that kind, and a socket
+    /// is refused with the words the MKNOD handler answers NOTSUPP by.
+    #[tokio::test]
+    async fn mknod_makes_each_kind_it_is_asked_for() {
+        let (fs, _temp_dir) = create_test_fs();
+        let root = fs.root_file_handle();
+        let mut kinds = vec![FileType::NamedPipe];
+        if running_as_root() {
+            kinds.extend([FileType::CharDevice, FileType::BlockDevice]);
+        }
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let name = format!("node-{index}");
+            let node = fs
+                .mknod(&root, &checked_entry(&name), kind, 0o600, (1, 3), None)
+                .await;
+            let attributes = fs.getattr(&node.unwrap()).await.unwrap();
+            assert_eq!(attributes.ftype, kind, "{name}");
+        }
+        let socket = FileType::Socket;
+        let error = fs
+            .mknod(&root, &checked_entry("socket"), socket, 0o600, (0, 0), None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not fully supported"),
+            "{error:#}"
+        );
+        let error = fs
+            .mknod(
+                &root,
+                &checked_entry("file"),
+                FileType::RegularFile,
+                0o600,
+                (0, 0),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Invalid file type"), "{error:#}");
     }
 
     #[tokio::test]
@@ -1865,17 +1398,17 @@ mod tests {
         let root = fs.root_file_handle();
 
         // Create file
-        fs.create(&root, "file.txt", 0o644, None)
+        fs.create(&root, &checked_entry("file.txt"), 0o644, None)
             .await
             .expect("Failed to create file");
 
         // Lookup multiple times should return same handle
         let handle1 = fs
-            .lookup(&root, "file.txt")
+            .lookup(&root, &checked_lookup("file.txt"))
             .await
             .expect("Failed to lookup");
         let handle2 = fs
-            .lookup(&root, "file.txt")
+            .lookup(&root, &checked_lookup("file.txt"))
             .await
             .expect("Failed to lookup");
 
@@ -1891,7 +1424,7 @@ mod tests {
         let root = fs.root_file_handle();
         std::os::unix::fs::symlink("/nowhere", temp_dir.path().join("dangle")).unwrap();
 
-        let handle = fs.lookup(&root, "dangle").await.unwrap();
+        let handle = fs.lookup(&root, &checked_lookup("dangle")).await.unwrap();
         let attrs = fs.getattr(&handle).await.unwrap();
         assert_eq!(attrs.ftype, FileType::SymbolicLink);
         assert_eq!(attrs.size, "/nowhere".len() as u64);
@@ -1909,12 +1442,25 @@ mod tests {
             uid: 1000,
             gid: 1001,
         };
-        fs.create(&root, "f", 0o2644, Some(owner)).await.unwrap();
-        fs.mkdir(&root, "d", 0o2750, Some(owner)).await.unwrap();
-        fs.symlink(&root, "l", "f", Some(owner)).await.unwrap();
-        fs.mknod(&root, "p", FileType::NamedPipe, 0o600, (0, 0), Some(owner))
+        fs.create(&root, &checked_entry("f"), 0o2644, Some(owner))
             .await
             .unwrap();
+        fs.mkdir(&root, &checked_entry("d"), 0o2750, Some(owner))
+            .await
+            .unwrap();
+        fs.symlink(&root, &checked_entry("l"), "f", Some(owner))
+            .await
+            .unwrap();
+        fs.mknod(
+            &root,
+            &checked_entry("p"),
+            FileType::NamedPipe,
+            0o600,
+            (0, 0),
+            Some(owner),
+        )
+        .await
+        .unwrap();
         for name in ["f", "d", "l", "p"] {
             let meta = std::fs::symlink_metadata(temp_dir.path().join(name)).unwrap();
             assert_eq!((meta.uid(), meta.gid()), (1000, 1001), "{name}");
@@ -1926,42 +1472,31 @@ mod tests {
         assert_eq!(d.mode() & 0o7777, 0o2750);
     }
 
-    #[test]
-    fn pin_new_object_only_accepts_what_we_made() {
-        let temp_dir = TempDir::new().unwrap();
-        let file = temp_dir.path().join("file");
-        std::fs::write(&file, b"").unwrap();
-        let link = temp_dir.path().join("link");
-        std::os::unix::fs::symlink("file", &link).unwrap();
-
-        assert!(pin_new_object(&file, FileType::RegularFile).is_ok());
-        assert!(pin_new_object(&link, FileType::SymbolicLink).is_ok());
-        // The wrong kind of object at the path is never handed over, and
-        // the link is not followed to the file behind it.
-        assert!(pin_new_object(&file, FileType::Directory).is_err());
-        assert!(pin_new_object(&link, FileType::RegularFile).is_err());
-        assert!(pin_new_object(&temp_dir.path().join("missing"), FileType::RegularFile).is_err());
-    }
-
     #[tokio::test]
     async fn test_create_exclusive_stores_the_verifier_and_accepts_a_retransmit() {
         let (fs, temp_dir) = create_test_fs();
         let root = fs.root_file_handle();
         let verf = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
 
-        let first = fs.create_exclusive(&root, "x", None, verf).await.unwrap();
+        let first = fs
+            .create_exclusive(&root, &checked_entry("x"), None, verf)
+            .await
+            .unwrap();
         let meta = std::fs::metadata(temp_dir.path().join("x")).unwrap();
         assert_eq!(meta.len(), 0);
         assert_eq!(meta.mtime(), 0x0102_0304);
         assert_eq!(meta.atime(), 0x0506_0708);
 
         // The same verifier is a retransmit and yields the same file.
-        let again = fs.create_exclusive(&root, "x", None, verf).await.unwrap();
+        let again = fs
+            .create_exclusive(&root, &checked_entry("x"), None, verf)
+            .await
+            .unwrap();
         assert_eq!(again, first);
         // A different one is a genuine collision.
         let other = [0x11, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
         let err = fs
-            .create_exclusive(&root, "x", None, other)
+            .create_exclusive(&root, &checked_entry("x"), None, other)
             .await
             .unwrap_err();
         assert_eq!(
@@ -1970,7 +1505,11 @@ mod tests {
         );
         // So is the same verifier once the file holds data.
         std::fs::write(temp_dir.path().join("x"), b"data").unwrap();
-        assert!(fs.create_exclusive(&root, "x", None, verf).await.is_err());
+        assert!(
+            fs.create_exclusive(&root, &checked_entry("x"), None, verf)
+                .await
+                .is_err()
+        );
     }
 
     // ===== A handle is never taken for what a link points at =====
@@ -2043,10 +1582,12 @@ mod tests {
         }
 
         /// The handle of a new link `name` in the export root that holds
-        /// `text`. From `symlink`: `lookup` gives no handle for a link
-        /// that points out of the export.
+        /// `text`, from the `symlink` that makes it.
         async fn link(&self, name: &str, text: &str) -> FileHandle {
-            self.fs.symlink(&self.root, name, text, None).await.unwrap()
+            self.fs
+                .symlink(&self.root, &checked_entry(name), text, None)
+                .await
+                .unwrap()
         }
 
         /// The path of `name` in the tree beside the export, as text.
@@ -2055,7 +1596,10 @@ mod tests {
         }
 
         async fn handle(&self, name: &str) -> FileHandle {
-            self.fs.lookup(&self.root, name).await.unwrap()
+            self.fs
+                .lookup(&self.root, &checked_lookup(name))
+                .await
+                .unwrap()
         }
 
         fn both(&self) -> Vec<(PathBuf, u32, Vec<u8>)> {
@@ -2081,32 +1625,69 @@ mod tests {
         for handle in &not_directories {
             let pipe = FileType::NamedPipe;
             let refused = [
-                ("lookup", fs.lookup(handle, "entry").await.err()),
+                (
+                    "lookup",
+                    fs.lookup(handle, &checked_lookup("entry")).await.err(),
+                ),
                 ("readdir", fs.readdir(handle, 0, 100).await.err()),
-                ("create", fs.create(handle, "new", 0o644, None).await.err()),
+                (
+                    "create",
+                    fs.create(handle, &checked_entry("new"), 0o644, None)
+                        .await
+                        .err(),
+                ),
                 (
                     "create_exclusive",
-                    fs.create_exclusive(handle, "new", None, [7; 8]).await.err(),
+                    fs.create_exclusive(handle, &checked_entry("new"), None, [7; 8])
+                        .await
+                        .err(),
                 ),
-                ("remove", fs.remove(handle, "entry").await.err()),
-                ("mkdir", fs.mkdir(handle, "new", 0o755, None).await.err()),
-                ("rmdir", fs.rmdir(handle, "sub").await.err()),
+                (
+                    "remove",
+                    fs.remove(handle, &checked_entry("entry")).await.err(),
+                ),
+                (
+                    "mkdir",
+                    fs.mkdir(handle, &checked_entry("new"), 0o755, None)
+                        .await
+                        .err(),
+                ),
+                ("rmdir", fs.rmdir(handle, &checked_entry("sub")).await.err()),
                 (
                     "rename from",
-                    fs.rename(handle, "entry", &trees.root, "new").await.err(),
+                    fs.rename(
+                        handle,
+                        &checked_entry("entry"),
+                        &trees.root,
+                        &checked_entry("new"),
+                    )
+                    .await
+                    .err(),
                 ),
                 (
                     "rename to",
-                    fs.rename(&trees.root, "file", handle, "new").await.err(),
+                    fs.rename(
+                        &trees.root,
+                        &checked_entry("file"),
+                        handle,
+                        &checked_entry("new"),
+                    )
+                    .await
+                    .err(),
                 ),
                 (
                     "symlink",
-                    fs.symlink(handle, "new", "anywhere", None).await.err(),
+                    fs.symlink(handle, &checked_entry("new"), "anywhere", None)
+                        .await
+                        .err(),
                 ),
-                ("link", fs.link(&file, handle, "new").await.err()),
+                (
+                    "link",
+                    fs.link(&file, handle, &checked_entry("new")).await.err(),
+                ),
                 (
                     "mknod",
-                    fs.mknod(handle, "new", pipe, 0o644, (0, 0), None)
+                    fs.mknod(handle, &checked_entry("new"), pipe, 0o644, (0, 0), None)
                         .await
                         .err(),
                 ),
@@ -2166,7 +1747,14 @@ mod tests {
         let (fs, temp_dir) = create_test_fs();
         let root = fs.root_file_handle();
         let fifo = fs
-            .mknod(&root, "fifo", FileType::NamedPipe, 0o600, (0, 0), None)
+            .mknod(
+                &root,
+                &checked_entry("fifo"),
+                FileType::NamedPipe,
+                0o600,
+                (0, 0),
+                None,
+            )
             .await
             .unwrap();
         let path = temp_dir.path().join("fifo");
@@ -2249,7 +1837,11 @@ mod tests {
 
         // A directory gets none.
         let error = fs
-            .link(&trees.handle("dir").await, &trees.root, "again")
+            .link(
+                &trees.handle("dir").await,
+                &trees.root,
+                &checked_entry("again"),
+            )
             .await
             .unwrap_err();
         assert_eq!(
@@ -2272,7 +1864,9 @@ mod tests {
             let link = trees.link(name, text).await;
             let again = format!("again-{name}");
 
-            fs.link(&link, &trees.root, &again).await.unwrap();
+            fs.link(&link, &trees.root, &checked_entry(&again))
+                .await
+                .unwrap();
 
             let first = std::fs::symlink_metadata(export.join(name)).unwrap();
             let second = std::fs::symlink_metadata(export.join(&again)).unwrap();
@@ -2291,20 +1885,14 @@ mod tests {
         // gives it, which is what the LINK handler answers by.
         let file = trees.handle("file").await;
         for taken in ["dir", "dangling", "to-file"] {
-            let error = fs.link(&file, &trees.root, taken).await.unwrap_err();
+            let error = fs
+                .link(&file, &trees.root, &checked_entry(taken))
+                .await
+                .unwrap_err();
             assert_eq!(
                 kind_of(&error),
                 Some(io::ErrorKind::AlreadyExists),
                 "{taken}: {error:#}"
-            );
-        }
-        // So has the refusal of a name that is none.
-        for name in ["a/b", ".."] {
-            let error = fs.link(&file, &trees.root, name).await.unwrap_err();
-            assert_eq!(
-                kind_of(&error),
-                Some(io::ErrorKind::InvalidInput),
-                "{name}: {error:#}"
             );
         }
         assert_eq!(std::fs::metadata(export.join("file")).unwrap().nlink(), 1);
@@ -2363,7 +1951,7 @@ mod tests {
         for taken in ["file", "dir", "dangling"] {
             let error = trees
                 .fs
-                .symlink(&trees.root, taken, "elsewhere", None)
+                .symlink(&trees.root, &checked_entry(taken), "elsewhere", None)
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -2383,27 +1971,23 @@ mod tests {
         let export = trees.export.path();
 
         // A file gives way to a link to another file.
-        let held = Pinned::open(export.join("file"), Requires::RegularFile).unwrap();
+        let held = Pinned::open_for_test(&export.join("file"), Requires::RegularFile).unwrap();
         std::fs::rename(export.join("file"), export.join("moved")).unwrap();
         std::fs::write(trees.outside("file"), b"the other file").unwrap();
         std::os::unix::fs::symlink(trees.outside("file"), export.join("file")).unwrap();
-        let mut read = String::new();
-        held.reopen(Access::Read)
-            .await
-            .unwrap()
-            .read_to_string(&mut read)
-            .await
-            .unwrap();
-        assert_eq!(read, "content");
+        let mut read = [0u8; 64];
+        let file = calls::open_regular(&held, Access::Read).unwrap();
+        let length = file.read_at(&mut read, 0).unwrap();
+        assert_eq!(&read[..length], b"content");
 
         // A directory gives way to a link to another directory.
-        let held = Pinned::open(export.join("dir"), Requires::Directory).unwrap();
+        let held = Pinned::open_for_test(&export.join("dir"), Requires::Directory).unwrap();
         std::fs::rename(export.join("dir"), export.join("moved-dir")).unwrap();
         std::os::unix::fs::symlink(trees.outside("dir"), export.join("dir")).unwrap();
-        std::fs::write(held.entry("new"), b"").unwrap();
+        calls::create(&held, &EntryName::new("new").unwrap(), 0o644, None).unwrap();
         assert!(export.join("moved-dir/new").exists());
         assert!(!trees.outside.path().join("dir/new").exists());
-        let (entries, eof) = list(&held, 0, 100).unwrap();
+        let (entries, eof) = calls::list(&held, 0, 100).unwrap();
         let mut names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["entry", "new", "sub"]);
@@ -2667,35 +2251,6 @@ mod tests {
         }
     }
 
-    /// Whether the operation has `validate_path` look over the path of
-    /// the entry it names in the directory it holds. That is a check on
-    /// the path as it is by then, kept as it was: with a link out of the
-    /// export at the directory's path it refuses, and nothing is done.
-    fn looks_the_path_over(op: Op, second: bool) -> bool {
-        match op {
-            Op::Lookup
-            | Op::Create
-            | Op::CreateExclusive
-            | Op::Remove
-            | Op::Mkdir
-            | Op::Rmdir
-            | Op::Rename
-            | Op::Symlink => true,
-            Op::Link => second,
-            Op::Mknod
-            | Op::Readdir
-            | Op::Readlink
-            | Op::Getattr
-            | Op::Read
-            | Op::Write
-            | Op::SetattrSize
-            | Op::SetattrMode
-            | Op::SetattrOwner
-            | Op::Commit
-            | Op::FsStats => false,
-        }
-    }
-
     /// Exchange what the names `a` and `b` stand for, in one step.
     pub(super) fn exchange(a: &Path, b: &Path) -> io::Result<()> {
         let a = std::ffi::CString::new(a.as_os_str().as_encoded_bytes()).unwrap();
@@ -2753,6 +2308,8 @@ mod tests {
         fs: LocalFilesystem,
         // Kept for the directory it removes when the stage goes.
         _export: TempDir,
+        /// The export root, as the backend has it: its canonical path.
+        root_path: PathBuf,
         outside: TempDir,
         root: FileHandle,
         file: FileHandle,
@@ -2804,12 +2361,13 @@ mod tests {
             let fs = LocalFilesystem::new(e, 1).unwrap();
             let root = fs.root_file_handle();
             Self {
-                file: fs.lookup(&root, "file").await.unwrap(),
-                dir: fs.lookup(&root, "dir").await.unwrap(),
-                link: fs.lookup(&root, "link").await.unwrap(),
-                spare: fs.lookup(&root, "spare").await.unwrap(),
+                file: fs.lookup(&root, &checked_lookup("file")).await.unwrap(),
+                dir: fs.lookup(&root, &checked_lookup("dir")).await.unwrap(),
+                link: fs.lookup(&root, &checked_lookup("link")).await.unwrap(),
+                spare: fs.lookup(&root, &checked_lookup("spare")).await.unwrap(),
                 root,
                 fs,
+                root_path: e.canonicalize().unwrap(),
                 _export: export,
                 outside,
             }
@@ -2817,7 +2375,7 @@ mod tests {
 
         /// The path the handle of `held` stands for.
         fn path_of(&self, held: Held) -> PathBuf {
-            self.fs.root_path.join(match held {
+            self.root_path.join(match held {
                 Held::File => "file",
                 Held::Dir => "dir",
                 Held::Link => "link",
@@ -2825,8 +2383,7 @@ mod tests {
         }
 
         fn path_of_decoy(&self, held: Held, decoy: Decoy) -> PathBuf {
-            self.fs
-                .root_path
+            self.root_path
                 .join("decoys")
                 .join(format!("{held:?}-{decoy:?}"))
         }
@@ -2852,13 +2409,23 @@ mod tests {
         async fn named_by(&self, handle: &FileHandle) -> String {
             let mut names = Vec::new();
             let mut pending = vec![(self.root.clone(), PathBuf::new())];
+            // Every directory is walked once: a LOOKUP that gave a
+            // directory's own handle, or one walked already, for an entry
+            // would walk this in circles, and fails here at once instead.
+            let mut walked = std::collections::BTreeSet::new();
             while let Some((dir, path)) = pending.pop() {
+                assert!(walked.insert(dir.clone()), "{path:?} walked twice");
                 let (entries, _) = self.fs.readdir(&dir, 0, 1000).await.unwrap();
                 for entry in entries {
-                    // No handle for a link out of the export.
-                    let Ok(found) = self.fs.lookup(&dir, &entry.name).await else {
-                        continue;
-                    };
+                    // A listing has no `.` or `..`, which LOOKUP takes,
+                    // and which would walk this in circles.
+                    assert!(!matches!(entry.name.as_str(), "." | ".."), "{path:?}");
+                    // Every entry has one, a link out of the export too.
+                    let found = self
+                        .fs
+                        .lookup(&dir, &checked_lookup(&entry.name))
+                        .await
+                        .unwrap();
                     let name = path.join(&entry.name);
                     if found == *handle {
                         names.push(name.clone());
@@ -2893,7 +2460,7 @@ mod tests {
             let said = |result: Result<String>| result.map(Answer::Said);
             let pipe = FileType::NamedPipe;
             let outcome = match op {
-                Op::Lookup => handle(fs.lookup(dir, "held-only").await),
+                Op::Lookup => handle(fs.lookup(dir, &checked_lookup("held-only")).await),
                 Op::Getattr => said(fs.getattr(file).await.map(|is| {
                     let whose = format!("{}:{}", is.uid, is.gid);
                     format!(
@@ -2933,19 +2500,36 @@ mod tests {
                     };
                     done(fs.setattr_owner(file, Some(uid), Some(gid)).await)
                 }
-                Op::Create => handle(fs.create(dir, "new", 0o644, None).await),
-                Op::CreateExclusive => handle(fs.create_exclusive(dir, "new", None, [7; 8]).await),
-                Op::Remove => done(fs.remove(dir, "entry").await),
-                Op::Mkdir => handle(fs.mkdir(dir, "new", 0o755, None).await),
-                Op::Rmdir => done(fs.rmdir(dir, "sub").await),
-                Op::Rename if second => done(fs.rename(root, "spare", dir, "new").await),
-                Op::Rename => done(fs.rename(dir, "entry", root, "new").await),
-                Op::Symlink => handle(fs.symlink(dir, "new", "anywhere", None).await),
+                Op::Create => handle(fs.create(dir, &checked_entry("new"), 0o644, None).await),
+                Op::CreateExclusive => handle(
+                    fs.create_exclusive(dir, &checked_entry("new"), None, [7; 8])
+                        .await,
+                ),
+                Op::Remove => done(fs.remove(dir, &checked_entry("entry")).await),
+                Op::Mkdir => handle(fs.mkdir(dir, &checked_entry("new"), 0o755, None).await),
+                Op::Rmdir => done(fs.rmdir(dir, &checked_entry("sub")).await),
+                Op::Rename if second => done(
+                    fs.rename(root, &checked_entry("spare"), dir, &checked_entry("new"))
+                        .await,
+                ),
+                Op::Rename => done(
+                    fs.rename(dir, &checked_entry("entry"), root, &checked_entry("new"))
+                        .await,
+                ),
+                Op::Symlink => handle(
+                    fs.symlink(dir, &checked_entry("new"), "anywhere", None)
+                        .await,
+                ),
                 Op::Readlink => said(fs.readlink(&self.link).await),
-                Op::Link if second => handle(fs.link(&self.spare, dir, "new").await),
-                Op::Link => handle(fs.link(file, root, "new").await),
+                Op::Link if second => {
+                    handle(fs.link(&self.spare, dir, &checked_entry("new")).await)
+                }
+                Op::Link => handle(fs.link(file, root, &checked_entry("new")).await),
                 Op::Commit => done(fs.commit(file, 0, 0).await),
-                Op::Mknod => handle(fs.mknod(dir, "new", pipe, 0o644, (0, 0), None).await),
+                Op::Mknod => handle(
+                    fs.mknod(dir, &checked_entry("new"), pipe, 0o644, (0, 0), None)
+                        .await,
+                ),
                 // What tells the export's filesystem from `/proc` whatever
                 // the export is on: it has room for data, and `/proc`
                 // reports none at all.
@@ -2995,7 +2579,7 @@ mod tests {
         }
 
         fn export_tree(&self) -> Tree {
-            self.tree(&self.fs.root_path)
+            self.tree(&self.root_path)
         }
 
         fn outside_tree(&self) -> Tree {
@@ -3016,7 +2600,7 @@ mod tests {
     ) -> Result<(), String> {
         let held = held_by(op, second);
         let stage = Stage::new().await;
-        let (was, outside) = (stage.export_tree(), stage.outside_tree());
+        let outside = stage.outside_tree();
         let exchanged = stage.exchange_once_pinned(held, decoy);
 
         let answer = stage.perform(op, second).await;
@@ -3039,32 +2623,20 @@ mod tests {
                 differences(&outside, &beside)
             ));
         }
-        if looks_the_path_over(op, second) && decoy == Decoy::LinkOutside {
-            // `validate_path` has seen the path lead out of the export.
-            if answer.is_ok() {
-                wrong.push(format!(
-                    "answered {answer:?} though the path led out of the export"
-                ));
-            }
-            if now != was {
-                wrong.push(format!(
-                    "changed the export though it refused: {}",
-                    differences(&was, &now)
-                ));
-            }
-        } else {
-            let (wanted_answer, wanted_tree) = undisturbed;
-            if answer != *wanted_answer {
-                wrong.push(format!(
-                    "answered {answer:?}; on the object it held, {wanted_answer:?}"
-                ));
-            }
-            if now != *wanted_tree {
-                wrong.push(format!(
-                    "did not leave the export as it would have: {}",
-                    differences(wanted_tree, &now)
-                ));
-            }
+        // Every operation, whatever is put at the path: no operation looks
+        // at the path of what it holds any more, so none refuses because
+        // the path leads out of the export.
+        let (wanted_answer, wanted_tree) = undisturbed;
+        if answer != *wanted_answer {
+            wrong.push(format!(
+                "answered {answer:?}; on the object it held, {wanted_answer:?}"
+            ));
+        }
+        if now != *wanted_tree {
+            wrong.push(format!(
+                "did not leave the export as it would have: {}",
+                differences(wanted_tree, &now)
+            ));
         }
         if wrong.is_empty() {
             Ok(())

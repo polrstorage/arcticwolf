@@ -139,6 +139,7 @@ pub async fn handle_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use crate::fsal::{BackendConfig, Filesystem};
     use std::fs;
     use tempfile::TempDir;
@@ -158,7 +159,10 @@ mod tests {
 
         // Get root handle and lookup the file
         let root_handle = fs.root_file_handle();
-        let file_handle = fs.lookup(&root_handle, "readtest.txt").await.unwrap();
+        let file_handle = fs
+            .lookup(&root_handle, &checked_lookup("readtest.txt"))
+            .await
+            .unwrap();
 
         // Serialize READ3args
         use crate::protocol::v3::nfs::READ3args;
@@ -197,7 +201,10 @@ mod tests {
 
         // Get file handle
         let root_handle = fs.root_file_handle();
-        let file_handle = fs.lookup(&root_handle, "partial.txt").await.unwrap();
+        let file_handle = fs
+            .lookup(&root_handle, &checked_lookup("partial.txt"))
+            .await
+            .unwrap();
 
         // Read middle section (offset 5, count 10)
         use crate::protocol::v3::nfs::READ3args;
@@ -268,7 +275,7 @@ mod tests {
         let fifo = fs
             .mknod(
                 &fs.root_file_handle(),
-                "fifo",
+                &checked_entry("fifo"),
                 FileType::NamedPipe,
                 0o666,
                 (0, 0),

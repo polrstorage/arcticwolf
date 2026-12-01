@@ -7,7 +7,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::{NfsBackend, Requires};
+use crate::fsal::{EntryName, LookupName, NfsBackend, Requires};
 use crate::protocol::v3::nfs::{COOKIEVERFSIZE, NfsMessage, cookieverf3, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -136,7 +136,20 @@ pub async fn handle_readdirplus(
 
         // post_op_attr: Get attributes for this entry
         // We need to lookup the file handle first
-        match filesystem.lookup(&args.dir.0, &dir_entry.name).await {
+        // A listed name is an entry of the directory, never `.` or `..`
+        // in their meaning of the directory or its parent: it is looked up
+        // as an entry, as the sticky-bit check does. A name the check of
+        // names would refuse can only have been put there from outside
+        // the server; it is listed, with no attributes and no handle, as
+        // an entry whose lookup fails is.
+        let found = match EntryName::new(&dir_entry.name) {
+            Ok(name) => {
+                let entry = LookupName::Entry(name);
+                filesystem.lookup(&args.dir.0, &entry).await
+            }
+            Err(refused) => Err(anyhow::Error::from(refused)),
+        };
+        match found {
             Ok(entry_handle) => {
                 // Get attributes for this entry
                 match filesystem.getattr(&entry_handle).await {
@@ -194,6 +207,7 @@ pub async fn handle_readdirplus(
 mod tests {
     use super::*;
     use crate::fsal::local::LocalFilesystem;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use std::fs;
 
     #[tokio::test]
@@ -288,7 +302,7 @@ mod tests {
         fs::set_permissions(&dir, PermissionsExt::from_mode(0o744)).unwrap();
         let fs = LocalFilesystem::new(temp_dir.path(), 1).unwrap();
         let root = fs.root_file_handle();
-        let dir_handle = fs.lookup(&root, "listonly").await.unwrap();
+        let dir_handle = fs.lookup(&root, &checked_lookup("listonly")).await.unwrap();
         let owner = fs::metadata(&dir).unwrap().uid();
         let stranger = Credentials::sys(owner.wrapping_add(1).max(1), 65000);
 

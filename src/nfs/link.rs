@@ -47,6 +47,15 @@ pub async fn handle_link(
         args.name.0
     );
 
+    // The name first, before the handle is looked at.
+    let name = match super::error::entry_name(&args.name.0, super::error::NameIn::Link) {
+        Ok(name) => name,
+        Err(status) => {
+            debug!("LINK refused the name: {:?}", status);
+            return create_link_response(xid, status, None, None);
+        }
+    };
+
     // LINK writes a new directory entry into `link_dir` and bumps `file`'s
     // nlink, so a read-only export refuses it for either handle.
     //
@@ -91,10 +100,7 @@ pub async fn handle_link(
     let dir_before = filesystem.getattr(&args.link_dir.0).await.ok();
 
     // Perform link operation
-    match filesystem
-        .link(&args.file.0, &args.link_dir.0, &args.name.0)
-        .await
-    {
+    match filesystem.link(&args.file.0, &args.link_dir.0, &name).await {
         Ok(_file_handle) => {
             debug!("LINK OK: created hard link '{}'", args.name.0);
 
@@ -126,7 +132,8 @@ pub async fn handle_link(
             // (NFS3ERR_EXIST), a name that is none (NFS3ERR_INVAL), and
             // the router a pair of handles from two exports
             // (NFS3ERR_XDEV).
-            let status = super::error::backend_error_status(&e);
+            let status = super::error::too_long(&e)
+                .unwrap_or_else(|| super::error::backend_error_status(&e));
             let file_attr = Some(NfsMessage::fsal_to_fattr3(&file_before));
             let dir_attr = dir_before.map(|attr| NfsMessage::fsal_to_fattr3(&attr));
             create_link_response(xid, status, file_attr, dir_attr)
@@ -199,6 +206,7 @@ mod tests {
     use super::*;
     use crate::fsal::Filesystem;
     use crate::fsal::local::LocalFilesystem;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;
 
@@ -229,7 +237,7 @@ mod tests {
         std::fs::write(root.path().join("file"), b"data").unwrap();
         let fs = LocalFilesystem::new(root.path(), 1).unwrap();
         let top = fs.root_file_handle();
-        let file = fs.lookup(&top, "file").await.unwrap();
+        let file = fs.lookup(&top, &checked_lookup("file")).await.unwrap();
 
         for name in [
             "plain",
@@ -246,7 +254,7 @@ mod tests {
             std::fs::write(dir.join("taken"), b"x").unwrap();
             // A link to nothing has its name as much as a file has.
             std::os::unix::fs::symlink("nothing", dir.join("dangling")).unwrap();
-            let dir = fs.lookup(&top, name).await.unwrap();
+            let dir = fs.lookup(&top, &checked_lookup(name)).await.unwrap();
 
             for taken in ["taken", "dangling"] {
                 let status = link_status(&fs, &link_args(&file, &dir, taken)).await;
@@ -258,19 +266,55 @@ mod tests {
         assert_eq!(names, 1);
     }
 
-    /// The backend's own refusal of a name that is none keeps the status
-    /// it had while LINK read its messages.
+    /// A caller who may not write in the directory gets no new name there:
+    /// NFS3ERR_ACCES ("Permission denied. The caller does not have the
+    /// correct permission to perform the requested operation", RFC 1813
+    /// section 2.6), and the file keeps the one name it had.
     #[tokio::test]
-    async fn a_name_that_is_no_name_is_inval() {
+    async fn a_caller_who_may_not_write_in_the_directory_is_acces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("file"), b"data").unwrap();
+        std::fs::create_dir(root.path().join("closed")).unwrap();
+        let closed = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(root.path().join("closed"), closed).unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1).unwrap();
+        let top = fs.root_file_handle();
+        let file = fs.lookup(&top, &checked_lookup("file")).await.unwrap();
+        let dir = fs.lookup(&top, &checked_lookup("closed")).await.unwrap();
+        // Someone who owns neither, and is no superuser.
+        let owner = std::fs::metadata(root.path().join("closed")).unwrap();
+        let stranger = Credentials::sys(owner.uid() + 1, owner.gid() + 1);
+
+        let reply = handle_link(1, &link_args(&file, &dir, "second"), &fs, &stranger)
+            .await
+            .unwrap();
+        let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+
+        assert_eq!(status, nfsstat3::NFS3ERR_ACCES as i32);
+        assert!(!root.path().join("closed/second").exists());
+        let names = std::fs::metadata(root.path().join("file")).unwrap().nlink();
+        assert_eq!(names, 1);
+    }
+
+    /// A name that is none is answered as `crate::nfs::error::entry_name`
+    /// says: a path is ACCES (RFC 1813 section 3.2, item 5), `..` INVAL
+    /// (section 3.3.15, by RENAME's target name).
+    #[tokio::test]
+    async fn a_name_that_is_no_name_is_refused() {
         let root = TempDir::new().unwrap();
         std::fs::write(root.path().join("file"), b"data").unwrap();
         let fs = LocalFilesystem::new(root.path(), 1).unwrap();
         let top = fs.root_file_handle();
-        let file = fs.lookup(&top, "file").await.unwrap();
+        let file = fs.lookup(&top, &checked_lookup("file")).await.unwrap();
 
-        for name in ["a/b", ".."] {
-            let status = link_status(&fs, &link_args(&file, &top, name)).await;
-            assert_eq!(status, nfsstat3::NFS3ERR_INVAL as i32, "{name:?}");
+        for (name, status) in [
+            ("a/b", nfsstat3::NFS3ERR_ACCES),
+            ("..", nfsstat3::NFS3ERR_INVAL),
+        ] {
+            let said = link_status(&fs, &link_args(&file, &top, name)).await;
+            assert_eq!(said, status as i32, "{name:?}");
         }
     }
 
@@ -300,7 +344,10 @@ mod tests {
         ])
         .unwrap();
         let file = router
-            .lookup(&router.root_handle_for("/data").unwrap(), "file")
+            .lookup(
+                &router.root_handle_for("/data").unwrap(),
+                &checked_lookup("file"),
+            )
             .await
             .unwrap();
         let other = router.root_handle_for("/backup").unwrap();

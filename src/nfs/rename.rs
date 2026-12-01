@@ -46,6 +46,25 @@ pub async fn handle_rename(
         args.to_name.0
     );
 
+    // The name first, before the handle is looked at.
+    let from_name = match super::error::entry_name(&args.from_name.0, super::error::NameIn::Rename)
+    {
+        Ok(name) => name,
+        Err(status) => {
+            debug!("RENAME refused the name: {:?}", status);
+            return create_rename_response(xid, status, None, None);
+        }
+    };
+
+    // The name first, before the handle is looked at.
+    let to_name = match super::error::entry_name(&args.to_name.0, super::error::NameIn::Rename) {
+        Ok(name) => name,
+        Err(status) => {
+            debug!("RENAME refused the name: {:?}", status);
+            return create_rename_response(xid, status, None, None);
+        }
+    };
+
     // Both handles have to name directories, and both are written: a
     // directory, in an export that is not read-only, with write + search
     // permission on it, asked in that order of the source and then of the
@@ -96,7 +115,7 @@ pub async fn handle_rename(
         filesystem,
         &args.from_dir.0,
         &from_attrs,
-        &args.from_name.0,
+        &from_name,
         cred,
     )
     .await
@@ -104,14 +123,9 @@ pub async fn handle_rename(
         debug!("RENAME denied by sticky bit on the source entry");
         return create_rename_response(xid, status, None, None);
     }
-    if let Err(status) = super::access_check::check_sticky(
-        filesystem,
-        &args.to_dir.0,
-        &to_attrs,
-        &args.to_name.0,
-        cred,
-    )
-    .await
+    if let Err(status) =
+        super::access_check::check_sticky(filesystem, &args.to_dir.0, &to_attrs, &to_name, cred)
+            .await
     {
         debug!("RENAME denied by sticky bit on the target entry");
         return create_rename_response(xid, status, None, None);
@@ -130,12 +144,7 @@ pub async fn handle_rename(
 
     // Perform rename operation
     match filesystem
-        .rename(
-            &args.from_dir.0,
-            &args.from_name.0,
-            &args.to_dir.0,
-            &args.to_name.0,
-        )
+        .rename(&args.from_dir.0, &from_name, &args.to_dir.0, &to_name)
         .await
     {
         Ok(()) => {
@@ -207,6 +216,9 @@ pub async fn handle_rename(
                     nfsstat3::NFS3ERR_IO
                 }
             };
+            // A name too long for the filesystem is NAMETOOLONG, whatever
+            // the message says.
+            let status = super::error::too_long(&e).unwrap_or(status);
 
             // Try to get current directory attributes for wcc_data
             let fromdir_after = filesystem

@@ -1,0 +1,868 @@
+// Every call on a descriptor
+//
+// The calls the backend makes on an object it holds, and on the entries
+// of a directory it holds, are all here; with `proc_fd`, the three that go
+// through /proc. The operations above (`crate::fsal::local`) compose these
+// functions: they have the objects held, and no descriptor of them, so a
+// call they could make on their own does not compile.
+//
+// An entry is named by an `EntryName`: one name, checked when the request
+// was decoded (`crate::fsal::name`), never `.`, `..` or a path. Each call
+// on an entry is made relative to the descriptor of the directory held
+// (`openat(2)` and the other `*at` calls), and none follows a symbolic
+// link in the last place. So an operation reaches the entries of the
+// directory it holds and nothing else, whatever that directory's path
+// leads to by then: that is where the backend's containment comes from.
+// The one step up, to the parent of a directory, is the scheme's
+// (`HandleScheme::parent`).
+
+use std::ffi::{CStr, OsString};
+use std::fs;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::time::{Duration, SystemTime};
+
+use rustix::fs::{AtFlags, Dev, Dir, Gid, Mode, OFlags, Uid};
+use tracing::warn;
+
+use super::{HOLD, Pinned, Reached, ftype_of, proc_fd};
+use crate::fsal::name::EntryName;
+use crate::fsal::{DirEntry, FileType, FsStats, Owner, Requires};
+
+pub(in crate::fsal::local) use super::proc_fd::Access;
+
+/// How a new regular file is made: `O_EXCL` turns a name that is taken,
+/// by a dangling link too, into an error instead of opening what is there.
+const CREATE_NEW: OFlags = OFlags::WRONLY
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::CLOEXEC);
+
+/// How a directory is opened to be listed, or a new one to have its owner
+/// and mode set: for reading, as the directory it has to be, the entry
+/// itself and never what a link there points at.
+const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// The entry `name` of `dir`, opened with `flags`.
+fn open(dir: &Pinned, name: &EntryName, flags: OFlags) -> io::Result<fs::File> {
+    let fd = rustix::fs::openat(dir.fd(), name.as_str(), flags, Mode::empty())?;
+    Ok(fs::File::from(fd))
+}
+
+/// The entry `name` of `dir`, held itself: a link is held as the link it
+/// is.
+pub(in crate::fsal::local) fn hold(dir: &Pinned, name: &EntryName) -> io::Result<Reached> {
+    Ok(Reached(open(dir, name, HOLD)?.into()))
+}
+
+/// The directory `dir` holds, held again.
+pub(in crate::fsal::local) fn itself(dir: &Pinned) -> io::Result<Reached> {
+    Ok(Reached(dir.fd().try_clone_to_owned()?))
+}
+
+/// What the entry `name` of `dir` is, itself, a link included.
+pub(in crate::fsal::local) fn meta(dir: &Pinned, name: &EntryName) -> io::Result<fs::Metadata> {
+    open(dir, name, HOLD)?.metadata()
+}
+
+/// Owner, then mode, through the descriptor of an object just made.
+fn settle(file: &fs::File, mode: u32, owner: Option<Owner>) -> io::Result<()> {
+    if let Some(owner) = owner {
+        chown_new(file, owner);
+    }
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+/// A new regular file `name` in `dir`, made with `O_EXCL` and settled
+/// through the descriptor that made it: what was there is an error
+/// (`AlreadyExists`) and is left as it is.
+pub(in crate::fsal::local) fn create(
+    dir: &Pinned,
+    name: &EntryName,
+    mode: u32,
+    owner: Option<Owner>,
+) -> io::Result<Reached> {
+    let file = create_new(dir, name)?;
+    settle(&file, mode, owner)?;
+    Ok(Reached(file.into()))
+}
+
+/// The file `name` of `dir`, made with `O_EXCL`; mode 0666 less the umask,
+/// as `File::create_new` makes it, until it is settled.
+fn create_new(dir: &Pinned, name: &EntryName) -> io::Result<fs::File> {
+    let fd = rustix::fs::openat(
+        dir.fd(),
+        name.as_str(),
+        CREATE_NEW,
+        Mode::from_raw_mode(0o666),
+    )?;
+    Ok(fs::File::from(fd))
+}
+
+/// What CREATE EXCLUSIVE found.
+pub(in crate::fsal::local) enum Exclusive {
+    /// It made the file, which carries the verifier.
+    Made(Reached),
+    /// An earlier request with the same verifier made it: a retransmit.
+    Found(Reached),
+}
+
+/// CREATE EXCLUSIVE of `name` in `dir`: a new empty file with mode 0644
+/// and the verifier `(mtime, atime)` in its times; or, when the name is
+/// taken by an empty regular file that carries the same verifier, that
+/// file, as an earlier request whose reply was lost left it. Anything else
+/// at the name, and any other failure, is the error it was.
+pub(in crate::fsal::local) fn create_exclusive(
+    dir: &Pinned,
+    name: &EntryName,
+    owner: Option<Owner>,
+    (mtime, atime): (u32, u32),
+) -> io::Result<Exclusive> {
+    let taken = match create_new(dir, name) {
+        Ok(file) => {
+            let times = fs::FileTimes::new()
+                .set_accessed(SystemTime::UNIX_EPOCH + Duration::from_secs(atime.into()))
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime.into()));
+            settle(&file, 0o644, owner)?;
+            file.set_times(times)?;
+            return Ok(Exclusive::Made(Reached(file.into())));
+        }
+        Err(error) => error,
+    };
+    let found = open(dir, name, HOLD).and_then(|file| file.metadata().map(|meta| (file, meta)));
+    match found {
+        Ok((file, meta))
+            if meta.file_type().is_file()
+                && meta.len() == 0
+                && meta.mtime() == i64::from(mtime)
+                && meta.atime() == i64::from(atime) =>
+        {
+            Ok(Exclusive::Found(Reached(file.into())))
+        }
+        _ => Err(taken),
+    }
+}
+
+/// Hold the object just made as the entry `name` of `dir`, without
+/// following anything, and make sure it is still the one made: the daemon
+/// makes it as itself, so an entry of another type or owner was swapped
+/// in by a concurrent rename and must not be touched. A directory gets a
+/// real descriptor (its mode is set through it too); anything else an
+/// `O_PATH` one.
+fn hold_new(dir: &Pinned, name: &EntryName, want: FileType) -> io::Result<fs::File> {
+    let flags = if want == FileType::Directory {
+        OPEN_DIRECTORY
+    } else {
+        HOLD
+    };
+    let file = open(dir, name, flags)?;
+    let meta = file.metadata()?;
+    if ftype_of(meta.file_type()) != want || meta.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(io::Error::other(
+            "the new entry was replaced before it could be handed over",
+        ));
+    }
+    Ok(file)
+}
+
+/// A new directory `name` in `dir`, settled through a descriptor of it:
+/// made with mode 0777 less the umask, as `fs::create_dir` makes it.
+pub(in crate::fsal::local) fn make_directory(
+    dir: &Pinned,
+    name: &EntryName,
+    mode: u32,
+    owner: Option<Owner>,
+) -> io::Result<Reached> {
+    rustix::fs::mkdirat(dir.fd(), name.as_str(), Mode::from_raw_mode(0o777))?;
+    let made = hold_new(dir, name, FileType::Directory)?;
+    settle(&made, mode, owner)?;
+    Ok(Reached(made.into()))
+}
+
+/// A new symbolic link `name` in `dir`, holding `text` as it is given, and
+/// given to `owner`.
+pub(in crate::fsal::local) fn make_symlink(
+    dir: &Pinned,
+    name: &EntryName,
+    text: &str,
+    owner: Option<Owner>,
+) -> io::Result<Reached> {
+    rustix::fs::symlinkat(text, dir.fd(), name.as_str())?;
+    let made = hold_new(dir, name, FileType::SymbolicLink)?;
+    if let Some(owner) = owner {
+        chown_new(&made, owner);
+    }
+    Ok(Reached(made.into()))
+}
+
+/// A new special file `name` in `dir` of the kind `kind`.
+pub(in crate::fsal::local) fn make_node(
+    dir: &Pinned,
+    name: &EntryName,
+    kind: rustix::fs::FileType,
+    mode: u32,
+    dev: Dev,
+) -> io::Result<()> {
+    rustix::fs::mknodat(
+        dir.fd(),
+        name.as_str(),
+        kind,
+        Mode::from_raw_mode(mode),
+        dev,
+    )?;
+    Ok(())
+}
+
+/// The special file [`make_node`] just made as `name` in `dir`, of the
+/// kind `want`, held and given to `owner`.
+pub(in crate::fsal::local) fn hold_node(
+    dir: &Pinned,
+    name: &EntryName,
+    want: FileType,
+    owner: Option<Owner>,
+) -> io::Result<Reached> {
+    let made = hold_new(dir, name, want)?;
+    if let Some(owner) = owner {
+        chown_new(&made, owner);
+    }
+    Ok(Reached(made.into()))
+}
+
+/// Take the entry `name` of `dir` away: `unlinkat(2)` with `flags`.
+pub(in crate::fsal::local) fn unlink(
+    dir: &Pinned,
+    name: &EntryName,
+    flags: AtFlags,
+) -> io::Result<()> {
+    Ok(rustix::fs::unlinkat(dir.fd(), name.as_str(), flags)?)
+}
+
+/// The entry `from` of `from_dir` becomes the entry `to` of `to_dir`.
+pub(in crate::fsal::local) fn rename(
+    from_dir: &Pinned,
+    from: &EntryName,
+    to_dir: &Pinned,
+    to: &EntryName,
+) -> io::Result<()> {
+    Ok(rustix::fs::renameat(
+        from_dir.fd(),
+        from.as_str(),
+        to_dir.fd(),
+        to.as_str(),
+    )?)
+}
+
+/// Give the object `held` holds the second name `name` in `dir`.
+pub(in crate::fsal::local) fn link(
+    held: &Pinned,
+    dir: &Pinned,
+    name: &EntryName,
+) -> io::Result<()> {
+    proc_fd::link(held, dir, name)
+}
+
+/// Up to `count` entries of the directory `dir`, starting after the first
+/// `cookie` of them, and whether that reaches the end of the directory.
+///
+/// The directory held is opened through its descriptor to be read: the
+/// one descriptor a listing takes. Each entry is described as it is
+/// itself, a link as a link, by `fstatat(2)` relative to the directory,
+/// which takes no descriptor of its own.
+pub(in crate::fsal::local) fn list(
+    dir: &Pinned,
+    cookie: u64,
+    count: u32,
+) -> io::Result<(Vec<DirEntry>, bool)> {
+    let fd = rustix::fs::openat(dir.fd(), ".", OPEN_DIRECTORY, Mode::empty())?;
+    let mut entries = Vec::new();
+    let mut index: u64 = 0;
+    for entry in Dir::new(fd)? {
+        let entry = entry?;
+        // The directory itself and its parent are no entries to list.
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+
+        // Skip the entries already listed: the cookie of an entry is its
+        // place in the listing, counted from one.
+        index += 1;
+        if index <= cookie {
+            continue;
+        }
+
+        // An entry taken away since the directory was read is not listed.
+        let Some(described) = describe(dir, name)? else {
+            continue;
+        };
+        entries.push(described);
+
+        // Check if we've reached the requested count
+        if entries.len() >= count as usize {
+            return Ok((entries, false)); // Not EOF, more entries available
+        }
+    }
+    Ok((entries, true)) // EOF reached
+}
+
+/// The entry `name` of `dir` as a listing gives it, itself (a link as a
+/// link), by `fstatat(2)` relative to the directory, which takes no
+/// descriptor; `None` when there is no such entry by now. The name is as
+/// the directory has it, which need not be UTF-8: it comes from the
+/// directory, not from a client.
+fn describe(dir: &Pinned, name: &CStr) -> io::Result<Option<DirEntry>> {
+    match rustix::fs::statat(dir.fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(DirEntry {
+            fileid: stat.st_ino,
+            name: name.to_string_lossy().into_owned(),
+            file_type: ftype_of_mode(stat.st_mode),
+        })),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The FSAL's file type for the `st_mode` of a `stat(2)`, as [`ftype_of`]
+/// maps the standard library's: what it does not know is a regular file.
+fn ftype_of_mode(mode: u32) -> FileType {
+    use rustix::fs::FileType as Raw;
+    match Raw::from_raw_mode(mode) {
+        Raw::Directory => FileType::Directory,
+        Raw::RegularFile => FileType::RegularFile,
+        Raw::Symlink => FileType::SymbolicLink,
+        Raw::Fifo => FileType::NamedPipe,
+        Raw::CharacterDevice => FileType::CharDevice,
+        Raw::BlockDevice => FileType::BlockDevice,
+        Raw::Socket => FileType::Socket,
+        Raw::Unknown => FileType::RegularFile,
+    }
+}
+
+/// The text stored in the symbolic link `link` holds: `readlinkat(2)`
+/// with an empty path reads the link the descriptor holds.
+pub(in crate::fsal::local) fn read_link(link: &Pinned) -> io::Result<OsString> {
+    let text = rustix::fs::readlinkat(link.fd(), "", Vec::new())?;
+    Ok(OsString::from_vec(text.into_bytes()))
+}
+
+/// Set the owner of the object `held` holds, a link itself and never what
+/// it points at: `fchownat(2)` with `AT_EMPTY_PATH` on the descriptor.
+///
+/// An id of `u32::MAX` is `-1` to `chown(2)`, which leaves that id as it
+/// is, as it did when this went through `std::os::unix::fs::chown`. rustix
+/// asserts, in a debug build, that a checked id is never `-1`; the
+/// unchecked constructors pass it on as it is.
+pub(in crate::fsal::local) fn chown(
+    held: &Pinned,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> io::Result<()> {
+    rustix::fs::chownat(
+        held.fd(),
+        "",
+        uid.map(Uid::from_raw_unchecked),
+        gid.map(Gid::from_raw_unchecked),
+        AtFlags::EMPTY_PATH,
+    )?;
+    Ok(())
+}
+
+/// Give the object behind `file`, just made, to `owner`.
+///
+/// `file` is the descriptor that made it, or one [`hold_new`] has
+/// checked, so a concurrent rename in the parent cannot redirect the
+/// chown to another user's object. It runs before any chmod, because
+/// chown clears set-id bits. Failure is logged, not returned: the object
+/// exists, and the usual cause is a daemon without `CAP_CHOWN`, which
+/// main.rs warns about at startup.
+fn chown_new(file: &fs::File, owner: Owner) {
+    let done = rustix::fs::chownat(
+        file,
+        "",
+        Some(Uid::from_raw_unchecked(owner.uid)),
+        Some(Gid::from_raw_unchecked(owner.gid)),
+        AtFlags::EMPTY_PATH,
+    );
+    if let Err(error) = done {
+        warn!(
+            "could not set owner {}:{} on a new object: {}",
+            owner.uid,
+            owner.gid,
+            io::Error::from(error)
+        );
+    }
+}
+
+/// Set the mode of the object `held` holds, which is no symbolic link.
+pub(in crate::fsal::local) fn set_mode(held: &Pinned, mode: u32) -> io::Result<()> {
+    proc_fd::set_mode(held, mode)
+}
+
+/// A regular file held, opened to read or to write it: what READ, WRITE,
+/// SETATTR of the size and COMMIT do their I/O through. It can do that and
+/// nothing else. It hands out no descriptor, so no other call can be made
+/// on the object through it; and it is only ever opened on a regular file,
+/// which [`open_regular`] makes sure of before it opens anything.
+pub(in crate::fsal::local) struct RegularFile(fs::File);
+
+impl RegularFile {
+    /// Up to `buffer.len()` bytes from `offset`: one `pread(2)`.
+    pub(in crate::fsal::local) fn read_at(
+        &self,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> io::Result<usize> {
+        self.0.read_at(buffer, offset)
+    }
+
+    /// `data` at `offset`, as much of it as one `pwrite(2)` takes.
+    pub(in crate::fsal::local) fn write_at(&self, data: &[u8], offset: u64) -> io::Result<usize> {
+        self.0.write_at(data, offset)
+    }
+
+    /// Cut or extend the file to `size` bytes.
+    pub(in crate::fsal::local) fn set_len(&self, size: u64) -> io::Result<()> {
+        self.0.set_len(size)
+    }
+
+    /// Its data and attributes to stable storage. In a test build, a sync
+    /// that worked is counted against the file's identity
+    /// ([`syncs::of`]), so tests can see which operations sync, and how
+    /// often; the count is not in a build that ships.
+    pub(in crate::fsal::local) fn sync_all(&self) -> io::Result<()> {
+        let synced = self.0.sync_all();
+        #[cfg(test)]
+        let () = syncs::record(&self.0, &synced);
+        synced
+    }
+}
+
+/// For tests: the syncs [`RegularFile::sync_all`] made, by the identity of
+/// the file. Kept by identity, so that tests running side by side, each
+/// on files of its own, see only their own.
+#[cfg(test)]
+pub(in crate::fsal::local) mod syncs {
+    use std::fs;
+    use std::io;
+    use std::sync::{Mutex, PoisonError};
+
+    use super::super::ObjectId;
+
+    static SYNCED: Mutex<Vec<ObjectId>> = Mutex::new(Vec::new());
+
+    /// Count a sync of `file` that worked.
+    pub(super) fn record(file: &fs::File, synced: &io::Result<()>) {
+        if let (Ok(()), Ok(meta)) = (synced, file.metadata()) {
+            SYNCED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(ObjectId::of(&meta));
+        }
+    }
+
+    /// How many syncs of the file with identity `id` worked so far.
+    pub(in crate::fsal::local) fn of(id: ObjectId) -> usize {
+        let synced = SYNCED.lock().unwrap_or_else(PoisonError::into_inner);
+        synced.iter().filter(|each| **each == id).count()
+    }
+}
+
+/// Open the object `held` holds for reading or for writing, if it is a
+/// regular file. Anything else is refused before anything is opened, with
+/// the kind [`Requires::check`] gives (`IsADirectory`, `InvalidInput`): a
+/// FIFO opened would wait for its other end, a device would be acted on,
+/// and a directory or a link is no file to read or write.
+pub(in crate::fsal::local) fn open_regular(
+    held: &Pinned,
+    access: Access,
+) -> io::Result<RegularFile> {
+    Requires::RegularFile.check(ftype_of(held.meta().file_type()))?;
+    Ok(RegularFile(proc_fd::reopen(held, access)?))
+}
+
+/// Make sure the objects held can be opened, have their mode set and be
+/// linked: that /proc leads to the object `held` holds.
+pub(in crate::fsal::local) fn check_proc(held: &Pinned) -> io::Result<()> {
+    proc_fd::check(held)
+}
+
+/// Query `fstatvfs(3)` and `fpathconf(3)` to assemble [`FsStats`] for the
+/// filesystem `object` is on.
+///
+/// Both ask through the descriptor, so the answer is about the object
+/// held: for a symbolic link, the filesystem the link is on, whether or
+/// not it points at anything.
+///
+/// Runs entirely from synchronous syscalls so callers can dispatch it on the
+/// blocking pool. The fallback defaults for `_PC_*` queries match what NFSv3
+/// servers typically advertise when the underlying filesystem doesn't expose
+/// a meaningful value (255 char names, 32k hard links).
+pub(in crate::fsal::local) fn fs_stats(object: &Pinned) -> anyhow::Result<FsStats> {
+    let sv = rustix::fs::fstatvfs(object.fd()).map_err(|error| {
+        anyhow::anyhow!(
+            "statvfs({}) failed: {}",
+            object.id(),
+            io::Error::from(error)
+        )
+    })?;
+
+    // rustix has no `fpathconf`.
+    let fd = object.fd().as_raw_fd();
+    // SAFETY: `fpathconf` takes a descriptor and a name, and writes
+    // nothing; `object` keeps `fd` open for as long as this closure is
+    // used.
+    let pathconf = |name| unsafe { libc::fpathconf(fd, name) };
+    Ok(assemble(
+        &sv,
+        pathconf(libc::_PC_NAME_MAX),
+        pathconf(libc::_PC_LINK_MAX),
+        pathconf(libc::_PC_NO_TRUNC),
+    ))
+}
+
+/// [`FsStats`] from what `fstatvfs(3)` said and the three `fpathconf(3)`
+/// answers.
+fn assemble(
+    sv: &rustix::fs::StatVfs,
+    name_max: libc::c_long,
+    link_max: libc::c_long,
+    no_truncate: libc::c_long,
+) -> FsStats {
+    // statvfs reports block counts in units of f_frsize; multiply through so
+    // FsStats fields are always raw bytes regardless of the underlying fs.
+    // POSIX permits f_frsize == 0; fall back to f_bsize and then 4096
+    // so total/free/avail never silently collapse to 0 and break df.
+    let frsize = if sv.f_frsize > 0 {
+        sv.f_frsize
+    } else if sv.f_bsize > 0 {
+        sv.f_bsize
+    } else {
+        4096
+    };
+    let total_bytes = sv.f_blocks * frsize;
+    let free_bytes = sv.f_bfree * frsize;
+    let avail_bytes = sv.f_bavail * frsize;
+    let block_size = if sv.f_bsize > 0 {
+        sv.f_bsize as u32
+    } else {
+        4096
+    };
+
+    // pathconf returns -1 for "unknown / no limit"; substitute a sensible
+    // default so wire reply fields are never garbage.
+    let max_name_len = if name_max > 0 { name_max as u32 } else { 255 };
+    let link_max = if link_max > 0 { link_max as u32 } else { 32000 };
+
+    // _PC_NO_TRUNC > 0 means the filesystem rejects oversize names. Treat
+    // an "unknown" answer (-1) as "rejects" — matches Linux ext4 default
+    // and is the safer fsstat advertisement.
+    let no_truncate = no_truncate != 0;
+
+    FsStats {
+        total_bytes,
+        free_bytes,
+        avail_bytes,
+        total_files: sv.f_files,
+        free_files: sv.f_ffree,
+        avail_files: sv.f_favail,
+        block_size,
+        max_name_len,
+        link_max,
+        no_truncate,
+        // POSIX filesystems on Linux are case-sensitive and case-preserving.
+        // The pathconf table doesn't carry case behavior, so hardcode the
+        // common-case answer; a future case-insensitive backend would
+        // override this on its own ExportRegistry impl.
+        case_insensitive: false,
+        case_preserving: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn root_held(tree: &TempDir) -> Pinned {
+        Pinned::open_for_test(tree.path(), crate::fsal::Requires::Directory).unwrap()
+    }
+
+    fn name(text: &str) -> EntryName {
+        EntryName::new(text).unwrap()
+    }
+
+    fn running_as_root() -> bool {
+        nix::unistd::geteuid().is_root()
+    }
+
+    /// A tree with a file, a directory, a link to each and a dangling
+    /// link.
+    fn tree() -> TempDir {
+        let tree = TempDir::new().unwrap();
+        let t = tree.path();
+        std::fs::write(t.join("file"), b"content").unwrap();
+        std::fs::create_dir(t.join("dir")).unwrap();
+        std::os::unix::fs::symlink("file", t.join("to-file")).unwrap();
+        std::os::unix::fs::symlink("dir", t.join("to-dir")).unwrap();
+        std::os::unix::fs::symlink("nothing", t.join("dangling")).unwrap();
+        tree
+    }
+
+    /// Holding an entry holds the entry itself: a link as a link, and
+    /// what it points at is not opened. `HOLD` without `O_NOFOLLOW` would
+    /// hold what the links point at; without `O_PATH`, a dangling link
+    /// could not be held at all.
+    #[test]
+    fn an_entry_is_held_as_itself() {
+        let tree = tree();
+        let dir = root_held(&tree);
+        for link in ["to-file", "to-dir", "dangling"] {
+            let meta = meta(&dir, &name(link)).unwrap();
+            assert!(meta.file_type().is_symlink(), "{link}");
+            let held = hold(&dir, &name(link)).unwrap();
+            let held = fs::File::from(held.0).metadata().unwrap();
+            assert!(held.file_type().is_symlink(), "{link}");
+        }
+        assert!(meta(&dir, &name("file")).unwrap().is_file());
+        assert_eq!(
+            meta(&dir, &name("missing")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    /// A new file is new: a name that is taken, by a file or by a link to
+    /// a file or to nothing, is `AlreadyExists`, and nothing is created
+    /// where a link points (`O_EXCL` dropped would truncate the file, or
+    /// make the dangling link's target).
+    #[test]
+    fn a_new_file_is_never_made_over_a_name_that_is_taken() {
+        let tree = tree();
+        let dir = root_held(&tree);
+        for taken in ["file", "to-file", "dangling", "dir"] {
+            let error = create(&dir, &name(taken), 0o600, None)
+                .err()
+                .unwrap_or_else(|| panic!("{taken} was made again"));
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+        }
+        assert_eq!(std::fs::read(tree.path().join("file")).unwrap(), b"content");
+        assert!(!tree.path().join("nothing").exists());
+        let made = create(&dir, &name("new"), 0o640, None).unwrap();
+        let made = fs::File::from(made.0).metadata().unwrap();
+        assert!(made.is_file());
+        assert_eq!(made.mode() & 0o777, 0o640);
+    }
+
+    /// A directory just made is held as the directory it is, never through
+    /// a link put in its place (`OPEN_DIRECTORY` without `O_NOFOLLOW` would
+    /// open what `to-dir` points at), and nothing but a directory is.
+    #[test]
+    fn a_new_object_is_held_only_as_what_was_made() {
+        let tree = tree();
+        let dir = root_held(&tree);
+        assert!(hold_new(&dir, &name("dir"), FileType::Directory).is_ok());
+        assert!(hold_new(&dir, &name("to-file"), FileType::SymbolicLink).is_ok());
+        assert!(hold_new(&dir, &name("file"), FileType::RegularFile).is_ok());
+        for (taken, want) in [
+            ("to-dir", FileType::Directory),
+            ("to-file", FileType::RegularFile),
+            ("file", FileType::Directory),
+            ("dir", FileType::RegularFile),
+            ("missing", FileType::RegularFile),
+        ] {
+            assert!(hold_new(&dir, &name(taken), want).is_err(), "{taken}");
+        }
+        // Nor is an object of the right kind that is someone else's.
+        if running_as_root() {
+            std::os::unix::fs::lchown(tree.path().join("file"), Some(1234), None).unwrap();
+            let error = hold_new(&dir, &name("file"), FileType::RegularFile).unwrap_err();
+            assert!(error.to_string().contains("was replaced"), "{error}");
+        }
+    }
+
+    /// A listing describes each entry as it is itself: a link as a link,
+    /// with its own number.
+    #[test]
+    fn a_listing_describes_each_entry_itself() {
+        let tree = tree();
+        let dir = root_held(&tree);
+        let (entries, end) = list(&dir, 0, 100).unwrap();
+        assert!(end);
+        let kind = |entry: &str| {
+            entries
+                .iter()
+                .find(|listed| listed.name == entry)
+                .map(|listed| (listed.file_type, listed.fileid))
+        };
+        for (entry, wanted) in [
+            ("file", FileType::RegularFile),
+            ("dir", FileType::Directory),
+            ("to-file", FileType::SymbolicLink),
+            ("to-dir", FileType::SymbolicLink),
+            ("dangling", FileType::SymbolicLink),
+        ] {
+            let ino = std::fs::symlink_metadata(tree.path().join(entry))
+                .unwrap()
+                .ino();
+            assert_eq!(kind(entry), Some((wanted, ino)), "{entry}");
+        }
+        assert_eq!(entries.len(), 5);
+    }
+
+    /// What `fstatvfs` gave, with `frsize`, `bsize` and the counts.
+    fn statvfs(frsize: u64, bsize: u64) -> rustix::fs::StatVfs {
+        rustix::fs::StatVfs {
+            f_bsize: bsize,
+            f_frsize: frsize,
+            f_blocks: 10,
+            f_bfree: 6,
+            f_bavail: 4,
+            f_files: 100,
+            f_ffree: 60,
+            f_favail: 50,
+            f_fsid: 0,
+            f_flag: rustix::fs::StatVfsMountFlags::empty(),
+            f_namemax: 255,
+        }
+    }
+
+    /// Sizes are counted in fragments, of `f_frsize` bytes, or of
+    /// `f_bsize` when there is none, or of 4096; the pathconf answers that
+    /// say nothing (0, -1) give the defaults; and a name is not cut short
+    /// unless the filesystem says so.
+    #[test]
+    fn the_statistics_are_assembled_from_what_the_filesystem_says() {
+        let stats = assemble(&statvfs(512, 1024), 100, 7, 1);
+        let bytes = (stats.total_bytes, stats.free_bytes, stats.avail_bytes);
+        assert_eq!(bytes, (5120, 3072, 2048));
+        assert_eq!(
+            (stats.total_files, stats.free_files, stats.avail_files),
+            (100, 60, 50)
+        );
+        assert_eq!(
+            (stats.block_size, stats.max_name_len, stats.link_max),
+            (1024, 100, 7)
+        );
+        assert!(stats.no_truncate);
+
+        let stats = assemble(&statvfs(0, 1024), 1, 1, 0);
+        assert_eq!(stats.total_bytes, 10 * 1024);
+        assert_eq!((stats.max_name_len, stats.link_max), (1, 1));
+        assert!(!stats.no_truncate);
+
+        for unknown in [0, -1] {
+            let stats = assemble(&statvfs(0, 0), unknown, unknown, -1);
+            let bytes = (stats.total_bytes, stats.free_bytes, stats.avail_bytes);
+            assert_eq!(bytes, (10 * 4096, 6 * 4096, 4 * 4096), "{unknown}");
+            assert_eq!(stats.block_size, 4096);
+            assert_eq!((stats.max_name_len, stats.link_max), (255, 32000));
+            assert!(stats.no_truncate);
+        }
+    }
+
+    /// Only a regular file is opened for I/O: a FIFO, a directory, a link
+    /// and a device are refused before anything is opened. A FIFO opened
+    /// would wait for its other end; the check runs on a thread of its
+    /// own, so that if it did, the test fails instead of hanging.
+    #[test]
+    fn only_a_regular_file_is_opened_for_io() {
+        let tree = tree();
+        let t = tree.path();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &t.join("fifo"),
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let mut refused = vec![
+            ("fifo", io::ErrorKind::InvalidInput),
+            ("dir", io::ErrorKind::IsADirectory),
+            ("to-file", io::ErrorKind::InvalidInput),
+            ("to-dir", io::ErrorKind::InvalidInput),
+            ("dangling", io::ErrorKind::InvalidInput),
+        ];
+        if running_as_root() {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &t.join("null"),
+                rustix::fs::FileType::CharacterDevice,
+                Mode::from_raw_mode(0o666),
+                rustix::fs::makedev(1, 3),
+            )
+            .unwrap();
+            refused.push(("null", io::ErrorKind::InvalidInput));
+        }
+        for (entry, kind) in refused {
+            for access in [Access::Read, Access::Write] {
+                let path = t.join(entry);
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let held = Pinned::open_for_test(&path, crate::fsal::Requires::Any).unwrap();
+                    let _ = sender.send(open_regular(&held, access).map(|_| ()));
+                });
+                let answer = receiver.recv_timeout(std::time::Duration::from_secs(5));
+                if answer.is_err() {
+                    // Let go of whatever waits on the FIFO, then fail.
+                    let _ = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(t.join("fifo"));
+                }
+                let error = answer
+                    .unwrap_or_else(|_| panic!("{entry} was opened"))
+                    .err()
+                    .unwrap_or_else(|| panic!("{entry} was taken for a file"));
+                assert_eq!(error.kind(), kind, "{entry}");
+            }
+        }
+        let held = Pinned::open_for_test(&t.join("file"), crate::fsal::Requires::Any).unwrap();
+        let file = open_regular(&held, Access::Read).unwrap();
+        let mut read = [0u8; 16];
+        let length = file.read_at(&mut read, 3).unwrap();
+        assert_eq!(&read[..length], b"tent");
+        let file = open_regular(&held, Access::Write).unwrap();
+        assert_eq!(file.write_at(b"XY", 1).unwrap(), 2);
+        file.set_len(5).unwrap();
+        file.sync_all().unwrap();
+        assert_eq!(std::fs::read(t.join("file")).unwrap(), b"cXYte");
+    }
+
+    /// An entry is described as itself; one that is gone by now is no
+    /// entry, and no failure of the listing it was in.
+    #[test]
+    fn an_entry_gone_since_the_listing_is_left_out() {
+        let tree = tree();
+        let dir = root_held(&tree);
+        let link = describe(&dir, c"to-dir").unwrap().unwrap();
+        assert_eq!(link.file_type, FileType::SymbolicLink);
+        assert_eq!(link.name, "to-dir");
+        assert!(describe(&dir, c"gone").unwrap().is_none());
+        let error = describe(&dir, c"file/below").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+    }
+
+    /// Every kind of `st_mode` maps as `ftype_of` maps the standard
+    /// library's.
+    #[test]
+    fn a_raw_mode_maps_as_a_file_type_does() {
+        let modes = [
+            (0o040755, FileType::Directory),
+            (0o100644, FileType::RegularFile),
+            (0o120777, FileType::SymbolicLink),
+            (0o010644, FileType::NamedPipe),
+            (0o020644, FileType::CharDevice),
+            (0o060644, FileType::BlockDevice),
+            (0o140755, FileType::Socket),
+            (0o000644, FileType::RegularFile),
+        ];
+        for (mode, wanted) in modes {
+            assert_eq!(ftype_of_mode(mode), wanted, "{mode:o}");
+        }
+    }
+}

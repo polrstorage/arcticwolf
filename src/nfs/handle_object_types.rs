@@ -19,6 +19,7 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::io::Cursor;
@@ -562,13 +563,16 @@ mod tests {
             let mut lookup_refused = Vec::new();
             for kind in KINDS {
                 let handle = match link_text(kind, outside.path()) {
-                    None => backend.lookup(&root, kind.name()).await.unwrap(),
+                    None => backend
+                        .lookup(&root, &checked_lookup(kind.name()))
+                        .await
+                        .unwrap(),
                     Some(text) => {
                         let made = backend
-                            .symlink(&root, kind.name(), &text, None)
+                            .symlink(&root, &checked_entry(kind.name()), &text, None)
                             .await
                             .unwrap();
-                        match backend.lookup(&root, kind.name()).await {
+                        match backend.lookup(&root, &checked_lookup(kind.name())).await {
                             Ok(found) => assert_eq!(found, made, "{kind:?}"),
                             Err(_) => lookup_refused.push(kind),
                         }
@@ -577,8 +581,14 @@ mod tests {
                 };
                 handles.push(handle);
             }
-            let spare_directory = backend.lookup(&root, SPARE_DIRECTORY).await.unwrap();
-            let spare_file = backend.lookup(&root, SPARE_FILE).await.unwrap();
+            let spare_directory = backend
+                .lookup(&root, &checked_lookup(SPARE_DIRECTORY))
+                .await
+                .unwrap();
+            let spare_file = backend
+                .lookup(&root, &checked_lookup(SPARE_FILE))
+                .await
+                .unwrap();
 
             let owner = owner_ids();
             settle(export.path(), owner);

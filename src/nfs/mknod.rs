@@ -47,6 +47,15 @@ pub async fn handle_mknod(
         args.what
     );
 
+    // The name first, before the handle is looked at.
+    let checked = match super::error::entry_name(&args.name.0, super::error::NameIn::Mknod) {
+        Ok(name) => name,
+        Err(status) => {
+            debug!("MKNOD refused the name: {:?}", status);
+            return create_mknod_response(xid, status, None, None, None);
+        }
+    };
+
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
     // order. The attributes double as the pre-op view for wcc_data and
@@ -107,7 +116,7 @@ pub async fn handle_mknod(
         return create_mknod_response(xid, nfsstat3::NFS3ERR_PERM, None, None, dir_attr);
     }
 
-    let name = &args.name.0;
+    let name = &checked;
 
     // Perform mknod operation; the backend hands the node to the caller.
     let owner =
@@ -141,7 +150,7 @@ pub async fn handle_mknod(
         }
         Err(e) => {
             warn!("MKNOD failed: {}", e);
-            let status = map_error_to_status(&e);
+            let status = super::error::too_long(&e).unwrap_or_else(|| map_error_to_status(&e));
             let dir_attr = Some(NfsMessage::fsal_to_fattr3(&dir_before));
             create_mknod_response(xid, status, None, None, dir_attr)
         }

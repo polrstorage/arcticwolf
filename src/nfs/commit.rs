@@ -185,6 +185,7 @@ fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
 mod tests {
     use super::*;
     use crate::fsal::local::answer_without_opening;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use crate::fsal::{BackendConfig, FileType, Filesystem};
     use crate::protocol::v3::nfs::{COMMIT3args, fhandle3};
     use tempfile::TempDir;
@@ -218,7 +219,10 @@ mod tests {
             path: temp_dir.path().to_path_buf(),
         };
         let fs = config.create_filesystem(1).unwrap();
-        let file = fs.lookup(&fs.root_file_handle(), "file").await.unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
 
         let reply = commit(fs.as_ref(), file).await;
 
@@ -238,7 +242,14 @@ mod tests {
         let fs = config.create_filesystem(1).unwrap();
         let pipe = FileType::NamedPipe;
         let fifo = fs
-            .mknod(&fs.root_file_handle(), "fifo", pipe, 0o666, (0, 0), None)
+            .mknod(
+                &fs.root_file_handle(),
+                &checked_entry("fifo"),
+                pipe,
+                0o666,
+                (0, 0),
+                None,
+            )
             .await
             .unwrap();
 
