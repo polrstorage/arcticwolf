@@ -26,6 +26,15 @@ pub async fn handle_rmdir(
         args.name.0
     );
 
+    // The name first, before the handle is looked at.
+    let name = match super::error::entry_name(&args.name.0, super::error::NameIn::Rmdir) {
+        Ok(name) => name,
+        Err(status) => {
+            debug!("RMDIR refused the name: {:?}", status);
+            return reply(status, None);
+        }
+    };
+
     // Removing an entry needs a directory, in an export that is not
     // read-only, write + search permission on it, asked in that order,
     // and ownership of the entry or directory when the sticky bit is set.
@@ -46,15 +55,14 @@ pub async fn handle_rmdir(
         }
     };
     if let Err(status) =
-        super::access_check::check_sticky(filesystem, &args.dir.0, &dir_attrs, &args.name.0, cred)
-            .await
+        super::access_check::check_sticky(filesystem, &args.dir.0, &dir_attrs, &name, cred).await
     {
         debug!("RMDIR denied by sticky bit");
         return reply(status, Some(NfsMessage::fsal_to_fattr3(&dir_attrs)));
     }
 
     // Perform rmdir operation
-    match filesystem.rmdir(&args.dir.0, &args.name.0).await {
+    match filesystem.rmdir(&args.dir.0, &name).await {
         Ok(()) => {
             debug!("RMDIR OK: removed directory '{}'", args.name.0);
 
@@ -73,7 +81,8 @@ pub async fn handle_rmdir(
         Err(e) => {
             warn!("RMDIR failed for '{}': {}", args.name.0, e);
 
-            let status = super::error::backend_error_status(&e);
+            let status = super::error::too_long(&e)
+                .unwrap_or_else(|| super::error::backend_error_status(&e));
 
             // Try to get current parent directory attributes for wcc_data
             let dir_after = filesystem

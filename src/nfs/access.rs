@@ -106,6 +106,7 @@ pub async fn handle_access(
 mod tests {
     use super::super::perm::{ACCESS3_LOOKUP, ACCESS3_MODIFY, ACCESS3_READ};
     use super::*;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use crate::fsal::{BackendConfig, Filesystem};
     use std::fs;
     use tempfile::TempDir;
@@ -124,7 +125,10 @@ mod tests {
 
         // Get root handle and lookup the file
         let root_handle = fs.root_file_handle();
-        let file_handle = fs.lookup(&root_handle, "access_test.txt").await.unwrap();
+        let file_handle = fs
+            .lookup(&root_handle, &checked_lookup("access_test.txt"))
+            .await
+            .unwrap();
 
         // Serialize ACCESS3args
         use crate::protocol::v3::nfs::ACCESS3args;

@@ -8,6 +8,7 @@ pub mod faulty;
 pub mod handle;
 pub mod local;
 pub mod multi_export;
+pub mod name;
 
 // Future backends (uncomment when implemented)
 // #[cfg(feature = "s3")]
@@ -27,6 +28,7 @@ use crate::config::{DEFAULT_ANON_ID, Squash};
 pub use handle::{FileHandle, FileHandleExt};
 pub use local::LocalFilesystem;
 pub use multi_export::MultiExportFilesystem;
+pub use name::{EntryName, LookupName, NameRefused, Refusal};
 
 /// File attributes
 ///
@@ -214,13 +216,20 @@ pub trait Filesystem: Send + Sync {
     /// Given a directory handle and a filename, return the file handle
     /// for the named entry.
     ///
+    /// Every method that names an entry takes the name already checked:
+    /// an [`EntryName`], or here a [`LookupName`], which also stands for
+    /// `.` and `..`. The NFS layer makes them as it decodes a request,
+    /// before it looks at any handle (`crate::nfs::error::entry_name`), so
+    /// no backend sees a name that is no name of an entry.
+    ///
     /// # Arguments
     /// * `dir_handle` - File handle of the directory
-    /// * `name` - Name to look up
+    /// * `name` - Name to look up: an entry, the directory itself, or its
+    ///   parent, which is never above the export root
     ///
     /// # Returns
     /// File handle of the found entry
-    async fn lookup(&self, dir_handle: &FileHandle, name: &str) -> Result<FileHandle>;
+    async fn lookup(&self, dir_handle: &FileHandle, name: &LookupName) -> Result<FileHandle>;
 
     /// Get file attributes
     ///
@@ -318,7 +327,7 @@ pub trait Filesystem: Send + Sync {
     async fn create(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
     ) -> Result<FileHandle>;
@@ -334,7 +343,7 @@ pub trait Filesystem: Send + Sync {
     async fn create_exclusive(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         owner: Option<Owner>,
         verifier: [u8; 8],
     ) -> Result<FileHandle>;
@@ -344,7 +353,7 @@ pub trait Filesystem: Send + Sync {
     /// # Arguments
     /// * `dir_handle` - Directory handle
     /// * `name` - Name of file to remove
-    async fn remove(&self, dir_handle: &FileHandle, name: &str) -> Result<()>;
+    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()>;
 
     /// Create a directory
     ///
@@ -361,7 +370,7 @@ pub trait Filesystem: Send + Sync {
     async fn mkdir(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
     ) -> Result<FileHandle>;
@@ -371,7 +380,7 @@ pub trait Filesystem: Send + Sync {
     /// # Arguments
     /// * `dir_handle` - Parent directory handle
     /// * `name` - Name of directory to remove
-    async fn rmdir(&self, dir_handle: &FileHandle, name: &str) -> Result<()>;
+    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()>;
 
     /// Rename a file or directory
     ///
@@ -383,9 +392,9 @@ pub trait Filesystem: Send + Sync {
     async fn rename(
         &self,
         from_dir_handle: &FileHandle,
-        from_name: &str,
+        from_name: &EntryName,
         to_dir_handle: &FileHandle,
-        to_name: &str,
+        to_name: &EntryName,
     ) -> Result<()>;
 
     /// Create a symbolic link
@@ -398,7 +407,7 @@ pub trait Filesystem: Send + Sync {
     async fn symlink(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         target: &str,
         owner: Option<Owner>,
     ) -> Result<FileHandle>;
@@ -425,7 +434,7 @@ pub trait Filesystem: Send + Sync {
         &self,
         file_handle: &FileHandle,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
     ) -> Result<FileHandle>;
 
     /// Commit cached data to stable storage
@@ -457,7 +466,7 @@ pub trait Filesystem: Send + Sync {
     async fn mknod(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         file_type: FileType,
         mode: u32,
         rdev: (u32, u32),

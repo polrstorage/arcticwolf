@@ -40,6 +40,15 @@ pub async fn handle_symlink(
         args.symlink.symlink_data.0
     );
 
+    // The name first, before the handle is looked at.
+    let name = match super::error::entry_name(&args.name.0, super::error::NameIn::Symlink) {
+        Ok(name) => name,
+        Err(status) => {
+            debug!("SYMLINK refused the name: {:?}", status);
+            return create_symlink_response(xid, status, None, None, None);
+        }
+    };
+
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
     // order. The attributes double as the pre-op view for wcc_data and
@@ -67,7 +76,7 @@ pub async fn handle_symlink(
     match filesystem
         .symlink(
             &args.where_dir.0,
-            &args.name.0,
+            &name,
             &args.symlink.symlink_data.0,
             Some(owner),
         )
@@ -109,7 +118,8 @@ pub async fn handle_symlink(
             // the message holds the name and the link text, which are the
             // client's to choose. A name that is taken is NFS3ERR_EXIST
             // whatever the link was to hold.
-            let status = super::error::backend_error_status(&e);
+            let status = super::error::too_long(&e)
+                .unwrap_or_else(|| super::error::backend_error_status(&e));
 
             // Get parent directory attributes for failure case
             let dir_attr = Some(NfsMessage::fsal_to_fattr3(&dir_before));
@@ -195,6 +205,7 @@ mod tests {
     use super::*;
     use crate::fsal::Filesystem;
     use crate::fsal::local::LocalFilesystem;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use tempfile::TempDir;
     use xdr_codec::Pack;
 
@@ -236,8 +247,10 @@ mod tests {
         let top = fs.root_file_handle();
         let directories = [
             top.clone(),
-            fs.lookup(&top, "not found").await.unwrap(),
-            fs.lookup(&top, "Permission denied").await.unwrap(),
+            fs.lookup(&top, &checked_lookup("not found")).await.unwrap(),
+            fs.lookup(&top, &checked_lookup("Permission denied"))
+                .await
+                .unwrap(),
         ];
 
         for dir in &directories {

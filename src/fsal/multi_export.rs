@@ -27,6 +27,7 @@ use crate::metrics::{ExportMetrics, ExportMetricsSnapshot};
 
 use super::handle::{FileHandle, FileHandleExt};
 use super::local::LocalFilesystem;
+use super::name::{EntryName, LookupName};
 use super::{
     DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem, FsStats,
     SquashPolicy,
@@ -750,7 +751,7 @@ impl Filesystem for MultiExportFilesystem {
     // the export's `errors` counter on an `Err` return. `read`/`write`
     // additionally credit `bytes_read`/`bytes_written` by the actual byte
     // count on success.
-    async fn lookup(&self, dir_handle: &FileHandle, name: &str) -> Result<FileHandle> {
+    async fn lookup(&self, dir_handle: &FileHandle, name: &LookupName) -> Result<FileHandle> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner.lookup(dir_handle, name).await;
         metrics.record_result(&r);
@@ -835,7 +836,7 @@ impl Filesystem for MultiExportFilesystem {
     async fn create(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         mode: u32,
         owner: Option<super::Owner>,
     ) -> Result<FileHandle> {
@@ -848,7 +849,7 @@ impl Filesystem for MultiExportFilesystem {
     async fn create_exclusive(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         owner: Option<super::Owner>,
         verifier: [u8; 8],
     ) -> Result<FileHandle> {
@@ -860,7 +861,7 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn remove(&self, dir_handle: &FileHandle, name: &str) -> Result<()> {
+    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner.remove(dir_handle, name).await;
         metrics.record_result(&r);
@@ -870,7 +871,7 @@ impl Filesystem for MultiExportFilesystem {
     async fn mkdir(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         mode: u32,
         owner: Option<super::Owner>,
     ) -> Result<FileHandle> {
@@ -880,7 +881,7 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn rmdir(&self, dir_handle: &FileHandle, name: &str) -> Result<()> {
+    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner.rmdir(dir_handle, name).await;
         metrics.record_result(&r);
@@ -890,9 +891,9 @@ impl Filesystem for MultiExportFilesystem {
     async fn rename(
         &self,
         from_dir_handle: &FileHandle,
-        from_name: &str,
+        from_name: &EntryName,
         to_dir_handle: &FileHandle,
-        to_name: &str,
+        to_name: &EntryName,
     ) -> Result<()> {
         let (inner, metrics) = self.inner_for_same_export_pair(
             from_dir_handle,
@@ -911,7 +912,7 @@ impl Filesystem for MultiExportFilesystem {
     async fn symlink(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         target: &str,
         owner: Option<super::Owner>,
     ) -> Result<FileHandle> {
@@ -932,7 +933,7 @@ impl Filesystem for MultiExportFilesystem {
         &self,
         file_handle: &FileHandle,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
     ) -> Result<FileHandle> {
         let (inner, metrics) =
             self.inner_for_same_export_pair(file_handle, dir_handle, "link", "file", "dir")?;
@@ -951,7 +952,7 @@ impl Filesystem for MultiExportFilesystem {
     async fn mknod(
         &self,
         dir_handle: &FileHandle,
-        name: &str,
+        name: &EntryName,
         file_type: FileType,
         mode: u32,
         rdev: (u32, u32),
@@ -978,6 +979,7 @@ mod tests {
     use super::*;
     use crate::config::{BackendConfig as ConfigBackend, DEFAULT_ANON_ID, Squash};
     use crate::fsal::handle::HANDLE_LEN;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -1108,6 +1110,54 @@ mod tests {
         assert_eq!(router.export_for_handle(&short), None);
     }
 
+    /// Two exports, one rooted inside the other (the configuration takes
+    /// that). Through the outer one the inner root is renamed away and
+    /// made again; through the inner one, `..` of its root is its root,
+    /// the new directory, and nothing of the outer export is reached.
+    #[tokio::test]
+    async fn the_parent_of_a_nested_export_root_is_that_root() {
+        let base = TempDir::new().unwrap();
+        let outer = base.path().join("outer");
+        std::fs::create_dir_all(outer.join("inner")).unwrap();
+        std::fs::write(outer.join("kept"), b"of the outer export").unwrap();
+        let router = MultiExportFilesystem::build_from_config(&[
+            export("/outer", 1, outer.clone(), false),
+            export("/inner", 2, outer.join("inner"), false),
+        ])
+        .unwrap();
+        let (outer_root, inner_root) = (
+            router.root_handle_for("/outer").unwrap(),
+            router.root_handle_for("/inner").unwrap(),
+        );
+        let up = checked_lookup("..");
+        assert_eq!(router.lookup(&inner_root, &up).await.unwrap(), inner_root);
+
+        let (inner, was) = (checked_entry("inner"), checked_entry("inner-was"));
+        router
+            .rename(&outer_root, &inner, &outer_root, &was)
+            .await
+            .unwrap();
+        router
+            .mkdir(&outer_root, &inner, 0o755, None)
+            .await
+            .unwrap();
+
+        let parent = router.lookup(&inner_root, &up).await.unwrap();
+        assert_eq!(parent, inner_root);
+        let attributes = router.getattr(&parent).await.unwrap();
+        let made = std::fs::metadata(outer.join("inner")).unwrap();
+        assert_eq!(
+            attributes.fileid,
+            std::os::unix::fs::MetadataExt::ino(&made)
+        );
+        let (listed, _) = router.readdir(&parent, 0, 100).await.unwrap();
+        assert!(listed.is_empty(), "{listed:?}");
+        let kept = router.lookup(&parent, &checked_lookup("kept")).await;
+        assert!(kept.is_err());
+        // And a second step up is the root again.
+        assert_eq!(router.lookup(&parent, &up).await.unwrap(), inner_root);
+    }
+
     #[tokio::test]
     async fn lookup_routes_to_inner_filesystem_by_handle_prefix() {
         let (router, data_dir, backup_dir) = build_two_export_router();
@@ -1120,8 +1170,14 @@ mod tests {
         let data_root = router.root_handle_for("/data").unwrap();
         let backup_root = router.root_handle_for("/backup").unwrap();
 
-        let from_data = router.lookup(&data_root, "hello.txt").await.unwrap();
-        let from_backup = router.lookup(&backup_root, "hello.txt").await.unwrap();
+        let from_data = router
+            .lookup(&data_root, &checked_lookup("hello.txt"))
+            .await
+            .unwrap();
+        let from_backup = router
+            .lookup(&backup_root, &checked_lookup("hello.txt"))
+            .await
+            .unwrap();
 
         assert_eq!(from_data.as_slice().export_uid(), Some(1));
         assert_eq!(from_backup.as_slice().export_uid(), Some(2));
@@ -1138,7 +1194,7 @@ mod tests {
         let (router, _data, _backup) = build_two_export_router();
         let short: FileHandle = vec![0u8; 3];
         let err = router
-            .lookup(&short, "anything")
+            .lookup(&short, &checked_lookup("anything"))
             .await
             .expect_err("must fail");
         // Substring "Invalid handle" is what the NFS handler matchers in
@@ -1154,7 +1210,7 @@ mod tests {
         let mut bogus = vec![0u8; HANDLE_LEN];
         bogus[..4].copy_from_slice(&999u32.to_be_bytes());
         let err = router
-            .lookup(&bogus, "anything")
+            .lookup(&bogus, &checked_lookup("anything"))
             .await
             .expect_err("must fail");
         assert!(err.to_string().contains("Invalid handle"), "got: {err}");
@@ -1167,7 +1223,7 @@ mod tests {
         let from = router.root_handle_for("/data").unwrap();
         let to = router.root_handle_for("/backup").unwrap();
         let err = router
-            .rename(&from, "a", &to, "b")
+            .rename(&from, &checked_entry("a"), &to, &checked_entry("b"))
             .await
             .expect_err("must fail");
         assert!(err.to_string().contains("cross-device"), "got: {err}");
@@ -1191,7 +1247,7 @@ mod tests {
         let file = router.root_handle_for("/data").unwrap();
         let dir = router.root_handle_for("/backup").unwrap();
         let err = router
-            .link(&file, &dir, "alias")
+            .link(&file, &dir, &checked_entry("alias"))
             .await
             .expect_err("must fail");
         assert!(err.to_string().contains("cross-device"), "got: {err}");

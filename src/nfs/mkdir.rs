@@ -41,6 +41,15 @@ pub async fn handle_mkdir(
         args.name.0
     );
 
+    // The name first, before the handle is looked at.
+    let name = match super::error::entry_name(&args.name.0, super::error::NameIn::Mkdir) {
+        Ok(name) => name,
+        Err(status) => {
+            debug!("MKDIR refused the name: {:?}", status);
+            return create_mkdir_response(xid, status, None, None, None);
+        }
+    };
+
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
     // order. The attributes double as the pre-op view for ownership
@@ -72,7 +81,7 @@ pub async fn handle_mkdir(
     let owner =
         super::access_check::owner_for_new(filesystem, &args.where_dir.0, &dir_before, cred);
     match filesystem
-        .mkdir(&args.where_dir.0, &args.name.0, mode, Some(owner))
+        .mkdir(&args.where_dir.0, &name, mode, Some(owner))
         .await
     {
         Ok(new_dir_handle) => {
@@ -130,6 +139,9 @@ pub async fn handle_mkdir(
                     nfsstat3::NFS3ERR_IO
                 }
             };
+            // A name too long for the filesystem is NAMETOOLONG, whatever
+            // the message says.
+            let status = super::error::too_long(&e).unwrap_or(status);
 
             // Try to get current parent directory attributes for wcc_data
             let dir_after = filesystem

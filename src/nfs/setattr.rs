@@ -218,6 +218,7 @@ pub async fn handle_setattr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use crate::fsal::{BackendConfig, Filesystem};
     use std::fs;
     use tempfile::TempDir;
@@ -237,7 +238,10 @@ mod tests {
 
         // Get file handle and current ctime for guard
         let root_handle = fs.root_file_handle();
-        let file_handle = fs.lookup(&root_handle, "truncate_test.txt").await.unwrap();
+        let file_handle = fs
+            .lookup(&root_handle, &checked_lookup("truncate_test.txt"))
+            .await
+            .unwrap();
         let before_attrs = fs.getattr(&file_handle).await.unwrap();
 
         // Serialize SETATTR3args to truncate to 5 bytes
@@ -297,7 +301,10 @@ mod tests {
 
         // Get file handle and current ctime for guard
         let root_handle = fs.root_file_handle();
-        let file_handle = fs.lookup(&root_handle, "mode_test.txt").await.unwrap();
+        let file_handle = fs
+            .lookup(&root_handle, &checked_lookup("mode_test.txt"))
+            .await
+            .unwrap();
         let before_attrs = fs.getattr(&file_handle).await.unwrap();
 
         // Serialize SETATTR3args to set mode to 0644
@@ -411,7 +418,7 @@ mod tests {
         let target = temp_dir.path().join("target");
         fs::write(&target, b"all of it").unwrap();
         let link = fs
-            .symlink(&root_handle, "link", "target", None)
+            .symlink(&root_handle, &checked_entry("link"), "target", None)
             .await
             .unwrap();
         // Truncation is refused to no one for want of permission here:
@@ -428,7 +435,10 @@ mod tests {
         }
 
         // The file itself is cut by the same request.
-        let file = fs.lookup(&root_handle, "target").await.unwrap();
+        let file = fs
+            .lookup(&root_handle, &checked_lookup("target"))
+            .await
+            .unwrap();
         let args = mode_and_size_args(&file, None, Some(3));
         let reply = handle_setattr(2, &args, fs.as_ref(), &Credentials::root())
             .await
@@ -459,7 +469,14 @@ mod tests {
 
         let pipe = FileType::NamedPipe;
         let fifo = fs
-            .mknod(&root_handle, "fifo", pipe, 0o666, (0, 0), None)
+            .mknod(
+                &root_handle,
+                &checked_entry("fifo"),
+                pipe,
+                0o666,
+                (0, 0),
+                None,
+            )
             .await
             .unwrap();
         let args = mode_and_size_args(&fifo, None, Some(0));
@@ -495,7 +512,7 @@ mod tests {
         fs::write(&target, b"data").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
         let link = fs
-            .symlink(&root_handle, "link", "target", None)
+            .symlink(&root_handle, &checked_entry("link"), "target", None)
             .await
             .unwrap();
         let modes = || {
@@ -517,7 +534,10 @@ mod tests {
             assert_eq!(modes(), before);
         }
 
-        let file = fs.lookup(&root_handle, "target").await.unwrap();
+        let file = fs
+            .lookup(&root_handle, &checked_lookup("target"))
+            .await
+            .unwrap();
         let args = mode_and_size_args(&file, Some(0o644), None);
         let reply = handle_setattr(2, &args, fs.as_ref(), &Credentials::root())
             .await
@@ -537,7 +557,10 @@ mod tests {
         let link = temp_dir.path().join("dangle");
         std::os::unix::fs::symlink("/nowhere", &link).unwrap();
         let root_handle = fs.root_file_handle();
-        let handle = fs.lookup(&root_handle, "dangle").await.unwrap();
+        let handle = fs
+            .lookup(&root_handle, &checked_lookup("dangle"))
+            .await
+            .unwrap();
         let owner = fs::symlink_metadata(&link).unwrap().uid();
         let stranger = Credentials::sys(owner.wrapping_add(1).max(1), 65000);
 

@@ -75,6 +75,7 @@ pub async fn handle_getattr(
 mod tests {
     use super::*;
     use crate::fsal::BackendConfig;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -146,9 +147,9 @@ mod tests {
         };
         let fs = config.create_filesystem(1).unwrap();
         let root = fs.root_file_handle();
-        let file = fs.lookup(&root, "file").await.unwrap();
-        let dir = fs.lookup(&root, "dir").await.unwrap();
-        let entry = fs.lookup(&dir, "entry").await.unwrap();
+        let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
+        let dir = fs.lookup(&root, &checked_lookup("dir")).await.unwrap();
+        let entry = fs.lookup(&dir, &checked_lookup("entry")).await.unwrap();
         let ok = nfsstat3::NFS3_OK as i32;
         assert_eq!(getattr_status(fs.as_ref(), entry.clone()).await, ok);
 

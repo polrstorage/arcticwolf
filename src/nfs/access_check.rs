@@ -28,7 +28,9 @@
 // its regular files `NFS3ERR_NOTDIR`: what is wrong with the request
 // whatever the export allows.
 
-use crate::fsal::{ExportRegistry, FileAttributes, FileHandle, NfsBackend, Owner, Requires};
+use crate::fsal::{
+    EntryName, ExportRegistry, FileAttributes, FileHandle, LookupName, NfsBackend, Owner, Requires,
+};
 use crate::protocol::v3::nfs::nfsstat3;
 use crate::rpc::auth::Credentials;
 
@@ -200,11 +202,13 @@ pub fn owner_for_new(
 /// the directory's owner or root (`NFS3ERR_PERM` otherwise). `dir_attrs`
 /// are the ones [`require`] already fetched. An entry that cannot be
 /// looked up passes, so the backend call reports `NFS3ERR_NOENT` itself.
+/// `name` is checked: `.` and `..` never get here, so the rule is about
+/// an entry of the directory and nothing else.
 pub async fn check_sticky(
     backend: &dyn NfsBackend,
     dir_handle: &FileHandle,
     dir_attrs: &FileAttributes,
-    name: &str,
+    name: &EntryName,
     cred: &Credentials,
 ) -> Result<(), nfsstat3> {
     if dir_attrs.mode & 0o1000 == 0 {
@@ -214,7 +218,8 @@ pub async fn check_sticky(
     if who.is_superuser() || dir_attrs.uid == who.uid {
         return Ok(());
     }
-    let Ok(child) = backend.lookup(dir_handle, name).await else {
+    let entry = LookupName::Entry(name.clone());
+    let Ok(child) = backend.lookup(dir_handle, &entry).await else {
         return Ok(());
     };
     match backend.getattr(&child).await {
@@ -229,6 +234,7 @@ mod tests {
     use super::*;
     use crate::config::{BackendConfig as ConfigBackend, DEFAULT_ANON_ID, ExportConfig, Squash};
     use crate::fsal::MultiExportFilesystem;
+    use crate::fsal::name::{checked_entry, checked_lookup};
     use tempfile::TempDir;
 
     fn export(name: &str, uid: u32, path: std::path::PathBuf, read_only: bool) -> ExportConfig {
@@ -403,7 +409,7 @@ mod tests {
         )])
         .unwrap();
         let root_h = router.root_handle_for("/data").unwrap();
-        let f = crate::fsal::Filesystem::lookup(&router, &root_h, "f")
+        let f = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("f"))
             .await
             .unwrap();
         // `cargo test` runs as root inside the build container, where the
@@ -522,10 +528,10 @@ mod tests {
         )])
         .unwrap();
         let root_h = router.root_handle_for("/data").unwrap();
-        let f = crate::fsal::Filesystem::lookup(&router, &root_h, "f")
+        let f = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("f"))
             .await
             .unwrap();
-        let l = crate::fsal::Filesystem::lookup(&router, &root_h, "l")
+        let l = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("l"))
             .await
             .unwrap();
         let owner = std::fs::metadata(data.path().join("f")).unwrap().uid_of();
@@ -626,13 +632,16 @@ mod tests {
             }
         );
         router
-            .create(&root_h, "plain", 0o644, Some(owner))
+            .create(&root_h, &checked_entry("plain"), 0o644, Some(owner))
             .await
             .unwrap();
         let m = std::fs::metadata(data.path().join("plain")).unwrap();
         assert_eq!((m.uid(), m.gid()), (1000, 100));
 
-        let sgid_h = router.lookup(&root_h, "sgid").await.unwrap();
+        let sgid_h = router
+            .lookup(&root_h, &checked_lookup("sgid"))
+            .await
+            .unwrap();
         let sgid_attrs = router.getattr(&sgid_h).await.unwrap();
         let owner = owner_for_new(&router, &sgid_h, &sgid_attrs, &cred);
         assert_eq!(
@@ -643,7 +652,7 @@ mod tests {
             }
         );
         router
-            .create(&sgid_h, "inherits", 0o644, Some(owner))
+            .create(&sgid_h, &checked_entry("inherits"), 0o644, Some(owner))
             .await
             .unwrap();
         let m = std::fs::metadata(data.path().join("sgid/inherits")).unwrap();
@@ -668,10 +677,10 @@ mod tests {
         )])
         .unwrap();
         let root_h = router.root_handle_for("/data").unwrap();
-        let dir = crate::fsal::Filesystem::lookup(&router, &root_h, "dir")
+        let dir = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("dir"))
             .await
             .unwrap();
-        let entry = crate::fsal::Filesystem::lookup(&router, &dir, "entry")
+        let entry = crate::fsal::Filesystem::lookup(&router, &dir, &checked_lookup("entry"))
             .await
             .unwrap();
         let root = Credentials::root();
@@ -812,11 +821,16 @@ mod tests {
         }])
         .unwrap();
         let root = router.root_handle_for("/data").unwrap();
-        let lookup = |name: &'static str| crate::fsal::Filesystem::lookup(&router, &root, name);
         let (file, dir, link) = (
-            lookup("file").await.unwrap(),
-            lookup("dir").await.unwrap(),
-            lookup("link").await.unwrap(),
+            crate::fsal::Filesystem::lookup(&router, &root, &checked_lookup("file"))
+                .await
+                .unwrap(),
+            crate::fsal::Filesystem::lookup(&router, &root, &checked_lookup("dir"))
+                .await
+                .unwrap(),
+            crate::fsal::Filesystem::lookup(&router, &root, &checked_lookup("link"))
+                .await
+                .unwrap(),
         );
         let owner = std::fs::metadata(data.path()).unwrap().uid_of();
         let callers = [

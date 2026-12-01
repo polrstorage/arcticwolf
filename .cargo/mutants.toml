@@ -3,12 +3,19 @@
 # exclude_re lists mutants no test can catch because they change nothing.
 # Each entry says why. `make guards` shows additions to this file.
 
+# The test timeout of a mutant is the unmutated run's test time (1s) times
+# five, and never less than this. cargo-mutants' own minimum, 20s, is too
+# tight on a busy machine: in three runs made two at a time (up to four
+# builds and four test runs on four CPUs) the unit tests of mutants that
+# each take 1s alone took up to 35s, and three such mutants were reported
+# TIMEOUT though every one is caught in 1s by itself, idle or beside a
+# build. 60s is the slowest seen with room to spare (1.7 times); a mutant
+# that really hangs is still stopped, a minute in.
+minimum_test_timeout = 60
+
 exclude_re = [
     # perm::MODIFY_ENTRIES is WRITE | EXEC. The two are different bits, so
     # `^` gives the same value as `|`. Mutants inside a function end with
     # " in <function>"; the `$` keeps this entry to the constant.
     'src/nfs/perm\.rs:\d+:\d+: replace \| with \^$',
-    # Pinned::open opens with `O_PATH | O_NOFOLLOW`. The two are different
-    # bits, so `^` gives the same value as `|`.
-    'src/fsal/local/mod\.rs:\d+:\d+: replace \| with \^ in Pinned::open$',
 ]

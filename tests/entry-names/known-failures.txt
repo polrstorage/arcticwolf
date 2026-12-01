@@ -1,0 +1,8 @@
+# Checks of the entry name table that fail on today's server, one per
+# line:
+#
+#   <procedure> <argument> <name> <caller> <check>
+#
+# src/nfs/entry_names.rs fails when a failing check is missing from this
+# list, and when a listed check passes: delete its line in the change that
+# fixes it. README.md beside this file explains the five fields.

@@ -1,0 +1,98 @@
+// What can only be done to an object held through /proc/self/fd
+//
+// Everything the backend does to an object it holds goes through the
+// descriptor, with a call that takes one (`fstat`, `fchownat`,
+// `readlinkat`, `fstatvfs`, and the `*at` calls on the entries of a
+// directory). Three things have no such call for an `O_PATH` descriptor
+// to a process without `CAP_DAC_READ_SEARCH`:
+//
+// - opening the object again to read or write it: `open(2)` on `O_PATH`
+//   says the descriptor itself cannot be read or written, and `openat`
+//   with an empty path does not exist (`open_by_handle_at` does it, with
+//   the capability);
+// - setting its mode: `fchmod(2)` refuses an `O_PATH` descriptor, and
+//   `fchmodat(2)` takes `AT_EMPTY_PATH` only from Linux 6.6 on;
+// - giving it a second name: `linkat(2)` with `AT_EMPTY_PATH` needs
+//   `CAP_DAC_READ_SEARCH` (`link(2)`).
+//
+// For those, and for nothing else, the object is reached by the path
+// `/proc/self/fd/N` of its descriptor. The kernel does not walk that path
+// like another: it goes straight to the object the descriptor holds, and
+// stops there even when that is a symbolic link. Those paths mean
+// something only while the descriptor is open, so each is used inside the
+// function that is given the object held.
+//
+// They are all here, so that a backend with the capability and the
+// kernel's file handles can replace them in one place. The startup check
+// (`check`) stays as long as any of them does.
+
+use std::fs;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::PathBuf;
+
+use rustix::fs::{AtFlags, CWD};
+
+use super::Pinned;
+use crate::fsal::name::EntryName;
+
+/// The path of the object `held` holds, for the three calls below.
+fn path_of(held: &Pinned) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", held.fd().as_raw_fd()))
+}
+
+/// Make sure the path of an object held leads to that object: that
+/// `/proc` is mounted here and its `fd` entries lead where they say.
+/// Opening a file for I/O, setting a mode and making a hard link rest on
+/// it.
+pub(super) fn check(held: &Pinned) -> io::Result<()> {
+    let path = path_of(held);
+    let reached = fs::metadata(&path)?;
+    let meta = held.meta();
+    if (reached.dev(), reached.ino()) != (meta.dev(), meta.ino()) {
+        return Err(io::Error::other(format!(
+            "{:?} is not the object it was opened for",
+            path
+        )));
+    }
+    Ok(())
+}
+
+/// What a regular file is opened for (`calls::open_regular`).
+pub(in crate::fsal::local) enum Access {
+    Read,
+    Write,
+}
+
+/// Open the regular file `held` holds for reading or for writing.
+/// Nothing but a regular file, which the caller has made sure of, is
+/// opened this way: anything else could block (a FIFO) or act (a device).
+pub(super) fn reopen(held: &Pinned, access: Access) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    match access {
+        Access::Read => options.read(true),
+        Access::Write => options.write(true),
+    };
+    options.open(path_of(held))
+}
+
+/// Set the mode of the object `held` holds, which is no symbolic link.
+pub(super) fn set_mode(held: &Pinned, mode: u32) -> io::Result<()> {
+    fs::set_permissions(path_of(held), fs::Permissions::from_mode(mode))
+}
+
+/// Give the object `held` holds the second name `name` in the directory
+/// `dir` holds. `AT_SYMLINK_FOLLOW` takes the kernel from the path to the
+/// object held, and no further: a symbolic link gets the name itself, not
+/// what it points at.
+pub(super) fn link(held: &Pinned, dir: &Pinned, name: &EntryName) -> io::Result<()> {
+    rustix::fs::linkat(
+        CWD,
+        path_of(held).as_path(),
+        dir.fd(),
+        name.as_str(),
+        AtFlags::SYMLINK_FOLLOW,
+    )?;
+    Ok(())
+}

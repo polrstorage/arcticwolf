@@ -82,7 +82,8 @@ report "Entries added to the lists of tolerated failures and gaps" \
   "$(changed_lines + '^.[^#]' \
     ci/nfstest-posix.known-failures \
     tests/rfc1813/known-gaps.txt tests/rfc1813/exempt.txt \
-    tests/handle-object-types/known-failures.txt)"
+    tests/handle-object-types/known-failures.txt \
+    tests/entry-names/known-failures.txt)"
 report "Mutants excluded from mutation testing" \
   "$(
     changed_lines + '^.[^#]' .cargo/mutants.toml
@@ -94,7 +95,7 @@ report "RFC 1813 status table changed" \
 report "Checks, runners and workflows changed" \
   "$(tree_diff --stat "${base}" -- \
     tests/test_architecture.rs tests/test_rfc1813_coverage.rs \
-    src/nfs/handle_object_types.rs \
+    src/nfs/handle_object_types.rs src/nfs/entry_names.rs \
     ci .github/workflows Makefile Earthfile)"
 
 if [ "${found}" -eq 0 ]; then
