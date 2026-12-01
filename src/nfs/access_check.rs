@@ -481,8 +481,11 @@ mod tests {
             .unwrap_err(),
             nfsstat3::NFS3ERR_ACCES
         );
-        // Unknown handles are stale, not a permission problem.
-        let bogus: FileHandle = vec![0xff; 32];
+        // Unknown handles are stale, not a permission problem: one of the
+        // format whose uid names no export. (Bytes of no format at all are
+        // malformed, BADHANDLE.)
+        let mut bogus: FileHandle = vec![0xff; 32];
+        bogus[4] = 1;
         let root = Credentials::root();
         assert_eq!(
             require(

@@ -8,7 +8,7 @@
 
 use std::io::ErrorKind;
 
-use crate::fsal::{EntryName, LookupName, NameRefused, Refusal};
+use crate::fsal::{EntryName, HandleError, LookupName, NameRefused, Refusal, Unusable};
 use crate::protocol::v3::nfs::nfsstat3;
 
 /// The status for an operation the backend could not carry out.
@@ -50,10 +50,14 @@ pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
     }
 }
 
-/// Classify a failure to fetch what a handle names as `NFS3ERR_STALE` or
-/// `NFS3ERR_IO`: for `getattr` and `fs_stats`, the two fetches that take
-/// any kind of object, which is how GETATTR answers and how every gate
-/// first meets a handle.
+/// Classify a failure to fetch what a handle names as `NFS3ERR_BADHANDLE`,
+/// `NFS3ERR_STALE` or `NFS3ERR_IO`: for `getattr` and `fs_stats`, the two
+/// fetches that take any kind of object, which is how GETATTR answers and
+/// how every gate first meets a handle.
+///
+/// A handle that reaches no object, as the backend says by its type, is
+/// answered by why ([`handle_status`]); what follows is for every other
+/// failure.
 ///
 /// `NFS3ERR_STALE` when the object the handle names is gone: "The file
 /// referred to by that file handle no longer exists or access to it has
@@ -80,10 +84,15 @@ pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
 /// Walks the anyhow error chain looking for a `std::io::Error` so callers
 /// like `LocalFilesystem::getattr` — which wrap the underlying io error in
 /// a context string that does not contain "not found" — are classified
-/// by its kind. Falls back to substring matching for FSAL-internal anyhow
-/// errors (e.g. the router's "Invalid handle: stale export uid X") that
-/// don't carry an io::Error.
+/// by its kind. Falls back to substring matching for an error that is
+/// neither a [`HandleError`] nor carries an io::Error; no error of this
+/// server's backends is such an error today (the router and the local
+/// backend refuse a handle with a `HandleError`), so the fallback is
+/// there only for a backend that says a stale handle in words alone.
 pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
+    if let Some(status) = handle_status(e) {
+        return status;
+    }
     for cause in e.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             return match io_err.kind() {
@@ -102,19 +111,37 @@ pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
     }
 }
 
-/// `NFS3ERR_STALE` when the backend failed because the object a handle
-/// names is gone (`ESTALE`, the OS error kind `StaleNetworkFileHandle`,
-/// which `open_by_handle_at(2)` gives for it), and `None` for any other
-/// failure. The dispatcher answers every request that met one with it
-/// (`super::stale`): "The file referred to by that file handle no longer
-/// exists or access to it has been revoked" (RFC 1813 section 2.6);
-/// nfsd's `nfserrno` answers `ESTALE` with `nfserr_stale`.
-pub(crate) fn gone(e: &anyhow::Error) -> Option<nfsstat3> {
-    let gone = e
-        .chain()
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .any(|io| io.kind() == ErrorKind::StaleNetworkFileHandle);
-    gone.then_some(nfsstat3::NFS3ERR_STALE)
+/// The status of a request that failed because a handle reaches no
+/// object, by why ([`HandleError`], the FSAL's own type: never the words),
+/// and `None` for any other failure. The dispatcher answers every request
+/// that met one on a handle the client sent with it (`super::stale`), and
+/// [`classify_handle_error`] too. Each with its basis:
+///
+/// - [`Unusable::Malformed`]: `NFS3ERR_BADHANDLE`, "Illegal NFS file
+///   handle. The file handle failed internal consistency checks" (RFC
+///   1813 section 2.6). nfsd answers `nfserr_badhandle` for a handle of
+///   another version or too short for its header (`nfsd_set_fh_dentry`,
+///   nfsfh.c), before it looks for the export.
+/// - [`Unusable::NotOurs`]: `NFS3ERR_STALE`. The RFC does not say what a
+///   handle the server never issued is; nfsd answers an export it cannot
+///   find `nfserr_stale` (`rqst_exp_find` giving `-ENOENT`, the same
+///   function), and its opt-in `sign_fh` a signature that does not
+///   verify NFS[34]ERR_STALE (`Documentation/filesystems/nfs/exporting.rst`).
+///   A handle signed with a key the server no longer has, or for an
+///   export root that changed, is one of these, and a client told STALE
+///   gives it up, as it should.
+/// - [`Unusable::Gone`]: `NFS3ERR_STALE`, "The file referred to by that
+///   file handle no longer exists or access to it has been revoked" (RFC
+///   1813 section 2.6); nfsd turns a handle it cannot decode into
+///   `-ESTALE`, `nfserr_stale`.
+///
+/// The match has no catch-all: a fourth reason is one this does not
+/// compile without.
+pub(crate) fn handle_status(e: &anyhow::Error) -> Option<nfsstat3> {
+    HandleError::of(e).map(|why| match why {
+        Unusable::Malformed => nfsstat3::NFS3ERR_BADHANDLE,
+        Unusable::NotOurs | Unusable::Gone => nfsstat3::NFS3ERR_STALE,
+    })
 }
 
 /// The procedures that take the name of an entry (RFC 1813 section 3.2).
@@ -134,9 +161,16 @@ pub(crate) enum NameIn {
 /// The name of an entry `procedure` was given, checked; or, when it is no
 /// name of an entry, the status `procedure` answers for it. Every handler
 /// that takes a name calls this (or [`lookup_name`]) first, before it
-/// looks at a handle: the backend is only ever given a checked name. That
-/// is nfsd's order too: it refuses a name while decoding the arguments,
-/// or with `isdotent` before `fh_verify`; RFC 1813 gives no order.
+/// looks at a handle: the backend is only ever given a checked name. So a
+/// refused name is answered before a malformed or stale handle (LOOKUP of
+/// `a/b` is ACCES, CREATE of `.` EXIST, RENAME or LINK of `.` INVAL,
+/// whatever the handle). RFC 1813 gives no order. nfsd refuses an empty
+/// name, a `/` or a NUL while decoding the arguments, before any handle;
+/// for `.` and `..` in RENAME and LINK it verifies both handles first
+/// (`nfsd_rename`, vfs.c:1816-1830, and `nfsd_link`, vfs.c:1719-1732:
+/// `fh_verify` of each, then `isdotent`), so there a request with a bad
+/// handle and a dot name gets the handle's status from nfsd and the
+/// name's here. The order was decided with the name checks, and is kept.
 ///
 /// What a refused name is answered, with its basis. The project's rule is
 /// RFC 1813 first, and Linux nfsd (v6.12) where the RFC is silent.
@@ -348,6 +382,38 @@ mod tests {
             classify_handle_error(&anyhow::anyhow!("spawn_blocking failed")),
             nfsstat3::NFS3ERR_IO
         );
+    }
+
+    /// A handle that reaches no object is answered by why, whatever its
+    /// words and whatever context is around it: malformed is BADHANDLE,
+    /// not ours and gone are STALE; any other failure is none of these.
+    #[test]
+    fn a_handle_is_answered_by_why_it_reaches_nothing() {
+        use std::io;
+        let cases = [
+            (
+                HandleError::malformed("permission denied"),
+                nfsstat3::NFS3ERR_BADHANDLE,
+            ),
+            (
+                HandleError::not_ours("permission denied"),
+                nfsstat3::NFS3ERR_STALE,
+            ),
+            (
+                HandleError::gone(io::Error::from(ErrorKind::PermissionDenied)),
+                nfsstat3::NFS3ERR_STALE,
+            ),
+        ];
+        for (error, status) in cases {
+            let error = anyhow::Error::new(error).context("Cannot use it");
+            assert_eq!(handle_status(&error), Some(status), "{error:#}");
+            assert_eq!(classify_handle_error(&error), status, "{error:#}");
+        }
+        let raw = anyhow::Error::from(io::Error::from(ErrorKind::StaleNetworkFileHandle));
+        assert_eq!(handle_status(&raw), Some(nfsstat3::NFS3ERR_STALE));
+        let other = anyhow::Error::from(io::Error::from(ErrorKind::NotFound));
+        assert_eq!(handle_status(&other), None);
+        assert_eq!(handle_status(&anyhow::anyhow!("Invalid handle")), None);
     }
 
     #[test]

@@ -1,24 +1,28 @@
-// A handle the client sent whose object is gone is NFS3ERR_STALE,
-// wherever in a handler that turns out
+// A handle the client sent that reaches no object is NFS3ERR_BADHANDLE or
+// NFS3ERR_STALE, wherever in a handler that turns out
 //
-// RFC 1813 2.6: NFS3ERR_STALE, "The file referred to by that file handle
-// no longer exists or access to it has been revoked"; nfsd's `nfserrno`
-// answers `ESTALE` with it. The backend says a gone object by an OS error
-// of kind `StaleNetworkFileHandle` (`ESTALE` from `open_by_handle_at(2)`),
-// at whatever call of a request meets it: the handler's first GETATTR,
-// or the operation itself when the object is removed in between. Each
-// handler chooses its own status for a failure, many by the words of the
-// error, and would answer that IO or NOENT. So the dispatcher watches the
-// backend calls of the request instead (`Watched`), and when one of them
-// failed that way ON A HANDLE THE CLIENT SENT (one that is in the
+// The backend says a handle that reaches no object by the FSAL's own type
+// (`crate::fsal::HandleError`), which says why: malformed, not ours, or
+// its object gone (`HandleError::of` reads the OS's `ESTALE`, from any
+// call, as gone). `super::error::handle_status` gives the status of each,
+// with its basis: malformed is NFS3ERR_BADHANDLE (RFC 1813 2.6, "failed
+// internal consistency checks"), the other two NFS3ERR_STALE. That error
+// comes from whatever call of a request meets it: the handler's first
+// GETATTR, or the operation itself when the object is removed in between.
+// Each handler chooses its own status for a failure, many by the words of
+// the error, and would answer that IO or NOENT. So the dispatcher watches
+// the backend calls of the request instead (`Watched`), and when one of
+// them failed that way ON A HANDLE THE CLIENT SENT (one that is in the
 // request's arguments), and the handler answered with an error status,
-// that status is NFS3ERR_STALE. A handle the handler made itself (the
-// handle of an entry it looked up) is not the client's: its object going
-// away says nothing of the handles the client holds, and STALE would make
-// a client drop a good one. One place, for every procedure. A handle
-// counts as sent when its bytes are found in the raw arguments, so a
-// client that appends a handle after its real arguments can change the
-// status of its own reply, and of nothing else.
+// that status is the one the first such failure has. A handle the handler
+// made itself (the handle of an entry it looked up) is not the client's:
+// its object going away says nothing of the handles the client holds, and
+// STALE would make a client drop a good one. One place, for every
+// procedure, and for every place a handle goes (RENAME and LINK take two:
+// the first that failed is answered, which is the one the handler asked
+// of first). A handle counts as sent when its bytes are found in the raw
+// arguments, so a client that appends a handle after its real arguments
+// can change the status of its own reply, and of nothing else.
 //
 // Every NFSv3 result is a union on its status whose error arms all have
 // the same shape (`default: ...resfail`), so the status word of an error
@@ -31,15 +35,16 @@
 // are not uniform (SETATTR4res carries `attrsset` in every arm, LOCK4res
 // has a DENIED arm with data, and a COMPOUND carries the failing status
 // twice, in the operation's result and in the COMPOUND's own). There the
-// operation's status has to be chosen when it is made. The same result
-// without rewriting bytes would come from the backend's error saying
-// which handle argument was gone (a typed error, the FSAL's own, carried
-// from `pin`), which every handler would then answer STALE by kind; that
-// is the conversion of the handlers this file stands in for.
+// operation's status has to be chosen when it is made, from the typed
+// error the backend gives (`HandleError::of`): which is what every
+// handler here should answer from too, by `handle_status`, once it is
+// converted; then this file goes. BADHANDLE made it rewrite one status
+// more, and no more than that: which status is the typed error's, and
+// nothing here knows a reason of its own.
 
 use anyhow::Result;
 use async_trait::async_trait;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
@@ -48,14 +53,15 @@ use crate::fsal::{
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
-/// `backend`, with a note of whether a call of the request met a gone
-/// object through a handle the client sent.
+/// `backend`, with a note of the first call of the request that failed
+/// because a handle the client sent reaches no object: the status that
+/// failure is answered with.
 pub(crate) struct Watched<'a> {
     backend: &'a dyn NfsBackend,
     /// The request's arguments, as they came: what tells a handle the
     /// client sent from one a handler made.
     arguments: &'a [u8],
-    met_gone: AtomicBool,
+    met: OnceLock<nfsstat3>,
 }
 
 impl<'a> Watched<'a> {
@@ -63,7 +69,7 @@ impl<'a> Watched<'a> {
         Self {
             backend,
             arguments,
-            met_gone: AtomicBool::new(false),
+            met: OnceLock::new(),
         }
     }
 
@@ -80,24 +86,26 @@ impl<'a> Watched<'a> {
             .any(|window| window == encoded.as_slice())
     }
 
-    /// `done`, a call on `handles`, noting whether it failed because an
-    /// object is gone, when one of `handles` is a handle the client sent.
+    /// `done`, a call on `handles`, noting the status of its failure when
+    /// it failed because a handle reaches no object and one of `handles`
+    /// is a handle the client sent; the first such failure of the request
+    /// is the one kept.
     fn note<T>(&self, done: Result<T>, handles: &[&FileHandle]) -> Result<T> {
         if let Err(error) = &done
-            && super::error::gone(error).is_some()
+            && let Some(status) = super::error::handle_status(error)
             && handles.iter().any(|handle| self.sent(handle))
         {
-            self.met_gone.store(true, Ordering::Relaxed);
+            let _first = self.met.set(status);
         }
         done
     }
 
     /// `reply`, a whole RPC reply as a handler made it, with its status
-    /// made NFS3ERR_STALE when a call of the request met a gone object and
-    /// the handler answered an error.
+    /// made the noted one when a call of the request failed on a handle
+    /// the client sent and the handler answered an error.
     pub(crate) fn answer(&self, mut reply: bytes::BytesMut) -> bytes::BytesMut {
-        if self.met_gone.load(Ordering::Relaxed) {
-            restale(&mut reply);
+        if let Some(&status) = self.met.get() {
+            restatus(&mut reply, status);
         }
         reply
     }
@@ -109,9 +117,9 @@ impl<'a> Watched<'a> {
 /// `RpcMessage::create_success_reply_with_data` writes.
 const HEADER_WORDS: usize = 6;
 
-/// Make the status of `reply` NFS3ERR_STALE, if it is a reply of the shape
+/// Make the status of `reply` `status`, if it is a reply of the shape
 /// above whose status is an error. Anything else is left as it is.
-fn restale(reply: &mut [u8]) {
+fn restatus(reply: &mut [u8], status: nfsstat3) {
     let word = |reply: &[u8], at: usize| {
         reply
             .get(at * 4..at * 4 + 4)
@@ -127,9 +135,9 @@ fn restale(reply: &mut [u8]) {
     match word(reply, HEADER_WORDS) {
         Some(0) | None => {}
         Some(_) => {
-            let stale = (nfsstat3::NFS3ERR_STALE as u32).to_be_bytes();
-            if let Some(status) = reply.get_mut(HEADER_WORDS * 4..HEADER_WORDS * 4 + 4) {
-                status.copy_from_slice(&stale);
+            let word = (status as u32).to_be_bytes();
+            if let Some(at) = reply.get_mut(HEADER_WORDS * 4..HEADER_WORDS * 4 + 4) {
+                at.copy_from_slice(&word);
             }
         }
     }
@@ -336,13 +344,16 @@ mod tests {
     }
 
     /// Only the status of an accepted, successful reply with an empty
-    /// verifier and an error status is made STALE; what follows it, an OK
-    /// reply, and a reply of any other shape are left as they are.
+    /// verifier and an error status is made the one given; what follows
+    /// it, an OK reply, and a reply of any other shape are left as they
+    /// are.
     #[test]
     fn only_an_error_status_is_made_stale() {
         let mut io = reply(&[7, 1, 0, 0, 0, 0, 5, 0xabcd]);
-        restale(&mut io);
+        restatus(&mut io, nfsstat3::NFS3ERR_STALE);
         assert_eq!(io, reply(&[7, 1, 0, 0, 0, 0, 70, 0xabcd]));
+        restatus(&mut io, nfsstat3::NFS3ERR_BADHANDLE);
+        assert_eq!(io, reply(&[7, 1, 0, 0, 0, 0, 10001, 0xabcd]));
         for kept in [
             reply(&[7, 1, 0, 0, 0, 0, 0, 0xabcd]),
             reply(&[7, 1, 1, 0, 0, 0, 5]),
@@ -354,7 +365,7 @@ mod tests {
             reply(&[7, 1, 0]),
         ] {
             let mut same = kept.clone();
-            restale(&mut same);
+            restatus(&mut same, nfsstat3::NFS3ERR_STALE);
             assert_eq!(same, kept);
         }
     }
@@ -571,13 +582,17 @@ mod tests {
         }
     }
 
-    /// Every operation of the backend, failing because the object it acts
-    /// on is gone (the backend says so with ESTALE), is answered
-    /// NFS3ERR_STALE by the request that calls it; and so is every request
-    /// whose object is removed between the handler's gate and the
-    /// operation itself, by a real removal.
+    /// Every operation of the backend, failing because the handle it was
+    /// given reaches no object (the backend says why, by its type), is
+    /// answered by why in the request that calls it: NFS3ERR_BADHANDLE for
+    /// a malformed handle, NFS3ERR_STALE for one not ours or whose object
+    /// is gone; NFS3ERR_STALE for every operation failing with the OS's
+    /// own ESTALE; and every request whose object is removed between the
+    /// handler's gate and the operation itself, by a real removal, is
+    /// NFS3ERR_STALE.
     #[tokio::test]
     async fn a_gone_object_is_stale_whatever_call_meets_it() {
+        use crate::fsal::Unusable;
         let stale = nfsstat3::NFS3ERR_STALE as u32;
         let mut failures = Vec::new();
         let after = crate::fsal::faulty::operation_after;
@@ -587,10 +602,25 @@ mod tests {
             next = after(Some(op));
             cases += 1;
 
+            for (why, wanted) in [
+                (Unusable::Malformed, nfsstat3::NFS3ERR_BADHANDLE),
+                (Unusable::NotOurs, nfsstat3::NFS3ERR_STALE),
+                (Unusable::Gone, nfsstat3::NFS3ERR_STALE),
+            ] {
+                let s = Stage::new().await;
+                s.backend.refuse(op, why);
+                let (procedure, arguments, _) = request_for(op, &s);
+                let status = s.status(procedure, &arguments).await;
+                if status != wanted as u32 {
+                    failures.push(format!("{op:?} refusing {why:?}: status {status}"));
+                }
+            }
+
+            // The OS's own ESTALE, from the operation, is a gone object too.
             let s = Stage::new().await;
             s.backend
                 .fail(op, std::io::ErrorKind::StaleNetworkFileHandle);
-            let (procedure, arguments, object) = request_for(op, &s);
+            let (procedure, arguments, _) = request_for(op, &s);
             let status = s.status(procedure, &arguments).await;
             if status != stale {
                 failures.push(format!("{op:?} failing ESTALE: status {status}"));
@@ -602,8 +632,7 @@ mod tests {
                 continue;
             }
             let s = Stage::new().await;
-            let (procedure, arguments, object_again) = request_for(op, &s);
-            assert_eq!(object, object_again);
+            let (procedure, arguments, object) = request_for(op, &s);
             let gone = s.path.join(object);
             let removed = gone.clone();
             s.backend

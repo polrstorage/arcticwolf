@@ -6,7 +6,6 @@
 # from this list, and when a listed cell gets its test: delete the line in
 # the change that adds the test.
 
-GETATTR BADHANDLE
 
 SETATTR IO
 SETATTR ACCES
@@ -89,12 +88,10 @@ MKNOD BADHANDLE
 MKNOD NOTSUPP
 MKNOD BADTYPE
 
-REMOVE BADHANDLE
 
 RMDIR INVAL
 RMDIR EXIST
 RMDIR ROFS
-RMDIR BADHANDLE
 
 RENAME NOENT
 RENAME IO

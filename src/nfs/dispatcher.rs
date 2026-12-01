@@ -379,4 +379,61 @@ mod tests {
         // Version check precedes the counter bump, so nothing is recorded.
         assert_eq!(metrics.nfs_ops.getattr.load(Relaxed), 0);
     }
+
+    /// The length of a handle on the wire. Up to 64 bytes (FHSIZE3, RFC
+    /// 1813 2.4) a handle is decoded and answered as a handle: one of 0 or
+    /// 64 bytes that is no handle of the server's is NFS3ERR_BADHANDLE.
+    /// Longer than that is not an `nfs_fh3` at all: the arguments do not
+    /// decode, and no procedure's result is sent for it.
+    ///
+    /// A known gap, fixed separately: today dispatch fails, and the server
+    /// answers that failure PROG_UNAVAIL (`rpc::server`, the
+    /// `create_prog_unavail_reply` of `handle_connection`). RFC 5531 has
+    /// arguments that do not decode answered GARBAGE_ARGS, and so does
+    /// nfsd (`nfsd_dispatch`, nfssvc.c:1047 and 1084, for a handle of
+    /// length 0 or over 64 refused by `svcxdr_decode_nfs_fh3`, nfs3xdr.c:88;
+    /// here 0 decodes, and is a handle too short to carry an export uid).
+    /// So this asserts only what that fix keeps: the request gets no
+    /// accepted, successful reply carrying a procedure's result.
+    #[tokio::test]
+    async fn a_handle_of_0_or_64_bytes_is_answered_and_one_of_65_is_not_decoded() {
+        let (backend, _dir) = test_backend();
+        // The export's uid, then bytes of no version a handle has.
+        let getattr = |length: usize| {
+            let mut handle = 1u32.to_be_bytes().to_vec();
+            handle.resize(length.max(4), 0xAB);
+            handle.truncate(length);
+            let mut wire = (length as u32).to_be_bytes().to_vec();
+            wire.extend(handle);
+            wire.resize(wire.len().next_multiple_of(4), 0);
+            wire
+        };
+        for length in [0, 64] {
+            let reply = dispatch(
+                &make_nfs_call(1),
+                &getattr(length),
+                &backend,
+                &Metrics::new(),
+                &Credentials::root(),
+            )
+            .await
+            .unwrap();
+            let status = u32::from_be_bytes(reply[24..28].try_into().unwrap());
+            let badhandle = crate::protocol::v3::nfs::nfsstat3::NFS3ERR_BADHANDLE as u32;
+            assert_eq!(status, badhandle, "{length}");
+        }
+        let result = dispatch(
+            &make_nfs_call(1),
+            &getattr(65),
+            &backend,
+            &Metrics::new(),
+            &Credentials::root(),
+        )
+        .await;
+        // The accept_stat of an accepted reply (the sixth word) is
+        // SUCCESS (0) only when a procedure's result follows.
+        if let Ok(reply) = result {
+            assert_ne!(reply.get(20..24), Some(&[0u8; 4][..]), "{reply:02x?}");
+        }
+    }
 }

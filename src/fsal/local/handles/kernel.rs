@@ -13,8 +13,8 @@ use rustix::fs::{Mode, OFlags};
 use super::fh::{self, KernelFh};
 use super::volume::{self, Volume};
 use super::wire::{self, Export, HandleKey, MAX_KERNEL_LEN, TooLong};
-use super::{HOLD, HandleScheme, NOT_ISSUED, ObjectId, Pinned, Reached, Within, startup};
-use crate::fsal::handle::FileHandle;
+use super::{HOLD, HandleScheme, ObjectId, Pinned, Reached, Unopened, Within, startup};
+use crate::fsal::handle::{FileHandle, HandleError};
 use crate::fsal::{Boundary, Requires};
 
 /// How the export root is held for `open_by_handle_at(2)` to decode on: a
@@ -94,11 +94,14 @@ pub(in crate::fsal::local) const MAX_STEPS_UP: usize = 2048;
 ///   carry its id), has another. So after a restart in which an export's
 ///   path changed within its filesystem, or two exports swapped uids, the
 ///   handles clients hold for the old export do not verify and are refused
-///   as never issued.
+///   as not ours ([`crate::fsal::Unusable::NotOurs`]: NFS3ERR_STALE).
 ///
-/// The version byte is 1; any other value is no handle this server
-/// issued. It leaves room for a later format (one that names which key
-/// signed it, say), which this one does not read.
+/// The version byte is 1; any other value is a malformed handle
+/// ([`crate::fsal::Unusable::Malformed`]: NFS3ERR_BADHANDLE), as is a
+/// length no handle of the format has: both are told without the key,
+/// before the signature is checked (`wire::open`). It leaves room for a
+/// later format (one that names which key signed it, say), which this one
+/// does not read.
 ///
 /// A handle is at most 64 bytes (`MAX_HANDLE_LEN`: NFSv3's limit, RFC 1813
 /// 2.4, the smallest of the protocols served; NFSv4 allows 128), so `n` is
@@ -184,15 +187,16 @@ pub(in crate::fsal::local) const MAX_STEPS_UP: usize = 2048;
 ///   `fh_expire_type` would be `FH4_PERSISTENT`, as nfsd answers with
 ///   `no_subtree_check`. A gone object is `ESTALE` here and
 ///   NFS4ERR_STALE there.
-/// - A handle that fails verification is "never issued" at the interface:
-///   NFS4ERR_BADHANDLE (RFC 8881 15.1.2.1, "failed internal consistency
-///   checks"). That status is meant never to follow a handle once
-///   accepted; a handle signed with a key the server no longer has, or
-///   bound to an export root that has changed, would get it, where RFC
-///   8881 4.2.2 has a file system "removed from the server's namespace"
-///   make its handles stale. Telling those from forgeries takes a format
-///   that names which key signed it: what the version byte leaves room
-///   for.
+/// - A handle that does not open says why, in the FSAL's own type
+///   ([`crate::fsal::Unusable`]), which NFSv4 answers as NFSv3 does:
+///   malformed (a length or version byte no handle has, told without the
+///   key) is NFS4ERR_BADHANDLE (RFC 8881 15.1.2.1, "failed internal
+///   consistency checks"); a signature that does not verify, or another
+///   export's uid, is NFS4ERR_STALE, as nfsd's opt-in `sign_fh` answers
+///   it, and as RFC 8881 4.2.2 has a file system "removed from the
+///   server's namespace" make its handles stale: a handle signed with a
+///   key the server no longer has, or bound to an export root that has
+///   changed, cannot be told from a forgery, and is not malformed.
 /// - Keys: each export's scheme holds its own key (one server key today,
 ///   handed to every export); an NFSv4 pseudo filesystem, whose objects
 ///   belong to no export, would sign with the server's key in its own
@@ -382,6 +386,7 @@ fn confirm(
         anyhow!(startup::too_long(root, mount, length, MAX_KERNEL_LEN))
     })?;
     let opened = wire::open(&sealed, export, key)
+        .ok()
         .filter(|again| again == root_fh)
         .ok_or_else(|| {
             anyhow!(
@@ -411,10 +416,19 @@ impl HandleScheme for KernelHandles {
         self.root_handle.clone()
     }
 
-    fn open(&self, handle: &FileHandle, requires: Requires) -> io::Result<Pinned> {
-        let kernel: KernelFh = wire::open(handle, self.export(), &self.key).ok_or_else(|| {
-            io::Error::new(NOT_ISSUED, "Invalid handle: never issued by this export")
-        })?;
+    /// A handle that does not open is malformed or not this export's
+    /// (`wire::open`), before the kernel is asked anything. Of what the
+    /// kernel answers, `ESTALE` alone (`open_by_handle_at(2)`: the object
+    /// is gone) is [`Unusable::Gone`](crate::fsal::Unusable::Gone); any
+    /// other failure (descriptors exhausted, a permission refused, the
+    /// object of another kind than required) is about the object, by its
+    /// kind. nfsd turns most failures to decode a handle it accepted into
+    /// `-ESTALE` (`nfsd_set_fh_dentry`, nfsfh.c:246-254, all but `ENOMEM`
+    /// and `ETIMEDOUT`); here they keep their kind, which the NFS layer
+    /// answers IO by.
+    fn open(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned, Unopened> {
+        let kernel: KernelFh =
+            wire::open(handle, self.export(), &self.key).map_err(Unopened::Handle)?;
         let context = format!(
             "Cannot use the object of the handle where {:?} is required",
             requires
@@ -425,7 +439,18 @@ impl HandleScheme for KernelHandles {
                 requires.check(super::ftype_of(held.meta().file_type()))?;
                 Ok(held)
             })
-            .map_err(|error| Within::wrap(context, error))
+            .map_err(|error| {
+                let error = Within::wrap(context, error);
+                if error.kind() == io::ErrorKind::StaleNetworkFileHandle {
+                    Unopened::Handle(HandleError::gone(error))
+                } else {
+                    Unopened::Object(error)
+                }
+            })
+    }
+
+    fn check(&self, handle: &FileHandle) -> Result<(), HandleError> {
+        wire::open(handle, self.export(), &self.key).map(|_| ())
     }
 
     fn reached(&self, reached: Reached) -> io::Result<Pinned> {
