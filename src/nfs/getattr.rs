@@ -131,7 +131,8 @@ mod tests {
     /// NFS3ERR_STALE tells a client to give the handle up, so it is for
     /// the handle whose path no longer leads to its object: the object
     /// was removed, a directory on the way to it became something else,
-    /// or the handle was never issued.
+    /// or the handle is of the format and was never issued. One that is
+    /// not of the format at all is NFS3ERR_BADHANDLE.
     #[tokio::test]
     async fn a_handle_whose_object_is_gone_is_stale() {
         use crate::fsal::Filesystem;
@@ -169,8 +170,16 @@ mod tests {
         let now = fs.lookup(&root, &checked_lookup("dir")).await.unwrap();
         assert_eq!(getattr_status(fs.as_ref(), now).await, ok);
 
-        // The handle was never issued.
-        assert_eq!(getattr_status(fs.as_ref(), vec![0xAB; 32]).await, stale);
+        // The handle was never issued: bytes made up, of no version a
+        // handle has, are malformed; the root's, its signature changed,
+        // are of the format and not ours.
+        let badhandle = nfsstat3::NFS3ERR_BADHANDLE as i32;
+        assert_eq!(getattr_status(fs.as_ref(), vec![0xAB; 32]).await, badhandle);
+        let mut not_ours = root.clone();
+        if let Some(last) = not_ours.last_mut() {
+            *last ^= 1;
+        }
+        assert_eq!(getattr_status(fs.as_ref(), not_ours).await, stale);
     }
 
     /// No other failure says anything about the handle, and none is the

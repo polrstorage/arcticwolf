@@ -23,7 +23,10 @@
 //! The forgeries (`Forgery`): every single byte changed, the handle cut
 //! short, made longer, signed with another key, carrying another export's
 //! uid. Each is refused as a handle never issued, and nothing is asked of
-//! the kernel. `made_up_handles` and `a_uid_that_means_another_export`
+//! the kernel: NFS3ERR_BADHANDLE where the forgery is told without the
+//! key (the version byte changed, a length no handle has), NFS3ERR_STALE
+//! for every other. The table across procedures of what a malformed or a
+//! gone handle is answered is `tests/test_rfc1813_coverage.rs`. `made_up_handles` and `a_uid_that_means_another_export`
 //! hold what the signature is for.
 //!
 //! Everything lives in one test module, because `tests/test_architecture.rs`
@@ -189,6 +192,7 @@ mod tests {
     }
 
     const STALE: i32 = nfsstat3::NFS3ERR_STALE as i32;
+    const BADHANDLE: i32 = nfsstat3::NFS3ERR_BADHANDLE as i32;
 
     /// One request of every procedure that takes a handle, with `handle`
     /// in each place a handle goes (and, in the other place of RENAME and
@@ -409,12 +413,15 @@ mod tests {
             Ok(())
         }
 
-        /// That `handle` is refused as one never issued: STALE to the
-        /// client (the answer to a handle never issued, unchanged), and,
-        /// at the backend, an error with no OS error in it: the kernel was
-        /// asked nothing.
-        async fn never_issued(&mut self, handle: &[u8]) -> Result<(), String> {
-            self.stale(handle).await?;
+        /// That `handle` is refused as one never issued, with `status` to
+        /// the client (BADHANDLE for a malformed one, STALE for one of the
+        /// format that is not ours), and, at the backend, an error with no
+        /// OS error in it: the kernel was asked nothing.
+        async fn never_issued(&mut self, handle: &[u8], status: i32) -> Result<(), String> {
+            match self.names(handle).await {
+                Err(said) if said == status => {}
+                other => return Err(format!("the handle answered {other:?}, not {status}")),
+            }
             let error = self.backend.getattr(&handle.to_vec()).await.err();
             match error {
                 Some(error) if error.chain().all(|c| !c.is::<std::io::Error>()) => Ok(()),
@@ -691,7 +698,15 @@ mod tests {
             for forgery in forgeries(handle.len()) {
                 cells += 1;
                 let forged = forge(&handle, forgery, &other_key);
-                if let Err(why) = stage.never_issued(&forged).await {
+                // The version byte is the one byte whose change is told
+                // without the key: malformed. Every other forgery is of
+                // the format, and not ours.
+                let status = if forgery == Forgery::ByteChanged(4) {
+                    BADHANDLE
+                } else {
+                    STALE
+                };
+                if let Err(why) = stage.never_issued(&forged, status).await {
                     failures.push(format!("{kind:?} {forgery:?}: {why}"));
                 }
             }
@@ -747,25 +762,68 @@ mod tests {
         };
         let keyed_outside = made_up(HandleKey::for_test(), "outside").await;
         let keyed_inside = made_up(HandleKey::for_test(), "a/here/object").await;
-        for (what, handle) in [
-            ("outside, another key", made_up(other(), "outside").await),
+        // Without a signature a handle is too short for the format:
+        // malformed, as are the shorter ones.
+        for (what, handle, status) in [
+            (
+                "outside, another key",
+                made_up(other(), "outside").await,
+                STALE,
+            ),
             (
                 "inside, another key",
                 made_up(other(), "a/here/object").await,
+                STALE,
             ),
-            ("outside, no signature", unsigned(&keyed_outside, 1)),
+            (
+                "outside, no signature",
+                unsigned(&keyed_outside, 1),
+                BADHANDLE,
+            ),
             (
                 "inside, no signature, version 2",
                 unsigned(&keyed_inside, 2),
+                BADHANDLE,
             ),
-            ("outside, the key, the forger's root", keyed_outside.clone()),
-            ("inside, the key, the forger's root", keyed_inside.clone()),
-            ("empty", vec![]),
-            ("a uid alone", vec![0, 0, 0, 1]),
-            ("nine bytes", vec![0, 0, 0, 1, 2, 0, 0, 0, 1]),
+            (
+                "outside, the key, the forger's root",
+                keyed_outside.clone(),
+                STALE,
+            ),
+            (
+                "inside, the key, the forger's root",
+                keyed_inside.clone(),
+                STALE,
+            ),
+            ("empty", vec![], BADHANDLE),
+            ("a uid alone", vec![0, 0, 0, 1], BADHANDLE),
+            ("nine bytes", vec![0, 0, 0, 1, 2, 0, 0, 0, 1], BADHANDLE),
         ] {
-            assert_eq!(stage.never_issued(&handle).await, Ok(()), "{what}");
+            assert_eq!(stage.never_issued(&handle, status).await, Ok(()), "{what}");
         }
+        // Malformed is malformed whatever uid it carries: `/a`'s (1),
+        // `/b`'s (2), or one that names no export (999, 0). So the answer
+        // tells nothing of which uids are exports.
+        let issued = stage.handle("here/object").await.unwrap();
+        for uid in [1u32, 2, 999, 0] {
+            let with_uid = |rest: &[u8]| [&uid.to_be_bytes()[..], rest].concat();
+            let mut version = issued[4..].to_vec();
+            version[0] = 9;
+            for (what, handle) in [
+                ("a uid alone", with_uid(&[])),
+                ("a uid and version 1", with_uid(&[1])),
+                ("cut to 25 bytes", with_uid(&issued[4..25])),
+                ("of version 9", with_uid(&version)),
+                ("64 bytes of 0xAB", with_uid(&[0xAB; 60])),
+            ] {
+                assert_eq!(
+                    stage.never_issued(&handle, BADHANDLE).await,
+                    Ok(()),
+                    "{what}, uid {uid}"
+                );
+            }
+        }
+
         // The key and this export: the server's own handle.
         let keyed = issued_by_another_server(&stage).await;
         assert_eq!(stage.names(&keyed).await, Ok(inside));

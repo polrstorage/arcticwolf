@@ -422,14 +422,24 @@ mod tests {
         assert_eq!(entries(&root), ["file"]);
     }
 
+    /// A parent handle nobody issued: malformed (bytes of no version a
+    /// handle has) is BADHANDLE, of the format and not ours (the root's,
+    /// its signature broken) STALE.
     #[tokio::test]
-    async fn a_parent_handle_nobody_issued_is_stale() {
+    async fn a_parent_handle_nobody_issued_is_badhandle_or_stale() {
         let (_root, fs) = export();
-        let args = remove_args(vec![0xAB; 32], "anything");
-
-        let reply = handle_remove(&args, &fs, &Credentials::root()).await;
-
-        assert_eq!(reply.status, nfsstat3::NFS3ERR_STALE);
-        assert_eq!(reply.dir_wcc.after, None);
+        let mut not_ours = fs.root_file_handle();
+        if let Some(last) = not_ours.last_mut() {
+            *last ^= 1;
+        }
+        for (handle, status) in [
+            (vec![0xAB; 32], nfsstat3::NFS3ERR_BADHANDLE),
+            (not_ours, nfsstat3::NFS3ERR_STALE),
+        ] {
+            let args = remove_args(handle, "anything");
+            let reply = handle_remove(&args, &fs, &Credentials::root()).await;
+            assert_eq!(reply.status, status);
+            assert_eq!(reply.dir_wcc.after, None);
+        }
     }
 }

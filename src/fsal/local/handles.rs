@@ -38,24 +38,64 @@ use std::path::Path;
 
 use rustix::fs::OFlags;
 
-use crate::fsal::handle::FileHandle;
+use crate::fsal::handle::{FileHandle, HandleError};
 
 use crate::fsal::{FileType, Requires};
 
-/// The kind of the error [`HandleScheme::open`] gives for a handle that is
-/// malformed or that the scheme never issued: nothing can be said about an
-/// object for it. No OS error is of this kind, so it never stands for what
-/// happened to an object. The kind is all that counts: the backend answers
-/// such a handle with words of its own, whatever the scheme's are.
-///
-/// Every other error of `open` is about the object the handle was issued
-/// for, and keeps the kind it has, which the NFS layer answers by: the
-/// object is not of the kind required ([`Requires::check`]), the OS
-/// refused to reach it, or the object is gone. The kernel's scheme says a
-/// gone object as `open_by_handle_at(2)` does, by `ESTALE`
-/// (`StaleNetworkFileHandle`), which `classify_handle_error` and
-/// `status_for_kind` answer as `NFS3ERR_STALE`.
-pub(super) const NOT_ISSUED: io::ErrorKind = io::ErrorKind::InvalidData;
+/// Why [`HandleScheme::open`] holds no object: the handle reaches none,
+/// or the object it reaches cannot be held for the operation. Two types,
+/// so that no kind of OS error ever stands for a handle refused, and no
+/// refusal is told by its words. (The one OS error that does say
+/// something of a handle is the OS's own `ESTALE`, a gone object, which
+/// `HandleError::of` reads as such; it is never made up to stand for a
+/// handle malformed or not ours.)
+#[derive(Debug)]
+pub(super) enum Unopened {
+    /// The handle reaches no object, and why, in the FSAL's words
+    /// ([`HandleError`]): malformed or not this scheme's, said before the
+    /// kernel is asked anything; or issued, for an object that is gone,
+    /// which only the kernel can say (the kernel's scheme: `ESTALE` from
+    /// `open_by_handle_at(2)`, as the cause).
+    Handle(HandleError),
+    /// The handle reaches an object that is not of the kind required
+    /// ([`Requires::check`]), or that the OS refused to hold: by the kind
+    /// the OS gave, which the NFS layer answers by.
+    Object(io::Error),
+}
+
+#[cfg(test)]
+impl Unopened {
+    /// For tests: why the handle reaches no object, if that is why.
+    pub(super) fn why(&self) -> Option<crate::fsal::Unusable> {
+        match self {
+            Self::Handle(error) => Some(error.why()),
+            Self::Object(_) => None,
+        }
+    }
+
+    /// For tests: the kind of the OS error underneath (an object's, or
+    /// `ESTALE` under a gone one); `Other` where there is none.
+    pub(super) fn kind(&self) -> io::ErrorKind {
+        use std::error::Error;
+        match self {
+            Self::Object(error) => error.kind(),
+            Self::Handle(error) => error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<io::Error>())
+                .map_or(io::ErrorKind::Other, io::Error::kind),
+        }
+    }
+}
+
+#[cfg(test)]
+impl fmt::Display for Unopened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Handle(error) => error.fmt(f),
+            Self::Object(error) => error.fmt(f),
+        }
+    }
+}
 
 /// How an object is held: `O_PATH`, which holds the object itself without
 /// reading, writing or waiting on it (a FIFO does not block, a device is
@@ -300,10 +340,20 @@ pub(super) trait HandleScheme: Send + Sync {
     fn root(&self) -> FileHandle;
 
     /// The object `handle` names, held, if it is of the kind `requires`.
-    /// The one way from a handle to an object. A handle that is malformed
-    /// or was never issued is refused with [`NOT_ISSUED`]; any other
-    /// error is about the object, by the kind the OS gave.
-    fn open(&self, handle: &FileHandle, requires: Requires) -> io::Result<Pinned>;
+    /// The one way from a handle to an object. A handle that reaches no
+    /// object is refused with [`Unopened::Handle`], which says why; any
+    /// other error is about the object ([`Unopened::Object`]).
+    fn open(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned, Unopened>;
+
+    /// Whether `handle` is one the scheme would open, as far as can be
+    /// told without the kernel: refused as [`open`](Self::open) refuses a
+    /// handle malformed or not the scheme's, and nothing else. Makes no
+    /// system call, so it runs wherever it is asked. The kernel's scheme
+    /// keeps the two in agreement by giving both one function
+    /// (`wire::open`); a token that only `check` makes and `open` takes
+    /// would carry the scheme's own decoded handle through this trait,
+    /// which names no scheme's types, so it is not used.
+    fn check(&self, handle: &FileHandle) -> Result<(), HandleError>;
 
     /// The object the backend reached from a directory it holds, held by
     /// `reached`, which `calls` opened through that directory without
@@ -426,19 +476,21 @@ mod tests {
         let at = identity_at(&export.path().join("file")).unwrap();
         assert_eq!(held.id(), at);
 
-        // Malformed, or never issued by this scheme: another export's, one
-        // signed with another key, bytes made up.
+        // Malformed: too short, of a version byte no handle has (bytes
+        // made up); never issued by this scheme: another export's, one
+        // signed with another key.
+        use crate::fsal::Unusable::{Malformed, NotOurs};
         let mut unknown = 7u32.to_be_bytes().to_vec();
         unknown.extend_from_slice(&[0xAA; 28]);
-        for handle in [
-            Vec::new(),
-            vec![0, 0, 0, 7],
-            unknown,
-            other.root(),
-            other_key.root(),
+        for (handle, why) in [
+            (Vec::new(), Malformed),
+            (vec![0, 0, 0, 7], Malformed),
+            (unknown, Malformed),
+            (other.root(), NotOurs),
+            (other_key.root(), NotOurs),
         ] {
             let error = scheme.open(&handle, Requires::Any).err().unwrap();
-            assert_eq!(error.kind(), NOT_ISSUED, "{handle:?}: {error}");
+            assert_eq!(error.why(), Some(why), "{handle:?}: {error}");
             assert!(error.to_string().starts_with("Invalid handle"), "{error}");
         }
 
@@ -446,6 +498,7 @@ mod tests {
         let dir = entry_handle(&scheme, &root, "dir");
         let error = scheme.open(&dir, Requires::RegularFile).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+        assert_eq!(error.why(), None);
 
         // Issued, for an object that is gone: ESTALE, as the kernel says.
         drop(held);
@@ -462,6 +515,7 @@ mod tests {
             Err(error) => error,
         };
         let error = gone(&file, &path.join("file"));
+        assert_eq!(error.why(), Some(crate::fsal::Unusable::Gone), "{error}");
         assert_eq!(
             error.kind(),
             io::ErrorKind::StaleNetworkFileHandle,
@@ -853,26 +907,45 @@ mod tests {
 
         let mut unknown = 1u32.to_be_bytes().to_vec();
         unknown.extend_from_slice(&[0xAA; 28]);
+        use crate::fsal::Unusable;
         let error = fs.getattr(&unknown).await.unwrap_err();
         assert_eq!(
             format!("{error:#}"),
             "Invalid handle: not found in handle manager"
         );
+        assert_eq!(HandleError::of(&error), Some(Unusable::Malformed));
         assert!(
             error.chain().all(|cause| !cause.is::<io::Error>()),
             "{error:?}"
         );
+        let mut other_key = fs.root_file_handle();
+        if let Some(last) = other_key.last_mut() {
+            *last ^= 1;
+        }
+        let error = fs.getattr(&other_key).await.unwrap_err();
+        assert_eq!(HandleError::of(&error), Some(Unusable::NotOurs));
+        assert_eq!(
+            error.to_string(),
+            "Invalid handle: not found in handle manager"
+        );
 
         std::fs::remove_file(export.path().join("file")).unwrap();
         let error = fs.getattr(&file).await.unwrap_err();
-        let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
+        assert_eq!(HandleError::of(&error), Some(Unusable::Gone));
+        let kind = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<io::Error>())
+            .map(io::Error::kind);
         assert_eq!(kind, Some(io::ErrorKind::StaleNetworkFileHandle));
-        assert!(error.to_string().starts_with("Cannot use "), "{error}");
+        let said = format!("{error:#}");
         assert!(
-            error.to_string().ends_with("where Any is required"),
-            "{error}"
+            said.starts_with(
+                "The object the handle names is gone: Cannot use the object of the handle \
+                 where Any is required"
+            ),
+            "{said}"
         );
-        assert!(format!("{error:#}").contains("(os error 116)"), "{error:#}");
+        assert!(said.contains("(os error 116)"), "{said}");
     }
 
     /// The key a handle is signed with is the server's: a handle signed
@@ -927,7 +1000,7 @@ mod tests {
             ),
         ] {
             let error = signed.open(&handle, Requires::Any).err().unwrap();
-            assert_eq!(error.kind(), NOT_ISSUED, "{what}");
+            assert_eq!(error.why(), Some(crate::fsal::Unusable::NotOurs), "{what}");
         }
         let opened = signed.open(
             &made_up(&inside, &root, &HandleKey::for_test()),
@@ -965,7 +1038,7 @@ mod tests {
         let a = scheme(7, &one);
         let b = scheme(7, &two);
         let error = b.open(&a.root(), Requires::Any).err().unwrap();
-        assert_eq!(error.kind(), NOT_ISSUED);
+        assert_eq!(error.why(), Some(crate::fsal::Unusable::NotOurs));
         drop((a, b));
         drop(mounted);
         // Where nothing gives an identity, nothing is served: /proc.
@@ -1021,7 +1094,7 @@ mod tests {
             let file = entry_handle(&a, &a.open(&root, Requires::Directory).unwrap(), "file");
             for handle in [&root, &file] {
                 let error = b.open(handle, Requires::Any).err().unwrap();
-                assert_eq!(error.kind(), NOT_ISSUED, "{kind}");
+                assert_eq!(error.why(), Some(crate::fsal::Unusable::NotOurs), "{kind}");
             }
             let before = a.volume();
             drop((a, b));
@@ -1126,8 +1199,12 @@ mod tests {
             self.inner.root()
         }
 
-        fn open(&self, handle: &FileHandle, requires: Requires) -> io::Result<Pinned> {
+        fn open(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned, Unopened> {
             self.inner.open(handle, requires)
+        }
+
+        fn check(&self, handle: &FileHandle) -> Result<(), HandleError> {
+            self.inner.check(handle)
         }
 
         fn reached(&self, fd: Reached) -> io::Result<Pinned> {
@@ -1707,14 +1784,22 @@ mod tests {
             self.0.root()
         }
 
-        fn open(&self, handle: &FileHandle, requires: Requires) -> io::Result<Pinned> {
-            self.0.open(handle, requires).map_err(|error| {
-                if error.kind() == NOT_ISSUED {
-                    io::Error::new(NOT_ISSUED, "no such handle here")
-                } else {
-                    error
-                }
-            })
+        fn open(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned, Unopened> {
+            use crate::fsal::Unusable;
+            self.0
+                .open(handle, requires)
+                .map_err(|unopened| match unopened {
+                    Unopened::Handle(error) => Unopened::Handle(match error.why() {
+                        Unusable::Malformed => HandleError::malformed("no such handle here"),
+                        Unusable::NotOurs => HandleError::not_ours("no such handle here"),
+                        Unusable::Gone => error,
+                    }),
+                    other => other,
+                })
+        }
+
+        fn check(&self, handle: &FileHandle) -> Result<(), HandleError> {
+            self.0.check(handle)
         }
 
         fn reached(&self, fd: Reached) -> io::Result<Pinned> {
@@ -1901,7 +1986,8 @@ mod tests {
             word(w, 0);
         });
 
-        let stale = 70i32.to_be_bytes();
+        // Malformed (its version byte), and so BADHANDLE to every one.
+        let badhandle = 10001i32.to_be_bytes();
         let mut differ = Vec::new();
         for (label, procedure, arguments) in &requests {
             let (said_today, said_reworded) = (
@@ -1913,10 +1999,7 @@ mod tests {
                     "{label}: {said_today:02x?} today, {said_reworded:02x?} reworded"
                 ));
             }
-            // Those that answer by the words: they say STALE.
-            if ["GETATTR", "ACCESS", "READ", "WRITE", "FSINFO"].contains(label) {
-                assert_eq!(said_today.get(24..28), Some(&stale[..]), "{label}");
-            }
+            assert_eq!(said_today.get(24..28), Some(&badhandle[..]), "{label}");
         }
         assert_eq!(requests.len(), 21);
         assert!(differ.is_empty(), "\n{}\n", differ.join("\n"));

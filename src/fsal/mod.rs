@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use crate::config::{DEFAULT_ANON_ID, Squash};
 
-pub use handle::{FileHandle, FileHandleExt};
+pub use handle::{FileHandle, FileHandleExt, Format, HandleError, Unusable};
 pub use local::{HandleKey, LocalFilesystem};
 pub use multi_export::MultiExportFilesystem;
 pub use name::{EntryName, LookupName, NameRefused, Refusal};

@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use anyhow::Result;
 use async_trait::async_trait;
 
+use super::handle::{HandleError, Unusable};
 use super::name::{EntryName, LookupName};
 use super::{
     DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType, Filesystem,
@@ -76,10 +77,19 @@ pub fn operation_after(op: Option<Op>) -> Option<Op> {
 /// What to do once, after the next call of an operation.
 type After = (Op, Box<dyn FnOnce() + Send>);
 
+/// How an operation is told to fail.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// With an OS error of this kind.
+    Os(ErrorKind),
+    /// Refusing the handle it was given, for this reason.
+    Handle(Unusable),
+}
+
 /// `inner`, with failures on demand.
 pub struct FaultyBackend<B> {
     inner: B,
-    faults: Mutex<HashMap<Op, ErrorKind>>,
+    faults: Mutex<HashMap<Op, Fault>>,
     after: Mutex<Option<After>>,
 }
 
@@ -112,7 +122,13 @@ impl<B> FaultyBackend<B> {
 
     /// From now on `op` fails with an OS error of `kind`.
     pub fn fail(&self, op: Op, kind: ErrorKind) {
-        self.faults.lock().unwrap().insert(op, kind);
+        self.faults.lock().unwrap().insert(op, Fault::Os(kind));
+    }
+
+    /// From now on `op` fails as a backend fails for a handle that
+    /// reaches no object, saying `why` ([`HandleError`]).
+    pub fn refuse(&self, op: Op, why: Unusable) {
+        self.faults.lock().unwrap().insert(op, Fault::Handle(why));
     }
 
     /// The backend underneath, for what a test sets up or inspects.
@@ -124,8 +140,18 @@ impl<B> FaultyBackend<B> {
     /// wraps an OS error: in a context message.
     fn check(&self, op: Op) -> Result<()> {
         match self.faults.lock().unwrap().get(&op) {
-            Some(kind) => Err(anyhow::Error::from(std::io::Error::from(*kind))
+            Some(Fault::Os(kind)) => Err(anyhow::Error::from(std::io::Error::from(*kind))
                 .context(format!("injected failure of {op:?}"))),
+            Some(Fault::Handle(why)) => {
+                let error = match why {
+                    Unusable::Malformed => HandleError::malformed("injected: malformed"),
+                    Unusable::NotOurs => HandleError::not_ours("injected: not ours"),
+                    Unusable::Gone => {
+                        HandleError::gone(std::io::Error::from(ErrorKind::StaleNetworkFileHandle))
+                    }
+                };
+                Err(anyhow::Error::new(error).context(format!("injected failure of {op:?}")))
+            }
             None => Ok(()),
         }
     }

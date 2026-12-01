@@ -31,16 +31,47 @@ mod handles;
 use handles::calls::{self, Access, Exclusive};
 use handles::kernel::KernelHandles;
 pub use handles::wire::{HandleKey, MIN_KEY_LEN};
-use handles::{Change, HandleScheme, NOT_ISSUED, ObjectId, Pinned, ftype_of};
+use handles::{Change, HandleScheme, ObjectId, Pinned, Unopened, ftype_of};
 
-/// What the backend says of a handle the scheme refused as [`NOT_ISSUED`],
-/// whatever words the scheme used. The NFS handlers answer it by this
-/// text: `"Invalid handle"` is `NFS3ERR_STALE` in READ, WRITE, ACCESS,
-/// FSINFO and `classify_handle_error`, and `"not found"` is what LOOKUP,
-/// CREATE, MKDIR, RENAME, MKNOD and COMMIT, among others, take it by. It
-/// is the text the backend has always given, and changing it changes
-/// those answers.
+use super::handle::{Format, HandleError, Unusable};
+
+/// The words the backend says a malformed handle, or one that is not the
+/// scheme's, in, whatever words the scheme used: the type says why
+/// ([`HandleError`]), and the eighteen NFS handlers that still choose a
+/// status by an error's words answer by this text: `"Invalid handle"` in
+/// READ, WRITE, ACCESS, FSINFO, `"not found"` in LOOKUP, CREATE, MKDIR,
+/// RENAME, MKNOD and COMMIT, among others. It is the text the backend has
+/// always given, and changing it changes those answers (before the
+/// dispatcher answers them by the type, `crate::nfs::stale`).
 const NEVER_ISSUED: &str = "Invalid handle: not found in handle manager";
+
+/// What the backend says of `unopened`, a handle the scheme did not open.
+/// A handle that reaches no object keeps why ([`HandleError`]), in the
+/// backend's words ([`NEVER_ISSUED`]) when it is malformed or not ours; an
+/// object that could not be held keeps the kind the OS gave.
+fn unopened(unopened: Unopened) -> anyhow::Error {
+    match unopened {
+        Unopened::Handle(error) => anyhow::Error::new(reworded(error)),
+        Unopened::Object(error) => anyhow::Error::from(error),
+    }
+}
+
+/// `error`, in the backend's words ([`NEVER_ISSUED`]) when the handle is
+/// malformed or not ours; a gone object's keeps its own, and its cause.
+/// The scheme's words go to the log.
+fn reworded(error: HandleError) -> HandleError {
+    match error.why() {
+        Unusable::Malformed => {
+            debug!("A malformed handle: {error}");
+            HandleError::malformed(NEVER_ISSUED)
+        }
+        Unusable::NotOurs => {
+            debug!("A handle not ours: {error}");
+            HandleError::not_ours(NEVER_ISSUED)
+        }
+        Unusable::Gone => error,
+    }
+}
 
 #[cfg(test)]
 use super::handle::FileHandleExt;
@@ -105,8 +136,24 @@ impl LocalFilesystem {
         }
 
         let handles = scheme(&root_path)?;
+        // The router tells a malformed handle by the FSAL's list of
+        // formats before it knows the export (`Format::of`): a scheme
+        // whose handles are of no format listed there would have every
+        // one refused, so it is refused here, at the start, instead. Only
+        // the root handle's format is seen here: a scheme that gave its
+        // other objects handles of a second, unlisted format would be
+        // caught by its tests (every such handle answered BADHANDLE), not
+        // at start-up.
+        if let Err(error) = Format::of(&handles.root()) {
+            return Err(anyhow!(
+                "The export {} cannot be served: the handle of its root is of no format \
+                 listed in `fsal::handle::Format` ({error})",
+                root_path.display()
+            ));
+        }
         let root = handles
             .open(&handles.root(), Requires::Directory)
+            .map_err(unopened)
             .with_context(|| format!("Failed to open root path: {:?}", root_path))?;
 
         // Opening a file for I/O, setting a mode and making a hard link go
@@ -143,6 +190,15 @@ impl LocalFilesystem {
         self.handles.root()
     }
 
+    /// Whether `handle` is one this export would open, as far as can be
+    /// told without the kernel: refused, as an operation refuses it, when
+    /// it is malformed or not this export's (in the words of [`unopened`]).
+    /// No system call: for the router to judge a handle whole before it
+    /// compares two (RENAME, LINK).
+    pub fn check(&self, handle: &FileHandle) -> Result<(), HandleError> {
+        self.handles.check(handle).map_err(reworded)
+    }
+
     /// The identity of the filesystem the export is on, which its handles
     /// are bound to, as a person can compare it with `blkid`, and how it
     /// was had.
@@ -163,26 +219,18 @@ impl LocalFilesystem {
     /// kind [`Requires::check`] names (`NotADirectory`, `IsADirectory`,
     /// `InvalidInput`).
     ///
-    /// The handle scheme tells a handle that was malformed or never issued
-    /// by the kind [`NOT_ISSUED`], and only by the kind. For such a handle
-    /// this answers [`NEVER_ISSUED`] whatever the scheme's own words are,
-    /// with no OS error in it: the NFS handlers answer it by that text
-    /// (`NFS3ERR_STALE` where they classify a handle), and an OS error
-    /// kind in the chain would have them answer by the kind instead. Any
-    /// other failure keeps its kind, as the OS gave it.
+    /// A handle that reaches no object fails with a [`HandleError`] that
+    /// says why ([`unopened`]): malformed, not ours (in the backend's
+    /// words, [`NEVER_ISSUED`], with no OS error in it, which handlers
+    /// would answer by its kind), or its object gone. Any other failure
+    /// keeps its kind, as the OS gave it.
     async fn pin(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned> {
         let handles = Arc::clone(&self.handles);
         let handle = handle.clone();
         let pinned = tokio::task::spawn_blocking(move || handles.open(&handle, requires))
             .await
             .context("spawn_blocking failed")?
-            .map_err(|error| {
-                if error.kind() == NOT_ISSUED {
-                    anyhow!(NEVER_ISSUED)
-                } else {
-                    anyhow::Error::from(error)
-                }
-            })?;
+            .map_err(unopened)?;
 
         #[cfg(test)]
         self.just_pinned(pinned.id());
@@ -1017,8 +1065,11 @@ mod tests {
         std::fs::remove_file(temp_dir.path().join("gone")).unwrap();
 
         let err = fs.write(&file, 0, b"late").await.unwrap_err();
+        assert_eq!(HandleError::of(&err), Some(Unusable::Gone));
         assert_eq!(
-            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            err.chain()
+                .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .map(|e| e.kind()),
             Some(std::io::ErrorKind::StaleNetworkFileHandle)
         );
         assert!(!temp_dir.path().join("gone").exists());
@@ -2744,5 +2795,64 @@ mod tests {
         // Twenty operations, two of them with two handles.
         assert_eq!(cases, 22);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
+    }
+
+    /// The kernel's scheme, issuing its root handle in a format no
+    /// `Format` lists: a second scheme that was not registered.
+    struct Unlisted(KernelHandles);
+
+    impl HandleScheme for Unlisted {
+        fn root(&self) -> FileHandle {
+            let mut root = self.0.root();
+            root[handle_layout::VERSION_AT] = 9;
+            root
+        }
+        fn open(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned, Unopened> {
+            self.0.open(handle, requires)
+        }
+        fn check(&self, handle: &FileHandle) -> Result<(), HandleError> {
+            self.0.check(handle)
+        }
+        fn reached(&self, reached: handles::Reached) -> io::Result<Pinned> {
+            self.0.reached(reached)
+        }
+        fn parent(&self, dir: &Pinned) -> io::Result<Pinned> {
+            self.0.parent(dir)
+        }
+        fn handle(&self, object: &Pinned) -> io::Result<FileHandle> {
+            self.0.handle(object)
+        }
+        fn changed(&self, change: Change) -> io::Result<()> {
+            self.0.changed(change)
+        }
+        fn volume(&self) -> String {
+            self.0.volume()
+        }
+        fn volume_warning(&self) -> Option<String> {
+            self.0.volume_warning()
+        }
+    }
+
+    use crate::fsal::handle as handle_layout;
+
+    /// An export whose scheme issues handles of a format the FSAL does
+    /// not list is refused when it is built, saying so: the router would
+    /// refuse every one of its handles as malformed.
+    #[test]
+    fn a_scheme_of_an_unlisted_format_cannot_serve() {
+        let export = TempDir::new().unwrap();
+        let refused = LocalFilesystem::with_handles(export.path(), |root| {
+            let scheme: Arc<dyn HandleScheme> = Arc::new(Unlisted(KernelHandles::new(
+                1,
+                root,
+                crate::fsal::HandleKey::for_test(),
+            )?));
+            Ok(scheme)
+        })
+        .err()
+        .unwrap();
+        let said = refused.to_string();
+        assert!(said.contains("is of no format listed"), "{said}");
+        assert!(said.contains("format version 9"), "{said}");
     }
 }

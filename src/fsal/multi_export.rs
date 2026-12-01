@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::config::{BackendConfig as ConfigBackend, ExportConfig, Handles};
 use crate::metrics::{ExportMetrics, ExportMetricsSnapshot};
 
-use super::handle::{FileHandle, FileHandleExt};
+use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem};
 use super::name::{EntryName, LookupName};
 use super::{
@@ -177,22 +177,33 @@ struct ExportsSnapshot {
 impl ExportsSnapshot {
     /// Look up the entry that owns `handle`, decoding the uid prefix.
     ///
-    /// Error strings start with `"Invalid handle"` so the per-operation NFS
-    /// handlers map them to `NFS3ERR_STALE`: `fsstat` and `pathconf` go
-    /// through [`crate::nfs::error::classify_handle_error`] (which also walks
-    /// the error chain for `io::ErrorKind::NotFound`), while `read`, `write`,
-    /// `access`, and `fsinfo` still substring-match `"Invalid handle"`
-    /// directly. Without that prefix they would fall through to
-    /// `NFS3ERR_IO`. The wider unification of error mapping is tracked in
-    /// the FSAL typed-error issue (#28).
-    fn entry_for_handle(&self, handle: &FileHandle) -> Result<&ExportEntry> {
-        let uid = handle
-            .as_slice()
-            .export_uid()
-            .ok_or_else(|| anyhow!("Invalid handle: too short to carry an export uid"))?;
-        self.by_uid
-            .get(&uid)
-            .ok_or_else(|| anyhow!("Invalid handle: stale export uid {} (no such export)", uid))
+    /// Linux nfsd's order (`nfsd_set_fh_dentry`, nfsfh.c:164-201): first
+    /// what needs no key and no export, the handle's format by its version
+    /// byte and length ([`Format::of`](super::Format::of)), malformed
+    /// ([`Unusable::Malformed`](super::Unusable::Malformed), nfsd's
+    /// `nfserr_badhandle`) whatever uid it carries; then the uid, not ours
+    /// ([`Unusable::NotOurs`](super::Unusable::NotOurs)) when it names no
+    /// export, as nfsd answers an export it cannot find (`-ENOENT` from
+    /// `rqst_exp_find`, `nfserr_stale`). So the answer to a malformed
+    /// handle says nothing of which uids are exports. The key, and what
+    /// else the export's scheme asks, come after, in the export.
+    ///
+    /// The words start with `"Invalid handle"`, which the handlers that
+    /// still choose a status by an error's words answer by.
+    fn entry_for_handle(&self, handle: &FileHandle) -> Result<(u32, &ExportEntry), HandleError> {
+        super::Format::of(handle)?;
+        // Never refused after `Format::of`, which needs the version byte
+        // after the uid; kept because reading the uid with no refusal
+        // would take an unwrap or an index, which shipping code does not.
+        let uid = handle.as_slice().export_uid().ok_or_else(|| {
+            HandleError::malformed("Invalid handle: too short to carry an export uid")
+        })?;
+        let entry = self.by_uid.get(&uid).ok_or_else(|| {
+            HandleError::not_ours(format!(
+                "Invalid handle: stale export uid {uid} (no such export)"
+            ))
+        })?;
+        Ok((uid, entry))
     }
 }
 
@@ -375,7 +386,7 @@ impl MultiExportFilesystem {
         handle: &FileHandle,
     ) -> Result<(Arc<LocalFilesystem>, Arc<ExportMetrics>)> {
         let snapshot = self.state.load();
-        let entry = snapshot.entry_for_handle(handle)?;
+        let (_, entry) = snapshot.entry_for_handle(handle)?;
         entry
             .metrics
             .requests
@@ -402,31 +413,36 @@ impl MultiExportFilesystem {
         a_label: &str,
         b_label: &str,
     ) -> Result<(Arc<LocalFilesystem>, Arc<ExportMetrics>)> {
-        let a_uid = a.as_slice().export_uid().ok_or_else(|| {
-            anyhow!(
-                "Invalid handle: {} too short to carry an export uid",
-                a_label
-            )
-        })?;
-        let b_uid = b.as_slice().export_uid().ok_or_else(|| {
-            anyhow!(
-                "Invalid handle: {} too short to carry an export uid",
-                b_label
-            )
-        })?;
+        // Each handle is judged by what needs no kernel, `a` before `b`,
+        // before the two exports are compared: as nfsd verifies both
+        // handles before it answers `nfserr_xdev` (`nfsd_rename`, vfs.c:
+        // 1816-1819, the from directory first; `nfsd_link`, vfs.c:
+        // 1719-1722, the directory first, then the file). A handle that is
+        // malformed or not ours is that, whatever export the other one is
+        // of. LINK passes the file as `a`, where nfsd verifies the
+        // directory first; a client never sees the difference, because the
+        // LINK handler has its gates verify the directory and then the
+        // file through the backend before it calls `link`, so a request
+        // with a handle refused here has been answered already, in nfsd's
+        // order. The same holds for a handle whose object is gone: the
+        // gates meet it first and answer STALE, so XDEV is answered only
+        // for two handles of two exports that both reached their objects
+        // at the gates (one removed between the gates and this call is
+        // XDEV here, where nfsd, verifying under the call, says STALE).
+        let snapshot = self.state.load();
+        let judged = |handle: &FileHandle| {
+            let (uid, entry) = snapshot.entry_for_handle(handle)?;
+            entry.fs.check(handle)?;
+            Ok::<_, HandleError>((uid, entry))
+        };
+        let (a_uid, entry) = judged(a)?;
+        let (b_uid, _) = judged(b)?;
         if a_uid != b_uid {
             return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices)).context(format!(
                 "cross-device {} not supported ({} export uid {}, {} export uid {})",
                 op, a_label, a_uid, b_label, b_uid
             ));
         }
-        let snapshot = self.state.load();
-        let entry = snapshot.by_uid.get(&a_uid).ok_or_else(|| {
-            anyhow!(
-                "Invalid handle: stale export uid {} (no such export)",
-                a_uid
-            )
-        })?;
         entry
             .metrics
             .requests
@@ -1234,6 +1250,10 @@ mod tests {
         // NFS3ERR_STALE; assert on it so a future rename can't silently
         // demote stale-handle errors back to NFS3ERR_IO.
         assert!(err.to_string().contains("Invalid handle"), "got: {err}");
+        assert_eq!(
+            HandleError::of(&err),
+            Some(super::super::Unusable::Malformed)
+        );
     }
 
     #[tokio::test]
@@ -1241,12 +1261,52 @@ mod tests {
         let (router, _data, _backup) = build_two_export_router();
         let mut bogus = vec![0u8; HANDLE_LEN];
         bogus[..4].copy_from_slice(&999u32.to_be_bytes());
+        bogus[4] = 1;
         let err = router
             .lookup(&bogus, &checked_lookup("anything"))
             .await
             .expect_err("must fail");
         assert!(err.to_string().contains("Invalid handle"), "got: {err}");
         assert!(err.to_string().contains("stale export uid"), "got: {err}");
+        assert_eq!(HandleError::of(&err), Some(super::super::Unusable::NotOurs));
+    }
+
+    /// RENAME and LINK judge each handle whole, the first before the
+    /// second, before they compare the two exports (nfsd's order: each
+    /// `fh_verify`, then `nfserr_xdev`): a handle malformed, or not ours,
+    /// is that, though it carries another export's uid, or names none.
+    #[tokio::test]
+    async fn a_pair_is_judged_handle_by_handle_before_the_exports_are_compared() {
+        use super::super::Unusable::{Malformed, NotOurs};
+        let (router, _data, _backup) = build_two_export_router();
+        let data = router.root_handle_for("/data").unwrap();
+        let backup = router.root_handle_for("/backup").unwrap();
+        let backup_uid = backup[..4].to_vec();
+        // Of `/backup`'s uid, and of a version no handle has.
+        let mut malformed = backup.clone();
+        malformed[4] = 9;
+        // Of `/backup`'s uid, its signature broken.
+        let mut not_ours = backup.clone();
+        if let Some(last) = not_ours.last_mut() {
+            *last ^= 1;
+        }
+        let mut no_export = data.clone();
+        no_export[..4].copy_from_slice(&999u32.to_be_bytes());
+        let short = backup_uid[..3].to_vec();
+        let (a, b) = (checked_entry("a"), checked_entry("b"));
+        for (what, first, second, why) in [
+            ("malformed second", &data, &malformed, Malformed),
+            ("not ours second", &data, &not_ours, NotOurs),
+            ("no export second", &data, &no_export, NotOurs),
+            ("short second", &data, &short, Malformed),
+            ("malformed first", &malformed, &no_export, Malformed),
+            ("not ours first", &not_ours, &short, NotOurs),
+        ] {
+            let renamed = router.rename(first, &a, second, &b).await.unwrap_err();
+            assert_eq!(HandleError::of(&renamed), Some(why), "RENAME {what}");
+            let linked = router.link(first, second, &a).await.unwrap_err();
+            assert_eq!(HandleError::of(&linked), Some(why), "LINK {what}");
+        }
     }
 
     #[tokio::test]
@@ -1329,6 +1389,7 @@ mod tests {
         let (router, _data, _backup) = build_two_export_router();
         let mut bogus = vec![0u8; HANDLE_LEN];
         bogus[..4].copy_from_slice(&999u32.to_be_bytes());
+        bogus[4] = 1;
         let err = router.fs_stats(&bogus).await.expect_err("must fail");
         assert!(err.to_string().contains("Invalid handle"), "got: {err}");
         assert!(err.to_string().contains("stale export uid"), "got: {err}");
