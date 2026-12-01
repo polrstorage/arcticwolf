@@ -109,6 +109,10 @@ fn build_admin_future(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // No umask, before anything is created or served, and never set again:
+    // see `startup::clear_umask`.
+    arcticwolf::startup::clear_umask();
+
     // Capture the process start instant up front so the admin `status`
     // command can report an accurate uptime.
     let process_start_instant = std::time::Instant::now();

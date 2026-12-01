@@ -7,7 +7,7 @@ use bytes::BytesMut;
 use tracing::debug;
 
 use crate::fsal::{EntryName, FileHandle, FileType, LookupName, NfsBackend, Requires};
-use crate::protocol::v3::nfs::{NfsMessage, createhow3, nfsstat3, sattr3, set_mode3, set_size3};
+use crate::protocol::v3::nfs::{NfsMessage, createhow3, nfsstat3, sattr3, set_size3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
 
@@ -86,10 +86,7 @@ pub async fn handle_create(
         super::access_check::owner_for_new(filesystem, &args.where_dir.0, &dir_before, cred);
     let created = match &args.how {
         createhow3::UNCHECKED(attrs) | createhow3::GUARDED(attrs) => {
-            let mode = match &attrs.mode {
-                set_mode3::SET_MODE(m) => *m,
-                _ => 0o644, // Default mode
-            };
+            let mode = super::access_check::mode_for_new(&attrs.mode);
             filesystem
                 .create(&args.where_dir.0, &filename, mode, Some(owner))
                 .await
@@ -265,8 +262,8 @@ mod tests {
     use crate::fsal::BackendConfig;
     use crate::fsal::local::LocalFilesystem;
     use crate::protocol::v3::nfs::{
-        CREATE3args, createverf3, fhandle3, filename3, nfstime3, set_atime, set_gid3, set_mtime,
-        set_uid3,
+        CREATE3args, createverf3, fhandle3, filename3, nfstime3, set_atime, set_gid3, set_mode3,
+        set_mtime, set_uid3,
     };
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

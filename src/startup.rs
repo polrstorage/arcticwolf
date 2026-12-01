@@ -110,6 +110,37 @@ fn key_file_warnings(path: &std::path::Path, mode: u32, owner: u32, server: u32)
     warnings
 }
 
+/// Clear the process umask: the daemon runs with none, from the first
+/// thing `main` does to its exit. This is the one place the umask is
+/// set (`tests/test_architecture.rs` holds it so): it is process-global,
+/// and a change made while requests are served cuts the modes of
+/// whatever any thread is creating meanwhile.
+///
+/// Basis. RFC 1813 makes the mode of a new object the client's to give:
+/// `sattr3` holds "the file attributes that can be set from the client"
+/// (section 2.6), and CREATE, MKDIR, SYMLINK and MKNOD each take
+/// a `sattr3` of "initial attributes" (sections 3.3.8 to 3.3.11); the
+/// client has applied its own umask before it sends one. The RFC says
+/// nothing of a server-side umask, so Linux nfsd decides: each nfsd
+/// thread unshares its `fs_struct` from init and sets
+/// `current->fs->umask = 0`, "to create files with the umask as defined
+/// by the client instead of init's umask" (fs/nfsd/nfssvc.c, `nfsd()`,
+/// line 937 in Linux master as of 2026-12).
+///
+/// What depends on it: the local backend makes each object with the mode
+/// the client asked for, in the creating call, as nfsd does
+/// (`fsal::local::handles::calls`, "The mode of a new object"), and the
+/// audit log is made with its mode the same way; with a umask, both would
+/// be cut. The admin socket does not depend on it (`admin::server::
+/// bind_admin_socket`).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place the umask is set: at startup, before anything is created or served"
+)]
+pub fn clear_umask() {
+    rustix::process::umask(rustix::fs::Mode::empty());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +305,19 @@ mod tests {
             format!("{error:#}").contains("there is no such file"),
             "{error:#}"
         );
+    }
+
+    /// Started under a restrictive umask, the daemon runs with none once
+    /// `clear_umask` has run: in a child started under 077, which
+    /// `test_children::under_umasks` made sure of before it cleared it as
+    /// `main` does; never in this process.
+    #[test]
+    fn the_daemon_runs_with_no_umask() {
+        let test = "startup::tests::the_daemon_runs_with_no_umask";
+        let Some(mask) = crate::test_children::under_umasks(test, &["077"]) else {
+            return;
+        };
+        assert_eq!(mask, 0o077);
+        assert_eq!(crate::test_children::umask_of_this_process(), 0);
     }
 }

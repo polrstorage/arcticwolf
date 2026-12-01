@@ -39,5 +39,7 @@ COPY nfstest/config/arcticwolf.test.toml /etc/arcticwolf/config.toml
 EXPOSE 111 2049
 
 # Every file handle is signed: a key is made for each container when it
-# starts, at the path the configuration names, readable by root alone.
+# starts, at the path the configuration names, readable by root alone. The
+# umask 077 is for that key and its directory, which the shell makes; the
+# server clears the umask it inherits as soon as it starts.
 ENTRYPOINT ["/bin/sh", "-c", "umask 077 && mkdir -p /run/arcticwolf && head -c 32 /dev/urandom > /run/arcticwolf/handle.key && exec /usr/local/bin/arcticwolf"]

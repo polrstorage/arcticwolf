@@ -71,11 +71,8 @@ pub async fn handle_mkdir(
         }
     };
 
-    // Extract mode from sattr3, default to 0755
-    let mode = match args.attributes.mode {
-        crate::protocol::v3::nfs::set_mode3::SET_MODE(m) => m,
-        crate::protocol::v3::nfs::set_mode3::default => 0o755,
-    };
+    // The mode the caller sent, or 0 (`mode_for_new` says why).
+    let mode = super::access_check::mode_for_new(&args.attributes.mode);
 
     // Perform mkdir operation; the backend hands the directory to the caller.
     let owner =

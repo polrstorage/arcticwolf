@@ -223,8 +223,11 @@ impl FileAuditWriter {
     /// Fails if the parent directory of `path` does not exist (the daemon
     /// refuses to start with audit misconfigured; `/var/log` is operator
     /// territory and we don't auto-mkdir) or if the file itself cannot be
-    /// opened. The file is opened with `append(true).create(true)` and
-    /// `mode(0o640)` — never truncated, umask-respecting.
+    /// opened. The file is opened for appending, never truncated, and made
+    /// when it is not there (a symbolic link at `path` is followed, and
+    /// its target made) with mode `0o640`: exactly that, as the daemon runs
+    /// with no umask (`startup::clear_umask`). One that is there keeps the
+    /// mode it has: that is the operator's.
     ///
     /// Must be called inside a Tokio runtime: the writer task is spawned
     /// via [`tokio::spawn`].
@@ -579,39 +582,66 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn file_audit_writer_sets_requested_mode_on_creation() {
-        // The audit file is created `0o640` (owner rw, group r) via
-        // `OpenOptions::mode(0o640)`. Pin it the same way
-        // `bind_admin_socket_sets_requested_mode` pins the socket mode, so a
-        // refactor that drops `.mode(0o640)` fails here loudly. umask is
-        // process-global and only *removes* bits; we force it to 0 across
-        // the open so the assertion is the exact configured mode rather than
-        // a umask-derived subset, then restore it.
-        //
-        // SAFETY: `umask` mutates process-global state. We save the prior
-        // value and restore it immediately after the open. `cargo test` may
-        // run other tests on parallel threads, but the other umask-touching
-        // tests (`bind_admin_socket_*`) likewise save+restore, so the only
-        // cross-test effect is a brief intermediate mask; this test's own
-        // assertion reads the mode of a file it alone created.
+    /// The audit log the daemon makes has mode 0640 (owner rw, group r),
+    /// whatever umask the daemon was started under (000 must not widen
+    /// it, 077 must not cut it), once the daemon has cleared it
+    /// (`startup::clear_umask`), as the child does first. Each umask is had
+    /// by a child started under it (`test_children::under_umasks`): this
+    /// process's umask is not changed.
+    #[test]
+    fn the_audit_log_is_made_with_its_mode_under_any_umask() {
+        let test = "admin::audit::tests::the_audit_log_is_made_with_its_mode_under_any_umask";
+        let Some(mask) = crate::test_children::under_umasks(test, &["000", "077"]) else {
+            return;
+        };
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit-mode.jsonl");
-        let saved_umask = unsafe { libc::umask(0o000) };
-        let writer = FileAuditWriter::open(&path).expect("open audit writer");
-        let mode = std::fs::metadata(&path)
-            .expect("stat audit file")
-            .permissions()
-            .mode()
-            & 0o777;
-        unsafe {
-            libc::umask(saved_umask);
-        }
+        let writer = FileAuditWriter::open(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
         drop(writer);
-        assert_eq!(
-            mode, 0o640,
-            "audit file must be created with mode 0o640; got {mode:o}",
+        assert_eq!(mode, 0o640, "under umask {mask:03o}");
+    }
+
+    /// An audit log that is there already is appended to, never truncated,
+    /// and keeps the mode it has: that is the operator's.
+    #[tokio::test]
+    async fn an_audit_log_that_is_there_keeps_its_mode_and_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        std::fs::write(&path, "earlier\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let writer = FileAuditWriter::open(&path).unwrap();
+        writer.record(sample_event());
+        writer.shutdown().await;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines[0], "earlier");
+    }
+
+    /// An audit log path that is a symbolic link to a file not there yet
+    /// is followed: the file it names is made and written to.
+    #[tokio::test]
+    async fn an_audit_log_path_that_is_a_link_makes_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.jsonl");
+        let path = dir.path().join("audit.jsonl");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let writer = FileAuditWriter::open(&path).unwrap();
+        writer.record(sample_event());
+        writer.shutdown().await;
+        assert_eq!(std::fs::read_to_string(&target).unwrap().lines().count(), 1);
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
     }
 

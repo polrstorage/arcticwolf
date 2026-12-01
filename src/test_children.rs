@@ -56,6 +56,15 @@ pub(crate) enum Setup {
     /// the thread that started it goes (`unshare --mount`, `setpriv
     /// --pdeathsig`).
     MountNamespace,
+    /// It starts with the umask `mask`, in octal digits, set by `sh(1)`
+    /// in itself before it execs the test: this process's umask, which
+    /// every test in it shares, is never changed to give a child one
+    /// (`tests/test_architecture.rs` holds it so).
+    Umask(&'static str),
+    /// It runs as root without `CAP_CHOWN`, which it cannot get back
+    /// (`setpriv --inh-caps -chown --bounding-set -chown`): a daemon that
+    /// cannot give what it makes to its clients.
+    WithoutChown,
 }
 
 /// Runs the test `test` (its full name, as `cargo test --exact` takes it)
@@ -76,6 +85,20 @@ pub(crate) fn rerun(test: &str, setup: Setup, env: &[(&str, &OsStr)]) -> Output 
         Setup::UserNamespace => (
             OsStr::new("unshare"),
             vec![OsStr::new("--user"), OsStr::new("--")],
+        ),
+        Setup::WithoutChown => (
+            OsStr::new("setpriv"),
+            ["--inh-caps", "-chown", "--bounding-set", "-chown", "--"]
+                .map(OsStr::new)
+                .to_vec(),
+        ),
+        Setup::Umask(mask) => (
+            OsStr::new("sh"),
+            vec![
+                OsStr::new("-c"),
+                OsStr::new("umask \"$0\" && exec \"$@\""),
+                OsStr::new(mask),
+            ],
         ),
         Setup::MountNamespace => (
             OsStr::new("unshare"),
@@ -109,6 +132,55 @@ pub(crate) fn rerun(test: &str, setup: Setup, env: &[(&str, &OsStr)]) -> Output 
         command.spawn().unwrap()
     };
     child.wait_with_output().unwrap()
+}
+
+/// The variable that tells a test it is the child [`under_umasks`]
+/// started, and under which umask, in octal digits.
+const UMASK_CHILD: &str = "ARCTICWOLF_TEST_UMASK";
+
+/// For a test of the daemon started under each umask of `masks` (octal
+/// digits): `None` in the test as `cargo test` runs it, after running it
+/// again in a child started under each of them ([`Setup::Umask`]) and
+/// failing if any child failed or ran no test. In such a child: the umask
+/// it was started under, made sure of, once the child has cleared it as
+/// the daemon's `main` does first (`startup::clear_umask`). The test does
+/// its work in the child, when this gives it `Some`.
+///
+/// This and `main` are the only callers of `clear_umask`
+/// (`tests/test_architecture.rs`): here it runs only in a child, so the
+/// umask of the test binary, which every test shares, stays as it is.
+pub(crate) fn under_umasks(test: &str, masks: &[&'static str]) -> Option<u32> {
+    if let Some(mask) = std::env::var_os(UMASK_CHILD) {
+        let mask = u32::from_str_radix(mask.to_str().unwrap(), 8).unwrap();
+        assert_eq!(
+            umask_of_this_process(),
+            mask,
+            "the umask the child was started under"
+        );
+        crate::startup::clear_umask();
+        return Some(mask);
+    }
+    for mask in masks {
+        let child = rerun(test, Setup::Umask(mask), &[(UMASK_CHILD, OsStr::new(mask))]);
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("test result: ok. 1 passed"),
+            "{test} under umask {mask}:\n{said}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+    None
+}
+
+/// The umask of this process, as the kernel shows it in
+/// `/proc/self/status`: read, never set.
+pub(crate) fn umask_of_this_process() -> u32 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))
+        .unwrap();
+    u32::from_str_radix(mask.trim(), 8).unwrap()
 }
 
 /// Every process that holds a descriptor on a file whose path contains

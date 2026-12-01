@@ -245,8 +245,9 @@ pub struct AuditConfig {
     /// Whether the audit writer is started. Defaults to `false`.
     pub enabled: bool,
     /// Filesystem path for the JSON-lines audit log. Required when
-    /// `enabled = true`. Opened with `append(true).create(true)` and
-    /// chmod'd to `0o640` (umask-respecting); never truncated.
+    /// `enabled = true`. Opened for appending, never truncated; made, when
+    /// it is not there, with mode `0o640` whatever umask the daemon was
+    /// started under (it runs with none).
     pub path: Option<PathBuf>,
 }
 

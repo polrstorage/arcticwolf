@@ -795,7 +795,7 @@ impl Filesystem for LocalFilesystem {
                 let said = format!("{failed}: {error}");
                 return Err(anyhow::Error::from(error).context(said));
             }
-            let node = calls::hold_node(&dir, &name, file_type, owner)?;
+            let node = calls::hold_node(&dir, &name, file_type, mode, owner)?;
             let new = handles.reached(node)?;
             created(&*handles, &dir, &name, &new);
             Ok(handles.handle(&new)?)
@@ -1528,11 +1528,14 @@ mod tests {
             let meta = std::fs::symlink_metadata(temp_dir.path().join(name)).unwrap();
             assert_eq!((meta.uid(), meta.gid()), (1000, 1001), "{name}");
         }
-        // chown ran before chmod, so the set-gid bits survived.
+        // The file's set-gid survives being given to its owner. The
+        // directory's is dropped by mkdir(2) itself, as it is for nfsd: a
+        // directory is set-gid only by a set-gid parent (fs/namei.c,
+        // `vfs_mkdir`; fs/inode.c, `inode_init_owner`).
         let f = std::fs::metadata(temp_dir.path().join("f")).unwrap();
         assert_eq!(f.mode() & 0o7777, 0o2644);
         let d = std::fs::metadata(temp_dir.path().join("d")).unwrap();
-        assert_eq!(d.mode() & 0o7777, 0o2750);
+        assert_eq!(d.mode() & 0o7777, 0o750);
     }
 
     #[tokio::test]
@@ -2107,6 +2110,160 @@ mod tests {
         assert_eq!(listed("file").file_type, FileType::RegularFile);
         let link = std::fs::symlink_metadata(trees.export.path().join("to-dir")).unwrap();
         assert_eq!(listed("to-dir").fileid, link.ino());
+    }
+
+    // ===== The modes of new objects =====
+
+    /// Every call that makes an object (CREATE, CREATE EXCLUSIVE, MKDIR,
+    /// SYMLINK, MKNOD) ends with the mode nfsd would give it: made as the
+    /// client, with no umask, by the kernel's rules (`calls`, "The mode of
+    /// a new object"). Set-id bits the client asked for survive the object
+    /// being given to it; `mkdir(2)` drops them and a set-gid parent gives
+    /// its set-gid; EXCLUSIVE makes mode 0. Under a restrictive and a
+    /// permissive inherited umask, in a child that, like the daemon, has
+    /// cleared it first (`startup::clear_umask`); each child is started
+    /// under its umask (`test_children::under_umasks`): this process's
+    /// umask is not changed.
+    #[test]
+    fn every_new_object_has_the_mode_nfsd_gives_it_under_any_umask() {
+        let test =
+            "fsal::local::tests::every_new_object_has_the_mode_nfsd_gives_it_under_any_umask";
+        let Some(mask) = crate::test_children::under_umasks(test, &["077", "000"]) else {
+            return;
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (fs, temp_dir) = create_test_fs();
+            let at = |name: &str| temp_dir.path().join(name);
+            std::fs::set_permissions(temp_dir.path(), PermissionsExt::from_mode(0o777)).unwrap();
+            std::fs::create_dir(at("sgid")).unwrap();
+            std::fs::set_permissions(at("sgid"), PermissionsExt::from_mode(0o2777)).unwrap();
+            let root = fs.root_file_handle();
+            let sgid = fs.lookup(&root, &checked_lookup("sgid")).await.unwrap();
+            // Given to nobody, as a squashed client's objects are: the chown
+            // that clears set-id bits on what is not a directory.
+            let nobody = Some(Owner {
+                uid: 65534,
+                gid: 65534,
+            });
+            let mode_of = |name: &str| std::fs::symlink_metadata(at(name)).unwrap().mode() & 0o7777;
+            let mut seen = Vec::new();
+
+            for (name, mode) in [("file", 0o666), ("suid", 0o4755), ("sgid-file", 0o2755)] {
+                fs.create(&root, &checked_entry(name), mode, nobody)
+                    .await
+                    .unwrap();
+                seen.push(("CREATE", name, mode_of(name), mode));
+            }
+
+            fs.create_exclusive(&root, &checked_entry("exclusive"), nobody, [7; 8])
+                .await
+                .unwrap();
+            seen.push(("CREATE EXCLUSIVE", "exclusive", mode_of("exclusive"), 0));
+
+            // (where, name, its path, mode asked, what mkdir(2) gives)
+            for (dir, name, path, mode, gives) in [
+                (&root, "dir", "dir", 0o777, 0o777),
+                (&root, "sticky", "sticky", 0o1777, 0o1777),
+                (&root, "set-id-asked", "set-id-asked", 0o6755, 0o755),
+                (&sgid, "in-sgid", "sgid/in-sgid", 0o755, 0o2755),
+            ] {
+                fs.mkdir(dir, &checked_entry(name), mode, nobody)
+                    .await
+                    .unwrap();
+                seen.push(("MKDIR", path, mode_of(path), gives));
+            }
+
+            fs.symlink(&root, &checked_entry("link"), "file", nobody)
+                .await
+                .unwrap();
+            // A symbolic link's own mode is always 0777 on Linux.
+            seen.push(("SYMLINK", "link", mode_of("link"), 0o777));
+
+            let mut nodes = vec![
+                ("fifo", FileType::NamedPipe, 0o666),
+                ("suid-fifo", FileType::NamedPipe, 0o4666),
+            ];
+            if running_as_root() {
+                nodes.extend([
+                    ("chr", FileType::CharDevice, 0o660),
+                    ("blk", FileType::BlockDevice, 0o660),
+                ]);
+            }
+            for (name, kind, mode) in nodes {
+                fs.mknod(&root, &checked_entry(name), kind, mode, (1, 3), nobody)
+                    .await
+                    .unwrap();
+                seen.push(("MKNOD", name, mode_of(name), mode));
+            }
+
+            let wrong: Vec<_> = seen
+                .iter()
+                .filter(|(_, _, got, gives)| got != gives)
+                .map(|(call, name, got, gives)| format!("{call} {name}: {got:o}, not {gives:o}"))
+                .collect();
+            assert!(wrong.is_empty(), "under umask {mask:03o}: {wrong:?}");
+        });
+    }
+
+    /// The variable that tells
+    /// `an_object_not_handed_over_gets_no_set_id_bits` it is the child.
+    const WITHOUT_CHOWN: &str = "ARCTICWOLF_TEST_WITHOUT_CHOWN";
+
+    /// A daemon that cannot give a new object to its client (no
+    /// `CAP_CHOWN`) leaves it its own and does not give it the set-id bits
+    /// asked for, which would make it set-id to the daemon's user: a file
+    /// and a FIFO asked for 04755 and 04644 are 0755 and 0644, the
+    /// daemon's, and the calls succeed. In a child without the capability
+    /// (`Setup::WithoutChown`).
+    #[test]
+    fn an_object_not_handed_over_gets_no_set_id_bits() {
+        if std::env::var_os(WITHOUT_CHOWN).is_none() {
+            if !running_as_root() {
+                eprintln!("skipping: needs root to give up CAP_CHOWN alone");
+                return;
+            }
+            let test = "fsal::local::tests::an_object_not_handed_over_gets_no_set_id_bits";
+            let child = crate::test_children::rerun(
+                test,
+                crate::test_children::Setup::WithoutChown,
+                &[(WITHOUT_CHOWN, std::ffi::OsStr::new("1"))],
+            );
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && said.contains("test result: ok. 1 passed"),
+                "{said}\n{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (fs, temp_dir) = create_test_fs();
+            let root = fs.root_file_handle();
+            let nobody = Some(Owner {
+                uid: 65534,
+                gid: 65534,
+            });
+            fs.create(&root, &checked_entry("file"), 0o4755, nobody)
+                .await
+                .unwrap();
+            fs.mknod(
+                &root,
+                &checked_entry("fifo"),
+                FileType::NamedPipe,
+                0o4644,
+                (0, 0),
+                nobody,
+            )
+            .await
+            .unwrap();
+            for (name, mode) in [("file", 0o755), ("fifo", 0o644)] {
+                let meta = std::fs::symlink_metadata(temp_dir.path().join(name)).unwrap();
+                assert_eq!(meta.uid(), 0, "{name}: the chown was refused");
+                assert_eq!(meta.mode() & 0o7777, mode, "{name}");
+            }
+        });
     }
 
     // ===== Where /proc does not lead to the object =====

@@ -276,6 +276,51 @@ mod tests {
         assert_eq!(metrics.nfs_ops.null.load(Relaxed), 1);
     }
 
+    /// CREATE, MKDIR and MKNOD sent with no mode make their object with
+    /// mode 0, as nfsd does (`access_check::mode_for_new`).
+    #[tokio::test]
+    async fn an_object_made_with_no_mode_sent_has_mode_0() {
+        use crate::fsal::ExportRegistry;
+        use crate::protocol::v3::nfs::{fhandle3, filename3};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use xdr_codec::Pack;
+
+        let (backend, dir) = test_backend();
+        // The export squashes root to nobody: let anyone change the directory.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        // A sattr3 that sets nothing: mode, uid, gid, size unset; atime and
+        // mtime DONT_CHANGE.
+        let nothing = [0u32; 6];
+        // (procedure, name, what comes between the name and the sattr3)
+        let calls: [(u32, &str, &[u32]); 3] = [
+            (8, "file", &[0]),  // CREATE UNCHECKED
+            (9, "dir", &[]),    // MKDIR
+            (11, "fifo", &[7]), // MKNOD NF3FIFO
+        ];
+        for (procedure, name, between) in calls {
+            let mut args = Vec::new();
+            fhandle3(backend.root_handle_for("/data").unwrap())
+                .pack(&mut args)
+                .unwrap();
+            filename3(name.to_string()).pack(&mut args).unwrap();
+            for word in between.iter().chain(nothing.iter()) {
+                word.pack(&mut args).unwrap();
+            }
+            let reply = dispatch(
+                &make_nfs_call_with_xid(XID, procedure),
+                &args,
+                &backend,
+                &Metrics::new(),
+                &Credentials::root(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply[24..28], [0, 0, 0, 0], "{name}: NFS3_OK");
+            let meta = std::fs::symlink_metadata(dir.path().join(name)).unwrap();
+            assert_eq!(meta.mode() & 0o7777, 0, "{name}");
+        }
+    }
+
     /// REMOVE through the dispatcher: the arguments come off the wire, the
     /// handler runs, and its typed reply goes back as bytes.
     #[tokio::test]

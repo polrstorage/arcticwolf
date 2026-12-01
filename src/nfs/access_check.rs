@@ -197,6 +197,26 @@ pub fn owner_for_new(
     Owner { uid: who.uid, gid }
 }
 
+/// Mode for an object the caller is about to create (CREATE UNCHECKED and
+/// GUARDED, MKDIR, MKNOD), from the `sattr3` it sent: the mode it gave,
+/// or 0 when it gave none.
+///
+/// RFC 1813 lets the server choose when `set_mode3` is not set (it says
+/// nothing of a default). nfsd makes the object with 0 then
+/// (fs/nfsd/nfs3proc.c, `nfsd3_create_file`: "if (!(iap->ia_valid &
+/// ATTR_MODE)) iap->ia_mode = 0"; fs/nfsd/vfs.c, `nfsd_create_locked`,
+/// the same for MKDIR and MKNOD); so do we. (For NFSv4, RFC 8881 section
+/// 6.4.3 case 4 has an object made with no attributes at all deny all
+/// access; one made with other attributes but no mode takes its mode
+/// from the parent's inheritable ACEs, which NFSv3 has not.) A client
+/// that wants another mode sends it, or a SETATTR after.
+pub fn mode_for_new(mode: &crate::protocol::v3::nfs::set_mode3) -> u32 {
+    match mode {
+        crate::protocol::v3::nfs::set_mode3::SET_MODE(mode) => *mode,
+        crate::protocol::v3::nfs::set_mode3::default => 0,
+    }
+}
+
 /// Sticky-bit rule for REMOVE / RMDIR / RENAME: in a directory with
 /// `S_ISVTX` set, an entry may only be removed or renamed by its owner,
 /// the directory's owner or root (`NFS3ERR_PERM` otherwise). `dir_attrs`
@@ -236,6 +256,14 @@ mod tests {
     use crate::fsal::MultiExportFilesystem;
     use crate::fsal::name::{checked_entry, checked_lookup};
     use tempfile::TempDir;
+
+    /// The mode sent is the mode taken; none sent is 0.
+    #[test]
+    fn mode_for_new_is_the_mode_sent_or_0() {
+        use crate::protocol::v3::nfs::set_mode3;
+        assert_eq!(mode_for_new(&set_mode3::SET_MODE(0o4755)), 0o4755);
+        assert_eq!(mode_for_new(&set_mode3::default), 0);
+    }
 
     fn export(name: &str, uid: u32, path: std::path::PathBuf, read_only: bool) -> ExportConfig {
         ExportConfig {

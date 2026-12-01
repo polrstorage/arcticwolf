@@ -88,11 +88,25 @@ struct Server {
 
 impl Server {
     fn start(config: &Path) -> Self {
+        Self::start_with(config, Command::new("unshare"))
+    }
+
+    /// The server started with the umask `mask` (octal digits), which
+    /// `sh(1)` sets in itself before it execs the rest: this process's
+    /// umask is never changed (`tests/test_architecture.rs`).
+    fn start_under_umask(config: &Path, mask: &str) -> Self {
+        let mut command = Command::new("sh");
+        command.args(["-c", "umask \"$0\" && exec \"$@\"", mask, "unshare"]);
+        Self::start_with(config, command)
+    }
+
+    /// The server started by `command`, which runs `unshare(1)` with the
+    /// arguments added here.
+    fn start_with(config: &Path, mut command: Command) -> Self {
         // In a network namespace of its own (portmap's port is fixed),
         // made by `unshare(1)` after its exec: no `pre_exec` (see the
-        // library's `test_children`). `unshare` execs the server in its
-        // place, so the child's pid is the server's.
-        let mut command = Command::new("unshare");
+        // library's `test_children`). `sh` and `unshare` exec the server
+        // in their place, so the child's pid is the server's.
         command
             .args(["--net", "--", env!("CARGO_BIN_EXE_arcticwolf")])
             .args(["--config", config.to_str().unwrap()])
@@ -275,4 +289,23 @@ fn a_server_warns_of_a_key_file_others_can_read() {
         setup.key().display()
     );
     assert!(stderr.contains(&warning), "{stderr}");
+}
+
+/// Started under a restrictive umask, the server runs with none
+/// (`startup::clear_umask`, the first thing `main` does): the umask of the
+/// running process, as the kernel shows it, is 0.
+#[test]
+fn a_server_started_under_a_umask_runs_with_none() {
+    let setup = Setup::new().with_key();
+    let server = Server::start_under_umask(&setup.config(), "077");
+    server.until("NFS v3 (TCP) on port");
+    let status = std::fs::read_to_string(format!("/proc/{}/status", server.child.id())).unwrap();
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))
+        .map(str::trim);
+    assert_eq!(mask, Some("0000"), "{status}");
+    server.terminate();
+    let (status, stderr) = server.exit();
+    assert!(status.success(), "{status:?}\n{stderr}");
 }

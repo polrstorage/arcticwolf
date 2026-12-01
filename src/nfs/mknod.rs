@@ -77,14 +77,16 @@ pub async fn handle_mknod(
         }
     };
 
-    // Extract file type, mode, and device numbers from union
+    // Extract file type, mode, and device numbers from union. The mode is
+    // the one the caller sent, or 0 (`mode_for_new` says why).
+    use super::access_check::mode_for_new;
     let (file_type, mode, rdev) = match &args.what {
         crate::protocol::v3::nfs::mknoddata3::NF3CHR(dev) => {
             debug!(
                 "  Creating character device: major={}, minor={}",
                 dev.major, dev.minor
             );
-            let mode = extract_mode(&dev.dev_attributes);
+            let mode = mode_for_new(&dev.dev_attributes.mode);
             (FileType::CharDevice, mode, (dev.major, dev.minor))
         }
         crate::protocol::v3::nfs::mknoddata3::NF3BLK(dev) => {
@@ -92,17 +94,17 @@ pub async fn handle_mknod(
                 "  Creating block device: major={}, minor={}",
                 dev.major, dev.minor
             );
-            let mode = extract_mode(&dev.dev_attributes);
+            let mode = mode_for_new(&dev.dev_attributes.mode);
             (FileType::BlockDevice, mode, (dev.major, dev.minor))
         }
         crate::protocol::v3::nfs::mknoddata3::NF3SOCK(attrs) => {
             debug!("  Creating socket");
-            let mode = extract_mode(attrs);
+            let mode = mode_for_new(&attrs.mode);
             (FileType::Socket, mode, (0, 0))
         }
         crate::protocol::v3::nfs::mknoddata3::NF3FIFO(attrs) => {
             debug!("  Creating FIFO (named pipe)");
-            let mode = extract_mode(attrs);
+            let mode = mode_for_new(&attrs.mode);
             (FileType::NamedPipe, mode, (0, 0))
         }
     };
@@ -154,14 +156,6 @@ pub async fn handle_mknod(
             let dir_attr = Some(NfsMessage::fsal_to_fattr3(&dir_before));
             create_mknod_response(xid, status, None, None, dir_attr)
         }
-    }
-}
-
-/// Extract mode from sattr3
-fn extract_mode(sattr: &crate::protocol::v3::nfs::sattr3) -> u32 {
-    match &sattr.mode {
-        crate::protocol::v3::nfs::set_mode3::SET_MODE(mode) => *mode,
-        crate::protocol::v3::nfs::set_mode3::default => 0o666, // Default mode
     }
 }
 
