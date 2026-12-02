@@ -227,7 +227,7 @@ pub fn owner_for_new(
 pub fn mode_for_new(mode: &crate::protocol::v3::nfs::set_mode3) -> u32 {
     match mode {
         crate::protocol::v3::nfs::set_mode3::SET_MODE(mode) => *mode,
-        crate::protocol::v3::nfs::set_mode3::default => 0,
+        crate::protocol::v3::nfs::set_mode3::DONT_SET_MODE => 0,
     }
 }
 
@@ -276,7 +276,7 @@ mod tests {
     fn mode_for_new_is_the_mode_sent_or_0() {
         use crate::protocol::v3::nfs::set_mode3;
         assert_eq!(mode_for_new(&set_mode3::SET_MODE(0o4755)), 0o4755);
-        assert_eq!(mode_for_new(&set_mode3::default), 0);
+        assert_eq!(mode_for_new(&set_mode3::DONT_SET_MODE), 0);
     }
 
     fn export(name: &str, uid: u32, path: std::path::PathBuf, read_only: bool) -> ExportConfig {

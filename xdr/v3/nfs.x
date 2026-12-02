@@ -123,6 +123,13 @@ enum time_how {
     SET_TO_CLIENT_TIME = 2
 };
 
+/* Every arm of the unions of sattr3, and of sattrguard3, is a case of its
+ * own, none `default`: what decodes a request then tells each arm from
+ * the others (SET_TO_SERVER_TIME from DONT_CHANGE above all), and refuses
+ * a discriminant that is none of them ("invalid union case"). RFC 1813
+ * switches the set_*3 unions and sattrguard3 on a bool, which XDR defines
+ * as the enum { FALSE = 0, TRUE = 1 } (RFC 4506 4.4): 2 is no bool. */
+
 enum set_mode3_how {
     DONT_SET_MODE = 0,
     SET_MODE = 1
@@ -131,7 +138,7 @@ enum set_mode3_how {
 union set_mode3 switch (set_mode3_how set_it) {
     case SET_MODE:
         uint32 mode;
-    default:
+    case DONT_SET_MODE:
         void;
 };
 
@@ -143,7 +150,7 @@ enum set_uid3_how {
 union set_uid3 switch (set_uid3_how set_it) {
     case SET_UID:
         uint32 uid;
-    default:
+    case DONT_SET_UID:
         void;
 };
 
@@ -155,7 +162,7 @@ enum set_gid3_how {
 union set_gid3 switch (set_gid3_how set_it) {
     case SET_GID:
         uint32 gid;
-    default:
+    case DONT_SET_GID:
         void;
 };
 
@@ -167,21 +174,25 @@ enum set_size3_how {
 union set_size3 switch (set_size3_how set_it) {
     case SET_SIZE:
         uint64 size;
-    default:
+    case DONT_SET_SIZE:
         void;
 };
 
 union set_atime switch (time_how set_it) {
     case SET_TO_CLIENT_TIME:
         nfstime3 atime;
-    default:
+    case SET_TO_SERVER_TIME:
+        void;
+    case DONT_CHANGE:
         void;
 };
 
 union set_mtime switch (time_how set_it) {
     case SET_TO_CLIENT_TIME:
         nfstime3 mtime;
-    default:
+    case SET_TO_SERVER_TIME:
+        void;
+    case DONT_CHANGE:
         void;
 };
 
@@ -202,7 +213,7 @@ enum sattrguard3_how {
 union sattrguard3 switch (sattrguard3_how check) {
     case CHECK:
         nfstime3 obj_ctime;
-    default:
+    case DONT_CHECK:
         void;
 };
 
