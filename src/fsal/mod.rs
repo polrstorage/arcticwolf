@@ -85,6 +85,45 @@ pub fn boundary(error: &anyhow::Error) -> Option<Boundary> {
     })
 }
 
+/// Whether `error` is the OS refusing an operation as not permitted
+/// (`EPERM`: not the owner, no privilege, an immutable file), somewhere in
+/// its chain, as opposed to denying access (`EACCES`), which the standard
+/// library gives the same kind (`PermissionDenied`). Protocols tell them
+/// apart: NFSv3's NFS3ERR_PERM and NFS3ERR_ACCES, NFSv4's NFS4ERR_PERM and
+/// NFS4ERR_ACCESS.
+pub fn not_permitted(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|io| io.raw_os_error() == Some(libc::EPERM))
+}
+
+/// What a [`Filesystem::setattr`] that failed part-way had set before the
+/// failure: the context its error carries ([`applied`]). NFSv4's SETATTR
+/// reports that set in `attrsset` on failure too (RFC 8881 18.30.4),
+/// which names the attributes set and carries no values: so this says
+/// which were set (each one `Some`, or a time not `Keep`), with the values
+/// asked for. A value is not always what the object ends with: when the
+/// owner, set after the mode in the same call, was set too, the mode has
+/// lost its set-uid bit, and its set-gid bit if group-executable, to that
+/// change (see `fsal::local`); the attributes of the object say what it
+/// has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Applied(pub SetAttributes);
+
+impl std::fmt::Display for Applied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "having set {:?}", self.0)
+    }
+}
+
+/// What the failed [`Filesystem::setattr`] whose error is `error` had set
+/// before it failed: `None` when it does not say, which a backend that
+/// sets everything in one step, or nothing, need not.
+pub fn applied(error: &anyhow::Error) -> Option<SetAttributes> {
+    error.downcast_ref::<Applied>().map(|applied| applied.0)
+}
+
 /// File attributes
 ///
 /// Represents metadata about a file or directory.
@@ -244,11 +283,87 @@ pub struct Owner {
     pub gid: u32,
 }
 
-/// File time (seconds, nanoseconds)
-#[derive(Debug, Clone, Copy)]
+/// A time of a file: seconds since the epoch, signed, as `time_t` and
+/// NFSv4's `nfstime4` have them (a file can have a time before 1970), and
+/// nanoseconds below a second. A protocol whose times have a narrower
+/// range converts at its own edge (NFSv3's `nfstime3`:
+/// `NfsMessage::fsal_to_fattr3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileTime {
-    pub seconds: u64,
+    pub seconds: i64,
     pub nseconds: u32,
+}
+
+/// How one time of an object is to be set: what NFSv3's `set_atime` and
+/// `set_mtime` (RFC 1813 2.5, `time_how`) and NFSv4's `settime4` (RFC
+/// 8881 3.3.3, for `time_access_set` and `time_modify_set`) can ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetTime {
+    /// Left as it is (NFSv3's `DONT_CHANGE`; NFSv4 does not name the
+    /// attribute).
+    #[default]
+    Keep,
+    /// The server's own time, when the change is made.
+    ServerTime,
+    /// The time the client gives. Its nanoseconds are below a second:
+    /// whoever makes one from a request refuses any other.
+    ClientTime(FileTime),
+}
+
+impl SetTime {
+    /// Whether this sets a time the client chose. Only the owner, or the
+    /// superuser, may do that; setting the server's time also takes write
+    /// permission (`crate::nfs::perm::check_setattr` has the rules).
+    pub fn is_client_time(self) -> bool {
+        matches!(self, SetTime::ClientTime(_))
+    }
+}
+
+/// Every attribute a client may set on an object, in one value: what an
+/// NFSv3 `sattr3` carries (RFC 1813 2.5), field for field, and what the
+/// `mode`, `owner`, `owner_group`, `size`, `time_access_set` and
+/// `time_modify_set` bits of an NFSv4 SETATTR bitmap (RFC 8881 18.30)
+/// carry. `None` and [`SetTime::Keep`] leave that attribute as it is.
+///
+/// [`Filesystem::setattr`] takes all of it at once, so a front end hands
+/// over the whole request and cannot apply half of it; and it is made from
+/// a request in one place (for NFSv3, `NfsMessage::sattr3_to_fsal`), which
+/// names every field of the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SetAttributes {
+    /// The permission bits (`0o7777`) to set.
+    pub mode: Option<u32>,
+    /// The owner to give the object.
+    pub uid: Option<u32>,
+    /// The group to give the object.
+    pub gid: Option<u32>,
+    /// The size to cut or extend a regular file to.
+    pub size: Option<u64>,
+    /// The last access time.
+    pub atime: SetTime,
+    /// The last modification time.
+    pub mtime: SetTime,
+}
+
+impl SetAttributes {
+    /// Whether this sets nothing at all.
+    pub fn is_empty(&self) -> bool {
+        *self == SetAttributes::default()
+    }
+
+    /// This, as it applies to an object of type `ftype`: on a symbolic
+    /// link the mode is dropped. A link has no mode of its own that Linux
+    /// would set, and the mode of what it points at is not the request's
+    /// to change: nfsd drops it and goes on with the rest ("Ignore mode
+    /// updates on symlinks", `nfsd_sanitize_attrs` in fs/nfsd/vfs.c), so
+    /// that is done before anyone is asked for the right to set it.
+    pub fn for_object(self, ftype: FileType) -> SetAttributes {
+        if ftype == FileType::SymbolicLink {
+            SetAttributes { mode: None, ..self }
+        } else {
+            self
+        }
+    }
 }
 
 /// Directory entry
@@ -341,32 +456,23 @@ pub trait Filesystem: Send + Sync {
     /// Number of bytes actually written
     async fn write(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<u32>;
 
-    /// Set file size (truncate/extend)
+    /// Set every attribute `attrs` sets on the object `handle` names, and
+    /// leave the rest as they are.
     ///
-    /// # Arguments
-    /// * `handle` - File handle
-    /// * `size` - New size in bytes
-    async fn setattr_size(&self, handle: &FileHandle, size: u64) -> Result<()>;
-
-    /// Set file mode (permissions)
-    ///
-    /// # Arguments
-    /// * `handle` - File handle
-    /// * `mode` - New file mode (permissions)
-    async fn setattr_mode(&self, handle: &FileHandle, mode: u32) -> Result<()>;
-
-    /// Set file owner (uid/gid)
-    ///
-    /// # Arguments
-    /// * `handle` - File handle
-    /// * `uid` - New user ID (None to keep current)
-    /// * `gid` - New group ID (None to keep current)
-    async fn setattr_owner(
-        &self,
-        handle: &FileHandle,
-        uid: Option<u32>,
-        gid: Option<u32>,
-    ) -> Result<()>;
+    /// Nothing is checked for the caller here: who may set what is the
+    /// front end's to decide before it asks. A size is set on a regular
+    /// file only and a mode on anything but a symbolic link; an object of
+    /// another kind is refused before anything is set, with the kind of
+    /// OS error [`Requires::check`] gives. A size change marks the mtime
+    /// and ctime changed, as `truncate(2)` does; a time set in the same
+    /// call is what the object ends with. A backend that cannot make the
+    /// whole change one step says in what order it applies the parts and
+    /// what is left when one fails (RFC 1813 3.3.2: "SETATTR is not
+    /// guaranteed atomic. A failed SETATTR may partially change a file's
+    /// attributes"); the local backend's is in `fsal::local`. Its error
+    /// then says what was set before the failure ([`applied`]), which an
+    /// NFSv4 SETATTR reports as `attrsset`.
+    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()>;
 
     /// Create a file
     ///

@@ -24,12 +24,12 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::time::{Duration, SystemTime};
 
-use rustix::fs::{AtFlags, Dev, Dir, Gid, Mode, OFlags, Uid};
+use rustix::fs::{AtFlags, Dev, Dir, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
 use tracing::warn;
 
 use super::{HOLD, Pinned, Reached, ftype_of, proc_fd};
 use crate::fsal::name::EntryName;
-use crate::fsal::{DirEntry, FileType, FsStats, Owner, Requires};
+use crate::fsal::{DirEntry, FileType, FsStats, Owner, Requires, SetTime};
 
 pub(in crate::fsal::local) use super::proc_fd::Access;
 
@@ -489,6 +489,36 @@ fn chown_new(file: &fs::File, owner: Owner) -> bool {
 /// Set the mode of the object `held` holds, which is no symbolic link.
 pub(in crate::fsal::local) fn set_mode(held: &Pinned, mode: u32) -> io::Result<()> {
     proc_fd::set_mode(held, mode)
+}
+
+/// Set the last access and modification times of the object `held`
+/// holds, whatever its type, a symbolic link itself included and never
+/// what it points at: through `/proc/self/fd` (`proc_fd::set_times`).
+/// [`SetTime::Keep`] is `UTIME_OMIT` and [`SetTime::ServerTime`]
+/// `UTIME_NOW`, the kernel's clock at the change. The ctime becomes the
+/// time of the change. The kernel checks nothing for the daemon, which is
+/// root: who may set which time is the front end's to decide
+/// (`crate::nfs::perm`).
+pub(in crate::fsal::local) fn set_times(
+    held: &Pinned,
+    atime: SetTime,
+    mtime: SetTime,
+) -> io::Result<()> {
+    let times = Timestamps {
+        last_access: timespec(atime),
+        last_modification: timespec(mtime),
+    };
+    proc_fd::set_times(held, &times)
+}
+
+/// What `utimensat(2)` is given for `time`.
+fn timespec(time: SetTime) -> Timespec {
+    let (tv_sec, tv_nsec) = match time {
+        SetTime::Keep => (0, rustix::fs::UTIME_OMIT),
+        SetTime::ServerTime => (0, rustix::fs::UTIME_NOW),
+        SetTime::ClientTime(time) => (time.seconds, i64::from(time.nseconds)),
+    };
+    Timespec { tv_sec, tv_nsec }
 }
 
 /// A regular file held, opened to read or to write it: what READ, WRITE,

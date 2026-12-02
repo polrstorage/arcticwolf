@@ -312,11 +312,14 @@ cmd_verify() {
   expect_owner "${d}/dangle" "1000:${ugid}"
   echo "permission checks behave as expected on /data"
 
-  # The attributes the client is sent back, as a program on the client
-  # sees them: a device node's major and minor, and a program its caller
-  # may only execute. Only what coreutils and uutils agree on: `stat -c`
-  # with %F %t %T, compared with a local file.
-  log "Verify the attributes a client sees"
+  # What SETATTR sets, and the attributes the client is sent back, as a
+  # program on the client sees them: times set to a given moment (touch
+  # -d, cp -p) and to now (touch), who may set which, the times of a file
+  # made with O_EXCL (the client sets them with a SETATTR right after its
+  # EXCLUSIVE create), a device node's major and minor, and a program
+  # its caller may only execute. Only what coreutils and uutils agree on:
+  # `stat -c` with %X %Y %a %t %T, compared with local files.
+  log "Verify the attributes a client sets and sees"
   local a=/mnt/nfs_data/attrs
   sudo rm -rf "${a}"
   sudo mkdir -m 0777 "${a}"
@@ -328,6 +331,66 @@ cmd_verify() {
       exit 1
     fi
   }
+  # The server's clock for file times, in seconds: the mtime the server
+  # gives a file made now in the export, as the client is told it. A time
+  # the server set to "now" is bounded by two of these, read before and
+  # after: the server's clock against itself, never the client's against
+  # the server's (they are two clocks, each with its own coarse lag).
+  server_now() {
+    local clock="${a}/.clock"
+    sudo rm -f "${clock}"
+    sudo sh -c ": > ${clock}"
+    stat -c %Y "${clock}"
+    sudo rm -f "${clock}"
+  }
+  # `stat -c "$2"` of $1, in seconds, is from $3 to $4.
+  expect_between() {
+    local got
+    got=$(stat -c "$2" "$1")
+    if [ "${got}" -lt "$3" ] || [ "${got}" -gt "$4" ]; then
+      echo "FAILURE: stat -c '$2' $1 is ${got}, the change was from $3 to $4" >&2
+      exit 1
+    fi
+  }
+  local before after
+  # 2001-02-03 04:05:06 UTC, and its seconds since the epoch.
+  local when="2001-02-03 04:05:06 UTC" epoch=981173106
+  as_user touch "${a}/touched"
+  as_user touch -d "${when}" "${a}/touched"
+  expect_stat "${a}/touched" '%X %Y' "${epoch} ${epoch}"
+  # Back to now: the server's time.
+  before=$(server_now)
+  as_user touch "${a}/touched"
+  after=$(server_now)
+  expect_between "${a}/touched" %X "${before}" "${after}"
+  expect_between "${a}/touched" %Y "${before}" "${after}"
+  # cp -p keeps the times and the mode of what it copies.
+  local src
+  src="$(as_user mktemp)"
+  as_user chmod 0640 "${src}"
+  as_user touch -d "${when}" "${src}"
+  as_user cp -p "${src}" "${a}/copied"
+  as_user rm -f "${src}"
+  expect_stat "${a}/copied" '%Y %a' "${epoch} 640"
+  # Anyone who may write a file may set its times to now; only its owner
+  # may set them to a given moment.
+  sudo touch "${a}/shared"
+  sudo chmod 0666 "${a}/shared"
+  sudo touch -d "${when}" "${a}/shared"
+  before=$(server_now)
+  as_user touch "${a}/shared"
+  after=$(server_now)
+  must_fail as_user touch -d "${when}" "${a}/shared"
+  expect_between "${a}/shared" %Y "${before}" "${after}"
+  # O_EXCL (bash's noclobber): the times are the time it was made, not
+  # the verifier the EXCLUSIVE create kept in them; the mode is the one
+  # asked for.
+  before=$(server_now)
+  as_user bash -c "umask 022; set -C; : > ${a}/exclusive"
+  after=$(server_now)
+  expect_between "${a}/exclusive" %X "${before}" "${after}"
+  expect_between "${a}/exclusive" %Y "${before}" "${after}"
+  expect_stat "${a}/exclusive" '%a' "644"
   # A device node: its major and minor as the local /dev/null has them.
   sudo mknod "${a}/null" c 1 3
   expect_stat "${a}/null" '%F %t %T' "$(stat -c '%F %t %T' /dev/null)"
@@ -342,7 +405,7 @@ cmd_verify() {
   must_fail as_user cat /mnt/nfs_data3/attrs/echo
   sudo umount /mnt/nfs_data3
   sudo rm -rf "${a}"
-  echo "attributes are seen as a client expects"
+  echo "attributes are set and seen as a client expects"
 
   log "Verify root squash on /scratch"
   sudo mkdir -p /mnt/nfs_scratch

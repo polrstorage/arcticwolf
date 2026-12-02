@@ -6,7 +6,9 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{EntryName, FileHandle, FileType, LookupName, NfsBackend, Requires};
+use crate::fsal::{
+    EntryName, FileHandle, FileType, LookupName, NfsBackend, Requires, SetAttributes,
+};
 use crate::protocol::v3::nfs::{NfsMessage, createhow3, nfsstat3, sattr3, set_size3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -249,7 +251,11 @@ async fn reuse_existing(
     }
     let who = super::access_check::identity_for(filesystem, &handle, cred);
     super::perm::permit_io(&existing, &who, Requires::RegularFile, super::perm::WRITE)?;
-    filesystem.setattr_size(&handle, *size).await.map_err(|e| {
+    let size = SetAttributes {
+        size: Some(*size),
+        ..Default::default()
+    };
+    filesystem.setattr(&handle, &size).await.map_err(|e| {
         debug!("CREATE: failed to truncate existing {:?}: {}", name, e);
         nfsstat3::NFS3ERR_IO
     })?;

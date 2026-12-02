@@ -30,7 +30,7 @@ use super::local::{HandleKey, LocalFilesystem};
 use super::name::{EntryName, LookupName};
 use super::{
     DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem, FsStats,
-    SquashPolicy,
+    SetAttributes, SquashPolicy,
 };
 
 /// Normalize and validate an export name.
@@ -843,28 +843,9 @@ impl Filesystem for MultiExportFilesystem {
         }
     }
 
-    async fn setattr_size(&self, handle: &FileHandle, size: u64) -> Result<()> {
+    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()> {
         let (inner, metrics) = self.inner_for_handle(handle)?;
-        let r = inner.setattr_size(handle, size).await;
-        metrics.record_result(&r);
-        r
-    }
-
-    async fn setattr_mode(&self, handle: &FileHandle, mode: u32) -> Result<()> {
-        let (inner, metrics) = self.inner_for_handle(handle)?;
-        let r = inner.setattr_mode(handle, mode).await;
-        metrics.record_result(&r);
-        r
-    }
-
-    async fn setattr_owner(
-        &self,
-        handle: &FileHandle,
-        uid: Option<u32>,
-        gid: Option<u32>,
-    ) -> Result<()> {
-        let (inner, metrics) = self.inner_for_handle(handle)?;
-        let r = inner.setattr_owner(handle, uid, gid).await;
+        let r = inner.setattr(handle, attrs).await;
         metrics.record_result(&r);
         r
     }

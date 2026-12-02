@@ -49,7 +49,7 @@ use std::sync::OnceLock;
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
     DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType, Filesystem,
-    FsStats, NfsBackend, Owner, SquashPolicy,
+    FsStats, NfsBackend, Owner, SetAttributes, SquashPolicy,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -173,24 +173,8 @@ impl Filesystem for Watched<'_> {
         self.note(self.backend.write(handle, offset, data).await, &[handle])
     }
 
-    async fn setattr_size(&self, handle: &FileHandle, size: u64) -> Result<()> {
-        self.note(self.backend.setattr_size(handle, size).await, &[handle])
-    }
-
-    async fn setattr_mode(&self, handle: &FileHandle, mode: u32) -> Result<()> {
-        self.note(self.backend.setattr_mode(handle, mode).await, &[handle])
-    }
-
-    async fn setattr_owner(
-        &self,
-        handle: &FileHandle,
-        uid: Option<u32>,
-        gid: Option<u32>,
-    ) -> Result<()> {
-        self.note(
-            self.backend.setattr_owner(handle, uid, gid).await,
-            &[handle],
-        )
+    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()> {
+        self.note(self.backend.setattr(handle, attrs).await, &[handle])
     }
 
     async fn create(
@@ -538,13 +522,11 @@ mod tests {
             Op::Read => (6, w().fh(file).long(0).word(100), "file"),
             Op::Readdir => (16, w().fh(dir).long(0).long(0).word(4096), "dir"),
             Op::Write => (7, w().fh(file).long(0).word(4).word(2).name("data"), "file"),
-            Op::SetattrSize => (2, w().fh(file).sattr(None, None, Some(1)).word(0), "file"),
-            Op::SetattrMode => (
+            Op::Setattr => (
                 2,
-                w().fh(file).sattr(Some(0o600), None, None).word(0),
+                w().fh(file).sattr(Some(0o600), Some(0), Some(1)).word(0),
                 "file",
             ),
-            Op::SetattrOwner => (2, w().fh(file).sattr(None, Some(0), None).word(0), "file"),
             Op::Create => (
                 8,
                 w().fh(dir).name("new").word(0).sattr(None, None, None),
@@ -646,7 +628,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(cases, 20);
+        assert_eq!(cases, 18);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 

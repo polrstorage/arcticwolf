@@ -3,8 +3,9 @@
 // Everything the backend does to an object it holds goes through the
 // descriptor, with a call that takes one (`fstat`, `fchownat`,
 // `readlinkat`, `fstatvfs`, and the `*at` calls on the entries of a
-// directory). Three things have no such call for an `O_PATH` descriptor
-// to a process without `CAP_DAC_READ_SEARCH`:
+// directory). Four things have no such call for an `O_PATH` descriptor
+// to a process without `CAP_DAC_READ_SEARCH`, on every kernel the backend
+// serves:
 //
 // - opening the object again to read or write it: `open(2)` on `O_PATH`
 //   says the descriptor itself cannot be read or written, and `openat`
@@ -13,7 +14,9 @@
 // - setting its mode: `fchmod(2)` refuses an `O_PATH` descriptor, and
 //   `fchmodat(2)` takes `AT_EMPTY_PATH` only from Linux 6.6 on;
 // - giving it a second name: `linkat(2)` with `AT_EMPTY_PATH` needs
-//   `CAP_DAC_READ_SEARCH` (`link(2)`).
+//   `CAP_DAC_READ_SEARCH` (`link(2)`);
+// - setting its times: `utimensat(2)` takes `AT_EMPTY_PATH` only from
+//   Linux 5.8 on (fs/utimes.c, `do_utimes_path`).
 //
 // For those, and for nothing else, the object is reached by the path
 // `/proc/self/fd/N` of its descriptor. The kernel does not walk that path
@@ -49,8 +52,8 @@ fn path_of_fd(fd: RawFd) -> PathBuf {
 
 /// Make sure the path of an object held leads to that object: that
 /// `/proc` is mounted here and its `fd` entries lead where they say.
-/// Opening a file for I/O, setting a mode and making a hard link rest on
-/// it.
+/// Opening a file for I/O, setting a mode or times and making a hard
+/// link rest on it.
 pub(super) fn check(held: &Pinned) -> io::Result<()> {
     let path = path_of(held);
     let reached = fs::metadata(&path)?;
@@ -95,6 +98,18 @@ pub(super) fn set_new_mode(made: &fs::File, mode: u32) -> io::Result<()> {
         path_of_fd(made.as_raw_fd()),
         fs::Permissions::from_mode(mode),
     )
+}
+
+/// Set the times of the object `held` holds to `times`, a symbolic link's
+/// own included: the magic link `/proc/self/fd/N` is followed to the
+/// object, and no further, so a link held is the link whose times are set,
+/// and what it points at keeps its own (seen on Linux 6.8 and 7.0, and
+/// what `times_are_set_on_the_object_itself_and_never_through_a_link`
+/// holds). No `AT_SYMLINK_NOFOLLOW`: that would stop at the magic link
+/// itself.
+pub(super) fn set_times(held: &Pinned, times: &rustix::fs::Timestamps) -> io::Result<()> {
+    rustix::fs::utimensat(CWD, path_of(held).as_path(), times, AtFlags::empty())?;
+    Ok(())
 }
 
 /// Give the object `held` holds the second name `name` in the directory
