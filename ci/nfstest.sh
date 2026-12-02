@@ -315,6 +315,16 @@ cmd_verify() {
   log "Verify root squash on /scratch"
   sudo mkdir -p /mnt/nfs_scratch
   sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/scratch" /mnt/nfs_scratch
+  # /scratch is 0777, not 1777: in a world-writable sticky directory a
+  # Linux client with fs.protected_regular refuses to open the file root
+  # just created, because squash gave it to 65534 (see the init
+  # container in deploy/k8s/deployment.yaml).
+  local scratch_mode
+  scratch_mode=$(stat -c %a /mnt/nfs_scratch)
+  if [ "${scratch_mode}" != 777 ]; then
+    echo "FAILURE: /scratch is mode ${scratch_mode}, expected 777 (sticky 1777 makes root's own new file unopenable under squash)" >&2
+    exit 1
+  fi
   sudo touch /mnt/nfs_scratch/byroot
   expect_owner /mnt/nfs_scratch/byroot "65534:65534"
   as_user touch /mnt/nfs_scratch/byuser
