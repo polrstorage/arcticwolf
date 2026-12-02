@@ -1201,6 +1201,8 @@ impl ExportRegistry for LocalFilesystem {
 }
 
 #[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
 mod sync_tests;
 #[cfg(test)]
 mod test_environment;

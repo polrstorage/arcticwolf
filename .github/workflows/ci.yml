@@ -36,6 +36,9 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Load dm-flakey for the crash tests
+        run: ci/dm-flakey.sh
+
       - name: Run tests
         run: make test
 
@@ -73,6 +76,9 @@ jobs:
         uses: earthly/actions-setup@v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Load dm-flakey for the crash tests
+        run: ci/dm-flakey.sh
 
       - name: Run mutation testing on the changed lines
         env:

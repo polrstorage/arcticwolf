@@ -1,0 +1,788 @@
+// What survives a power cut
+//
+// Every modifying operation of the backend is made on a real filesystem
+// (ext4, XFS and btrfs, each on a loop device of its own, under a
+// device-mapper `flakey` target: `crate::test_volumes::Flakey`), and then
+// the power is cut: from that moment the device drops every write, the
+// filesystem is unmounted and mounted again, replaying its journal as it
+// would after a crash. Everything a client was told is then checked: the
+// names it was told exist and those it was told are gone, and for every
+// object the attributes its reply carried (type, mode, owner, group,
+// size, link count, device numbers, the three times, its file id), the
+// text of a link, the data written, and that a retransmitted exclusive
+// create finds its file. An operation that answered before its change
+// reached the device shows here as a name gone, an owner that is the
+// daemon's, a size or a time put back.
+//
+// And again with the device failing every write from before the
+// operation (`Cut::DeviceDead`), and with another writer's change and a
+// sync of the filesystem failing first, between every change and its
+// first sync (`Cut::DeviceDeadBetween`): the operation is to fail, or what
+// it answered is to be there after the cut. There btrfs, gone read-only,
+// answered a `syncfs` with 0, and ext4 a directory's fsync, for changes
+// then lost: what stops that is `crate::fsal::durable::Canary`, which each
+// operation's export makes as it is made, the device already dead. A full
+// filesystem, where it is made later or the witness answers:
+// `full_and_served`.
+//
+// One operation at a time, the power cut after each: a sync of one
+// operation would otherwise put an earlier one's change on the device
+// with its own (on ext4 an fsync of a directory commits the whole
+// journal; a `syncfs` writes everything), and hide that the earlier one
+// did not sync. Before each, everything is written out, so that what the
+// cut takes is the operation's alone.
+//
+// It is the one test of the syncs themselves: a sync left out, or made on
+// the wrong object, is invisible to a test that does not cut the power.
+// `sync_tests` pins which objects each operation syncs, in which order;
+// this shows that those are enough, on each filesystem the backend is
+// meant for. Without the syncs (before they were made), every filesystem
+// lost names that CREATE, MKDIR, SYMLINK, MKNOD, RENAME and LINK had
+// answered made, kept names REMOVE and RMDIR had answered gone, and put
+// back every attribute SETATTR had answered set.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::Path;
+
+use crate::fsal::faulty::{Op, operation_after};
+use crate::fsal::name::{checked_entry, checked_lookup};
+use crate::fsal::{
+    FileAttributes, FileHandle, FileTime, FileType, Filesystem, HandleKey, LocalFilesystem, Owner,
+    SetAttributes, SetTime, WriteAt,
+};
+use crate::test_volumes::{Flakey, volume_test};
+
+use super::handles::calls::between;
+
+/// Who the objects made are given to, and the owner SETATTR gives.
+const OWNER: Owner = Owner {
+    uid: 4321,
+    gid: 8765,
+};
+
+/// The verifier of the exclusive create.
+const VERIFIER: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+/// A time a client sets.
+fn at(seconds: i64, nseconds: u32) -> SetTime {
+    SetTime::ClientTime(FileTime { seconds, nseconds })
+}
+
+/// A SETATTR of every attribute, the mode and the size as given.
+fn every(mode: Option<u32>, size: Option<u64>, seconds: i64) -> SetAttributes {
+    SetAttributes {
+        mode,
+        uid: Some(OWNER.uid),
+        gid: Some(OWNER.gid),
+        size,
+        atime: at(seconds, 100),
+        mtime: at(seconds + 1, 200),
+    }
+}
+
+/// One operation, cut off by the power after it answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Create,
+    /// CREATE sent attributes: the create, then a SETATTR of the rest, as
+    /// the CREATE handler does (`nfs::access_check::set_on_new`).
+    CreateWithAttributes,
+    CreateExclusive,
+    Write,
+    Commit,
+    Mkdir,
+    Symlink,
+    MknodFifo,
+    MknodDevice,
+    Remove,
+    /// REMOVE of one of two names.
+    RemoveOneName,
+    Rmdir,
+    /// RENAME from one directory to another.
+    Rename,
+    RenameWithin,
+    LinkFile,
+    LinkSymlink,
+    LinkFifo,
+    SetattrFile,
+    SetattrDirectory,
+    SetattrSymlink,
+    SetattrFifo,
+    SetattrDevice,
+    /// SETATTR of nothing on a directory, and on the export root: nothing
+    /// to change, and still nothing to answer a success from once the
+    /// filesystem can no longer commit.
+    SetattrNothingDirectory,
+    SetattrNothingRoot,
+}
+
+/// The steps that cut the power after each modifying operation: a match
+/// with no catch-all arm, so that an operation added to the backend does
+/// not compile here until it says how a power cut tests it.
+fn steps_of(op: Op) -> &'static [Step] {
+    match op {
+        Op::Lookup | Op::Getattr | Op::Read | Op::Readdir | Op::Readlink | Op::FsStats => &[],
+        Op::Create => &[Step::Create, Step::CreateWithAttributes],
+        Op::CreateExclusive => &[Step::CreateExclusive],
+        Op::Write => &[Step::Write],
+        Op::Commit => &[Step::Commit],
+        Op::Mkdir => &[Step::Mkdir],
+        Op::Symlink => &[Step::Symlink],
+        Op::Mknod => &[Step::MknodFifo, Step::MknodDevice],
+        Op::Remove => &[Step::Remove, Step::RemoveOneName],
+        Op::Rmdir => &[Step::Rmdir],
+        Op::Rename => &[Step::Rename, Step::RenameWithin],
+        Op::Link => &[Step::LinkFile, Step::LinkSymlink, Step::LinkFifo],
+        Op::Setattr => &[
+            Step::SetattrFile,
+            Step::SetattrDirectory,
+            Step::SetattrSymlink,
+            Step::SetattrFifo,
+            Step::SetattrDevice,
+            Step::SetattrNothingDirectory,
+            Step::SetattrNothingRoot,
+        ],
+    }
+}
+
+/// The objects that are there before the operations, written out.
+fn set_up(export: &Path) {
+    for dir in ["from", "to", "sd", "gone-dir"] {
+        fs::create_dir(export.join(dir)).unwrap();
+    }
+    for file in [
+        "f",
+        "w",
+        "c",
+        "gone",
+        "from/moving",
+        "from/within",
+        "linked",
+        "two-names",
+    ] {
+        fs::write(export.join(file), b"there before").unwrap();
+    }
+    fs::hard_link(export.join("two-names"), export.join("two-names-2")).unwrap();
+    std::os::unix::fs::symlink("anywhere", export.join("sl")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", export.join("linked-sl")).unwrap();
+    for (name, kind, dev) in [
+        ("pipe", rustix::fs::FileType::Fifo, 0),
+        ("linked-pipe", rustix::fs::FileType::Fifo, 0),
+        (
+            "chr",
+            rustix::fs::FileType::CharacterDevice,
+            rustix::fs::makedev(1, 3),
+        ),
+    ] {
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &export.join(name),
+            kind,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            dev,
+        )
+        .unwrap();
+    }
+}
+
+/// The handle of the object at `name` (the root is ""), looked up a part
+/// at a time.
+async fn handle(fs: &LocalFilesystem, name: &str) -> FileHandle {
+    let mut at = fs.root_file_handle();
+    for part in name.split('/').filter(|part| !part.is_empty()) {
+        at = fs.lookup(&at, &checked_lookup(part)).await.unwrap();
+    }
+    at
+}
+
+impl Step {
+    /// The names whose attributes a client was told by the step, and the
+    /// names it was told are gone.
+    fn told(self) -> (&'static [&'static str], &'static [&'static str]) {
+        match self {
+            Step::Create => (&["", "created"], &[]),
+            Step::CreateWithAttributes => (&["", "created-with"], &[]),
+            Step::CreateExclusive => (&["", "exclusive"], &[]),
+            Step::Write => (&["w"], &[]),
+            Step::Commit => (&["c"], &[]),
+            Step::Mkdir => (&["", "made-dir"], &[]),
+            Step::Symlink => (&["", "made-link"], &[]),
+            Step::MknodFifo => (&["", "made-fifo"], &[]),
+            Step::MknodDevice => (&["", "made-chr"], &[]),
+            Step::Remove => (&[""], &["gone"]),
+            Step::RemoveOneName => (&["", "two-names-2"], &["two-names"]),
+            Step::Rmdir => (&[""], &["gone-dir"]),
+            Step::Rename => (&["from", "to", "to/moved"], &["from/moving"]),
+            Step::RenameWithin => (&["from", "from/within-2"], &["from/within"]),
+            Step::LinkFile => (&["to", "linked", "to/linked-2"], &[]),
+            Step::LinkSymlink => (&["to", "linked-sl", "to/linked-sl-2"], &[]),
+            Step::LinkFifo => (&["to", "linked-pipe", "to/linked-pipe-2"], &[]),
+            Step::SetattrFile => (&["f"], &[]),
+            Step::SetattrDirectory => (&["sd"], &[]),
+            Step::SetattrSymlink => (&["sl"], &[]),
+            Step::SetattrFifo => (&["pipe"], &[]),
+            Step::SetattrDevice => (&["chr"], &[]),
+            Step::SetattrNothingDirectory => (&["sd"], &[]),
+            Step::SetattrNothingRoot => (&[""], &[]),
+        }
+    }
+
+    /// Make the step's change through `fs`; what failed, if it did.
+    async fn run(self, fs: &LocalFilesystem) -> anyhow::Result<()> {
+        let root = &fs.root_file_handle();
+        let entry = checked_entry;
+        let owner = Some(OWNER);
+        let to = &handle(fs, "to").await;
+        let from = &handle(fs, "from").await;
+        let fifo = FileType::NamedPipe;
+        match self {
+            Step::Create => {
+                fs.create(root, &entry("created"), 0o640, owner).await?;
+            }
+            Step::CreateWithAttributes => {
+                let with = fs
+                    .create(root, &entry("created-with"), 0o600, owner)
+                    .await?;
+                let rest = SetAttributes {
+                    size: Some(5),
+                    atime: at(1_000_000, 1),
+                    mtime: at(2_000_000, 2),
+                    ..Default::default()
+                };
+                fs.setattr(&with, &rest).await?;
+            }
+            Step::CreateExclusive => {
+                fs.create_exclusive(root, &entry("exclusive"), owner, VERIFIER)
+                    .await?;
+            }
+            Step::Write => {
+                fs.write(&handle(fs, "w").await, WriteAt::new(3, b"written").unwrap())
+                    .await?;
+            }
+            Step::Commit => {
+                // A COMMIT after a write: WRITE syncs already, so this is
+                // what a client does that wrote UNSTABLE.
+                let c = &handle(fs, "c").await;
+                fs.write(c, WriteAt::new(0, b"committed").unwrap()).await?;
+                fs.commit(c, 0, 0).await?;
+            }
+            Step::Mkdir => {
+                fs.mkdir(root, &entry("made-dir"), 0o750, owner).await?;
+            }
+            Step::Symlink => {
+                fs.symlink(root, &entry("made-link"), "some/target", owner)
+                    .await?;
+            }
+            Step::MknodFifo => {
+                fs.mknod(root, &entry("made-fifo"), fifo, 0o604, (0, 0), owner)
+                    .await?;
+            }
+            Step::MknodDevice => {
+                let device = FileType::CharDevice;
+                fs.mknod(root, &entry("made-chr"), device, 0o620, (1, 3), owner)
+                    .await?;
+            }
+            Step::Remove => {
+                fs.remove(root, &entry("gone")).await?;
+            }
+            Step::RemoveOneName => {
+                fs.remove(root, &entry("two-names")).await?;
+            }
+            Step::Rmdir => {
+                fs.rmdir(root, &entry("gone-dir")).await?;
+            }
+            Step::Rename => {
+                fs.rename(from, &entry("moving"), to, &entry("moved"))
+                    .await?;
+            }
+            Step::RenameWithin => {
+                fs.rename(from, &entry("within"), from, &entry("within-2"))
+                    .await?;
+            }
+            Step::LinkFile | Step::LinkSymlink | Step::LinkFifo => {
+                let (object, name) = match self {
+                    Step::LinkFile => ("linked", "linked-2"),
+                    Step::LinkSymlink => ("linked-sl", "linked-sl-2"),
+                    _ => ("linked-pipe", "linked-pipe-2"),
+                };
+                fs.link(&handle(fs, object).await, to, &entry(name)).await?;
+            }
+            Step::SetattrNothingDirectory | Step::SetattrNothingRoot => {
+                let name = if self == Step::SetattrNothingRoot {
+                    ""
+                } else {
+                    "sd"
+                };
+                fs.setattr(&handle(fs, name).await, &SetAttributes::default())
+                    .await?;
+            }
+            Step::SetattrFile
+            | Step::SetattrDirectory
+            | Step::SetattrSymlink
+            | Step::SetattrFifo
+            | Step::SetattrDevice => {
+                let (name, attrs) = match self {
+                    Step::SetattrFile => ("f", every(Some(0o604), Some(3), 3_000_000)),
+                    Step::SetattrDirectory => ("sd", every(Some(0o711), None, 4_000_000)),
+                    Step::SetattrSymlink => ("sl", every(None, None, 5_000_000)),
+                    Step::SetattrFifo => ("pipe", every(Some(0o640), None, 6_000_000)),
+                    _ => ("chr", every(Some(0o660), None, 7_000_000)),
+                };
+                fs.setattr(&handle(fs, name).await, &attrs).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a client was told of each name, relative to the export root:
+/// its attributes, or that it is gone.
+type Told = BTreeMap<String, Option<FileAttributes>>;
+
+/// `step`, on the export at `export`; what a client was told, or `None`
+/// when the step failed. The export is gone when this returns: nothing
+/// holds the filesystem.
+async fn operate(export: &Path, step: Step) -> Option<Told> {
+    let fs = LocalFilesystem::new(export, 1, HandleKey::for_test()).unwrap();
+    step.run(&fs).await.ok()?;
+    // What the replies carried: the attributes of every object the step
+    // changed, as they are after it, read through the backend, which
+    // changes nothing by reading them.
+    let (there, gone) = step.told();
+    let mut told = Told::new();
+    for name in there {
+        let object = handle(&fs, name).await;
+        told.insert(name.to_string(), Some(fs.getattr(&object).await.unwrap()));
+    }
+    for name in gone {
+        told.insert(name.to_string(), None);
+    }
+    Some(told)
+}
+
+/// How `name` differs from what the client was told, after the crash.
+fn differences(export: &Path, name: &str, told: &Option<FileAttributes>) -> Vec<String> {
+    let found = fs::symlink_metadata(export.join(name));
+    let (told, found) = match (told, found) {
+        (None, Err(_)) => return Vec::new(),
+        (None, Ok(_)) => return vec![format!("{name:?}: told it is gone, it is there")],
+        (Some(_), Err(e)) => return vec![format!("{name:?}: told it is there, it is gone ({e})")],
+        (Some(told), Ok(found)) => (told, found),
+    };
+    let kind = found.file_type();
+    let ftype = if kind.is_dir() {
+        FileType::Directory
+    } else if kind.is_symlink() {
+        FileType::SymbolicLink
+    } else if kind.is_fifo() {
+        FileType::NamedPipe
+    } else if kind.is_char_device() {
+        FileType::CharDevice
+    } else {
+        FileType::RegularFile
+    };
+    let time = |seconds: i64, nseconds: i64| FileTime {
+        seconds,
+        nseconds: nseconds as u32,
+    };
+    let device = (
+        rustix::fs::major(found.rdev()),
+        rustix::fs::minor(found.rdev()),
+    );
+    let mut wrong = Vec::new();
+    // The ctime is to be no earlier than told: a change of it lost puts it
+    // back. Later it may be: btrfs replays a change of names from its log
+    // (REMOVE of one of two names, RENAME) through its own unlink, which
+    // stamps the object's ctime with the time of the replay. A client
+    // takes a later ctime for a change, never for one lost.
+    let ctime = time(found.ctime(), found.ctime_nsec());
+    if (ctime.seconds, ctime.nseconds) < (told.ctime.seconds, told.ctime.nseconds) {
+        wrong.push(format!(
+            "{name:?}: ctime {ctime:?}, earlier than told {:?}",
+            told.ctime
+        ));
+    }
+    let compare: [(&str, String, String); 10] = [
+        ("type", format!("{:?}", told.ftype), format!("{ftype:?}")),
+        (
+            "mode",
+            format!("{:o}", told.mode),
+            format!("{:o}", found.mode() & 0o7777),
+        ),
+        ("owner", told.uid.to_string(), found.uid().to_string()),
+        ("group", told.gid.to_string(), found.gid().to_string()),
+        ("size", told.size.to_string(), found.len().to_string()),
+        ("links", told.nlink.to_string(), found.nlink().to_string()),
+        ("file id", told.fileid.to_string(), found.ino().to_string()),
+        ("device", format!("{:?}", told.rdev), format!("{device:?}")),
+        (
+            "atime",
+            format!("{:?}", told.atime),
+            format!("{:?}", time(found.atime(), found.atime_nsec())),
+        ),
+        (
+            "mtime",
+            format!("{:?}", told.mtime),
+            format!("{:?}", time(found.mtime(), found.mtime_nsec())),
+        ),
+    ];
+    wrong.extend(
+        compare
+            .into_iter()
+            .filter(|(_, told, found)| told != found)
+            .map(|(what, told, found)| format!("{name:?}: {what} {found}, told {told}")),
+    );
+    wrong
+}
+
+/// What else the step told a client, after the crash: the data written,
+/// the text of the link made, the verifier stored. Read after the
+/// attributes, a read changing an access time.
+fn contents(runtime: &tokio::runtime::Runtime, export: &Path, step: Step) -> Vec<String> {
+    let mut wrong = Vec::new();
+    // The file as set up, with `data` written at `at`.
+    let written = |at: usize, data: &[u8]| {
+        let mut file = b"there before".to_vec();
+        file[at..at + data.len()].copy_from_slice(data);
+        file
+    };
+    match step {
+        Step::Write => {
+            if fs::read(export.join("w")).ok() != Some(written(3, b"written")) {
+                wrong.push("\"w\": the data written is not there".to_string());
+            }
+        }
+        Step::Commit => {
+            if fs::read(export.join("c")).ok() != Some(written(0, b"committed")) {
+                wrong.push("\"c\": the data committed is not there".to_string());
+            }
+        }
+        Step::Symlink => {
+            if fs::read_link(export.join("made-link")).ok() != Some("some/target".into()) {
+                wrong.push("\"made-link\": the link's text is not there".to_string());
+            }
+        }
+        Step::CreateExclusive => {
+            // A retransmit finds the file: the verifier was stored.
+            let retransmit = runtime.block_on(async {
+                let fs = LocalFilesystem::new(export, 1, HandleKey::for_test()).unwrap();
+                let root = fs.root_file_handle();
+                fs.create_exclusive(&root, &checked_entry("exclusive"), Some(OWNER), VERIFIER)
+                    .await
+                    .map(|_| ())
+            });
+            if let Err(error) = retransmit {
+                wrong.push(format!(
+                    "\"exclusive\": a retransmit after the crash fails: {error:#}"
+                ));
+            }
+        }
+        _ => {}
+    }
+    wrong
+}
+
+/// How the power is cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    /// After the operation answered.
+    After,
+    /// The device fails every write from before the operation
+    /// (`Flakey::fail_writes`) to the cut: the operation is to fail, or
+    /// what it answered is to be there after the cut.
+    DeviceDead,
+    /// As `DeviceDead`, and another writer's change synced with the
+    /// filesystem, which fails ([`another_writer`]), between
+    /// the making of a new object and its handing over to its owner, and
+    /// between every step's change and its first sync (as another request's
+    /// sync would), so that the step's own syncs find the failure taken:
+    /// btrfs goes read-only there, and its `syncfs` answers 0 after; ext4's
+    /// fsync of a directory answers 0 once the failed commit is behind it.
+    DeviceDeadBetween,
+}
+
+/// Each modifying operation, the power cut after it as `cut` says, and
+/// what is left checked against what the client was told, on a `kind`
+/// filesystem. What is not so.
+fn survives(kind: &'static str, cut: Cut) -> Vec<String> {
+    let base = tempfile::TempDir::with_prefix("crash-").unwrap();
+    let mut volume = Flakey::make(kind, base.path(), kind);
+    let export = volume.at.join("export");
+    fs::create_dir(&export).unwrap();
+    set_up(&export);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut wrong = Vec::new();
+    let mut next = operation_after(None);
+    while let Some(op) = next {
+        for step in steps_of(op) {
+            volume.settle();
+            if cut != Cut::After {
+                volume.fail_writes();
+            }
+            if cut == Cut::DeviceDeadBetween {
+                between::set(Some(another_writer(&volume.at)));
+            }
+            let told = runtime.block_on(operate(&export, *step));
+            between::set(None);
+            volume.crash();
+            match told {
+                Some(told) => {
+                    // What changes nothing leaves nothing to find after the
+                    // cut: once the filesystem has failed a commit (another
+                    // sync took the failure first), it is to fail, its
+                    // success having no sync that worked behind it. On a
+                    // device that died with nothing written since, nothing
+                    // has failed yet, and what it answered is so.
+                    let nothing = matches!(
+                        step,
+                        Step::SetattrNothingDirectory | Step::SetattrNothingRoot
+                    );
+                    if nothing && cut == Cut::DeviceDeadBetween {
+                        wrong.push(format!("{step:?}: answered a success"));
+                    }
+                    for (name, told) in &told {
+                        for difference in differences(&export, name, told) {
+                            wrong.push(format!("{step:?}: {difference}"));
+                        }
+                    }
+                    for missing in contents(&runtime, &export, *step) {
+                        wrong.push(format!("{step:?}: {missing}"));
+                    }
+                }
+                None if cut == Cut::After => wrong.push(format!("{step:?}: failed")),
+                None => {}
+            }
+        }
+        next = operation_after(Some(op));
+    }
+    wrong
+}
+
+/// What [`Cut::DeviceDeadBetween`] does between a change and its first
+/// sync: another writer's change, to a file `elsewhere` in `at` (outside
+/// the export), and a sync of the filesystem, which takes the failure of
+/// the dead device: the filesystem has failed a commit before the
+/// change's own sync, which may then find nothing left to write.
+fn another_writer(at: &Path) -> Box<dyn FnMut() + Send> {
+    let at = at.to_path_buf();
+    Box::new(move || {
+        let _written = fs::write(at.join("elsewhere"), b"another writer");
+        let held = crate::test_volumes::held_as_a_root(&at);
+        let _failed = rustix::fs::syncfs(&held);
+    })
+}
+
+/// [`survives`] each way of cutting the power, on a `kind` filesystem.
+fn survives_a_crash(kind: &'static str) {
+    let mut wrong = Vec::new();
+    for cut in [Cut::After, Cut::DeviceDead, Cut::DeviceDeadBetween] {
+        for what in survives(kind, cut) {
+            wrong.push(format!("{cut:?}, {what}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{kind}: what a client was told and is not so after a power cut:\n{}",
+        wrong.join("\n")
+    );
+}
+
+volume_test! {
+/// ext4 (`data=ordered`, its default): see the top of this file.
+fn every_change_a_client_is_told_of_survives_a_crash_on_ext4() {
+    survives_a_crash("ext4");
+}
+}
+
+volume_test! {
+/// XFS: see the top of this file.
+fn every_change_a_client_is_told_of_survives_a_crash_on_xfs() {
+    survives_a_crash("xfs");
+}
+}
+
+volume_test! {
+/// btrfs: see the top of this file.
+fn every_change_a_client_is_told_of_survives_a_crash_on_btrfs() {
+    survives_a_crash("btrfs");
+}
+}
+
+/// No room left on the filesystem of `export`: its inodes taken by empty
+/// files in `many/{name}-{n}`, up to `files` of them (until it answers
+/// ENOSPC), then its blocks by a file of `name`.
+fn take_the_room(export: &Path, name: &str, files: usize) {
+    let big = match fs::File::create(export.join(name)) {
+        Ok(big) => big,
+        Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => return,
+        Err(e) => panic!("{name}: {e}"),
+    };
+    for n in 0..files {
+        match fs::File::create(export.join(format!("many/{name}-{n}"))) {
+            Ok(_) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
+            Err(e) => panic!("many/{name}-{n}: {e}"),
+        }
+    }
+    let (mut at, mut chunk) = (0u64, 64u64 << 20);
+    while chunk >= 4096 {
+        match rustix::fs::fallocate(&big, rustix::fs::FallocateFlags::empty(), at, chunk) {
+            Ok(()) => at += chunk,
+            Err(_) => chunk /= 2,
+        }
+    }
+}
+
+/// On a full `kind` filesystem, the export root its root (where the
+/// canary would be made): the export is served; a REMOVE that frees
+/// nothing is answered, the canary not made for want of room (no inode on
+/// ext4, no block on XFS: the witness answers); and a CREATE, once REMOVEs
+/// have made room. Then, full again and the device dead, another sync
+/// having taken its failure, the same REMOVE fails. What is not so.
+fn full_and_served(kind: &'static str) -> Vec<String> {
+    let base = tempfile::TempDir::with_prefix("crash-").unwrap();
+    // ext4 is made with few inodes, which run out before its blocks do;
+    // XFS and btrfs make inodes out of their blocks as they need them.
+    let (mkfs, files): (&[&str], usize) = match kind {
+        "ext4" => (&["-N", "64"], 100_000),
+        _ => (&[], 2_000),
+    };
+    let mut volume = Flakey::make_with(kind, base.path(), kind, mkfs);
+    let export = volume.at.clone();
+    fs::create_dir(export.join("many")).unwrap();
+    for linked in ["kept", "kept-dead"] {
+        fs::write(export.join(format!("many/{linked}")), b"").unwrap();
+        fs::hard_link(
+            export.join(format!("many/{linked}")),
+            export.join(format!("many/{linked}-too")),
+        )
+        .unwrap();
+    }
+    take_the_room(&export, "big", files);
+    volume.settle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let remove = |dir: &'static str, name: &'static str| {
+        let export = export.clone();
+        async move {
+            let fs = LocalFilesystem::new(&export, 1, HandleKey::for_test())
+                .map_err(|e| format!("not served: {e:#}"))?;
+            let dir = handle(&fs, dir).await;
+            let removed = fs.remove(&dir, &checked_entry(name)).await;
+            removed.map(drop).map_err(|e| format!("{e:#}"))
+        }
+    };
+    let mut wrong = Vec::new();
+    runtime.block_on(async {
+        if let Err(e) = remove("many", "kept").await {
+            wrong.push(format!("REMOVE of a linked file: {e}"));
+        }
+        // Room: the blocks of `big`, the inodes of three files (one for
+        // the canary, which the first change that finds room makes).
+        let made = ["big-0", "big-1", "big-2"]
+            .into_iter()
+            .filter(|name| export.join("many").join(name).exists())
+            .map(|name| ("many", name));
+        for (dir, name) in [("", "big")].into_iter().chain(made) {
+            if let Err(e) = remove(dir, name).await {
+                wrong.push(format!("REMOVE of {name}: {e}"));
+            }
+        }
+        match LocalFilesystem::new(&export, 1, HandleKey::for_test()) {
+            Ok(fs) => {
+                let root = fs.root_file_handle();
+                let made = fs.create(&root, &checked_entry("new"), 0o644, None).await;
+                if let Err(e) = made {
+                    wrong.push(format!("CREATE: {e:#}"));
+                }
+            }
+            Err(e) => wrong.push(format!("CREATE: not served: {e:#}")),
+        }
+    });
+    volume.crash();
+    for (name, there) in [("many/kept", false), ("big", false), ("new", true)] {
+        if export.join(name).exists() != there {
+            wrong.push(format!("after the crash, {name} there: {}", !there));
+        }
+    }
+    take_the_room(&export, "again", files);
+    volume.settle();
+    volume.fail_writes();
+    between::set(Some(another_writer(&export)));
+    let answered = runtime.block_on(remove("many", "kept-dead"));
+    between::set(None);
+    if answered.is_ok() {
+        wrong.push("dead: REMOVE answered a success".to_string());
+    }
+    volume.crash();
+    wrong
+}
+
+volume_test! {
+/// [`full_and_served`], on ext4, XFS and btrfs.
+fn a_full_filesystem_is_served_and_its_changes_answered() {
+    let mut wrong = Vec::new();
+    for kind in ["ext4", "xfs", "btrfs"] {
+        for what in full_and_served(kind) {
+            wrong.push(format!("{kind}: {what}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+}
+
+/// An export that made its canary while the device was alive, the device
+/// dead since and another writer's sync having taken the failure: a
+/// REMOVE then fails, the canary's size change refused. What is not so.
+fn made_before_the_device_died(kind: &'static str) -> Vec<String> {
+    let base = tempfile::TempDir::with_prefix("crash-").unwrap();
+    let mut volume = Flakey::make(kind, base.path(), kind);
+    let export = volume.at.join("export");
+    fs::create_dir(&export).unwrap();
+    for name in ["alive", "dead"] {
+        fs::write(export.join(name), b"").unwrap();
+    }
+    volume.settle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut wrong = Vec::new();
+    runtime.block_on(async {
+        let fs = LocalFilesystem::new(&export, 1, HandleKey::for_test()).unwrap();
+        let root = fs.root_file_handle();
+        if let Err(e) = fs.remove(&root, &checked_entry("alive")).await {
+            wrong.push(format!("REMOVE, alive: {e:#}"));
+        }
+        volume.settle();
+        volume.fail_writes();
+        between::set(Some(another_writer(&volume.at)));
+        if fs.remove(&root, &checked_entry("dead")).await.is_ok() {
+            wrong.push("REMOVE, dead: answered a success".to_string());
+        }
+        between::set(None);
+    });
+    volume.crash();
+    wrong
+}
+
+volume_test! {
+/// [`made_before_the_device_died`], on ext4, XFS and btrfs.
+fn a_canary_made_before_the_device_died_refuses_after() {
+    let mut wrong = Vec::new();
+    for kind in ["ext4", "xfs", "btrfs"] {
+        for what in made_before_the_device_died(kind) {
+            wrong.push(format!("{kind}: {what}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+}

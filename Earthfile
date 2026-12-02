@@ -57,9 +57,12 @@ test-env:
     FROM +common
     # The filesystems' own tools, for the tests that make real volumes on
     # loop devices (src/fsal/local/handles.rs) to see what identity each
-    # gives its file handles.
+    # gives its file handles; and dmsetup, for the tests that cut the power
+    # under one (src/test_volumes.rs, `Flakey`: a device-mapper `flakey`
+    # target, whose module, dm-flakey, is the host kernel's).
     RUN apt-get update \
         && apt-get install -y --no-install-recommends e2fsprogs xfsprogs btrfs-progs dosfstools \
+            dmsetup \
         && rm -rf /var/lib/apt/lists/*
     RUN printf '%s\n' '[target."cfg(all())"]' \
             'runner = ["env", "TMPDIR=/run/test-tmp"]' \

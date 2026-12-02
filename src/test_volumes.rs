@@ -245,6 +245,406 @@ impl Drop for Volume {
     }
 }
 
+/// A filesystem on a device that can be made to lose what it has not yet
+/// written, as a power cut loses it: an image on a loop device of its own
+/// ([`Loop`]), under a device-mapper `flakey` target, mounted at a
+/// directory. [`crash`](Self::crash) is the power cut: from that moment
+/// the target drops every write, the filesystem is unmounted (what the
+/// unmount writes is dropped too), and mounted again from a new target on
+/// the same loop device, replaying its journal as after a crash. What a
+/// test finds then is what had reached the device before the cut. This is
+/// how xfstests tests fsync (`_flakey_drop_and_remount` in its
+/// `common/dmflakey`), but for the new target: the kernel keeps a cache of
+/// a block device's blocks, which the old target's still held what the
+/// filesystem wrote and the device dropped (its superblock as a clean
+/// unmount leaves it), and a mount read back from it now and then (seen
+/// on ext4: "JBD2: Clearing recovery information on journal", and the
+/// changes of the last synced operation gone). A new device starts with
+/// none.
+///
+/// What it needs, besides what [`Volume`] does: the `dmsetup` program
+/// (Earthfile `test-env`), and the kernel's `dm-flakey` module on the host
+/// (the container's kernel is the host's), which the kernel loads by
+/// itself when a table names the target, wherever the module is installed.
+/// Where it is not, the test fails saying so ([`Flakey::make`]).
+///
+/// Unlike a loop device, a device-mapper device belongs to no process and
+/// to no namespace: nothing takes it away when the test's child ends. So
+/// it is removed on drop, the panic of a failed test included; and one a
+/// killed child left behind is removed by the next test that makes one,
+/// before it makes its own ([`sweep`](Self::sweep)). A target's name says
+/// who made it ([`Owner`]: the process, its start time, its pid namespace,
+/// and when), and its owner holds it open for as long as it lives (by a
+/// descriptor, and by the mount). One is removed when nothing has it open
+/// and its owner is gone: a process of this pid namespace that is not
+/// there with that start time; or, the owner being in a pid namespace this
+/// one cannot see into (another run's container on the same host), when
+/// it was made more than a minute ago, which no live owner leaves open
+/// nowhere but for the moment between making it and opening it. Removing
+/// it lets the loop device under it go, which then detaches by itself
+/// (`LO_FLAGS_AUTOCLEAR`).
+pub(crate) struct Flakey {
+    kind: &'static str,
+    /// What the device-mapper names of its targets end with, after their
+    /// owner ([`Owner::prefix`], taken anew for each target: a target says
+    /// when it was made, not when its volume was).
+    base: String,
+    /// How many targets it has had: each power cut takes a new one.
+    targets: u32,
+    /// The device-mapper name of the target now.
+    name: String,
+    /// What holds the target now open, for as long as this lives: what
+    /// tells a sweep that its owner is alive.
+    held: Option<fs::File>,
+    /// Where the nodes of its targets are made.
+    dir: PathBuf,
+    /// The node the filesystem is mounted from.
+    node: PathBuf,
+    /// The table that lets writes through (`allow`) and the one that drops
+    /// them (`drop`).
+    allow: String,
+    drop: String,
+    pub(crate) at: PathBuf,
+    mounted: bool,
+    /// Declared last: the loop device under the target, let go after it.
+    _device: Loop,
+}
+
+/// The names of the device-mapper devices tests make start so.
+const FLAKEY_PREFIX: &str = "arcticwolf-test-";
+
+/// How old a target of an owner this process cannot see has to be, open
+/// nowhere, before a sweep takes it: longer than the moment between making
+/// a target and opening it.
+const FLAKEY_FOREIGN_SECONDS: u64 = 60;
+
+/// Who made a target, as its name says:
+/// `arcticwolf-test-<made>-<pid namespace>-<pid>-<start>-<rest>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Owner {
+    /// When it was made, in seconds since the epoch.
+    made: u64,
+    /// The inode of the owner's pid namespace (`/proc/self/ns/pid`).
+    namespace: u64,
+    pid: u32,
+    /// The owner's start time, in clock ticks since boot (`/proc/<pid>/stat`,
+    /// field 22): a pid given to another process has another.
+    start: u64,
+}
+
+impl Owner {
+    /// This process, now.
+    pub(crate) fn this() -> Self {
+        let pid = std::process::id();
+        Self {
+            made: Flakey::now(),
+            namespace: Self::namespace(),
+            pid,
+            start: Self::start_of(pid).unwrap(),
+        }
+    }
+
+    /// The inode of this process's pid namespace.
+    fn namespace() -> u64 {
+        let link = fs::read_link("/proc/self/ns/pid").unwrap();
+        let link = link.to_string_lossy();
+        link.trim_start_matches("pid:[")
+            .trim_end_matches(']')
+            .parse()
+            .unwrap()
+    }
+
+    /// The start time of the process `pid` of this pid namespace, if
+    /// there is one.
+    fn start_of(pid: u32) -> Option<u64> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // After the command's name, in parentheses, which may hold spaces.
+        let rest = &stat[stat.rfind(')')? + 1..];
+        rest.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    /// The prefix of the names of the targets it makes.
+    pub(crate) fn prefix(&self) -> String {
+        format!(
+            "{FLAKEY_PREFIX}{}-{}-{}-{}-",
+            self.made, self.namespace, self.pid, self.start
+        )
+    }
+
+    /// Who made the target `name`, if one of ours.
+    fn of(name: &str) -> Option<Self> {
+        let mut fields = name.strip_prefix(FLAKEY_PREFIX)?.split('-');
+        let mut next = || fields.next()?.parse::<u64>().ok();
+        Some(Self {
+            made: next()?,
+            namespace: next()?,
+            pid: u32::try_from(next()?).ok()?,
+            start: next()?,
+        })
+    }
+
+    /// Whether it is gone, as far as this process can tell.
+    fn gone(&self) -> bool {
+        if self.namespace == Self::namespace() {
+            Self::start_of(self.pid) != Some(self.start)
+        } else {
+            Flakey::now().saturating_sub(self.made) > FLAKEY_FOREIGN_SECONDS
+        }
+    }
+}
+
+impl Flakey {
+    /// `dmsetup` with `args`, without udev (a container has none to wait
+    /// for): what it printed, or a panic saying what it said.
+    fn dmsetup(args: &[&str]) -> String {
+        Self::try_dmsetup(args).unwrap_or_else(|said| panic!("dmsetup {args:?}: {said}"))
+    }
+
+    fn try_dmsetup(args: &[&str]) -> Result<String, String> {
+        let out = Command::new("dmsetup")
+            .args(args)
+            .arg("--noudevsync")
+            .env("DM_DISABLE_UDEV", "1")
+            .output()
+            .map_err(|e| format!("{e} (is dmsetup installed? Earthfile test-env)"))?;
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() {
+            Ok(said)
+        } else {
+            Err(format!("{said}{}", String::from_utf8_lossy(&out.stderr)))
+        }
+    }
+
+    /// Seconds since the epoch.
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// Remove the targets killed tests left: of ours, open nowhere, and
+    /// whose owner is gone ([`Owner::gone`]). Never one that is open, whose
+    /// owner is alive. What it removed.
+    pub(crate) fn sweep() -> Vec<String> {
+        let listed = Self::try_dmsetup(&[
+            "info",
+            "-c",
+            "--noheadings",
+            "--separator",
+            " ",
+            "-o",
+            "name,open",
+        ])
+        .unwrap_or_default();
+        let mut removed = Vec::new();
+        for line in listed.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(name), Some(open)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            let Some(owner) = Owner::of(name) else {
+                continue;
+            };
+            // `--retry`: the host's udev may have it open a moment, probing
+            // it; one it keeps open, the next sweep takes.
+            if open == "0"
+                && owner.gone()
+                && Self::try_dmsetup(&["remove", "--retry", name]).is_ok()
+            {
+                removed.push(name.to_string());
+            }
+        }
+        removed
+    }
+
+    /// The node of `/dev/mapper/control`, made when the container's `/dev`
+    /// does not have it (character, 10:236).
+    fn control() {
+        let control = Path::new("/dev/mapper/control");
+        if control.exists() {
+            return;
+        }
+        fs::create_dir_all("/dev/mapper").unwrap();
+        match rustix::fs::mknodat(
+            rustix::fs::CWD,
+            control,
+            rustix::fs::FileType::CharacterDevice,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            rustix::fs::makedev(10, 236),
+        ) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => panic!("mknod /dev/mapper/control: {e}"),
+        }
+    }
+
+    /// A fresh `kind` filesystem in `dir`, named `name`, on a flakey
+    /// device, mounted.
+    pub(crate) fn make(kind: &'static str, dir: &Path, name: &str) -> Self {
+        Self::make_with(kind, dir, name, &[])
+    }
+
+    /// [`make`](Self::make), with `mkfs` given to the filesystem's `mkfs`
+    /// besides.
+    pub(crate) fn make_with(kind: &'static str, dir: &Path, name: &str, mkfs: &[&str]) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            crate::test_children::alone_as(),
+            Some(crate::test_children::Setup::MountNamespace),
+            "a volume is made only in a test's own mount namespace (a `volume_test!`)"
+        );
+        Self::control();
+        Self::sweep();
+        let image = dir.join(format!("{name}.img"));
+        let size: u64 = 320 << 20;
+        fs::File::create(&image).unwrap().set_len(size).unwrap();
+        let quiet: &[&str] = match kind {
+            "ext4" => &["-q", "-F"],
+            _ => &["-q", "-f"],
+        };
+        Volume::run(
+            Command::new(format!("mkfs.{kind}"))
+                .args(quiet)
+                .args(mkfs)
+                .arg(&image),
+        );
+        let device = Loop::attach(&image);
+        let rdev = fs::metadata(&device.node).unwrap().rdev();
+        let under = format!("{}:{}", rustix::fs::major(rdev), rustix::fs::minor(rdev));
+        let sectors = size / 512;
+        let allow = format!("0 {sectors} flakey {under} 0 180 0");
+        let drop = format!("0 {sectors} flakey {under} 0 0 180 1 drop_writes");
+        let at = dir.join(name);
+        fs::create_dir(&at).unwrap();
+        let mut volume = Self {
+            kind,
+            base: name.to_string(),
+            targets: 0,
+            name: String::new(),
+            held: None,
+            dir: dir.to_path_buf(),
+            node: PathBuf::new(),
+            allow,
+            drop,
+            at,
+            mounted: false,
+            _device: device,
+        };
+        volume.target();
+        volume.mount();
+        volume
+    }
+
+    /// A new target over the loop device, which lets writes through, and
+    /// a node for it.
+    fn target(&mut self) {
+        self.targets += 1;
+        let name = format!("{}{}-{}", Owner::this().prefix(), self.base, self.targets);
+        if let Err(said) = Self::try_dmsetup(&["create", &name, "--table", &self.allow]) {
+            let targets = Self::try_dmsetup(&["targets"]).unwrap_or_default();
+            if !targets.lines().any(|line| line.starts_with("flakey")) {
+                panic!(
+                    "the kernel has no dm-flakey target (dmsetup targets: {targets:?}; \
+                     dmsetup create: {said}). The tests run on the host's kernel: install \
+                     its module there (Ubuntu: linux-modules-extra-$(uname -r) where \
+                     linux-modules lacks it) and load it (modprobe dm-flakey)"
+                );
+            }
+            panic!("dmsetup create {name}: {said}");
+        }
+        let numbers = Self::dmsetup(&[
+            "info",
+            "-c",
+            "--noheadings",
+            "--separator",
+            " ",
+            "-o",
+            "major,minor",
+            &name,
+        ]);
+        let mut numbers = numbers
+            .split_whitespace()
+            .map(|n| n.parse::<u32>().unwrap());
+        let (major, minor) = (numbers.next().unwrap(), numbers.next().unwrap());
+        let node = self.dir.join(format!("{name}.dm"));
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &node,
+            rustix::fs::FileType::BlockDevice,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            rustix::fs::makedev(major, minor),
+        )
+        .unwrap_or_else(|e| panic!("mknod {}: {e}", node.display()));
+        let held = fs::File::open(&node).unwrap_or_else(|e| panic!("{}: {e}", node.display()));
+        (self.name, self.node, self.held) = (name, node, Some(held));
+    }
+
+    /// Take the target away. `--retry`: the host's udev may have it open
+    /// a moment, probing it.
+    fn untarget(&mut self) -> Result<String, String> {
+        self.held = None;
+        Self::try_dmsetup(&["remove", "--retry", &self.name])
+    }
+
+    /// Replace the table of the device with `table`, without freezing the
+    /// filesystem (a freeze would write out what it holds).
+    fn load(&self, table: &str) {
+        Self::dmsetup(&["suspend", "--nolockfs", &self.name]);
+        Self::dmsetup(&["load", &self.name, "--table", table]);
+        Self::dmsetup(&["resume", &self.name]);
+    }
+
+    fn mount(&mut self) {
+        Volume::run(
+            Command::new("mount")
+                .args(["-t", self.kind])
+                .arg(&self.node)
+                .arg(&self.at),
+        );
+        self.mounted = true;
+    }
+
+    /// The power cut: what has not reached the device by now is lost, and
+    /// the filesystem is mounted again as after a crash, from a new target
+    /// (see [`Flakey`]). Whatever holds the filesystem open (an export) has
+    /// to be gone, or the unmount fails.
+    pub(crate) fn crash(&mut self) {
+        self.load(&self.drop);
+        Volume::run(Command::new("umount").arg(&self.at));
+        self.mounted = false;
+        if let Err(said) = self.untarget() {
+            panic!("dmsetup remove {}: {said}", self.name);
+        }
+        self.target();
+        self.mount();
+    }
+
+    /// From now on every write to the device fails (dm-flakey
+    /// `error_writes`), as a device that has died: until [`crash`](Self::crash).
+    pub(crate) fn fail_writes(&self) {
+        let table = self.drop.replace("drop_writes", "error_writes");
+        self.load(&table);
+    }
+
+    /// Write out everything the filesystem holds: what a test sets up
+    /// before the operations it checks.
+    pub(crate) fn settle(&self) {
+        let root = held_as_a_root(&self.at);
+        rustix::fs::syncfs(&root).unwrap();
+    }
+}
+
+impl Drop for Flakey {
+    fn drop(&mut self) {
+        if self.mounted {
+            let _ = Command::new("umount").arg(&self.at).status();
+        }
+        if let Err(said) = self.untarget() {
+            eprintln!("dmsetup remove {}: {said}", self.name);
+        }
+    }
+}
+
 /// A directory held as the scheme holds an export root
 /// (`O_RDONLY | O_DIRECTORY`, not `O_PATH`): what the identity calls are
 /// asked through. An `O_PATH` descriptor cannot be asked an `ioctl`
@@ -327,6 +727,84 @@ mod tests {
     fn no_volume_is_made_in_the_shared_process() {
         let said = refused_here().expect("a volume was made in the shared process");
         assert!(said.contains("own mount namespace"), "{said}");
+    }
+
+    volume_test! {
+    /// A sweep takes the targets whose owner is gone, and leaves those
+    /// whose owner may be alive: a dead owner of this pid namespace (a
+    /// process that has exited, or a pid with another start time), now; one
+    /// of a namespace it cannot see into, only when it was made more than a
+    /// minute ago; never one that is open, or whose owner is alive. Targets
+    /// of the `error` table, which every kernel has: no device under them.
+    fn a_sweep_takes_what_a_killed_test_left_and_nothing_alive() {
+        let this = Owner::this();
+        let exited = {
+            let mut child = Command::new("true").spawn().unwrap();
+            child.wait().unwrap();
+            child.id()
+        };
+        let named = |owner: Owner, what: &str| format!("{}sweep-{what}", owner.prefix());
+        let cases = [
+            ("exited", Owner { pid: exited, ..this }, true),
+            ("restarted", Owner { start: this.start + 1, ..this }, true),
+            ("alive", this, false),
+            ("foreign-young", Owner { namespace: 1, ..this }, false),
+            ("foreign-old", Owner { namespace: 1, made: 1, ..this }, true),
+        ];
+        Flakey::control();
+        for (what, owner, _) in cases {
+            Flakey::dmsetup(&["create", &named(owner, what), "--table", "0 8 error"]);
+        }
+        // An old one of a gone owner, but open: its owner is someone.
+        let open = named(Owner { namespace: 1, made: 1, ..this }, "open");
+        Flakey::dmsetup(&["create", &open, "--table", "0 8 error"]);
+        let numbers = Flakey::dmsetup(&["info", "-c", "--noheadings", "-o", "major,minor", &open]);
+        let mut numbers = numbers.split(':').map(|n| n.trim().parse::<u32>().unwrap());
+        let node = tempfile::TempDir::new().unwrap();
+        let path = node.path().join("open");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::FileType::BlockDevice,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            rustix::fs::makedev(numbers.next().unwrap(), numbers.next().unwrap()),
+        )
+        .unwrap();
+        let holder = fs::File::open(&path).unwrap();
+
+        // The host's udev opens a new device a moment, probing it, which
+        // a sweep leaves to the next: sweep until what is to go is gone,
+        // or a few seconds have passed.
+        let mut removed = Vec::new();
+        let mut there = String::new();
+        for _ in 0..50 {
+            removed.extend(Flakey::sweep());
+            there = Flakey::dmsetup(&["ls"]);
+            let left = cases
+                .iter()
+                .any(|(what, owner, swept)| *swept && there.contains(&named(*owner, what)));
+            if !left {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mut wrong = Vec::new();
+        for (what, owner, swept) in cases {
+            let name = named(owner, what);
+            if there.contains(&name) == swept {
+                wrong.push(format!("{what}: swept {}, wanted {swept}", !swept));
+            }
+        }
+        if !there.contains(&open) {
+            wrong.push("open: swept".to_string());
+        }
+        drop(holder);
+        for (what, owner, _) in cases {
+            let _ = Flakey::try_dmsetup(&["remove", &named(owner, what)]);
+        }
+        let _ = Flakey::try_dmsetup(&["remove", &open]);
+        assert!(wrong.is_empty(), "{wrong:?} (removed {removed:?})");
+    }
     }
 
     crate::test_children::alone_test! {

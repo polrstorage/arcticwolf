@@ -63,6 +63,32 @@ fn changed_file(file: &fs::File) {
     crate::fsal::durable::record::changed_file(file);
 }
 
+/// For tests: what a test has done between the making of a new object and
+/// its handing over to its owner, and between every change and its first
+/// sync, for the test that has the filesystem write out its log, or fail,
+/// just then (`crate::fsal::local::crash_tests`, in a process of its own).
+/// Not in a build that ships.
+#[cfg(test)]
+pub(in crate::fsal::local) mod between {
+    use std::sync::{Mutex, PoisonError};
+
+    type Hook = Box<dyn FnMut() + Send>;
+
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// From now on, do `hook` between the making of each new object and its
+    /// handing over; `None`, nothing.
+    pub(in crate::fsal::local) fn set(hook: Option<Hook>) {
+        *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    pub(super) fn now() {
+        if let Some(hook) = HOOK.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            hook();
+        }
+    }
+}
+
 /// The entry `name` of `dir`, opened with `flags`.
 fn open(dir: &Pinned, name: &EntryName, flags: OFlags) -> io::Result<fs::File> {
     let fd = rustix::fs::openat(dir.fd(), name.as_str(), flags, Mode::empty())?;
@@ -167,6 +193,8 @@ fn hand_over(
     owner: Option<Owner>,
     set_mode: fn(&fs::File, u32) -> io::Result<()>,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    between::now();
     let Some(owner) = owner else {
         return Ok(());
     };
@@ -291,6 +319,8 @@ pub(in crate::fsal::local) fn make_directory(
     let made = hold_new(dir, name, FileType::Directory)?;
     #[cfg(test)]
     changed(dir);
+    #[cfg(test)]
+    between::now();
     if let Some(owner) = owner {
         chown_new(&made, owner);
     }
@@ -311,6 +341,8 @@ pub(in crate::fsal::local) fn make_symlink(
     let made = hold_new(dir, name, FileType::SymbolicLink)?;
     #[cfg(test)]
     changed(dir);
+    #[cfg(test)]
+    between::now();
     if let Some(owner) = owner {
         chown_new(&made, owner);
     }
@@ -699,6 +731,8 @@ impl<'a> Sync<'a> {
 /// (EPERM: `durable::tests::the_witness_is_refused_on_a_sticky_root_to_one_without_cap_fowner`),
 /// and every change on a full filesystem there would be answered an error.
 pub(in crate::fsal::local) fn sync(canary: &Canary, syncs: &[Sync<'_>]) -> io::Result<Synced> {
+    #[cfg(test)]
+    between::now();
     let mut last = None;
     for each in syncs {
         last = Some(match each {
