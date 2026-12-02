@@ -40,6 +40,16 @@ pub async fn handle_mknod(
     // Parse arguments
     let args = NfsMessage::deserialize_mknod3args(args_data)?;
 
+    // A value the server cannot store refuses the request before
+    // anything else is looked at (`NfsMessage::sattr3_to_fsal`).
+    let sent = match NfsMessage::mknod3_attributes(&args) {
+        Ok(sent) => sent,
+        Err(status) => {
+            debug!("MKNOD refused a value: {:?}", status);
+            return create_mknod_response(xid, status, None, None, None);
+        }
+    };
+
     debug!(
         "  dir: {} bytes, name: {}, type: {:?}",
         args.where_dir.0.len(),
@@ -77,35 +87,31 @@ pub async fn handle_mknod(
         }
     };
 
-    // Extract file type, mode, and device numbers from union. The mode is
-    // the one the caller sent, or 0 (`mode_for_new` says why).
-    use super::access_check::mode_for_new;
-    let (file_type, mode, rdev) = match &args.what {
+    // Extract file type and device numbers from union. The mode is the
+    // one the caller sent, or 0 (`mode_for_new` says why).
+    let mode = super::access_check::mode_for_new(&sent);
+    let (file_type, rdev) = match &args.what {
         crate::protocol::v3::nfs::mknoddata3::NF3CHR(dev) => {
             debug!(
                 "  Creating character device: major={}, minor={}",
                 dev.major, dev.minor
             );
-            let mode = mode_for_new(&dev.dev_attributes.mode);
-            (FileType::CharDevice, mode, (dev.major, dev.minor))
+            (FileType::CharDevice, (dev.major, dev.minor))
         }
         crate::protocol::v3::nfs::mknoddata3::NF3BLK(dev) => {
             debug!(
                 "  Creating block device: major={}, minor={}",
                 dev.major, dev.minor
             );
-            let mode = mode_for_new(&dev.dev_attributes.mode);
-            (FileType::BlockDevice, mode, (dev.major, dev.minor))
+            (FileType::BlockDevice, (dev.major, dev.minor))
         }
-        crate::protocol::v3::nfs::mknoddata3::NF3SOCK(attrs) => {
+        crate::protocol::v3::nfs::mknoddata3::NF3SOCK(_) => {
             debug!("  Creating socket");
-            let mode = mode_for_new(&attrs.mode);
-            (FileType::Socket, mode, (0, 0))
+            (FileType::Socket, (0, 0))
         }
-        crate::protocol::v3::nfs::mknoddata3::NF3FIFO(attrs) => {
+        crate::protocol::v3::nfs::mknoddata3::NF3FIFO(_) => {
             debug!("  Creating FIFO (named pipe)");
-            let mode = mode_for_new(&attrs.mode);
-            (FileType::NamedPipe, mode, (0, 0))
+            (FileType::NamedPipe, (0, 0))
         }
     };
 
@@ -129,6 +135,27 @@ pub async fn handle_mknod(
     {
         Ok(handle) => {
             debug!("MKNOD OK: created {:?}", name);
+
+            // The rest of what it was sent, as nfsd sets it
+            // (`access_check::set_on_new`): a size is refused, as on any
+            // object that is no regular file, and the node stays.
+            if let Err(status) =
+                super::access_check::set_on_new(filesystem, &handle, sent, cred).await
+            {
+                debug!(
+                    "MKNOD: the new node's attributes were refused: {:?}",
+                    status
+                );
+                // The node is made: the directory is sent as it is now,
+                // as nfsd's reply carries it (`fh_fill_post_attrs` after
+                // `vfs_mknod`, `nfsd_create`), whatever `set_on_new` met.
+                let dir_after = filesystem
+                    .getattr(&args.where_dir.0)
+                    .await
+                    .ok()
+                    .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
+                return create_mknod_response(xid, status, None, None, dir_after);
+            }
 
             // Get attributes of the created special file
             let obj_attr = match filesystem.getattr(&handle).await {
@@ -263,5 +290,139 @@ fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
         nfsstat3::NFS3ERR_NOTSUPP // 10004 - Operation not supported
     } else {
         nfsstat3::NFS3ERR_IO // 5 - I/O error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsal::local::LocalFilesystem;
+    use crate::protocol::v3::nfs::{
+        nfstime3, sattr3, set_atime, set_gid3, set_mode3, set_mtime, set_size3,
+    };
+    use std::os::unix::fs::MetadataExt;
+    use tempfile::TempDir;
+    use xdr_codec::Pack;
+
+    /// MKNOD3args for a FIFO `name` in the directory `dir` names, with
+    /// `sattr`.
+    fn fifo_with(dir: &[u8], name: &str, sattr: sattr3) -> Vec<u8> {
+        let mut buf = Vec::new();
+        xdr_codec::pack_opaque_flex(dir, None, &mut buf).unwrap();
+        xdr_codec::pack_opaque_flex(name.as_bytes(), None, &mut buf).unwrap();
+        7u32.pack(&mut buf).unwrap(); // NF3FIFO
+        sattr.pack(&mut buf).unwrap();
+        buf
+    }
+
+    /// The NFS status of a reply: it follows the 24-byte accepted RPC
+    /// header.
+    fn status_of(reply: &[u8]) -> i32 {
+        i32::from_be_bytes(reply[24..28].try_into().unwrap())
+    }
+
+    /// A new node gets the mode and times it was sent; a size, which is
+    /// for a regular file, is NFS3ERR_INVAL, and the node stays made, as
+    /// nfsd leaves it; a value that cannot be stored makes nothing.
+    #[tokio::test]
+    async fn a_new_node_gets_the_times_it_was_sent() {
+        let root = TempDir::new().unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let dir = fs.root_file_handle();
+        let timed = sattr3 {
+            mode: set_mode3::SET_MODE(0o640),
+            atime: set_atime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 41,
+                nseconds: 42,
+            }),
+            mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 43,
+                nseconds: 44,
+            }),
+            ..Default::default()
+        };
+
+        let reply = handle_mknod(
+            1,
+            &fifo_with(&dir, "timed", timed),
+            &fs,
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        let node = std::fs::symlink_metadata(root.path().join("timed")).unwrap();
+        assert_eq!(node.mode() & 0o7777, 0o640);
+        assert_eq!((node.atime(), node.atime_nsec()), (41, 42));
+        assert_eq!((node.mtime(), node.mtime_nsec()), (43, 44));
+
+        let sized = sattr3 {
+            size: set_size3::SET_SIZE(0),
+            ..timed
+        };
+        let reply = handle_mknod(
+            2,
+            &fifo_with(&dir, "sized", sized),
+            &fs,
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_INVAL as i32);
+        assert!(root.path().join("sized").exists());
+
+        let unstorable = sattr3 {
+            gid: set_gid3::SET_GID(u32::MAX),
+            ..timed
+        };
+        let reply = handle_mknod(
+            3,
+            &fifo_with(&dir, "never", unstorable),
+            &fs,
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_INVAL as i32);
+        assert!(std::fs::symlink_metadata(root.path().join("never")).is_err());
+    }
+
+    /// When the node is made and the rest of its attributes then refused,
+    /// the reply carries the directory as it is now, as nfsd's does, not
+    /// as it was before the node was made.
+    #[tokio::test]
+    async fn a_refusal_after_the_node_is_made_sends_the_directory_as_it_is() {
+        use crate::protocol::v3::nfs::fattr3;
+        use xdr_codec::Unpack;
+
+        let root = TempDir::new().unwrap();
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        std::fs::File::open(root.path())
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(long_ago))
+            .unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let sized = sattr3 {
+            mode: set_mode3::SET_MODE(0o640),
+            size: set_size3::SET_SIZE(0),
+            ..Default::default()
+        };
+
+        let reply = handle_mknod(
+            1,
+            &fifo_with(&fs.root_file_handle(), "sized", sized),
+            &fs,
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_INVAL as i32);
+        let mut body = std::io::Cursor::new(&reply[28..]);
+        assert_eq!(u32::unpack(&mut body).unwrap().0, 0, "no attributes before");
+        assert_eq!(u32::unpack(&mut body).unwrap().0, 1, "the attributes after");
+        let after = fattr3::unpack(&mut body).unwrap().0;
+        let now = std::fs::metadata(root.path()).unwrap();
+        assert_ne!(now.mtime(), 1000);
+        assert_eq!(i64::from(after.mtime.seconds), now.mtime());
     }
 }

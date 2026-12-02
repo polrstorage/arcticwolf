@@ -9,7 +9,7 @@ use tracing::debug;
 use crate::fsal::{
     EntryName, FileHandle, FileType, LookupName, NfsBackend, Requires, SetAttributes,
 };
-use crate::protocol::v3::nfs::{NfsMessage, createhow3, nfsstat3, sattr3, set_size3};
+use crate::protocol::v3::nfs::{CreateHow, NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
 
@@ -41,6 +41,17 @@ pub async fn handle_create(
 
     // Deserialize arguments
     let args = NfsMessage::deserialize_create3args(args_data)?;
+
+    // A value the server cannot store refuses the request before
+    // anything else is looked at (`NfsMessage::sattr3_to_fsal`).
+    let how = match NfsMessage::create3_how(&args) {
+        Ok(how) => how,
+        Err(status) => {
+            debug!("CREATE refused a value: {:?}", status);
+            let res_data = NfsMessage::create_create_error_response(status)?;
+            return RpcMessage::create_success_reply_with_data(xid, res_data);
+        }
+    };
 
     let filename = &args.name.0;
     debug!(
@@ -86,18 +97,18 @@ pub async fn handle_create(
     // into the directory meanwhile can be handed over by mistake.
     let owner =
         super::access_check::owner_for_new(filesystem, &args.where_dir.0, &dir_before, cred);
-    let created = match &args.how {
-        createhow3::UNCHECKED(attrs) | createhow3::GUARDED(attrs) => {
-            let mode = super::access_check::mode_for_new(&attrs.mode);
+    let created = match how {
+        CreateHow::Unchecked(sent) | CreateHow::Guarded(sent) => {
+            let mode = super::access_check::mode_for_new(&sent);
             filesystem
                 .create(&args.where_dir.0, &filename, mode, Some(owner))
                 .await
         }
         // EXCLUSIVE stores the verifier in the file's times, so a
         // retransmit with the same verifier finds its file and succeeds.
-        createhow3::EXCLUSIVE(verf) => {
+        CreateHow::Exclusive(verifier) => {
             filesystem
-                .create_exclusive(&args.where_dir.0, &filename, Some(owner), verf.0)
+                .create_exclusive(&args.where_dir.0, &filename, Some(owner), verifier)
                 .await
         }
     };
@@ -106,10 +117,36 @@ pub async fn handle_create(
     // EXCLUSIVE create with another verifier; UNCHECKED keeps that file as
     // it is (see `reuse_existing`).
     let file_handle = match created {
-        Ok(handle) => handle,
-        Err(e) if is_exists(&e) => match &args.how {
-            createhow3::UNCHECKED(attrs) => {
-                match reuse_existing(filesystem, &args.where_dir.0, &filename, attrs, cred).await {
+        Ok(handle) => {
+            // The rest of what an UNCHECKED or GUARDED create was sent,
+            // as nfsd sets it (`access_check::set_on_new`): "A newly
+            // created file already has a file size of zero", so a size
+            // of 0 is not set again (`nfsd3_create_file`, fs/nfsd/nfs3proc.c).
+            // EXCLUSIVE was sent nothing; its times hold the verifier.
+            if let CreateHow::Unchecked(sent) | CreateHow::Guarded(sent) = how {
+                let sent = SetAttributes {
+                    size: sent.size.filter(|size| *size != 0),
+                    ..sent
+                };
+                if let Err(status) =
+                    super::access_check::set_on_new(filesystem, &handle, sent, cred).await
+                {
+                    debug!(
+                        "CREATE: the new file's attributes were refused: {:?}",
+                        status
+                    );
+                    // The file is made: the directory is sent as it is
+                    // now, as nfsd's reply carries it (`fh_fill_post_attrs`
+                    // after `vfs_create`, `nfsd3_create_file`).
+                    let dir_after = filesystem.getattr(&args.where_dir.0).await.ok();
+                    return failure_with_directory(xid, status, dir_after);
+                }
+            }
+            handle
+        }
+        Err(e) if is_exists(&e) => match how {
+            CreateHow::Unchecked(sent) => {
+                match reuse_existing(filesystem, &args.where_dir.0, &filename, &sent, cred).await {
                     Ok(handle) => handle,
                     Err(status) => {
                         debug!("CREATE (UNCHECKED) on existing file denied: {:?}", status);
@@ -118,7 +155,7 @@ pub async fn handle_create(
                     }
                 }
             }
-            createhow3::GUARDED(_) | createhow3::EXCLUSIVE(_) => {
+            CreateHow::Guarded(_) | CreateHow::Exclusive(_) => {
                 debug!("CREATE failed: {:?} exists", filename);
                 let res_data = NfsMessage::create_create_error_response(nfsstat3::NFS3ERR_EXIST)?;
                 return RpcMessage::create_success_reply_with_data(xid, res_data);
@@ -215,6 +252,21 @@ pub async fn handle_create(
     RpcMessage::create_success_reply_with_data(xid, res_data)
 }
 
+/// A CREATE3resfail of `status` whose `dir_wcc` has the directory's
+/// attributes after, `dir_after`, when there are any, and none before.
+fn failure_with_directory(
+    xid: u32,
+    status: nfsstat3,
+    dir_after: Option<crate::fsal::FileAttributes>,
+) -> Result<BytesMut> {
+    use crate::protocol::v3::reply::{CreateFailure, WccData, to_rpc_reply};
+    let dir_wcc = WccData {
+        before: None,
+        after: dir_after.map(|attrs| NfsMessage::fsal_to_fattr3(&attrs)),
+    };
+    to_rpc_reply(xid, &CreateFailure { status, dir_wcc })
+}
+
 /// Did the backend refuse `create` because the name is already taken?
 fn is_exists(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>()
@@ -231,7 +283,7 @@ async fn reuse_existing(
     filesystem: &dyn NfsBackend,
     dir_handle: &FileHandle,
     name: &EntryName,
-    attrs: &sattr3,
+    attrs: &SetAttributes,
     cred: &Credentials,
 ) -> Result<FileHandle, nfsstat3> {
     let found = LookupName::Entry(name.clone());
@@ -239,7 +291,7 @@ async fn reuse_existing(
         debug!("CREATE: {:?} vanished after reporting EEXIST: {}", name, e);
         nfsstat3::NFS3ERR_IO
     })?;
-    let set_size3::SET_SIZE(size) = &attrs.size else {
+    let Some(size) = attrs.size else {
         return Ok(handle);
     };
     let existing = filesystem
@@ -252,7 +304,7 @@ async fn reuse_existing(
     let who = super::access_check::identity_for(filesystem, &handle, cred);
     super::perm::permit_io(&existing, &who, Requires::RegularFile, super::perm::WRITE)?;
     let size = SetAttributes {
-        size: Some(*size),
+        size: Some(size),
         ..Default::default()
     };
     filesystem.setattr(&handle, &size).await.map_err(|e| {
@@ -268,8 +320,8 @@ mod tests {
     use crate::fsal::BackendConfig;
     use crate::fsal::local::LocalFilesystem;
     use crate::protocol::v3::nfs::{
-        CREATE3args, createverf3, fhandle3, filename3, nfstime3, set_atime, set_gid3, set_mode3,
-        set_mtime, set_uid3,
+        CREATE3args, createhow3, createverf3, fhandle3, filename3, nfstime3, sattr3, set_atime,
+        set_gid3, set_mode3, set_mtime, set_size3, set_uid3,
     };
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -521,5 +573,133 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_EXIST as i32);
+    }
+
+    // ===== The rest of the attributes sent =====
+
+    /// CREATE3args for an UNCHECKED (`mode` 0) or GUARDED (1) create with
+    /// `sattr`, packed by hand.
+    fn create_with(dir: &FileHandle, name: &str, mode: u32, sattr: sattr3) -> Vec<u8> {
+        let mut buf = Vec::new();
+        fhandle3(dir.clone()).pack(&mut buf).unwrap();
+        filename3(name.to_string()).pack(&mut buf).unwrap();
+        mode.pack(&mut buf).unwrap();
+        sattr.pack(&mut buf).unwrap();
+        buf
+    }
+
+    /// (atime, mtime) of the file at `path`.
+    fn times_of(path: &std::path::Path) -> ((i64, i64), (i64, i64)) {
+        let meta = fs::metadata(path).unwrap();
+        (
+            (meta.atime(), meta.atime_nsec()),
+            (meta.mtime(), meta.mtime_nsec()),
+        )
+    }
+
+    /// A new file gets the rest of what it was sent, as nfsd sets it: the
+    /// size and the times; the uid and gid only from the superuser, anyone
+    /// else's file is theirs.
+    #[tokio::test]
+    async fn a_new_file_gets_the_size_and_times_it_was_sent() {
+        let (fs, temp_dir) = open_export();
+        let root_handle = fs.root_file_handle();
+        let sent = sattr3 {
+            mode: set_mode3::SET_MODE(0o640),
+            uid: set_uid3::SET_UID(0),
+            gid: set_gid3::SET_GID(0),
+            size: set_size3::SET_SIZE(5),
+            atime: set_atime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 11,
+                nseconds: 12,
+            }),
+            mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 13,
+                nseconds: 14,
+            }),
+        };
+
+        for (name, how) in [("unchecked", 0), ("guarded", 1)] {
+            let args = create_with(&root_handle, name, how, sent);
+            let reply = handle_create(1, &args, fs.as_ref(), &Credentials::sys(2000, 2001))
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32, "{name}");
+            let path = temp_dir.path().join(name);
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!(meta.mode() & 0o7777, 0o640, "{name}");
+            assert_eq!((meta.uid(), meta.gid()), (2000, 2001), "{name}");
+            assert_eq!(meta.len(), 5, "{name}");
+            assert_eq!(times_of(&path), ((11, 12), (13, 14)), "{name}");
+        }
+
+        // The superuser's uid and gid are set.
+        let owned = sattr3 {
+            mode: set_mode3::SET_MODE(0o600),
+            uid: set_uid3::SET_UID(1234),
+            gid: set_gid3::SET_GID(4321),
+            ..Default::default()
+        };
+        let args = create_with(&root_handle, "given", 1, owned);
+        let reply = handle_create(2, &args, fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        let meta = fs::metadata(temp_dir.path().join("given")).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (1234, 4321));
+    }
+
+    /// A create that is sent nothing but a mode (what a Linux client
+    /// sends) sets nothing after it makes the file: it does not even ask.
+    #[tokio::test]
+    async fn a_create_sent_only_a_mode_sets_nothing_after() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        let (local, temp_dir) = open_export();
+        let root_handle = local.root_file_handle();
+        let backend = FaultyBackend::new(*local);
+        backend.fail(Op::Setattr, std::io::ErrorKind::Other);
+        let sent = sattr3 {
+            mode: set_mode3::SET_MODE(0o644),
+            size: set_size3::SET_SIZE(0),
+            ..Default::default()
+        };
+
+        let args = create_with(&root_handle, "plain", 1, sent);
+        let reply = handle_create(1, &args, &backend, &Credentials::sys(2000, 2000))
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert!(temp_dir.path().join("plain").is_file());
+
+        // With a time it asks, and the backend's failure is the answer;
+        // the file stays, as nfsd leaves it.
+        let timed = sattr3 {
+            mtime: set_mtime::SET_TO_SERVER_TIME,
+            ..sent
+        };
+        let args = create_with(&root_handle, "timed", 1, timed);
+        let reply = handle_create(2, &args, &backend, &Credentials::sys(2000, 2000))
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_IO as i32);
+        assert!(temp_dir.path().join("timed").is_file());
+    }
+
+    /// A value that cannot be stored refuses the create before anything is
+    /// made.
+    #[tokio::test]
+    async fn a_value_that_cannot_be_stored_makes_nothing() {
+        let (fs, temp_dir) = open_export();
+        let sent = sattr3 {
+            mode: set_mode3::SET_MODE(0o644),
+            uid: set_uid3::SET_UID(u32::MAX),
+            ..Default::default()
+        };
+        let args = create_with(&fs.root_file_handle(), "never", 0, sent);
+        let reply = handle_create(1, &args, fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_INVAL as i32);
+        assert!(!temp_dir.path().join("never").exists());
     }
 }
