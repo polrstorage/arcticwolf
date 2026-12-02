@@ -313,8 +313,9 @@ cmd_verify() {
   echo "permission checks behave as expected on /data"
 
   # The attributes the client is sent back, as a program on the client
-  # sees them: a device node's major and minor. Only what coreutils and
-  # uutils agree on: `stat -c` with %F %t %T, compared with a local file.
+  # sees them: a device node's major and minor, and a program its caller
+  # may only execute. Only what coreutils and uutils agree on: `stat -c`
+  # with %F %t %T, compared with a local file.
   log "Verify the attributes a client sees"
   local a=/mnt/nfs_data/attrs
   sudo rm -rf "${a}"
@@ -330,6 +331,16 @@ cmd_verify() {
   # A device node: its major and minor as the local /dev/null has them.
   sudo mknod "${a}/null" c 1 3
   expect_stat "${a}/null" '%F %t %T' "$(stat -c '%F %t %T' /dev/null)"
+  # A program its caller may only execute runs: the client reads it from
+  # the server as that caller. Through a second mount, whose cache has
+  # none of it, so the pages are read with READ.
+  sudo cp /bin/echo "${a}/echo"
+  sudo chmod 0711 "${a}/echo"
+  sudo mkdir -p /mnt/nfs_data3
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache "${ip}:/data" /mnt/nfs_data3
+  test "$(as_user /mnt/nfs_data3/attrs/echo ran)" = "ran"
+  must_fail as_user cat /mnt/nfs_data3/attrs/echo
+  sudo umount /mnt/nfs_data3
   sudo rm -rf "${a}"
   echo "attributes are seen as a client expects"
 
@@ -440,6 +451,7 @@ cmd_cleanup() {
   log "Cleanup"
   sudo umount /mnt/nfs_data 2>/dev/null || true
   sudo umount /mnt/nfs_data2 2>/dev/null || true
+  sudo umount /mnt/nfs_data3 2>/dev/null || true
   sudo umount /mnt/nfs_backup 2>/dev/null || true
   sudo umount /mnt/nfs_scratch 2>/dev/null || true
   # Only this run's namespace goes, PVC included; anything deployed from

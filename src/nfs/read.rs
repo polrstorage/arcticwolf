@@ -6,12 +6,10 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{NfsBackend, Requires};
+use crate::fsal::NfsBackend;
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
-
-use super::access_check::ReadOnly;
 
 /// Handle NFS READ procedure (procedure 6)
 ///
@@ -43,17 +41,8 @@ pub async fn handle_read(
     );
 
     // A regular file, and read permission on it, with the owner override
-    // of RFC 1813 §4.4.
-    if let Err(status) = super::access_check::require_io(
-        filesystem,
-        &args.file.0,
-        cred,
-        Requires::RegularFile,
-        ReadOnly::Serves,
-        super::perm::READ,
-    )
-    .await
-    {
+    // of RFC 1813 §4.4, or execute permission (`perm::permit_read`).
+    if let Err(status) = super::access_check::require_read(filesystem, &args.file.0, cred).await {
         debug!("READ denied: {:?}", status);
         let res_data = NfsMessage::create_read_error_response(status)?;
         return RpcMessage::create_success_reply_with_data(xid, res_data);
@@ -302,5 +291,52 @@ mod tests {
         // The status follows the 24-byte accepted RPC header.
         let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
         assert_eq!(status, nfsstat3::NFS3ERR_INVAL as i32);
+    }
+
+    /// A file the caller may only execute is read, so that it can be run
+    /// over NFS (RFC 1813 4.4); one it may neither read nor execute is
+    /// NFS3ERR_ACCES.
+    #[tokio::test]
+    async fn a_file_that_may_be_executed_is_read() {
+        use crate::protocol::v3::nfs::{READ3args, fhandle3};
+        use std::os::unix::fs::PermissionsExt;
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("program");
+        fs::write(&path, b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::chown(&path, Some(1000), Some(1000)).unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("program"))
+            .await
+            .unwrap();
+        let mut args = Vec::new();
+        READ3args {
+            file: fhandle3(file),
+            offset: 0,
+            count: 100,
+        }
+        .pack(&mut args)
+        .unwrap();
+        let stranger = Credentials::sys(2000, 2000);
+
+        let (ok, acces) = (nfsstat3::NFS3_OK, nfsstat3::NFS3ERR_ACCES);
+        for (mode, status) in [(0o711, ok), (0o701, ok), (0o700, acces), (0o744, ok)] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let reply = handle_read(1, &args, fs.as_ref(), &stranger).await.unwrap();
+            assert_eq!(
+                i32::from_be_bytes(reply[24..28].try_into().unwrap()),
+                status as i32,
+                "{mode:o}"
+            );
+            if status == ok {
+                // The data follows the attributes and the count and eof.
+                assert!(reply.ends_with(b"#!/bin/sh\n\0\0"), "{mode:o}");
+            }
+        }
     }
 }
