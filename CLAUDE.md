@@ -239,6 +239,16 @@ What clients' handles survive:
   `xfs_admin -U`, `btrfstune -u`): none.
 - A tmpfs export, remounted: none (everything on it is new anyway).
 
+### `[server]`: connections
+
+- `max_connections` — how many connections all listeners hold together.
+  Default: worked out at startup and printed:
+  min((descriptor limit − descriptors open − 8) / 5 − 8,
+  memory / 2 / `CONNECTION_MEMORY`), the soft limit raised to the hard one
+  first (warned of when it cannot be). An export added at run time lowers
+  it, and is refused only when the result would be below the connections
+  open. A value above what memory allows is warned of.
+
 ### `[[exports]]`
 
 Each NFS export is one entry in the `exports` array. At least one entry is required.
@@ -295,6 +305,7 @@ Optional fields:
 - duplicate `name` across exports
 - `name` not starting with `/`
 - a relative `handle_key_file`
+- `server.max_connections` below 3, or above what the descriptor limit allows
 
 and the server then refuses to start when the handle key cannot be read, or
 an export's handles cannot be served.
@@ -355,6 +366,13 @@ procedure (`tests/rfc1813/errors.txt`) against that handler's own tests. A
 status with no test is either owed (`known-gaps.txt`) or exempt with a reason
 (`exempt.txt`); a new handler test for a listed gap removes its line. The
 file formats are in `tests/rfc1813/README.md`.
+
+`tests/test_xdr_bounds.rs` fails when a variable-length field in any
+`xdr/**/*.x` has no maximum or one above `RPC_MAXRECORD`, or when the code
+build.rs generates decodes a field without one: the decoder reserves what a
+request claims before reading it. Give the field the RFC's maximum, or at most
+the record maximum (src/limits.rs says why); an array of structures needs a
+count sized for what it holds.
 
 When a review finds a class of mistake, add the lint or test that catches it
 rather than another paragraph here.
