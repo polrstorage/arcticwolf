@@ -97,6 +97,20 @@ impl NfsReply for SetattrReply {
     }
 }
 
+/// `CREATE3resfail` (RFC 1813 §3.3.8): the status and `dir_wcc`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateFailure {
+    pub status: nfsstat3,
+    pub dir_wcc: WccData,
+}
+
+impl NfsReply for CreateFailure {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        (self.status as i32).pack(out)?;
+        self.dir_wcc.encode(out)
+    }
+}
+
 /// `RMDIR3res` (RFC 1813 §3.3.13). Its success and failure arms carry the
 /// same data, so one struct covers both.
 #[derive(Clone, Debug, PartialEq, Eq)]

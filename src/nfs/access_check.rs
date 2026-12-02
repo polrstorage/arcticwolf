@@ -30,6 +30,7 @@
 
 use crate::fsal::{
     EntryName, ExportRegistry, FileAttributes, FileHandle, LookupName, NfsBackend, Owner, Requires,
+    SetAttributes,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 use crate::rpc::auth::Credentials;
@@ -224,11 +225,58 @@ pub fn owner_for_new(
 /// access; one made with other attributes but no mode takes its mode
 /// from the parent's inheritable ACEs, which NFSv3 has not.) A client
 /// that wants another mode sends it, or a SETATTR after.
-pub fn mode_for_new(mode: &crate::protocol::v3::nfs::set_mode3) -> u32 {
-    match mode {
-        crate::protocol::v3::nfs::set_mode3::SET_MODE(mode) => *mode,
-        crate::protocol::v3::nfs::set_mode3::DONT_SET_MODE => 0,
+pub fn mode_for_new(sent: &SetAttributes) -> u32 {
+    sent.mode.unwrap_or(0)
+}
+
+/// Set on `new`, the object a creating procedure (CREATE UNCHECKED and
+/// GUARDED, MKDIR, SYMLINK, MKNOD) has just made for `cred`, what else of
+/// the `sattr3` it was `sent` is the caller's to set, the way nfsd does it
+/// (`nfsd_create_setattr` in fs/nfsd/vfs.c):
+///
+/// - not the mode, which the object was made with ("Mode has already
+///   been set by file creation");
+/// - a uid or gid only when the caller is the superuser, once the
+///   export's squash is applied ("Setting uid/gid works only for root");
+///   anyone else's new object is theirs, with the group of `owner_for_new`;
+/// - the size and the times, as a SETATTR of the new object would set
+///   them: with the same rules (`perm::check_setattr`, no guard) and the
+///   same backend call. The caller owns what it just made, so the rules
+///   refuse nothing but a size on what is no regular file.
+///
+/// What each procedure drops before it asks is its own: MKDIR any size,
+/// CREATE a size of 0, which a new file has. When this fails the object
+/// stays and the status says why, as nfsd leaves it.
+pub async fn set_on_new(
+    backend: &dyn NfsBackend,
+    new: &FileHandle,
+    sent: SetAttributes,
+    cred: &Credentials,
+) -> Result<(), nfsstat3> {
+    let who = identity_for(backend, new, cred);
+    let (uid, gid) = if who.is_superuser() {
+        (sent.uid, sent.gid)
+    } else {
+        (None, None)
+    };
+    let rest = SetAttributes {
+        mode: None,
+        uid,
+        gid,
+        ..sent
+    };
+    if rest.is_empty() {
+        return Ok(());
     }
+    let attrs = backend
+        .getattr(new)
+        .await
+        .map_err(|e| classify_handle_error(&e))?;
+    let rest = perm::check_setattr(&attrs, &who, &rest, None)?;
+    backend
+        .setattr(new, &rest)
+        .await
+        .map_err(|e| super::error::setattr_error_status(&e))
 }
 
 /// Sticky-bit rule for REMOVE / RMDIR / RENAME: in a directory with
@@ -274,9 +322,12 @@ mod tests {
     /// The mode sent is the mode taken; none sent is 0.
     #[test]
     fn mode_for_new_is_the_mode_sent_or_0() {
-        use crate::protocol::v3::nfs::set_mode3;
-        assert_eq!(mode_for_new(&set_mode3::SET_MODE(0o4755)), 0o4755);
-        assert_eq!(mode_for_new(&set_mode3::DONT_SET_MODE), 0);
+        let sent = |mode| SetAttributes {
+            mode,
+            ..Default::default()
+        };
+        assert_eq!(mode_for_new(&sent(Some(0o4755))), 0o4755);
+        assert_eq!(mode_for_new(&sent(None)), 0);
     }
 
     fn export(name: &str, uid: u32, path: std::path::PathBuf, read_only: bool) -> ExportConfig {

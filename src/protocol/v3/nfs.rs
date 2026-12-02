@@ -37,6 +37,18 @@ pub struct NfsMessage;
 /// request (see [`NfsMessage::sattr3_to_fsal`]).
 pub type Requested = std::result::Result<fsal::SetAttributes, nfsstat3>;
 
+/// How CREATE makes its file (RFC 1813 3.3.8, `createhow3`), with what
+/// each mode carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateHow {
+    /// Made, or an existing file kept, with these attributes.
+    Unchecked(fsal::SetAttributes),
+    /// Made with these attributes, or refused if the name is taken.
+    Guarded(fsal::SetAttributes),
+    /// Made with no attributes, and the verifier.
+    Exclusive([u8; 8]),
+}
+
 #[cfg(test)]
 impl Default for sattr3 {
     /// A `sattr3` that sets nothing, for tests to set what they send.
@@ -467,6 +479,28 @@ impl NfsMessage {
                 set_mtime::DONT_CHANGE => fsal::SetTime::Keep,
             },
         })
+    }
+
+    /// How CREATE is to make its file, with the attributes an UNCHECKED or
+    /// GUARDED create asks it to have; or the status that refuses one the
+    /// server cannot store ([`Self::sattr3_to_fsal`]).
+    pub fn create3_how(args: &CREATE3args) -> std::result::Result<CreateHow, nfsstat3> {
+        Ok(match &args.how {
+            createhow3::UNCHECKED(attrs) => CreateHow::Unchecked(Self::sattr3_to_fsal(attrs)?),
+            createhow3::GUARDED(attrs) => CreateHow::Guarded(Self::sattr3_to_fsal(attrs)?),
+            createhow3::EXCLUSIVE(verf) => CreateHow::Exclusive(verf.0),
+        })
+    }
+
+    /// The attributes MKNOD asks its new node to have: every type it makes
+    /// carries them ([`Self::sattr3_to_fsal`]).
+    pub fn mknod3_attributes(args: &MKNOD3args) -> Requested {
+        match &args.what {
+            mknoddata3::NF3CHR(device) | mknoddata3::NF3BLK(device) => {
+                Self::sattr3_to_fsal(&device.dev_attributes)
+            }
+            mknoddata3::NF3SOCK(attrs) | mknoddata3::NF3FIFO(attrs) => Self::sattr3_to_fsal(attrs),
+        }
     }
 
     /// The `wcc_attr` of an object (RFC 1813 2.6): its size, mtime and

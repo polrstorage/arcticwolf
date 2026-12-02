@@ -33,6 +33,16 @@ pub async fn handle_symlink(
     // Parse arguments
     let args = NfsMessage::deserialize_symlink3args(args_data)?;
 
+    // A value the server cannot store refuses the request before
+    // anything else is looked at (`NfsMessage::sattr3_to_fsal`).
+    let sent = match NfsMessage::sattr3_to_fsal(&args.symlink.symlink_attributes) {
+        Ok(sent) => sent,
+        Err(status) => {
+            debug!("SYMLINK refused a value: {:?}", status);
+            return create_symlink_response(xid, status, None, None, None);
+        }
+    };
+
     debug!(
         "  dir: {} bytes, name: {}, target: {}",
         args.where_dir.0.len(),
@@ -84,6 +94,21 @@ pub async fn handle_symlink(
     {
         Ok(new_symlink_handle) => {
             debug!("SYMLINK OK: created symlink '{}'", args.name.0);
+
+            // The rest of what it was sent, as nfsd sets it
+            // (`access_check::set_on_new`): its times, and an owner the
+            // superuser gives it; a link takes no mode. What cannot be set
+            // leaves the link made and the reply a success, its attributes
+            // saying what the link has: nfsd's `nfsd_symlink` does not
+            // look at what `nfsd_create_setattr` answers.
+            if let Err(status) =
+                super::access_check::set_on_new(filesystem, &new_symlink_handle, sent, cred).await
+            {
+                debug!(
+                    "SYMLINK: the new link's attributes were refused: {:?}",
+                    status
+                );
+            }
 
             // Get new symlink attributes
             let symlink_attr = match filesystem.getattr(&new_symlink_handle).await {
@@ -284,5 +309,64 @@ mod tests {
         assert_eq!(std::fs::read(root.path().join("taken")).unwrap(), b"x");
         let dangling = std::fs::read_link(root.path().join("dangling")).unwrap();
         assert_eq!(dangling.to_str(), Some("nothing"));
+    }
+
+    /// A new link gets the times it was sent, its own and not its
+    /// target's; what cannot be set on a link (a size) leaves it made, and
+    /// the reply a success, as nfsd's SYMLINK does not look at it.
+    #[tokio::test]
+    async fn a_new_link_gets_the_times_it_was_sent() {
+        use crate::protocol::v3::nfs::{nfstime3, sattr3, set_atime, set_mtime, set_size3};
+        use std::os::unix::fs::MetadataExt;
+
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("target"), b"x").unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let target_mtime = std::fs::metadata(root.path().join("target"))
+            .unwrap()
+            .mtime();
+        let with = |name: &str, sattr: sattr3| {
+            let mut buf = Vec::new();
+            xdr_codec::pack_opaque_flex(&fs.root_file_handle(), None, &mut buf).unwrap();
+            xdr_codec::pack_opaque_flex(name.as_bytes(), None, &mut buf).unwrap();
+            sattr.pack(&mut buf).unwrap();
+            xdr_codec::pack_opaque_flex(b"target", None, &mut buf).unwrap();
+            buf
+        };
+        let timed = sattr3 {
+            atime: set_atime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 31,
+                nseconds: 32,
+            }),
+            mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 33,
+                nseconds: 34,
+            }),
+            ..Default::default()
+        };
+
+        let reply = handle_symlink(1, &with("timed", timed), &fs, &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        let link = std::fs::symlink_metadata(root.path().join("timed")).unwrap();
+        assert_eq!((link.atime(), link.atime_nsec()), (31, 32));
+        assert_eq!((link.mtime(), link.mtime_nsec()), (33, 34));
+        let target = std::fs::metadata(root.path().join("target")).unwrap();
+        assert_eq!(target.mtime(), target_mtime);
+
+        let sized = sattr3 {
+            size: set_size3::SET_SIZE(1),
+            ..timed
+        };
+        let reply = handle_symlink(2, &with("sized", sized), &fs, &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert!(
+            std::fs::symlink_metadata(root.path().join("sized"))
+                .unwrap()
+                .is_symlink()
+        );
     }
 }

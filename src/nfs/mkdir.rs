@@ -6,7 +6,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::{NfsBackend, Requires};
+use crate::fsal::{NfsBackend, Requires, SetAttributes};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -34,6 +34,16 @@ pub async fn handle_mkdir(
 
     // Parse arguments
     let args = NfsMessage::deserialize_mkdir3args(args_data)?;
+
+    // A value the server cannot store refuses the request before
+    // anything else is looked at (`NfsMessage::sattr3_to_fsal`).
+    let sent = match NfsMessage::sattr3_to_fsal(&args.attributes) {
+        Ok(sent) => sent,
+        Err(status) => {
+            debug!("MKDIR refused a value: {:?}", status);
+            return create_mkdir_response(xid, status, None, None, None);
+        }
+    };
 
     debug!(
         "  parent dir handle: {} bytes, dirname: {}",
@@ -72,7 +82,7 @@ pub async fn handle_mkdir(
     };
 
     // The mode the caller sent, or 0 (`mode_for_new` says why).
-    let mode = super::access_check::mode_for_new(&args.attributes.mode);
+    let mode = super::access_check::mode_for_new(&sent);
 
     // Perform mkdir operation; the backend hands the directory to the caller.
     let owner =
@@ -83,6 +93,25 @@ pub async fn handle_mkdir(
     {
         Ok(new_dir_handle) => {
             debug!("MKDIR OK: created directory '{}'", args.name.0);
+
+            // The rest of what it was sent, as nfsd sets it
+            // (`access_check::set_on_new`), but any size: nfsd drops it
+            // from MKDIR (`nfsd3_proc_mkdir`, fs/nfsd/nfs3proc.c).
+            let sent = SetAttributes { size: None, ..sent };
+            if let Err(status) =
+                super::access_check::set_on_new(filesystem, &new_dir_handle, sent, cred).await
+            {
+                debug!(
+                    "MKDIR: the new directory's attributes were refused: {:?}",
+                    status
+                );
+                let dir_after = filesystem
+                    .getattr(&args.where_dir.0)
+                    .await
+                    .ok()
+                    .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
+                return create_mkdir_response(xid, status, None, None, dir_after);
+            }
 
             // Get new directory attributes
             let new_dir_attr = match filesystem.getattr(&new_dir_handle).await {
@@ -344,5 +373,53 @@ mod tests {
 
         // Cleanup
         fs::remove_dir_all(&test_dir).unwrap();
+    }
+
+    /// MKDIR3args for `name` in the directory `dir` names, with `sattr`.
+    fn mkdir_with(dir: &[u8], name: &str, sattr: crate::protocol::v3::nfs::sattr3) -> Vec<u8> {
+        use xdr_codec::Pack;
+        let mut buf = Vec::new();
+        xdr_codec::pack_opaque_flex(dir, None, &mut buf).unwrap();
+        xdr_codec::pack_opaque_flex(name.as_bytes(), None, &mut buf).unwrap();
+        sattr.pack(&mut buf).unwrap();
+        buf
+    }
+
+    /// A new directory gets the times it was sent, and the superuser's
+    /// owner; a size is dropped, as nfsd drops it from MKDIR.
+    #[tokio::test]
+    async fn a_new_directory_gets_the_times_it_was_sent_and_no_size() {
+        use crate::protocol::v3::nfs::{
+            nfstime3, sattr3, set_atime, set_gid3, set_mode3, set_mtime, set_size3, set_uid3,
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let fs = LocalFilesystem::new(temp.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let sent = sattr3 {
+            mode: set_mode3::SET_MODE(0o750),
+            uid: set_uid3::SET_UID(1234),
+            gid: set_gid3::SET_GID(4321),
+            size: set_size3::SET_SIZE(7),
+            atime: set_atime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 21,
+                nseconds: 22,
+            }),
+            mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 23,
+                nseconds: 24,
+            }),
+        };
+
+        let args = mkdir_with(&fs.root_file_handle(), "made", sent);
+        let reply = handle_mkdir(1, &args, &fs, &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(reply[24..28], [0, 0, 0, 0], "NFS3_OK");
+        let meta = fs::metadata(temp.path().join("made")).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o750);
+        assert_eq!((meta.uid(), meta.gid()), (1234, 4321));
+        assert_eq!((meta.atime(), meta.atime_nsec()), (21, 22));
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (23, 24));
     }
 }
