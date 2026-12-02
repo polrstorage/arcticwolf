@@ -10,6 +10,14 @@ enum msg_type {
 /* RPC Version */
 const RPC_VERSION = 2;
 
+/*
+ * The longest record (RFC 5531 section 11) the server reads; a longer
+ * one closes the connection. Its basis is in src/limits.rs, which reads
+ * it from here. Every variable-length field has a maximum
+ * (tests/test_xdr_bounds.rs).
+ */
+const RPC_MAXRECORD = 1052672;
+
 /* Authentication flavor */
 enum auth_flavor {
     AUTH_NONE  = 0,
@@ -102,7 +110,7 @@ struct rpc_call_msg {
 /* Accepted reply for successful calls */
 struct accepted_reply_success {
     opaque_auth verf;
-    opaque result_data<>;
+    opaque result_data<RPC_MAXRECORD>;
 };
 
 /* Accepted reply for program mismatch */

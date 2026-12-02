@@ -1,0 +1,157 @@
+//! The sizes a request may claim, each with its basis: what the server
+//! enforces are these constants, read from here and nowhere else.
+//!
+//! The rule for each: RFC 1813 (NFSv3) or RFC 5531 (RPC) where it says;
+//! where it is silent, what Linux nfsd does (v6.12 sources cited). The
+//! wire maxima live in the XDR specifications (`xdr/v3/*.x`), because the
+//! generated decoder is what enforces them, before it allocates; the
+//! constants below are read from the generated code, so a change there is
+//! a change here.
+//!
+//! | Kind | Value | When a request exceeds it |
+//! |------|-------|---------------------------|
+//! | a name, a path, WRITE's data | [`MAX_RECORD`] | decode failure |
+//!
+//! "Decode failure" is what the server answers for arguments it cannot
+//! decode, today PROG_UNAVAIL; the next change to `src/rpc/server.rs`
+//! makes it GARBAGE_ARGS, which is nfsd's answer to each of these.
+//!
+//! Fields RFC 1813 and RFC 5531 give a maximum of their own keep it: a
+//! file handle (64 bytes), a credential or verifier body (400), the
+//! AUTH_SYS machine name (255) and group list (16), a MOUNT path (1024).
+//!
+//! NFSv4: the rule of the bounds test (`tests/test_xdr_bounds.rs`, every
+//! variable-length field bounded by a record) is not enough for an array
+//! of structures: the decoder reserves its maximum times the element's
+//! size, and a COMPOUND's `nfs_argop4 argarray<>` bounded by a record
+//! would reserve a million operations. nfsd caps a COMPOUND at
+//! `NFSD_MAX_OPS_PER_COMPOUND`, 50 operations (fs/nfsd/nfsd.h); an
+//! array's maximum must count elements, sized for what it holds. Replies
+//! need bounds too: a 4.1 session negotiates `ca_maxresponsesize` (and
+//! `ca_maxrequestsize`, which must not pass [`MAX_RECORD`]).
+
+use crate::protocol::v3::{nfs, rpc};
+
+/// The longest RPC record the server is to read, all fragments together
+/// (RFC 5531 section 11, record marking), 1 MiB + 4 KiB.
+///
+/// RFC 5531 sets no maximum. nfsd: a service reads records up to
+/// `sv_max_mesg`, which is `roundup(sv_max_payload + PAGE_SIZE,
+/// PAGE_SIZE)` (net/sunrpc/svc.c, `__svc_create`); a fragment header that
+/// would take the record past it closes the connection
+/// (net/sunrpc/svcsock.c, `svc_tcp_read_marker`: "RPC fragment too
+/// large", `svc_xprt_deferred_close`). Closing, not a reply: the rest of
+/// the record would have to be read to find the next one.
+///
+/// It is also the maximum of every variable-length request field RFC 1813
+/// gives none of its own (`filename3`, `nfspath3`, WRITE's data): no field
+/// is longer than the record that carries it. nfsd checks each claimed
+/// length against the bytes of the record it holds (`xdr_inline_decode`);
+/// the generated decoder here reserves a claimed length before reading
+/// it, so it is the claim that is bounded. A name or path within it that
+/// the filesystem will not take is NFS3ERR_NAMETOOLONG from the
+/// filesystem (RFC 1813 section 3.2, item 4); nfsd refuses a name longer
+/// than 255 bytes as garbage (`svcxdr_decode_filename3`), which this
+/// server answers only past this maximum.
+pub const MAX_RECORD: usize = rpc::RPC_MAXRECORD as usize;
+
+// The XDR specifications hold the record maximum twice, once in each file
+// that needs it (xdrgen has no shared constants): they must agree, and the
+// cast above must not have changed a value.
+const _: () = assert!(nfs::RPC_MAXRECORD == rpc::RPC_MAXRECORD);
+const _: () = assert!(MAX_RECORD as i64 == rpc::RPC_MAXRECORD);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::v3::{MountMessage, NfsMessage, RpcMessage};
+    use crate::test_allocations::largest_allocation_in;
+
+    /// The words and bytes of a request, in order.
+    fn request(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    fn word(value: u32) -> [u8; 4] {
+        value.to_be_bytes()
+    }
+
+    /// A request of some forty bytes whose one variable-length field, of
+    /// each kind there is, claims 4 GiB (2^32 - 1 bytes) is refused by
+    /// the decoder before it allocates more than a record: the claim is
+    /// checked against the field's maximum first.
+    #[test]
+    fn a_field_claiming_4_gib_is_refused_before_it_is_allocated() {
+        let claim = word(u32::MAX);
+        let handle: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 1];
+        let no_attributes = [0u8; 24];
+        type Decode = fn(&[u8]) -> bool;
+        let cases: [(&str, Vec<u8>, Decode); 6] = [
+            (
+                "filename3 (LOOKUP's name)",
+                request(&[handle, &claim, b"abcd"]),
+                |bytes| NfsMessage::deserialize_lookup3args(bytes).is_err(),
+            ),
+            (
+                "nfspath3 (SYMLINK's target)",
+                request(&[
+                    handle,
+                    &word(1),
+                    b"a\0\0\0",
+                    &no_attributes,
+                    &claim,
+                    b"abcd",
+                ]),
+                |bytes| NfsMessage::deserialize_symlink3args(bytes).is_err(),
+            ),
+            (
+                "WRITE's data",
+                request(&[handle, &[0; 8], &word(4), &word(2), &claim, b"abcd"]),
+                |bytes| NfsMessage::deserialize_write3args(bytes).is_err(),
+            ),
+            (
+                "fhandle3 (GETATTR's object)",
+                request(&[&claim, b"abcdefgh"]),
+                |bytes| NfsMessage::deserialize_getattr3args(bytes).is_err(),
+            ),
+            (
+                "dirpath (MNT's path)",
+                request(&[&claim, b"/data"]),
+                |bytes| MountMessage::deserialize_dirpath(bytes).is_err(),
+            ),
+            (
+                "opaque_auth (the call's credential)",
+                request(&[
+                    &word(1),
+                    &word(0),
+                    &word(2),
+                    &word(100003),
+                    &word(3),
+                    &word(0),
+                    &word(1),
+                    &claim,
+                    b"abcd",
+                ]),
+                |bytes| RpcMessage::deserialize_call(bytes).is_err(),
+            ),
+        ];
+        for (field, bytes, refused) in cases {
+            assert!(bytes.len() <= 48, "{field}: {} bytes", bytes.len());
+            let (was_refused, largest) = largest_allocation_in(|| refused(&bytes));
+            assert!(
+                largest <= MAX_RECORD,
+                "{field}: {largest} bytes allocated for a {}-byte request",
+                bytes.len()
+            );
+            // Without a maximum the decoder also took the request: it
+            // reads a field short when the request ends first.
+            assert!(was_refused, "{field}");
+        }
+    }
+
+    #[test]
+    fn the_limits_are_the_numbers_their_basis_gives() {
+        // nfsd: sv_max_mesg = roundup(1 MiB + PAGE_SIZE, PAGE_SIZE).
+        assert_eq!(MAX_RECORD, 1024 * 1024 + 4096);
+    }
+}
