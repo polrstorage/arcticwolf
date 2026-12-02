@@ -27,8 +27,12 @@
 // When the sync fails, the change has been made and is not known to be on
 // stable storage: the backend answers the error, which says so by its type
 // ([`NotSynced`], the sync's own OS error underneath), and leaves the
-// change as it is, as nfsd does ([`not_synced`] tells it by its type).
-// What a client can assume then: nothing
+// change as it is, as nfsd does. The front end answers by the kind of that
+// OS error, as nfsd answers `nfserrno` of its commit's error: for NFSv3,
+// NFS3ERR_NOSPC, NFS3ERR_ROFS, NFS3ERR_DQUOT, or NFS3ERR_IO for EIO and
+// what has no status of its own ([`not_synced`];
+// `crate::nfs::error::not_synced_status`, which every modifying handler
+// asks first). What a client can assume then: nothing
 // either way. The change is in place for as long as the server runs, and
 // may or may not survive a crash; a retry may find it made (an EXIST, a
 // NOENT). What it must not assume is that the change failed.

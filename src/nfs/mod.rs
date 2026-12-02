@@ -46,6 +46,8 @@ fn durable_ok<T>(_done: &crate::fsal::Durable<T>) -> crate::protocol::v3::nfs::n
 // Last, so that nothing after it is taken for test code by
 // tests/test_architecture.rs.
 #[cfg(test)]
+mod durability;
+#[cfg(test)]
 mod entry_names;
 #[cfg(test)]
 mod handle_object_types;

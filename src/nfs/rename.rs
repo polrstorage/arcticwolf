@@ -218,6 +218,7 @@ pub async fn handle_rename(
             };
             // A name too long for the filesystem is NAMETOOLONG, whatever
             // the message says.
+            let status = super::error::not_synced_status(&e).unwrap_or(status);
             let status = super::error::too_long(&e).unwrap_or(status);
 
             // Try to get current directory attributes for wcc_data

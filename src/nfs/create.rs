@@ -198,6 +198,7 @@ pub async fn handle_create(
             };
             // A name too long for the filesystem is NAMETOOLONG, whatever
             // the message says.
+            let error_status = super::error::not_synced_status(&e).unwrap_or(error_status);
             let error_status = super::error::too_long(&e).unwrap_or(error_status);
             let res_data = NfsMessage::create_create_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
@@ -345,14 +346,14 @@ async fn reuse_existing(
             "CREATE: failed to truncate or sync existing {:?}: {}",
             name, e
         );
-        nfsstat3::NFS3ERR_IO
+        super::error::not_synced_status(&e).unwrap_or(nfsstat3::NFS3ERR_IO)
     })?;
     let directory = filesystem
         .setattr(dir_handle, &SetAttributes::default())
         .await
         .map_err(|e| {
             debug!("CREATE: failed to sync the directory of {:?}: {}", name, e);
-            nfsstat3::NFS3ERR_IO
+            super::error::not_synced_status(&e).unwrap_or(nfsstat3::NFS3ERR_IO)
         })?;
     Ok(file.after(directory).carrying(handle))
 }

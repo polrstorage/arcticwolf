@@ -98,6 +98,7 @@ pub async fn handle_write(
             } else {
                 nfsstat3::NFS3ERR_IO
             };
+            let error_status = super::error::not_synced_status(&e).unwrap_or(error_status);
 
             let res_data = NfsMessage::create_write_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
