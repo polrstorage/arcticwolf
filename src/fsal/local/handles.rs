@@ -432,7 +432,7 @@ mod tests {
     use super::super::tests::{exchange, operation_after};
     use super::super::{LocalFilesystem, identity_at};
     use crate::fsal::faulty::Op;
-    use crate::fsal::{FileType, Filesystem};
+    use crate::fsal::{FileType, Filesystem, ReadRange, WriteAt};
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
@@ -1367,8 +1367,8 @@ mod tests {
             ),
             Op::Read => (
                 nothing,
-                t.worked(fs.read(file, 0, 100).await)?,
-                t.failed(fs.read(dir, 0, 100).await)?,
+                t.worked(fs.read(file, ReadRange::clamped(0, 100)).await)?,
+                t.failed(fs.read(dir, ReadRange::clamped(0, 100)).await)?,
             ),
             Op::Readdir => (
                 nothing,
@@ -1377,8 +1377,8 @@ mod tests {
             ),
             Op::Write => (
                 nothing,
-                t.worked(fs.write(file, 0, b"written").await)?,
-                t.failed(fs.write(dir, 0, b"written").await)?,
+                t.worked(fs.write(file, WriteAt::new(0, b"written").unwrap()).await)?,
+                t.failed(fs.write(dir, WriteAt::new(0, b"written").unwrap()).await)?,
             ),
             Op::Setattr => {
                 let every = crate::fsal::SetAttributes {

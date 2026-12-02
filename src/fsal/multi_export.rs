@@ -29,8 +29,8 @@ use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem};
 use super::name::{EntryName, LookupName};
 use super::{
-    DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem, FsStats,
-    SetAttributes, SquashPolicy,
+    DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem, FsStats, ReadRange,
+    SetAttributes, SquashPolicy, WriteAt,
 };
 
 /// Normalize and validate an export name.
@@ -801,10 +801,10 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn read(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Vec<u8>> {
+    async fn read(&self, handle: &FileHandle, range: ReadRange) -> Result<Vec<u8>> {
         use std::sync::atomic::Ordering::Relaxed;
         let (inner, metrics) = self.inner_for_handle(handle)?;
-        match inner.read(handle, offset, count).await {
+        match inner.read(handle, range).await {
             Ok(data) => {
                 metrics.bytes_read.fetch_add(data.len() as u64, Relaxed);
                 Ok(data)
@@ -828,10 +828,10 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn write(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<u32> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<u32> {
         use std::sync::atomic::Ordering::Relaxed;
         let (inner, metrics) = self.inner_for_handle(handle)?;
-        match inner.write(handle, offset, data).await {
+        match inner.write(handle, at).await {
             Ok(written) => {
                 metrics.bytes_written.fetch_add(u64::from(written), Relaxed);
                 Ok(written)
@@ -1214,8 +1214,20 @@ mod tests {
         // And the actual file contents are export-specific, confirming
         // the routing reached different backends rather than just
         // returning prefixed handles for the same path.
-        assert_eq!(router.read(&from_data, 0, 64).await.unwrap(), b"data");
-        assert_eq!(router.read(&from_backup, 0, 64).await.unwrap(), b"backup");
+        assert_eq!(
+            router
+                .read(&from_data, ReadRange::clamped(0, 64))
+                .await
+                .unwrap(),
+            b"data"
+        );
+        assert_eq!(
+            router
+                .read(&from_backup, ReadRange::clamped(0, 64))
+                .await
+                .unwrap(),
+            b"backup"
+        );
     }
 
     #[tokio::test]

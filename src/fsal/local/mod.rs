@@ -26,8 +26,8 @@ use rustix::fs::AtFlags;
 use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
-    Applied, DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner, Requires,
-    SetAttributes,
+    Applied, DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner, ReadRange,
+    Requires, SetAttributes, WriteAt,
 };
 
 mod handles;
@@ -336,11 +336,14 @@ impl Filesystem for LocalFilesystem {
         Ok(self.metadata_to_attr(object.meta()))
     }
 
-    async fn read(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Vec<u8>> {
+    async fn read(&self, handle: &FileHandle, range: ReadRange) -> Result<Vec<u8>> {
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
+        let (offset, count) = (range.offset(), range.count());
 
         // Up to count bytes from offset, through the file held, opened.
+        // The buffer is never larger than `limits::MAX_DATA`: `ReadRange`
+        // holds no more.
         let (mut buffer, bytes_read) = blocking(move || {
             let file = calls::open_regular(&object, Access::Read)
                 .context(format!("Failed to open file: {id}"))?;
@@ -388,9 +391,10 @@ impl Filesystem for LocalFilesystem {
         Ok((entries, eof))
     }
 
-    async fn write(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<u32> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<u32> {
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
+        let (offset, data) = (at.offset(), at.data());
 
         // No O_CREAT: the handle names a file that exists, and a file that
         // vanished must fail rather than reappear owned by the daemon.
@@ -1137,7 +1141,10 @@ mod tests {
             .unwrap();
         std::fs::remove_file(temp_dir.path().join("gone")).unwrap();
 
-        let err = fs.write(&file, 0, b"late").await.unwrap_err();
+        let err = fs
+            .write(&file, WriteAt::new(0, b"late").unwrap())
+            .await
+            .unwrap_err();
         assert_eq!(HandleError::of(&err), Some(Unusable::Gone));
         assert_eq!(
             err.chain()
@@ -1215,21 +1222,21 @@ mod tests {
         // Write data
         let data = b"Hello, NFS World!";
         let written = fs
-            .write(&file_handle, 0, data)
+            .write(&file_handle, WriteAt::new(0, data).unwrap())
             .await
             .expect("Failed to write");
         assert_eq!(written, data.len() as u32, "Should write all bytes");
 
         // Read data back
         let read_data = fs
-            .read(&file_handle, 0, data.len() as u32)
+            .read(&file_handle, ReadRange::clamped(0, data.len() as u32))
             .await
             .expect("Failed to read");
         assert_eq!(read_data, data, "Read data should match written data");
 
         // Read partial data
         let partial = fs
-            .read(&file_handle, 7, 3)
+            .read(&file_handle, ReadRange::clamped(7, 3))
             .await
             .expect("Failed to read partial");
         assert_eq!(partial, b"NFS", "Partial read should work");
@@ -1285,11 +1292,14 @@ mod tests {
             .expect("Failed to create nested file");
 
         // Write and read
-        fs.write(&file, 0, b"nested content")
+        fs.write(&file, WriteAt::new(0, b"nested content").unwrap())
             .await
             .expect("Failed to write");
 
-        let content = fs.read(&file, 0, 100).await.expect("Failed to read");
+        let content = fs
+            .read(&file, ReadRange::clamped(0, 100))
+            .await
+            .expect("Failed to read");
         assert_eq!(content, b"nested content");
     }
 
@@ -1427,13 +1437,17 @@ mod tests {
         let id = identity_at(&temp_dir.path().join("synced")).unwrap();
         assert_eq!(syncs::of(id), 0);
 
-        fs.write(&file, 0, b"one").await.unwrap();
+        fs.write(&file, WriteAt::new(0, b"one").unwrap())
+            .await
+            .unwrap();
         assert_eq!(syncs::of(id), 1);
-        fs.write(&file, 3, b"two").await.unwrap();
+        fs.write(&file, WriteAt::new(3, b"two").unwrap())
+            .await
+            .unwrap();
         assert_eq!(syncs::of(id), 2);
         fs.commit(&file, 0, 0).await.unwrap();
         assert_eq!(syncs::of(id), 3);
-        fs.read(&file, 0, 16).await.unwrap();
+        fs.read(&file, ReadRange::clamped(0, 16)).await.unwrap();
         fs.setattr(&file, &size(2)).await.unwrap();
         assert_eq!(syncs::of(id), 3);
         assert_eq!(
@@ -1867,8 +1881,16 @@ mod tests {
 
         for (handle, kind) in &not_files {
             let refused = [
-                ("read", fs.read(handle, 0, 16).await.err()),
-                ("write", fs.write(handle, 0, b"written").await.err()),
+                (
+                    "read",
+                    fs.read(handle, ReadRange::clamped(0, 16)).await.err(),
+                ),
+                (
+                    "write",
+                    fs.write(handle, WriteAt::new(0, b"written").unwrap())
+                        .await
+                        .err(),
+                ),
                 ("setattr size", fs.setattr(handle, &size(0)).await.err()),
                 ("commit", fs.commit(handle, 0, 0).await.err()),
             ];
@@ -1902,15 +1924,18 @@ mod tests {
         let refused = [
             (
                 "read",
-                answer_without_opening(&path, fs.read(&fifo, 0, 16))
+                answer_without_opening(&path, fs.read(&fifo, ReadRange::clamped(0, 16)))
                     .await
                     .err(),
             ),
             (
                 "write",
-                answer_without_opening(&path, fs.write(&fifo, 0, b"written"))
-                    .await
-                    .err(),
+                answer_without_opening(
+                    &path,
+                    fs.write(&fifo, WriteAt::new(0, b"written").unwrap()),
+                )
+                .await
+                .err(),
             ),
             (
                 "setattr size",
@@ -2865,7 +2890,7 @@ mod tests {
                     )
                 })),
                 Op::Read => said(
-                    fs.read(file, 0, 4096)
+                    fs.read(file, ReadRange::clamped(0, 4096))
                         .await
                         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
                 ),
@@ -2878,7 +2903,7 @@ mod tests {
                     format!("{names:?}, the end: {eof}")
                 })),
                 Op::Write => said(
-                    fs.write(file, 4, b"WRITTEN")
+                    fs.write(file, WriteAt::new(4, b"WRITTEN").unwrap())
                         .await
                         .map(|count| format!("{count} bytes")),
                 ),

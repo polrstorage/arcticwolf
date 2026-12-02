@@ -71,16 +71,18 @@ pub async fn handle_fsinfo(
         }
     };
 
-    // Define filesystem capabilities and limits
-    // These values are based on RFC 1813 recommendations
-    let rtmax = 1024 * 1024; // 1 MB - max read request
+    // Define filesystem capabilities and limits. The maxima are what the
+    // server enforces, from `crate::limits`, where their basis is: READ
+    // and WRITE are cut to rtmax / wtmax (a short read or write), and a
+    // WRITE past maxfilesize is NFS3ERR_FBIG.
+    let rtmax = crate::limits::MAX_DATA;
     let rtpref = 64 * 1024; // 64 KB - preferred read size
     let rtmult = 4096; // 4 KB - suggested read multiple
-    let wtmax = 1024 * 1024; // 1 MB - max write request
+    let wtmax = crate::limits::MAX_DATA;
     let wtpref = 64 * 1024; // 64 KB - preferred write size
     let wtmult = 4096; // 4 KB - suggested write multiple
     let dtpref = 8192; // 8 KB - preferred READDIR size
-    let maxfilesize = 0xFFFFFFFFFFFFFFFFu64; // Maximum file size (unlimited)
+    let maxfilesize = crate::limits::MAX_FILE_SIZE;
 
     // The times SETATTR sets are kept to a second: `time_delta` is what
     // "the server guarantees only to preserve times to" (RFC 1813 3.3.19).
@@ -166,6 +168,38 @@ mod tests {
 
         let reply = result.unwrap();
         assert!(!reply.is_empty(), "Reply should contain data");
+    }
+
+    /// rtmax, wtmax and maxfilesize are the limits READ and WRITE enforce.
+    #[tokio::test]
+    async fn it_advertises_the_limits_the_server_enforces() {
+        use crate::protocol::v3::nfs::FSINFO3args;
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let mut args = Vec::new();
+        FSINFO3args {
+            fsroot: crate::protocol::v3::nfs::fhandle3(fs.root_file_handle()),
+        }
+        .pack(&mut args)
+        .unwrap();
+
+        let reply = handle_fsinfo(1, &args, fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap();
+
+        // RPC header (24), status, attributes_follow, fattr3 (84), then
+        // rtmax, rtpref, rtmult, wtmax, wtpref, wtmult, dtpref, maxfilesize.
+        let word = |at: usize| u32::from_be_bytes(reply[at..at + 4].try_into().unwrap());
+        assert_eq!(word(24), nfsstat3::NFS3_OK as u32);
+        assert_eq!(word(116), crate::limits::MAX_DATA, "rtmax");
+        assert_eq!(word(128), crate::limits::MAX_DATA, "wtmax");
+        let maxfilesize = u64::from_be_bytes(reply[144..152].try_into().unwrap());
+        assert_eq!(maxfilesize, crate::limits::MAX_FILE_SIZE);
     }
 
     #[tokio::test]

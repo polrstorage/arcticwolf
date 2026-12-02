@@ -1,5 +1,6 @@
 //! The sizes a request may claim, each with its basis: what the server
-//! enforces are these constants, read from here and nowhere else.
+//! enforces and what FSINFO advertises are these constants, read from
+//! here and nowhere else.
 //!
 //! The rule for each: RFC 1813 (NFSv3) or RFC 5531 (RPC) where it says;
 //! where it is silent, what Linux nfsd does (v6.12 sources cited). The
@@ -11,6 +12,10 @@
 //! | Kind | Value | When a request exceeds it |
 //! |------|-------|---------------------------|
 //! | a name, a path, WRITE's data | [`MAX_RECORD`] | decode failure |
+//! | READ count | [`MAX_DATA`] | a short read |
+//! | WRITE data | [`MAX_DATA`] | a short write |
+//! | WRITE `count` other than the data's length | - | decode failure |
+//! | offset + length | [`MAX_FILE_SIZE`] | WRITE: NFS3ERR_FBIG; READ: a short read |
 //!
 //! "Decode failure" is what the server answers for arguments it cannot
 //! decode, today PROG_UNAVAIL; the next change to `src/rpc/server.rs`
@@ -55,11 +60,48 @@ use crate::protocol::v3::{nfs, rpc};
 /// server answers only past this maximum.
 pub const MAX_RECORD: usize = rpc::RPC_MAXRECORD as usize;
 
+/// The most bytes one READ returns and one WRITE writes, 1 MiB: FSINFO's
+/// `rtmax` and `wtmax`.
+///
+/// RFC 1813 sections 3.3.6, 3.3.7 and 3.3.19: a READ or WRITE of more
+/// than `rtmax` / `wtmax` "will result in a short read" or "short write"
+/// of at most that many bytes, which is what the server answers; the
+/// buffer for a READ is never larger. nfsd: `NFSSVC_MAXBLKSIZE`
+/// (`RPCSVC_MAXPAYLOAD`, 1 MiB, fs/nfsd/nfsd.h), the default payload on
+/// a machine of 4 GiB or more (fs/nfsd/nfssvc.c,
+/// `nfsd_get_default_max_blksize`); READ clamps its count to it
+/// (fs/nfsd/nfs3proc.c, `nfsd3_proc_read`) and the WRITE decoder its data
+/// (fs/nfsd/nfs3xdr.c, `nfs3svc_decode_writeargs`).
+pub const MAX_DATA: u32 = nfs::NFS3_MAXDATA as u32;
+
+/// The largest offset the server reads or writes to, and FSINFO's
+/// `maxfilesize`: `i64::MAX`, the largest file offset (`off_t`) the
+/// kernel takes.
+///
+/// RFC 1813 section 3.3.7: a WRITE that would make a file grow past the
+/// server's limit is NFS3ERR_FBIG. nfsd: WRITE past `OFFSET_MAX`
+/// (`LLONG_MAX`) is `nfserr_fbig`, and READ clamps its offset and count
+/// to end there (fs/nfsd/nfs3proc.c, `nfsd3_proc_write`,
+/// `nfsd3_proc_read`).
+pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
+
 // The XDR specifications hold the record maximum twice, once in each file
 // that needs it (xdrgen has no shared constants): they must agree, and the
-// cast above must not have changed a value.
+// casts above must not have changed a value.
 const _: () = assert!(nfs::RPC_MAXRECORD == rpc::RPC_MAXRECORD);
 const _: () = assert!(MAX_RECORD as i64 == rpc::RPC_MAXRECORD);
+const _: () = assert!(MAX_DATA as i64 == nfs::NFS3_MAXDATA);
+
+/// The longest a WRITE call can be before its data: the RPC call header
+/// (six words), a credential and a verifier of the largest body
+/// (RFC 5531: 400 bytes each, after flavor and length), then WRITE3args
+/// up to the data (a handle of 64 bytes with its length, offset, count,
+/// stable, and the data's length).
+const LONGEST_WRITE_HEADER: usize = 6 * 4 + 2 * (4 + 4 + 400) + (4 + 64) + 8 + 4 + 4 + 4;
+
+// A WRITE of MAX_DATA bytes, padded, fits in one record: the record limit
+// never refuses a WRITE that FSINFO says the server takes.
+const _: () = assert!(LONGEST_WRITE_HEADER + MAX_DATA as usize + 3 <= MAX_RECORD);
 
 #[cfg(test)]
 mod tests {
@@ -153,5 +195,8 @@ mod tests {
     fn the_limits_are_the_numbers_their_basis_gives() {
         // nfsd: sv_max_mesg = roundup(1 MiB + PAGE_SIZE, PAGE_SIZE).
         assert_eq!(MAX_RECORD, 1024 * 1024 + 4096);
+        assert_eq!(MAX_DATA, 1024 * 1024);
+        assert_eq!(MAX_FILE_SIZE, 0x7fff_ffff_ffff_ffff);
+        assert_eq!(LONGEST_WRITE_HEADER, 928);
     }
 }

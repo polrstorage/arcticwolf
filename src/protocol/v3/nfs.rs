@@ -177,11 +177,51 @@ impl NfsMessage {
 
     // ===== WRITE Helpers =====
 
-    /// Deserialize WRITE request
+    /// Deserialize WRITE request, as nfsd decodes it
+    /// (fs/nfsd/nfs3xdr.c, `nfs3svc_decode_writeargs`, v6.12 to master):
+    ///
+    /// - `count` other than the data's length word, greater or less:
+    ///   undecodable ("request sanity", `args->count != args->len`);
+    /// - `count` above `limits::MAX_DATA` (wtmax): cut to it, the data
+    ///   too: a short write (RFC 1813 section 3.3.7);
+    /// - fewer bytes of data in the request than that (cut) count:
+    ///   undecodable (`xdr_stream_subsegment` fails); bytes past it are
+    ///   not read.
+    ///
+    /// Undecodable is answered as any request the server cannot decode,
+    /// today PROG_UNAVAIL; the next change to `src/rpc/server.rs` makes it
+    /// GARBAGE_ARGS, nfsd's answer. The data is taken from the request
+    /// directly, not through the generated decoder, which would read a
+    /// claimed length past the bytes present as short data. Nothing is
+    /// allocated for it beyond the bytes kept, at most `MAX_DATA`.
     pub fn deserialize_write3args(data: &[u8]) -> Result<WRITE3args> {
         let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = WRITE3args::unpack(&mut cursor)?;
-        Ok(args)
+        let (file, _) = fhandle3::unpack(&mut cursor)?;
+        let (offset, _) = u64::unpack(&mut cursor)?;
+        let (count, _) = u32::unpack(&mut cursor)?;
+        let (stable, _) = stable_how::unpack(&mut cursor)?;
+        let (length, _) = u32::unpack(&mut cursor)?;
+        if count != length {
+            anyhow::bail!("WRITE3args: count {count} is not the data's length, {length}");
+        }
+        let count = count.min(crate::limits::MAX_DATA);
+        let carried = usize::try_from(cursor.position())
+            .ok()
+            .and_then(|at| data.get(at..))
+            .unwrap_or_default();
+        let Some(kept) = carried.get(..count as usize) else {
+            anyhow::bail!(
+                "WRITE3args: {count} bytes of data claimed, {} carried",
+                carried.len()
+            );
+        };
+        Ok(WRITE3args {
+            file,
+            offset,
+            count,
+            stable,
+            data: kept.to_vec(),
+        })
     }
 
     /// Create a WRITE error response

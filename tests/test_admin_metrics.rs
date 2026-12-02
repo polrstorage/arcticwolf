@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use arcticwolf::admin::{self, AdminContext};
 use arcticwolf::fsal::name::checked_entry;
-use arcticwolf::fsal::{ExportRegistry, Filesystem, MultiExportFilesystem};
+use arcticwolf::fsal::{ExportRegistry, Filesystem, MultiExportFilesystem, ReadRange, WriteAt};
 use arcticwolf::shutdown::InFlight;
 use tokio_util::sync::CancellationToken;
 
@@ -69,9 +69,15 @@ async fn metrics_counts_admin_commands_and_per_export_io() {
         .create(&root, &checked_entry("probe.bin"), 0o644, None)
         .await
         .expect("create probe file");
-    let written = fs.write(&file, 0, b"hello world").await.expect("write");
+    let written = fs
+        .write(&file, WriteAt::new(0, b"hello world").unwrap())
+        .await
+        .expect("write");
     assert_eq!(written, 11, "write must report the byte count");
-    let read_back = fs.read(&file, 0, 11).await.expect("read");
+    let read_back = fs
+        .read(&file, ReadRange::clamped(0, 11))
+        .await
+        .expect("read");
     assert_eq!(read_back, b"hello world");
 
     // Second snapshot, taken after the I/O.

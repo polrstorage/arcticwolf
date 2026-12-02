@@ -16,7 +16,7 @@ use super::handle::{HandleError, Unusable};
 use super::name::{EntryName, LookupName};
 use super::{
     DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType, Filesystem,
-    FsStats, Owner, SetAttributes, SquashPolicy,
+    FsStats, Owner, ReadRange, SetAttributes, SquashPolicy, WriteAt,
 };
 
 /// One operation of [`Filesystem`].
@@ -169,9 +169,9 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         answer
     }
 
-    async fn read(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Vec<u8>> {
+    async fn read(&self, handle: &FileHandle, range: ReadRange) -> Result<Vec<u8>> {
         self.check(Op::Read)?;
-        self.inner.read(handle, offset, count).await
+        self.inner.read(handle, range).await
     }
 
     async fn readdir(
@@ -184,9 +184,9 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         self.inner.readdir(dir_handle, cookie, count).await
     }
 
-    async fn write(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<u32> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<u32> {
         self.check(Op::Write)?;
-        self.inner.write(handle, offset, data).await
+        self.inner.write(handle, at).await
     }
 
     async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()> {

@@ -49,7 +49,7 @@ use std::sync::OnceLock;
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
     DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType, Filesystem,
-    FsStats, NfsBackend, Owner, SetAttributes, SquashPolicy,
+    FsStats, NfsBackend, Owner, ReadRange, SetAttributes, SquashPolicy, WriteAt,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -153,8 +153,8 @@ impl Filesystem for Watched<'_> {
         self.note(self.backend.getattr(handle).await, &[handle])
     }
 
-    async fn read(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Vec<u8>> {
-        self.note(self.backend.read(handle, offset, count).await, &[handle])
+    async fn read(&self, handle: &FileHandle, range: ReadRange) -> Result<Vec<u8>> {
+        self.note(self.backend.read(handle, range).await, &[handle])
     }
 
     async fn readdir(
@@ -169,8 +169,8 @@ impl Filesystem for Watched<'_> {
         )
     }
 
-    async fn write(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<u32> {
-        self.note(self.backend.write(handle, offset, data).await, &[handle])
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<u32> {
+        self.note(self.backend.write(handle, at).await, &[handle])
     }
 
     async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()> {

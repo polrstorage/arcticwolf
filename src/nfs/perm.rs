@@ -225,9 +225,9 @@ pub fn check_setattr(
     }
     // A size `off_t` cannot hold, which nfsd asks right after the guard
     // ("if (iap->ia_size < 0) return -EFBIG", the first thing
-    // `__nfsd_setattr` does): i64::MAX is the largest file size, the
-    // number `src/limits.rs` is to name too.
-    if size.is_some_and(|size| i64::try_from(size).is_err()) {
+    // `__nfsd_setattr` does): `limits::MAX_FILE_SIZE`, i64::MAX, the
+    // largest file size, which FSINFO advertises and WRITE enforces.
+    if size.is_some_and(|size| size > crate::limits::MAX_FILE_SIZE) {
         return Err(nfsstat3::NFS3ERR_FBIG);
     }
     let set = SetAttributes {
@@ -418,6 +418,23 @@ mod tests {
             gid,
             gids: gids.to_vec(),
         }
+    }
+
+    /// A size up to `limits::MAX_FILE_SIZE` passes; one past it is FBIG.
+    #[test]
+    fn a_size_past_the_largest_file_is_fbig() {
+        let f = attrs(FileType::RegularFile, 0o644, 1000, 100);
+        let size = |size| SetAttributes {
+            size: Some(size),
+            ..Default::default()
+        };
+        let owner = who(1000, 100, &[]);
+        let largest = crate::limits::MAX_FILE_SIZE;
+        assert!(check_setattr(&f, &owner, &size(largest), None).is_ok());
+        assert_eq!(
+            check_setattr(&f, &owner, &size(largest + 1), None),
+            Err(nfsstat3::NFS3ERR_FBIG)
+        );
     }
 
     #[test]
