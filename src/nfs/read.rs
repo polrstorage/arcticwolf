@@ -6,7 +6,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::NfsBackend;
+use crate::fsal::{NfsBackend, ReadRange};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -48,8 +48,12 @@ pub async fn handle_read(
         return RpcMessage::create_success_reply_with_data(xid, res_data);
     }
 
-    // Read data from the file
-    let data = match filesystem.read(&args.file.0, args.offset, args.count).await {
+    // At most `limits::MAX_DATA` bytes (FSINFO's rtmax), none past
+    // `limits::MAX_FILE_SIZE`: more is a short read, as RFC 1813 section
+    // 3.3.6 says of a count above rtmax, and as nfsd answers
+    // (`nfsd3_proc_read` clamps count and offset).
+    let range = ReadRange::clamped(args.offset, args.count);
+    let data = match filesystem.read(&args.file.0, range).await {
         Ok(data) => data,
         Err(e) => {
             debug!("READ failed: {}", e);
@@ -85,7 +89,9 @@ pub async fn handle_read(
 
     // Determine if we've reached end of file
     let bytes_read = data.len() as u32;
-    let eof = (args.offset + bytes_read as u64) >= file_attrs.size;
+    // No overflow: the range's offset is at most `MAX_FILE_SIZE`, and it
+    // reads at most `MAX_DATA` bytes.
+    let eof = (range.offset() + u64::from(bytes_read)) >= file_attrs.size;
 
     debug!("READ success: read {} bytes, eof={}", bytes_read, eof);
 
@@ -243,6 +249,79 @@ mod tests {
             result.is_ok(),
             "READ should return error response (not panic)"
         );
+    }
+
+    /// READ of `count` bytes at `offset` of a file holding `content`: the
+    /// reply's status, count and eof, and the length of what follows the
+    /// data's length.
+    async fn read_of(content: &[u8], offset: u64, count: u32) -> (i32, u32, bool, usize) {
+        use crate::protocol::v3::nfs::{READ3args, fhandle3};
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("file"), content).unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        let mut args = Vec::new();
+        READ3args {
+            file: fhandle3(file),
+            offset,
+            count,
+        }
+        .pack(&mut args)
+        .unwrap();
+
+        let reply = handle_read(1, &args, fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap();
+
+        // RPC header (24), status, attributes_follow, fattr3 (84), count,
+        // eof, the data's length.
+        let word = |at: usize| u32::from_be_bytes(reply[at..at + 4].try_into().unwrap());
+        let status = word(24) as i32;
+        if status != nfsstat3::NFS3_OK as i32 {
+            return (status, 0, false, 0);
+        }
+        assert_eq!(word(116), word(124), "count is the data's length");
+        (status, word(116), word(120) == 1, reply.len() - 128)
+    }
+
+    /// A count above rtmax (FSINFO, `limits::MAX_DATA`) is a short read of
+    /// rtmax bytes (RFC 1813 section 3.3.6): 2^32 - 1 is cut before the
+    /// backend allocates for it (`fsal::ReadRange`).
+    #[tokio::test]
+    async fn a_count_above_rtmax_is_a_short_read_of_rtmax() {
+        let max = crate::limits::MAX_DATA;
+        let content = vec![b'x'; max as usize + 10];
+
+        let (status, count, eof, data) = read_of(&content, 0, u32::MAX).await;
+
+        assert_eq!(status, nfsstat3::NFS3_OK as i32);
+        assert_eq!((count, eof), (max, false));
+        assert_eq!(data, max as usize, "the data is in the reply");
+
+        let (_, count, eof, _) = read_of(&content, 0, max).await;
+        assert_eq!((count, eof), (max, false));
+        let (_, count, eof, _) = read_of(&content, u64::from(max), u32::MAX).await;
+        assert_eq!((count, eof), (10, true));
+    }
+
+    /// An offset past the largest the server reads at (FSINFO's
+    /// maxfilesize, `limits::MAX_FILE_SIZE`) reads nothing, at the end of
+    /// the file, as nfsd answers (`nfsd3_proc_read` clamps it).
+    #[tokio::test]
+    async fn an_offset_past_maxfilesize_reads_nothing_at_eof() {
+        for offset in [u64::MAX, crate::limits::MAX_FILE_SIZE] {
+            let (status, count, eof, _) = read_of(b"abc", offset, 100).await;
+            assert_eq!(status, nfsstat3::NFS3_OK as i32, "offset {offset}");
+            assert_eq!((count, eof), (0, true), "offset {offset}");
+        }
     }
 
     /// What is neither a regular file, nor a directory, nor a link: a

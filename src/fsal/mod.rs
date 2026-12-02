@@ -9,6 +9,7 @@ pub mod handle;
 pub mod local;
 pub mod multi_export;
 pub mod name;
+pub mod transfer;
 
 // Future backends (uncomment when implemented)
 // #[cfg(feature = "s3")]
@@ -28,6 +29,7 @@ pub use handle::{FileHandle, FileHandleExt, Format, HandleError, Unusable};
 pub use local::{HandleKey, LocalFilesystem};
 pub use multi_export::MultiExportFilesystem;
 pub use name::{EntryName, LookupName, NameRefused, Refusal};
+pub use transfer::{PastMaxFileSize, ReadRange, WriteAt};
 
 /// A boundary of the export that a request met, as a value a front end
 /// can act on: the backend says it as the error inside an OS error of kind
@@ -422,12 +424,12 @@ pub trait Filesystem: Send + Sync {
     ///
     /// # Arguments
     /// * `handle` - File handle
-    /// * `offset` - Starting offset
-    /// * `count` - Number of bytes to read
+    /// * `range` - Where, and how many bytes: never more than
+    ///   `crate::limits::MAX_DATA`, which is the most a backend allocates
     ///
     /// # Returns
-    /// Vector of bytes read (may be shorter than count if EOF reached)
-    async fn read(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Vec<u8>>;
+    /// Vector of bytes read (may be shorter than the range if EOF reached)
+    async fn read(&self, handle: &FileHandle, range: ReadRange) -> Result<Vec<u8>>;
 
     /// Read directory entries
     ///
@@ -449,12 +451,12 @@ pub trait Filesystem: Send + Sync {
     ///
     /// # Arguments
     /// * `handle` - File handle
-    /// * `offset` - Starting offset
-    /// * `data` - Data to write
+    /// * `at` - Where, and what: never more than `crate::limits::MAX_DATA`
+    ///   bytes, never past `crate::limits::MAX_FILE_SIZE`
     ///
     /// # Returns
     /// Number of bytes actually written
-    async fn write(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<u32>;
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<u32>;
 
     /// Set every attribute `attrs` sets on the object `handle` names, and
     /// leave the rest as they are.

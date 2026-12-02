@@ -6,7 +6,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{NfsBackend, Requires};
+use crate::fsal::{NfsBackend, Requires, WriteAt};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -43,6 +43,19 @@ pub async fn handle_write(
         args.stable
     );
 
+    // At most `limits::MAX_DATA` bytes (FSINFO's wtmax), a short write of
+    // more (RFC 1813 section 3.3.7); and none past `limits::MAX_FILE_SIZE`
+    // (FSINFO's maxfilesize), NFS3ERR_FBIG. Asked first, as nfsd does
+    // (`nfsd3_proc_write` answers FBIG before it looks at the handle).
+    let at = match WriteAt::new(args.offset, &args.data) {
+        Ok(at) => at,
+        Err(past) => {
+            debug!("WRITE refused: {}", past);
+            let res_data = NfsMessage::create_write_error_response(nfsstat3::NFS3ERR_FBIG)?;
+            return RpcMessage::create_success_reply_with_data(xid, res_data);
+        }
+    };
+
     // A regular file, in an export that is not read-only, and write
     // permission on it, with the owner override of RFC 1813 §4.4: asked
     // in that order.
@@ -65,10 +78,7 @@ pub async fn handle_write(
     let _before_attrs = filesystem.getattr(&args.file.0).await.ok();
 
     // Write data to the file
-    let bytes_written = match filesystem
-        .write(&args.file.0, args.offset, &args.data)
-        .await
-    {
+    let bytes_written = match filesystem.write(&args.file.0, at).await {
         Ok(count) => count,
         Err(e) => {
             debug!("WRITE failed: {}", e);
@@ -154,7 +164,7 @@ pub async fn handle_write(
 mod tests {
     use super::*;
     use crate::fsal::name::{checked_entry, checked_lookup};
-    use crate::fsal::{BackendConfig, Filesystem};
+    use crate::fsal::{BackendConfig, Filesystem, LocalFilesystem};
     use std::fs;
     use tempfile::TempDir;
 
@@ -282,6 +292,180 @@ mod tests {
             result.is_ok(),
             "WRITE should return error response (not panic)"
         );
+    }
+
+    /// An export holding the file `file` with `content`, and its handle.
+    async fn export_with_file(content: &[u8]) -> (TempDir, Box<LocalFilesystem>, Vec<u8>) {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("file"), content).unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        (temp_dir, fs, file)
+    }
+
+    /// WRITE3args packed: `count` is sent as given, whatever `data` holds.
+    fn write_args(file: Vec<u8>, offset: u64, count: u32, data: Vec<u8>) -> Vec<u8> {
+        use crate::protocol::v3::nfs::{WRITE3args, fhandle3, stable_how};
+        use xdr_codec::Pack;
+        let mut args = Vec::new();
+        WRITE3args {
+            file: fhandle3(file),
+            offset,
+            count,
+            stable: stable_how::FILE_SYNC,
+            data,
+        }
+        .pack(&mut args)
+        .unwrap();
+        args
+    }
+
+    /// A reply's status, and for NFS3_OK the count written.
+    fn status_and_count(reply: &[u8]) -> (i32, u32) {
+        // RPC header (24), status, pre_op_attr FALSE, attributes_follow,
+        // fattr3 (84), count.
+        let word = |at: usize| u32::from_be_bytes(reply[at..at + 4].try_into().unwrap());
+        let status = word(24) as i32;
+        let count = if status == nfsstat3::NFS3_OK as i32 {
+            word(120)
+        } else {
+            0
+        };
+        (status, count)
+    }
+
+    /// A `count` that is not the length of the data is undecodable, as
+    /// nfsd has it (`nfs3svc_decode_writeargs`): nothing is written, and
+    /// the handler fails, which the server answers as it answers any
+    /// request it cannot decode.
+    #[tokio::test]
+    async fn a_count_other_than_the_data_length_is_not_decoded() {
+        let (temp_dir, fs, file) = export_with_file(b"0123456789").await;
+
+        for (count, data) in [(4, b"ABCDEFGH".to_vec()), (8, b"ABCD".to_vec())] {
+            let args = write_args(file.clone(), 0, count, data);
+            let result = handle_write(1, &args, fs.as_ref(), &Credentials::root()).await;
+            assert!(result.is_err(), "count {count}: {result:?}");
+        }
+        // A length that claims more data than the request carries reads
+        // short, and is refused the same way.
+        let mut cut = write_args(file.clone(), 0, 100, vec![b'Z'; 100]);
+        cut.truncate(cut.len() - 92);
+        let result = handle_write(1, &cut, fs.as_ref(), &Credentials::root()).await;
+        assert!(result.is_err(), "{result:?}");
+
+        let content = fs::read(temp_dir.path().join("file")).unwrap();
+        assert_eq!(content, b"0123456789");
+    }
+
+    /// WRITE3args as sent: `count`, then the data's length word as given,
+    /// then `carried` bytes, whatever the length says.
+    fn raw_write_args(file: &[u8], count: u32, length: u32, carried: usize) -> Vec<u8> {
+        let mut args = Vec::new();
+        args.extend_from_slice(&(file.len() as u32).to_be_bytes());
+        args.extend_from_slice(file);
+        args.resize(args.len().next_multiple_of(4), 0);
+        args.extend_from_slice(&0u64.to_be_bytes()); // offset
+        args.extend_from_slice(&count.to_be_bytes());
+        args.extend_from_slice(&2u32.to_be_bytes()); // FILE_SYNC
+        args.extend_from_slice(&length.to_be_bytes());
+        args.resize(args.len() + carried, b'R');
+        args
+    }
+
+    /// nfsd's cases (`nfs3svc_decode_writeargs`): `count` other than the
+    /// data's length word is undecodable whatever the request carries
+    /// (the reviewer's probe: count 4, length 8, four bytes carried); so
+    /// is a request carrying fewer bytes than its count, cut to wtmax;
+    /// a count above wtmax is cut to it, and needs no more bytes.
+    #[tokio::test]
+    async fn the_count_and_the_data_are_checked_as_nfsd_checks_them() {
+        let max = crate::limits::MAX_DATA;
+        let (temp_dir, fs, file) = export_with_file(b"").await;
+        let write = |args: Vec<u8>| {
+            let fs = &fs;
+            async move { handle_write(1, &args, fs.as_ref(), &Credentials::root()).await }
+        };
+
+        for (count, length, carried) in [(4, 8, 4), (4, 8, 8), (8, 4, 4), (8, 4, 8), (100, 100, 8)]
+        {
+            let result = write(raw_write_args(&file, count, length, carried)).await;
+            assert!(
+                result.is_err(),
+                "count {count}, length {length}, {carried} carried"
+            );
+        }
+        let size = || fs::metadata(temp_dir.path().join("file")).unwrap().len();
+        assert_eq!(size(), 0, "nothing was written");
+
+        // Equal, and carried: written; padding past the data is not read.
+        let reply = write(raw_write_args(&file, 5, 5, 5)).await.unwrap();
+        assert_eq!(status_and_count(&reply), (nfsstat3::NFS3_OK as i32, 5));
+        // Above wtmax, carried only up to it: a short write of wtmax.
+        for count in [max + 8, u32::MAX] {
+            let reply = write(raw_write_args(&file, count, count, max as usize)).await;
+            assert_eq!(
+                status_and_count(&reply.unwrap()),
+                (nfsstat3::NFS3_OK as i32, max),
+                "count {count}"
+            );
+        }
+        // Above wtmax, carried one byte short of it: undecodable.
+        let short = raw_write_args(&file, max + 8, max + 8, max as usize - 1);
+        assert!(write(short).await.is_err());
+        assert_eq!(size(), u64::from(max));
+    }
+
+    /// More data than wtmax (FSINFO, `limits::MAX_DATA`) is a short write
+    /// of wtmax bytes (RFC 1813 section 3.3.7; nfsd's decoder cuts it).
+    #[tokio::test]
+    async fn data_above_wtmax_is_a_short_write_of_wtmax() {
+        let max = crate::limits::MAX_DATA;
+        let (temp_dir, fs, file) = export_with_file(b"").await;
+
+        let args = write_args(file, 0, max + 8, vec![b'w'; max as usize + 8]);
+        let reply = handle_write(1, &args, fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap();
+
+        assert_eq!(status_and_count(&reply), (nfsstat3::NFS3_OK as i32, max));
+        let written = fs::metadata(temp_dir.path().join("file")).unwrap().len();
+        assert_eq!(written, u64::from(max));
+    }
+
+    /// A write that would end past maxfilesize (FSINFO,
+    /// `limits::MAX_FILE_SIZE`) is NFS3ERR_FBIG, with nothing written,
+    /// as nfsd answers (`nfsd3_proc_write`); one that ends there is not.
+    #[tokio::test]
+    async fn a_write_past_maxfilesize_is_fbig() {
+        let max = crate::limits::MAX_FILE_SIZE;
+        let (temp_dir, fs, file) = export_with_file(b"abc").await;
+
+        for offset in [u64::MAX, max, max - 3] {
+            let args = write_args(file.clone(), offset, 4, b"WXYZ".to_vec());
+            let reply = handle_write(1, &args, fs.as_ref(), &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(
+                status_and_count(&reply).0,
+                nfsstat3::NFS3ERR_FBIG as i32,
+                "offset {offset}"
+            );
+        }
+        assert_eq!(fs::read(temp_dir.path().join("file")).unwrap(), b"abc");
+
+        // An empty write at the largest offset ends there: no FBIG.
+        let args = write_args(file, max, 0, Vec::new());
+        let reply = handle_write(1, &args, fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap();
+        assert_ne!(status_and_count(&reply).0, nfsstat3::NFS3ERR_FBIG as i32);
     }
 
     /// What is neither a regular file, nor a directory, nor a link: a
