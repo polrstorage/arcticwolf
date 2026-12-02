@@ -152,7 +152,8 @@ fn check_io(attrs: &FileAttributes, who: &Identity, want: u32) -> bool {
 
 /// Whether `who` may set `wanted` on the object described by `attrs`, and
 /// whether the object is still as the client saw it: the whole decision
-/// of a SETATTR, and what is then to be set. The statuses come in
+/// of a SETATTR, and what is then to be set (`wanted`, its mode without a
+/// set-gid bit `who` may not give: [`keep_setgid`]). The statuses come in
 /// the order nfsd answers them (`nfsd_setattr` in fs/nfsd/vfs.c:
 /// `fh_verify` with what the request needs, then the guard, then
 /// `notify_change`, whose `setattr_prepare` is fs/attr.c), all of them
@@ -229,7 +230,10 @@ pub fn check_setattr(
     if size.is_some_and(|size| i64::try_from(size).is_err()) {
         return Err(nfsstat3::NFS3ERR_FBIG);
     }
-    let set = *wanted;
+    let set = SetAttributes {
+        mode: mode_to_set(attrs, who, wanted),
+        ..*wanted
+    };
     if who.is_superuser() {
         return Ok(set);
     }
@@ -249,6 +253,95 @@ pub fn check_setattr(
         return Err(nfsstat3::NFS3ERR_PERM);
     }
     Ok(set)
+}
+
+// The set-gid bit a caller may give
+//
+// Linux gives an object the set-gid bit of a mode only from a caller in
+// the group the object has, or with CAP_FSETID; from anyone else it drops
+// the bit and sets the rest of the mode. "In the group" is the caller's
+// fsgid or one of its supplementary groups (`in_group_or_capable`,
+// fs/inode.c; `in_group_p`, kernel/groups.c). Two places ask:
+//
+// - a change of mode, of any object, directories included: "Also check
+//   the setgid bit!" (`setattr_prepare`, fs/attr.c), against the group
+//   the same request gives the object, or the one it has;
+// - a new object that is not a directory, made group-executable and
+//   set-gid in a set-gid directory, whose group it takes:
+//   `mode_strip_sgid` (fs/inode.c, through `vfs_prepare_mode` in
+//   fs/namei.c for `vfs_create` and `vfs_mknod`). In any other directory
+//   the new object takes the caller's own group, so the caller is in it.
+//   A new directory never takes the set-gid bit it is asked for:
+//   `vfs_mkdir` masks it off and `inode_init_owner` gives it the parent's.
+//
+// nfsd has both from the kernel: it acts as the caller, its fsgid and
+// supplementary groups the credential's, and with CAP_FSETID dropped for
+// anyone but uid 0 (`nfsd_setuser`, fs/nfsd/auth.c). This server acts as
+// root, which the kernel lets keep the bit, so the rule is asked here, of
+// the caller as the export's squash leaves it: the superuser keeps the
+// bit, as nfsd's uid 0 does with its CAP_FSETID.
+
+/// The set-gid bit of `mode`.
+const SETGID: u32 = 0o2000;
+
+/// Whether `who` may give an object of group `gid` the set-gid bit.
+fn may_set_gid(who: &Identity, gid: u32) -> bool {
+    who.is_superuser() || who.in_group(gid)
+}
+
+/// `mode`, as `who` may set it on an object whose group is to be `gid`:
+/// without the set-gid bit when `who` is outside that group.
+fn keep_setgid(mode: u32, who: &Identity, gid: u32) -> u32 {
+    if may_set_gid(who, gid) {
+        mode
+    } else {
+        mode & !SETGID
+    }
+}
+
+/// The mode a SETATTR of `wanted` by `who` sets on the object `attrs`
+/// describes, the set-gid bit as Linux leaves it:
+///
+/// - with a mode in the request, the bit is dropped from it when `who` is
+///   outside the group the object is to have (`setattr_prepare`);
+/// - with an owner or a group and no mode, on anything but a directory,
+///   the bit the object has is dropped when `who` is outside the group
+///   the object has now: `nfsd_sanitize_attrs` asks for
+///   `setattr_should_drop_sgid` (fs/attr.c), which drops it from a
+///   group-executable object always, and from any other one for a caller
+///   neither in its group nor with CAP_FSETID; `notify_change` then takes
+///   it away (`ATTR_KILL_SGID`). The daemon's own chown, as root, drops it
+///   from a group-executable object and keeps it on the rest, so for
+///   those this sets the mode the object has, less the bit, before the
+///   chown. The set-uid bit the chown drops itself (`ATTR_KILL_SUID`,
+///   `chown_common` in fs/open.c, for nfsd and for the daemon alike).
+fn mode_to_set(attrs: &FileAttributes, who: &Identity, wanted: &SetAttributes) -> Option<u32> {
+    match wanted.mode {
+        Some(mode) => Some(keep_setgid(mode, who, wanted.gid.unwrap_or(attrs.gid))),
+        // A mode only when the bit is to go: an object without it, or a
+        // caller who may keep it, gives back the mode the object has.
+        None if (wanted.uid.is_some() || wanted.gid.is_some())
+            && attrs.ftype != FileType::Directory =>
+        {
+            Some(keep_setgid(attrs.mode, who, attrs.gid)).filter(|mode| *mode != attrs.mode)
+        }
+        None => None,
+    }
+}
+
+/// The mode `who` makes an object with, when it asks for `mode` in the
+/// directory described by `dir`: without the set-gid bit when the mode is
+/// group-executable and set-gid, the directory set-gid (so the object
+/// takes its group), and `who` outside that group (`mode_strip_sgid`).
+/// For a directory the kernel drops the bit itself, whatever this gives.
+pub fn mode_for_new(mode: u32, who: &Identity, dir: &FileAttributes) -> u32 {
+    // `S_ISGID | S_IXGRP`.
+    const SETGID_EXECUTABLE: u32 = 0o2010;
+    if mode & SETGID_EXECUTABLE == SETGID_EXECUTABLE && dir.mode & SETGID != 0 {
+        keep_setgid(mode, who, dir.gid)
+    } else {
+        mode
+    }
 }
 
 // ACCESS3 request bits (RFC 1813 §3.3.4).
@@ -466,6 +559,78 @@ mod tests {
         guard: Option<&nfstime3>,
     ) -> Result<(), nfsstat3> {
         check_setattr(attrs, who, wanted, guard).map(|_| ())
+    }
+
+    /// The mode a SETATTR of `mode` by `who`, and of `gid` too when it is
+    /// given, sets on a file of 1000:4321.
+    fn mode_set(mode: u32, who: &Identity, gid: Option<u32>) -> Option<u32> {
+        let file = attrs(FileType::RegularFile, 0o755, 1000, 4321);
+        let wanted = SetAttributes {
+            mode: Some(mode),
+            gid,
+            ..Default::default()
+        };
+        check_setattr(&file, who, &wanted, None).unwrap().mode
+    }
+
+    /// A mode set by a caller outside the group the object is to have
+    /// loses its set-gid bit and keeps the rest (`setattr_prepare`, "Also
+    /// check the setgid bit!"); one in the group, by its primary or a
+    /// supplementary gid, keeps it, as does the superuser. The group is
+    /// the one the same request gives, if it gives one.
+    #[test]
+    fn a_setgid_bit_is_set_only_by_a_member_of_the_group() {
+        let outsider = who(1000, 1000, &[]);
+        assert_eq!(mode_set(0o2755, &outsider, None), Some(0o0755));
+        assert_eq!(mode_set(0o6755, &outsider, None), Some(0o4755));
+        assert_eq!(mode_set(0o1755, &outsider, None), Some(0o1755));
+        assert_eq!(mode_set(0o2755, &who(1000, 4321, &[]), None), Some(0o2755));
+        assert_eq!(
+            mode_set(0o2755, &who(1000, 1000, &[4321]), None),
+            Some(0o2755)
+        );
+        assert_eq!(mode_set(0o2755, &who(0, 0, &[]), None), Some(0o2755));
+        // Moved to the caller's own group in the same request: kept.
+        assert_eq!(mode_set(0o2755, &outsider, Some(1000)), Some(0o2755));
+        // A directory is held to it too.
+        let dir = attrs(FileType::Directory, 0o755, 1000, 4321);
+        let wanted = SetAttributes {
+            mode: Some(0o2775),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_setattr(&dir, &outsider, &wanted, None).unwrap().mode,
+            Some(0o0775)
+        );
+        // Nothing else is touched.
+        let times = SetAttributes {
+            mtime: SetTime::ServerTime,
+            ..Default::default()
+        };
+        let file = attrs(FileType::RegularFile, 0o755, 1000, 4321);
+        assert_eq!(check_setattr(&file, &outsider, &times, None), Ok(times));
+    }
+
+    /// A new object asked to be group-executable and set-gid, in a set-gid
+    /// directory, loses the set-gid bit when its caller is outside the
+    /// directory's group (`mode_strip_sgid`); in any other case it keeps
+    /// the mode asked for.
+    #[test]
+    fn a_new_object_takes_a_setgid_bit_only_from_a_member_of_the_group() {
+        let outsider = who(2000, 2000, &[]);
+        let setgid_dir = attrs(FileType::Directory, 0o2777, 0, 4321);
+        let plain_dir = attrs(FileType::Directory, 0o777, 0, 4321);
+        assert_eq!(mode_for_new(0o2755, &outsider, &setgid_dir), 0o0755);
+        assert_eq!(mode_for_new(0o6711, &outsider, &setgid_dir), 0o4711);
+        // Not group-executable, or not set-gid: kept as asked.
+        assert_eq!(mode_for_new(0o2745, &outsider, &setgid_dir), 0o2745);
+        assert_eq!(mode_for_new(0o0755, &outsider, &setgid_dir), 0o0755);
+        // A directory that is not set-gid gives the caller's own group.
+        assert_eq!(mode_for_new(0o2755, &outsider, &plain_dir), 0o2755);
+        // A member, by a supplementary gid, and the superuser keep it.
+        let member = who(2000, 2000, &[4321]);
+        assert_eq!(mode_for_new(0o2755, &member, &setgid_dir), 0o2755);
+        assert_eq!(mode_for_new(0o2755, &who(0, 0, &[]), &setgid_dir), 0o2755);
     }
 
     /// What a SETATTR sets: a mode, a uid, a gid, a size, and no time.

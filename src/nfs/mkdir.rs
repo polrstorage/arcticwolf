@@ -82,7 +82,8 @@ pub async fn handle_mkdir(
     };
 
     // The mode the caller sent, or 0 (`mode_for_new` says why).
-    let mode = super::access_check::mode_for_new(&sent);
+    let mode =
+        super::access_check::mode_for_new(filesystem, &args.where_dir.0, &dir_before, cred, &sent);
 
     // Perform mkdir operation; the backend hands the directory to the caller.
     let owner =

@@ -225,8 +225,19 @@ pub fn owner_for_new(
 /// access; one made with other attributes but no mode takes its mode
 /// from the parent's inheritable ACEs, which NFSv3 has not.) A client
 /// that wants another mode sends it, or a SETATTR after.
-pub fn mode_for_new(sent: &SetAttributes) -> u32 {
-    sent.mode.unwrap_or(0)
+///
+/// The set-gid bit is dropped where Linux drops it for the caller
+/// (`perm::mode_for_new`): a group-executable set-gid mode in a set-gid
+/// directory `dir_attrs` describes, from a caller outside its group.
+pub fn mode_for_new(
+    backend: &dyn NfsBackend,
+    dir_handle: &FileHandle,
+    dir_attrs: &FileAttributes,
+    cred: &Credentials,
+    sent: &SetAttributes,
+) -> u32 {
+    let who = identity_for(backend, dir_handle, cred);
+    perm::mode_for_new(sent.mode.unwrap_or(0), &who, dir_attrs)
 }
 
 /// Set on `new`, the object a creating procedure (CREATE UNCHECKED and
@@ -322,12 +333,28 @@ mod tests {
     /// The mode sent is the mode taken; none sent is 0.
     #[test]
     fn mode_for_new_is_the_mode_sent_or_0() {
+        let temp_dir = TempDir::new().unwrap();
+        let fs = crate::fsal::LocalFilesystem::new(
+            temp_dir.path(),
+            1,
+            crate::fsal::HandleKey::for_test(),
+        )
+        .unwrap();
+        let root = fs.root_file_handle();
+        let dir = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::fsal::Filesystem::getattr(&fs, &root))
+            .unwrap();
         let sent = |mode| SetAttributes {
             mode,
             ..Default::default()
         };
-        assert_eq!(mode_for_new(&sent(Some(0o4755))), 0o4755);
-        assert_eq!(mode_for_new(&sent(None)), 0);
+        let caller = Credentials::sys(2000, 2000);
+        assert_eq!(
+            mode_for_new(&fs, &root, &dir, &caller, &sent(Some(0o4755))),
+            0o4755
+        );
+        assert_eq!(mode_for_new(&fs, &root, &dir, &caller, &sent(None)), 0);
     }
 
     fn export(name: &str, uid: u32, path: std::path::PathBuf, read_only: bool) -> ExportConfig {
