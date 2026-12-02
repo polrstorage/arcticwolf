@@ -16,7 +16,9 @@ use crate::metrics::Metrics;
 use crate::portmap::Registry;
 use crate::protocol::v3::rpc::{RpcMessage, rpc_call_msg};
 use crate::rpc::auth;
-use crate::rpc::connections::{self, Connection, ConnectionLimits, Listener, Listening};
+use crate::rpc::connections::{
+    self, Connection, ConnectionBudget, ConnectionLimits, Listener, Listening,
+};
 use crate::rpc::record::{self, Next, RecordError};
 use crate::shutdown::InFlight;
 
@@ -31,6 +33,7 @@ pub struct RpcServer {
     allowed_programs: Vec<u32>,
     metrics: Arc<Metrics>,
     limits: ConnectionLimits,
+    budget: Arc<ConnectionBudget>,
 }
 
 /// The capacity a connection's record buffer starts with and is brought
@@ -59,7 +62,17 @@ impl RpcServer {
             allowed_programs,
             metrics,
             limits: ConnectionLimits::default(),
+            budget: Arc::new(ConnectionBudget::new(usize::MAX)),
         })
+    }
+
+    /// Shares `budget`, the connections the whole server may hold, with
+    /// this listener. Without one, the listener holds as many as come
+    /// (tests); `main.rs` gives every listener the one budget
+    /// `crate::startup::connection_budget` sets.
+    pub fn with_budget(mut self, budget: Arc<ConnectionBudget>) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// Get the actual local port this server is bound to.
@@ -121,6 +134,7 @@ impl RpcServer {
         let listening = Listening {
             label: self.service_label(),
             limits: self.limits,
+            budget: &self.budget,
             metrics: &self.metrics,
             shutdown: &shutdown,
             in_flight: &in_flight,
@@ -1054,6 +1068,259 @@ mod tests {
             server.stop().await;
         }
 
+        /// The reviewer's probe of the budget's grace: with a budget of
+        /// four, twelve connections that take no replies, each told to
+        /// close for the next, would have sat out the grace and filled the
+        /// budget and its spare places, and a newcomer been refused. An
+        /// unproven connection has no grace: each closes at once, and the
+        /// newcomer is answered.
+        #[tokio::test(start_paused = true)]
+        async fn unproven_connections_that_take_no_replies_do_not_fill_the_budget() {
+            let (export, server) = nfs_server(LIMITS).await;
+            let server = server.with_budget(Arc::new(ConnectionBudget::new(4)));
+            let server = served_by(export, server);
+            let mut pinned = Vec::new();
+            for _ in 0..12 {
+                pinned.push(server.pinned(8));
+                settle().await;
+            }
+            let mut newcomer = server.connect();
+            newcomer.write_all(&null_call(9)).await.unwrap();
+            assert_eq!(reply_xid(&mut newcomer).await, Some(9), "answered");
+            let refused = &server.metrics.server.connections_refused_total;
+            assert_eq!(refused.load(std::sync::atomic::Ordering::Relaxed), 0);
+            drop(pinned);
+            server.stop().await;
+        }
+
+        crate::test_children::alone_test! {
+        crate::test_children::Setup::Plain,
+        /// What one connection makes the server hold at most, measured
+        /// over 16 of them: with a record of the longest begun, and with
+        /// the reply of a READ of the most waiting on a peer that takes
+        /// none of it. Each is within `CONNECTION_MEMORY`, which the
+        /// memory budget divides by.
+        fn what_one_connection_holds_at_most(_alone) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(what_one_connection_holds());
+        }
+        }
+
+        async fn what_one_connection_holds() {
+            use crate::limits::{MAX_DATA, MAX_RECORD};
+            use crate::test_allocations::live_bytes;
+            const N: usize = 16;
+            let most = crate::rpc::connections::CONNECTION_MEMORY;
+            let server = served(ConnectionLimits::default()).await;
+
+            let before = live_bytes();
+            let mut clients = Vec::new();
+            for _ in 0..N {
+                let mut client = server.connect_buffered(64);
+                let header = (MAX_RECORD as u32) | 0x8000_0000;
+                client.write_all(&header.to_be_bytes()).await.unwrap();
+                clients.push(client);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let begun = usize::try_from(live_bytes() - before).unwrap() / N;
+            println!("a begun record: {begun} bytes a connection");
+            assert!(begun >= MAX_RECORD && begun <= most, "{begun}");
+            let begun_clients = clients;
+
+            // A file of the most a READ returns, and READs of it no one
+            // takes the reply of.
+            use std::os::unix::fs::PermissionsExt;
+            let export = server._export.path();
+            std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(export.join("big"), vec![7u8; MAX_DATA as usize]).unwrap();
+            let mut finder = server.connect();
+            let file = lookup_in(&mut finder, &server.root, "big").await;
+            drop(finder);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let before = live_bytes();
+            let mut clients = Vec::new();
+            for xid in 0..N as u32 {
+                let mut client = server.connect_buffered(64);
+                client
+                    .write_all(&read_call(xid, &file, MAX_DATA))
+                    .await
+                    .unwrap();
+                clients.push(client);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let reply = usize::try_from(live_bytes() - before).unwrap() / N;
+            println!("an untaken READ reply: {reply} bytes a connection");
+            assert!(reply >= MAX_DATA as usize && reply <= most, "{reply}");
+            server.stop().await;
+            drop((clients, begun_clients));
+        }
+
+        crate::test_children::alone_test! {
+        crate::test_children::Setup::Plain,
+        /// The most one connection makes the server hold while a request
+        /// of the longest is executed, measured as the process's peak:
+        /// WRITE of the most (three copies of the data), READ of the most
+        /// and SYMLINK with a target of the most (four each; the copies
+        /// are named at `CONNECTION_MEMORY`). The client streams what it
+        /// sends and reads, so that what is measured is the server's. None
+        /// is more than `CONNECTION_MEMORY`, which the memory budget
+        /// divides by, and the worst is within 512 KiB of it: a copy
+        /// removed fails this until the constant is lowered with it.
+        fn what_one_executing_request_holds_at_most(_alone) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(what_one_executing_request_holds());
+        }
+        }
+
+        /// Sends a record of `head` followed by `zeros` zero bytes, 64 KiB
+        /// at a time, then reads the reply 64 KiB at a time: its length.
+        async fn streamed(client: &mut DuplexStream, head: &[u8], zeros: usize) -> usize {
+            let length = (head.len() + zeros) as u32 | 0x8000_0000;
+            client.write_all(&length.to_be_bytes()).await.unwrap();
+            client.write_all(head).await.unwrap();
+            let chunk = vec![0u8; 64 * 1024];
+            let mut left = zeros;
+            while left > 0 {
+                let now = left.min(chunk.len());
+                client.write_all(&chunk[..now]).await.unwrap();
+                left -= now;
+            }
+            let mut mark = [0u8; 4];
+            let read = tokio::time::timeout(CEILING, client.read_exact(&mut mark)).await;
+            read.unwrap().unwrap();
+            let reply = (u32::from_be_bytes(mark) & 0x7fff_ffff) as usize;
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut got = 0;
+            while got < reply {
+                let now = (reply - got).min(buffer.len());
+                let read = tokio::time::timeout(CEILING, client.read_exact(&mut buffer[..now]));
+                read.await.unwrap().unwrap();
+                got += now;
+            }
+            reply
+        }
+
+        /// The words of a call of `proc_` and an opaque handle.
+        fn call_head(proc_: u32, handle: &[u8]) -> Vec<u8> {
+            let mut head = Vec::new();
+            for word in [1u32, 0, 2, 100003, 3, proc_, 0, 0, 0, 0] {
+                head.extend_from_slice(&word.to_be_bytes());
+            }
+            head.extend_from_slice(&(handle.len() as u32).to_be_bytes());
+            head.extend_from_slice(handle);
+            head.resize(head.len().next_multiple_of(4), 0);
+            head
+        }
+
+        async fn what_one_executing_request_holds() {
+            use crate::limits::MAX_DATA;
+            use crate::test_allocations::{live_bytes, peak_bytes, peak_reset};
+            use std::os::unix::fs::PermissionsExt;
+            let most = crate::rpc::connections::CONNECTION_MEMORY;
+            let server = served(ConnectionLimits::default()).await;
+            let export = server._export.path().to_path_buf();
+            std::fs::set_permissions(&export, std::fs::Permissions::from_mode(0o777)).unwrap();
+            std::fs::write(export.join("big"), vec![7u8; MAX_DATA as usize]).unwrap();
+            std::fs::set_permissions(export.join("big"), std::fs::Permissions::from_mode(0o666))
+                .unwrap();
+            let mut finder = server.connect();
+            let file = lookup_in(&mut finder, &server.root, "big").await;
+            drop(finder);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            let data = MAX_DATA as usize;
+            let mut write = call_head(7, &file);
+            for word in [0u32, 0, MAX_DATA, 2, MAX_DATA] {
+                write.extend_from_slice(&word.to_be_bytes());
+            }
+            let mut read = call_head(6, &file);
+            for word in [0u32, 0, MAX_DATA] {
+                read.extend_from_slice(&word.to_be_bytes());
+            }
+            let mut symlink = call_head(10, &server.root);
+            symlink.extend_from_slice(&1u32.to_be_bytes());
+            symlink.extend_from_slice(b"s\0\0\0");
+            symlink.extend_from_slice(&[0u8; 24]);
+            symlink.extend_from_slice(&MAX_DATA.to_be_bytes());
+
+            let mut held = Vec::new();
+            for (name, head, zeros) in [
+                ("WRITE", &write, data),
+                ("READ", &read, 0),
+                ("SYMLINK", &symlink, data),
+            ] {
+                let base = live_bytes();
+                peak_reset();
+                let mut client = server.connect_buffered(64 * 1024);
+                let reply = streamed(&mut client, head, zeros).await;
+                let peak = usize::try_from(peak_bytes() - base).unwrap();
+                drop(client);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                println!("{name}: {peak} bytes at most, a reply of {reply}");
+                held.push((name, peak));
+            }
+            server.stop().await;
+            for (name, peak) in &held {
+                assert!(
+                    *peak <= most,
+                    "{name}: {peak} bytes, more than {most}: {held:?}"
+                );
+            }
+            let worst = held.iter().map(|(_, peak)| *peak).max().unwrap();
+            assert!(worst > most - 512 * 1024, "{held:?}");
+            let write = held.iter().find(|(name, _)| *name == "WRITE").unwrap().1;
+            assert!(write > 3 * crate::limits::MAX_DATA as usize, "{held:?}");
+        }
+
+        /// A LOOKUP of `name` in `dir` on a duplex client: the handle.
+        async fn lookup_in(client: &mut DuplexStream, dir: &[u8], name: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            for word in [9u32, 0, 2, 100003, 3, 3, 0, 0, 0, 0] {
+                body.extend_from_slice(&word.to_be_bytes());
+            }
+            for field in [dir, name.as_bytes()] {
+                body.extend_from_slice(&(field.len() as u32).to_be_bytes());
+                body.extend_from_slice(field);
+                body.resize(body.len().next_multiple_of(4), 0);
+            }
+            let mut call = (body.len() as u32 | 0x8000_0000).to_be_bytes().to_vec();
+            call.extend_from_slice(&body);
+            client.write_all(&call).await.unwrap();
+            let mut mark = [0u8; 4];
+            let read = tokio::time::timeout(CEILING, client.read_exact(&mut mark)).await;
+            read.unwrap().unwrap();
+            let mut reply = vec![0u8; (u32::from_be_bytes(mark) & 0x7fff_ffff) as usize];
+            let read = tokio::time::timeout(CEILING, client.read_exact(&mut reply)).await;
+            read.unwrap().unwrap();
+            assert_eq!(&reply[24..28], &[0, 0, 0, 0], "LOOKUP {name}");
+            let length = u32::from_be_bytes(reply[28..32].try_into().unwrap()) as usize;
+            reply[32..32 + length].to_vec()
+        }
+
+        /// A READ call of `count` bytes of `file` from its start.
+        fn read_call(xid: u32, file: &[u8], count: u32) -> Vec<u8> {
+            let mut body = Vec::new();
+            for word in [xid, 0, 2, 100003, 3, 6, 0, 0, 0, 0] {
+                body.extend_from_slice(&word.to_be_bytes());
+            }
+            body.extend_from_slice(&(file.len() as u32).to_be_bytes());
+            body.extend_from_slice(file);
+            body.resize(body.len().next_multiple_of(4), 0);
+            body.extend_from_slice(&0u64.to_be_bytes());
+            body.extend_from_slice(&count.to_be_bytes());
+            let mut call = (body.len() as u32 | 0x8000_0000).to_be_bytes().to_vec();
+            call.extend_from_slice(&body);
+            call
+        }
+
         /// The reviewer's first probe: connections that take no replies,
         /// past the limit of two unproven, are closed when told, their
         /// reply unsent; they do not stay, pinned in a write.
@@ -1227,6 +1494,142 @@ mod tests {
             assert!(held <= MOST * 5 * 64 * 1024, "{held}");
             drop(writers);
             server.stop().await;
+        }
+
+        crate::test_children::alone_test! {
+        crate::test_children::Setup::Plain,
+        /// With the descriptor limit low, the budget is reached: a
+        /// newcomer is closed, and a connection open still gets what the
+        /// backend opens most for one request (LOOKUP of `..` three
+        /// directories down).
+        fn at_the_budget_the_backend_still_opens(_alone) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(at_the_budget());
+        }
+        }
+
+        /// A LOOKUP of `name` in `dir` on `client`: the handle found.
+        async fn lookup(client: &mut TcpStream, xid: u32, dir: &[u8], name: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            for word in [xid, 0, 2, 100003, 3, 3, 0, 0, 0, 0] {
+                body.extend_from_slice(&word.to_be_bytes());
+            }
+            for field in [dir, name.as_bytes()] {
+                body.extend_from_slice(&(field.len() as u32).to_be_bytes());
+                body.extend_from_slice(field);
+                body.resize(body.len().next_multiple_of(4), 0);
+            }
+            let mut call = (body.len() as u32 | 0x8000_0000).to_be_bytes().to_vec();
+            call.extend_from_slice(&body);
+            client.write_all(&call).await.unwrap();
+            let mut mark = [0u8; 4];
+            tokio::time::timeout(CEILING, client.read_exact(&mut mark))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reply = vec![0u8; (u32::from_be_bytes(mark) & 0x7fff_ffff) as usize];
+            tokio::time::timeout(CEILING, client.read_exact(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&reply[24..28], &[0, 0, 0, 0], "LOOKUP {name} is NFS3_OK");
+            let length = u32::from_be_bytes(reply[28..32].try_into().unwrap()) as usize;
+            reply[32..32 + length].to_vec()
+        }
+
+        async fn at_the_budget() {
+            use std::os::unix::fs::PermissionsExt;
+            let (export, server) = nfs_server(ConnectionLimits::default()).await;
+            let deep = export.path().join("a/b/c");
+            std::fs::create_dir_all(&deep).unwrap();
+            for dir in [
+                export.path().to_path_buf(),
+                export.path().join("a"),
+                export.path().join("a/b"),
+                deep,
+            ] {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let root = server.filesystem.root_handle_for("/data").unwrap();
+            let metrics = server.metrics.clone();
+            let port = server.local_port().unwrap();
+
+            // A limit that leaves four connections, soft and hard: the
+            // budget raises the soft one to the hard one.
+            let open = std::fs::read_dir("/proc/self/fd").unwrap().count() - 1;
+            let per_connection = 1 + crate::fsal::local::DESCRIPTORS_PER_REQUEST;
+            let spare = crate::rpc::connections::SPARE_CONNECTIONS;
+            let limit =
+                (open + crate::startup::DESCRIPTOR_HEADROOM + (4 + spare) * per_connection) as u64;
+            let mut was = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `was` is a valid rlimit for getrlimit to fill in.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut was) }, 0);
+            let lowered = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            // SAFETY: a valid rlimit, lowering this process's limits (root
+            // may raise the hard one again); it runs this test alone.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+            let budget = crate::startup::connection_budget(None)
+                .unwrap()
+                .0
+                .connections;
+            assert_eq!(budget, 4);
+            let server = server.with_budget(Arc::new(ConnectionBudget::new(budget)));
+            let shutdown = CancellationToken::new();
+            let serving = {
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move { server.serve(shutdown, Arc::new(InFlight::new())).await })
+            };
+
+            // Four proven connections: none is closed to make room.
+            let mut clients = Vec::new();
+            for xid in 0..4 {
+                let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                client.write_all(&getattr_call(xid, &root)).await.unwrap();
+                assert_eq!(nfs_status(&mut client).await, Some(0), "GETATTR proves it");
+                clients.push(client);
+            }
+            let mut refused = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let fds: Vec<_> = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            assert!(
+                closed(&mut refused).await,
+                "the newcomer is closed (limit {limit}, open at start {open}, fds now {fds:?}, \
+                 refused {})",
+                metrics
+                    .server
+                    .connections_refused_total
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+            let count = metrics
+                .server
+                .connections_refused_total
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(count, 1);
+
+            let client = &mut clients[0];
+            let a = lookup(client, 10, &root, "a").await;
+            let b = lookup(client, 11, &a, "b").await;
+            let c = lookup(client, 12, &b, "c").await;
+            let up = lookup(client, 13, &c, "..").await;
+            assert_eq!(up, b, "the backend opened what it needed");
+
+            // SAFETY: as above, the limit as it was.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &was) }, 0);
+            shutdown.cancel();
+            drop(clients);
+            let drained = tokio::time::timeout(CEILING, serving).await;
+            drained.expect("the drain ends").unwrap().unwrap();
         }
 
         /// Whether `client` has been closed: it answers a NULL call

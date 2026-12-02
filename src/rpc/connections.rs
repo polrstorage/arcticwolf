@@ -57,6 +57,17 @@
 //!   still not arrive: a socket closed with bytes of the peer's unread is
 //!   reset (`tcp_close`, nfsd's close too). A reply the peer has not taken
 //!   all of within [`IDLE_TIMEOUT`] closes the connection.
+//! - **How many in all.** For this server, unlike nfsd, a connection
+//!   holds a descriptor and up to [`CONNECTION_MEMORY`], and a backend that
+//!   cannot open a descriptor answers every client NFS3ERR_IO. So the
+//!   connections of all listeners together are bounded by
+//!   [`ConnectionBudget`], set at startup (`crate::startup`) from the
+//!   descriptor limit and the memory the process may use. At the budget a
+//!   newcomer takes the place of the oldest unproven connection, which
+//!   closes at once; it is refused when every open connection is proven,
+//!   or when [`SPARE_CONNECTIONS`] told to close for it are still ending
+//!   (each finishing a request it executed). nfsd has no such rule
+//!   and needs none: its sockets are the kernel's, and take no descriptor.
 //! - **An accept that fails.** nfsd's listener survives every failed
 //!   accept: `svc_tcp_accept` returns no connection, and the listener
 //!   waits for the next. Here too; [`AcceptFailures`] decides whether to
@@ -76,7 +87,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -136,6 +147,180 @@ impl Default for ConnectionLimits {
             max_unproven: MAX_UNPROVEN_CONNECTIONS,
             idle_timeout: IDLE_TIMEOUT,
         }
+    }
+}
+
+/// How many connections the server holds at once, all listeners together
+/// (`crate::startup::connection_budget` sets it from the descriptor
+/// limit and the memory the process may use).
+///
+/// At the budget a newcomer takes the place of the oldest unproven
+/// connection, of any listener, which is told to close. A connection told
+/// to close still counts until its task ends, which for an unproven one
+/// is at once unless it is executing a request (it has no reply to finish
+/// writing: "Closing" above). While such ones are still ending, at most
+/// [`SPARE_CONNECTIONS`] more than the budget are open (the startup
+/// arithmetic keeps descriptors for them). A newcomer is refused when
+/// every open connection is proven, or when that many are still ending.
+#[derive(Debug)]
+pub struct ConnectionBudget {
+    max: AtomicUsize,
+    open: Mutex<Members>,
+}
+
+/// The connections holding a place, oldest first.
+#[derive(Debug, Default)]
+struct Members {
+    by_age: BTreeMap<u64, Member>,
+    accepted: u64,
+}
+
+#[derive(Debug)]
+struct Member {
+    close: CancellationToken,
+    proven: Arc<AtomicBool>,
+}
+
+/// Connections beyond the budget while those told to close for it end.
+pub const SPARE_CONNECTIONS: usize = 8;
+
+/// The most one connection can make the server hold at once, in bytes:
+/// four records of the longest and 256 KiB, measured (4,330,917 bytes at
+/// most, a SYMLINK). Executing a request of the most is the worst, and
+/// the copies made of its data are what count:
+/// - SYMLINK with a target of the most, four: the record, the target
+///   decoded from it, `fsal::local`'s own `String` of it for the blocking
+///   call, and the C string the call makes of it (the filesystem then
+///   refuses it, NAMETOOLONG; nfsd refuses a target past NFS3_MAXPATHLEN
+///   before copying anything);
+/// - READ of the most, four: the data read, the reply body packed around
+///   it (`nfs::read`), the `BytesMut` made of that, and the reply with its
+///   RPC header (`RpcMessage::create_success_reply_with_data`);
+/// - WRITE of the most, three: the record, the data decoded from it
+///   (`NfsMessage::deserialize_write3args`), and the backend's copy for
+///   the blocking write and its sync (`fsal::local`, `write`);
+/// - a record waiting, or a reply waiting on its peer, one.
+///
+/// `rpc::server`'s tests `what_one_executing_request_holds_at_most` and
+/// `what_one_connection_holds_at_most` measure each, and fail when one is
+/// more than this or the worst far below it. The copies are what make it
+/// four records: the read and write paths are to be rewritten (unstable
+/// writes, an open-file cache), and each copy removed lowers this and
+/// raises the memory budget with it.
+pub const CONNECTION_MEMORY: usize = 4 * crate::limits::MAX_RECORD + 256 * 1024;
+
+/// What became of a connection that asked for a place.
+enum Admission {
+    /// It has one; `displaced` says whether an unproven connection was
+    /// told to close to make it.
+    Admitted {
+        slot: Slot,
+        displaced: bool,
+    },
+    Refused,
+}
+
+impl ConnectionBudget {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max: AtomicUsize::new(max),
+            open: Mutex::new(Members::default()),
+        }
+    }
+
+    fn members(&self) -> std::sync::MutexGuard<'_, Members> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A place for the connection that `close` closes and `proven` says
+    /// proven, held until the [`Slot`] is dropped.
+    fn admit(self: &Arc<Self>, close: &CancellationToken, proven: &Arc<AtomicBool>) -> Admission {
+        let mut members = self.members();
+        let max = self.max();
+        let live = members.by_age.len();
+        if live >= max.saturating_add(SPARE_CONNECTIONS) {
+            return Admission::Refused;
+        }
+        let mut closing = members
+            .by_age
+            .values()
+            .filter(|member| member.close.is_cancelled())
+            .count();
+        let mut displaced = false;
+        if live - closing >= max {
+            let oldest_unproven = members.by_age.values().find(|member| {
+                !member.proven.load(Ordering::Relaxed) && !member.close.is_cancelled()
+            });
+            if let Some(member) = oldest_unproven {
+                member.close.cancel();
+                closing += 1;
+                displaced = true;
+            }
+        }
+        if live - closing >= max {
+            return Admission::Refused;
+        }
+        let key = members.accepted;
+        members.accepted += 1;
+        members.by_age.insert(
+            key,
+            Member {
+                close: close.clone(),
+                proven: Arc::clone(proven),
+            },
+        );
+        let slot = Slot {
+            budget: Arc::clone(self),
+            key,
+        };
+        Admission::Admitted { slot, displaced }
+    }
+
+    /// How many connections the server may hold now.
+    pub fn max(&self) -> usize {
+        self.max.load(Ordering::Relaxed)
+    }
+
+    /// Sets how many connections the server may hold, when exports added
+    /// or removed at run time change what the descriptors allow
+    /// (`crate::startup::ConnectionPlan`). Lowered below the connections
+    /// open, none is closed for it; newcomers are refused, or make room,
+    /// until they are fewer.
+    pub fn set_max(&self, max: usize) {
+        self.max.store(max, Ordering::Relaxed);
+    }
+
+    /// How many connections hold a place now.
+    pub fn open(&self) -> usize {
+        self.members().by_age.len()
+    }
+
+    /// Places for `count` proven connections, held until the value
+    /// returned is dropped (or fewer, when refused).
+    #[cfg(test)]
+    pub(crate) fn hold_places(self: &Arc<Self>, count: usize) -> Vec<impl Drop> {
+        (0..count)
+            .filter_map(|_| {
+                let proven = Arc::new(AtomicBool::new(true));
+                match self.admit(&CancellationToken::new(), &proven) {
+                    Admission::Admitted { slot, .. } => Some(slot),
+                    Admission::Refused => None,
+                }
+            })
+            .collect()
+    }
+}
+
+/// One connection's place in the [`ConnectionBudget`], given back when
+/// the connection's task ends.
+struct Slot {
+    budget: Arc<ConnectionBudget>,
+    key: u64,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.budget.members().by_age.remove(&self.key);
     }
 }
 
@@ -232,6 +417,7 @@ impl Listener for &TcpListener {
 pub(crate) struct Listening<'a> {
     pub label: &'a str,
     pub limits: ConnectionLimits,
+    pub budget: &'a Arc<ConnectionBudget>,
     pub metrics: &'a Metrics,
     pub shutdown: &'a CancellationToken,
     pub in_flight: &'a Arc<InFlight>,
@@ -252,6 +438,7 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
     let Listening {
         label,
         limits,
+        budget,
         metrics,
         shutdown,
         in_flight,
@@ -260,6 +447,7 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
     let mut open = Open::default();
     let mut failures = AcceptFailures::default();
     let mut full = RateLimit::default();
+    let mut over_budget = RateLimit::default();
     let reports = Arc::new(Reports::default());
     let mut paused_until: Option<Instant> = None;
     loop {
@@ -310,6 +498,44 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
             proven: Arc::new(AtomicBool::new(false)),
         };
         let (close, proven) = (connection.close.clone(), connection.proven.clone());
+        let slot = match budget.admit(&close, &proven) {
+            Admission::Admitted { slot, displaced } => {
+                if displaced {
+                    metrics
+                        .server
+                        .connections_closed_for_budget_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    if over_budget.allows(now) {
+                        warn!(
+                            server = label,
+                            max = budget.max(),
+                            "the server holds as many connections as it may: closing the \
+                             oldest whose peer has not proven it may use the server"
+                        );
+                    }
+                }
+                slot
+            }
+            Admission::Refused => {
+                // At the budget, with every open connection proven or
+                // the spare ones still ending: this one is closed now,
+                // those open go on.
+                drop(stream);
+                metrics
+                    .server
+                    .connections_refused_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if over_budget.allows(now) {
+                    warn!(
+                        server = label,
+                        max = budget.max(),
+                        "connection from {peer} refused: the server holds as many \
+                         connections as it may, none it may close to make room"
+                    );
+                }
+                continue;
+            }
+        };
         if let Some(oldest) = open.make_room(limits.max_unproven) {
             metrics
                 .server
@@ -332,6 +558,7 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
         let handling = handler(stream, peer, connection);
         let task = tasks.spawn(async move {
             let _in_flight = guard;
+            let _slot = slot;
             handling.await;
         });
         open.admit(task.id(), close, proven);
@@ -769,22 +996,29 @@ pub(crate) mod tests {
         accepts: mpsc::UnboundedSender<io::Result<DuplexStream>>,
         shutdown: CancellationToken,
         in_flight: Arc<InFlight>,
+        budget: Arc<ConnectionBudget>,
         metrics: Arc<Metrics>,
         task: tokio::task::JoinHandle<()>,
     }
 
     fn server(limits: ConnectionLimits) -> Server {
+        server_with_budget(limits, usize::MAX)
+    }
+
+    fn server_with_budget(limits: ConnectionLimits, budget: usize) -> Server {
         let (accepts, script) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         let in_flight = Arc::new(InFlight::new());
+        let budget = Arc::new(ConnectionBudget::new(budget));
         let metrics = Arc::new(Metrics::new());
         let task = {
             let (shutdown, in_flight) = (shutdown.clone(), in_flight.clone());
-            let metrics = metrics.clone();
+            let (budget, metrics) = (budget.clone(), metrics.clone());
             tokio::spawn(async move {
                 let listening = Listening {
                     label: "test",
                     limits,
+                    budget: &budget,
                     metrics: &metrics,
                     shutdown: &shutdown,
                     in_flight: &in_flight,
@@ -799,9 +1033,126 @@ pub(crate) mod tests {
             accepts,
             shutdown,
             in_flight,
+            budget,
             metrics,
             task,
         }
+    }
+
+    /// The reviewer's probe of the budget: at it, a newcomer takes the
+    /// place of the oldest unproven connection, whatever the listener;
+    /// hosts that prove nothing cannot fill it against a proving one.
+    #[tokio::test(start_paused = true)]
+    async fn at_the_budget_the_oldest_unproven_makes_room() {
+        let server = server_with_budget(ConnectionLimits::default(), 3);
+        let mut proven = server.connect();
+        assert!(proves(&mut proven).await);
+        let mut first = server.connect();
+        let mut second = server.connect();
+        assert!(answers(&mut first).await && answers(&mut second).await);
+
+        let mut newcomer = server.connect();
+        assert!(answers(&mut newcomer).await, "admitted");
+        settle().await;
+        assert!(!answers(&mut first).await, "the oldest unproven made room");
+        assert!(answers(&mut proven).await && answers(&mut second).await);
+        let counters = &server.metrics.server;
+        assert_eq!(
+            counters
+                .connections_closed_for_budget_total
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            counters.connections_refused_total.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(server.budget.open(), 3);
+        drained_after_shutdown(server).await;
+    }
+
+    /// Connections told to close already do not count against the budget
+    /// while they end: below it, no one else is told to make room.
+    #[tokio::test]
+    async fn connections_closing_do_not_count_against_the_budget() {
+        let budget = Arc::new(ConnectionBudget::new(3));
+        let unproven = || Arc::new(AtomicBool::new(false));
+        let (told, other, new) = (
+            CancellationToken::new(),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        let _a = budget.admit(&told, &unproven());
+        let _b = budget.admit(&other, &unproven());
+        told.cancel();
+        let admitted = budget.admit(&new, &unproven());
+        assert!(matches!(
+            admitted,
+            Admission::Admitted {
+                displaced: false,
+                ..
+            }
+        ));
+        assert!(!other.is_cancelled());
+    }
+
+    /// Past the budget by the spare connections, while those told to close
+    /// for it have not ended, a newcomer is refused.
+    #[tokio::test]
+    async fn no_more_than_the_spare_connections_past_the_budget() {
+        let budget = Arc::new(ConnectionBudget::new(1));
+        let mut slots = Vec::new();
+        let mut closes = Vec::new();
+        for _ in 0..=SPARE_CONNECTIONS {
+            let close = CancellationToken::new();
+            let proven = Arc::new(AtomicBool::new(false));
+            match budget.admit(&close, &proven) {
+                Admission::Admitted { slot, displaced } => {
+                    assert_eq!(displaced, !slots.is_empty());
+                    slots.push(slot);
+                }
+                Admission::Refused => panic!("refused at {}", slots.len()),
+            }
+            closes.push(close);
+        }
+        assert_eq!(budget.open(), 1 + SPARE_CONNECTIONS);
+        let close = CancellationToken::new();
+        let refused = budget.admit(&close, &Arc::new(AtomicBool::new(false)));
+        assert!(matches!(refused, Admission::Refused));
+        assert!(
+            closes[..SPARE_CONNECTIONS]
+                .iter()
+                .all(CancellationToken::is_cancelled)
+        );
+        assert!(!closes[SPARE_CONNECTIONS].is_cancelled());
+        drop(slots);
+        assert_eq!(budget.open(), 0);
+    }
+
+    /// At the budget a newcomer is closed at once and counted; those open
+    /// are still served, and one that ends gives its place back.
+    #[tokio::test(start_paused = true)]
+    async fn at_the_budget_a_newcomer_is_closed_and_those_open_go_on() {
+        let server = server_with_budget(LIMITS, 2);
+        let mut first = server.connect();
+        let mut second = server.connect();
+        assert!(proves(&mut first).await && proves(&mut second).await);
+        assert_eq!(server.budget.open(), 2);
+
+        let mut third = server.connect();
+        assert!(!answers(&mut third).await, "refused");
+        let refused = &server.metrics.server.connections_refused_total;
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        assert!(answers(&mut first).await && answers(&mut second).await);
+        assert_eq!(server.budget.open(), 2);
+
+        drop(second);
+        settle().await;
+        assert_eq!(server.budget.open(), 1, "a place given back");
+        let mut fourth = server.connect();
+        assert!(answers(&mut fourth).await);
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        drained_after_shutdown(server).await;
     }
 
     impl Server {

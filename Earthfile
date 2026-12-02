@@ -35,6 +35,9 @@ common:
     # Copy Rust integration tests
     COPY tests ./tests
 
+    # The example configuration, which a unit test loads as shipped
+    COPY arcticwolf.example.toml ./
+
 # TEST_RUN_NOTE: the RUNs that execute the tests (+test, +mutants) are
 # `--privileged` and give every test binary a TMPDIR on a tmpfs. Files are
 # to be named by their kernel handle (name_to_handle_at(2) and

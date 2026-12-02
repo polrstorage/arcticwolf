@@ -85,7 +85,9 @@ impl Metrics {
                 "rpc_requests_total": self.server.rpc_requests_total.load(Ordering::Relaxed),
                 "rpc_errors_total": self.server.rpc_errors_total.load(Ordering::Relaxed),
                 "rpc_decode_errors_total": self.server.rpc_decode_errors_total.load(Ordering::Relaxed),
+                "connections_refused_total": self.server.connections_refused_total.load(Ordering::Relaxed),
                 "connections_closed_for_limit_total": self.server.connections_closed_for_limit_total.load(Ordering::Relaxed),
+                "connections_closed_for_budget_total": self.server.connections_closed_for_budget_total.load(Ordering::Relaxed),
                 "connections_idle_closed_total": self.server.connections_idle_closed_total.load(Ordering::Relaxed),
                 "connections_write_timeout_total": self.server.connections_write_timeout_total.load(Ordering::Relaxed),
                 "connection_errors_total": self.server.connection_errors_total.load(Ordering::Relaxed),
@@ -136,9 +138,15 @@ pub struct ServerMetrics {
     /// counts successful decodes) and from `rpc_errors_total` (which counts
     /// decoded-but-failed requests).
     pub rpc_decode_errors_total: AtomicU64,
+    /// Connections closed at once on accept because the server held as
+    /// many as its descriptor budget allows (`crate::rpc::connections`).
+    pub connections_refused_total: AtomicU64,
     /// Connections told to close because a listener had too many whose
     /// peer had not proven it may use the server.
     pub connections_closed_for_limit_total: AtomicU64,
+    /// Unproven connections told to close because the server held as
+    /// many connections as its budget allows, to make room for a new one.
+    pub connections_closed_for_budget_total: AtomicU64,
     /// Connections closed after the idle timeout without a whole request.
     pub connections_idle_closed_total: AtomicU64,
     /// Connections closed because the peer did not take a reply within
@@ -607,7 +615,9 @@ mod tests {
                     "rpc_requests_total": 0,
                     "rpc_errors_total": 0,
                     "rpc_decode_errors_total": 0,
+                    "connections_refused_total": 0,
                     "connections_closed_for_limit_total": 0,
+                    "connections_closed_for_budget_total": 0,
                     "connections_idle_closed_total": 0,
                     "connections_write_timeout_total": 0,
                     "connection_errors_total": 0,

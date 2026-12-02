@@ -172,12 +172,25 @@ pub async fn serve_with_shutdown(
     // `accept()` so an `accept` error (propagated via `?`) can't leak it. (Fix 15)
     let _cleanup = SocketCleanup { path: &socket_path };
     let mut tasks: JoinSet<()> = JoinSet::new();
+    // At most `startup::ADMIN_CONNECTIONS` at once: their descriptors come
+    // out of the headroom the connection budget keeps.
+    let places = Arc::new(tokio::sync::Semaphore::new(
+        crate::startup::ADMIN_CONNECTIONS,
+    ));
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             accept_result = listener.accept() => {
                 let (socket, _) = accept_result
                     .with_context(|| format!("admin accept failed on {}", socket_path.display()))?;
+                let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+                    warn!(
+                        "admin connection refused: {} are open already",
+                        crate::startup::ADMIN_CONNECTIONS
+                    );
+                    drop(socket);
+                    continue;
+                };
                 debug!("admin connection accepted");
 
                 // Extract `SO_PEERCRED` once per connection. The triple is
@@ -192,6 +205,7 @@ pub async fn serve_with_shutdown(
                 let guard = InFlightGuard::new(in_flight.clone());
                 tasks.spawn(async move {
                     let _in_flight = guard;
+                    let _place = place;
                     if let Err(err) = handle_connection(socket, context, peer).await {
                         warn!("admin connection error: {err:#}");
                     }
@@ -743,6 +757,70 @@ mod tests {
         // Close the client so its handler task ends, then cancel and await a
         // clean drain — the representative shutdown path (Fix 18).
         drop(framed);
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("serve drains within 5s")
+            .expect("serve task joins")
+            .expect("serve returns Ok");
+    }
+
+    /// At most `ADMIN_CONNECTIONS` admin connections are served at once: one
+    /// more is closed, and once one ends another is served.
+    #[tokio::test]
+    async fn admin_connections_past_the_limit_are_closed() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("admin.sock");
+        let listener = bind_admin_socket(&socket_path, 0o600).expect("bind admin sock");
+        let (context, _export_tmp, _log_guard) = AdminContext::for_test();
+        let token = CancellationToken::new();
+        let server = tokio::spawn(serve_with_shutdown(
+            listener,
+            socket_path.clone(),
+            context,
+            token.clone(),
+            Arc::new(InFlight::new()),
+        ));
+        let ask = |stream: tokio::net::UnixStream| async move {
+            let mut framed = Framed::new(stream, client_codec());
+            let payload = serde_json::to_vec(&AdminRequest::Status).expect("serialize");
+            if framed.send(bytes::Bytes::from(payload)).await.is_err() {
+                return (false, framed);
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(5), framed.next()).await;
+            (frame.expect("an answer or the end").is_some(), framed)
+        };
+
+        let mut open = Vec::new();
+        for _ in 0..crate::startup::ADMIN_CONNECTIONS {
+            let stream = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+            let (answered, framed) = ask(stream).await;
+            assert!(answered);
+            open.push(framed);
+        }
+        let mut refused = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), refused.read_to_end(&mut rest));
+        assert!(
+            read.await.expect("closed").is_ok() && rest.is_empty(),
+            "closed"
+        );
+
+        drop(open.pop());
+        let mut answered = false;
+        for _ in 0..50 {
+            let stream = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+            let (got, framed) = ask(stream).await;
+            if got {
+                answered = true;
+                open.push(framed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(answered, "a place given back is taken again");
+        drop(open);
         token.cancel();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await

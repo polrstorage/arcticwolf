@@ -1,5 +1,16 @@
 // Local Filesystem Backend
 //
+// DESCRIPTORS_PER_REQUEST: the most descriptors one request holds open in
+// this backend at once, read from the code: an operation pins at most
+// two objects (RENAME's and LINK's two directories), each one descriptor
+// (`handles::Pinned`), and an operation on one pinned object opens at most
+// one more for its call (READ and WRITE the file, READDIR the directory,
+// CREATE the new file); LOOKUP of `..` holds the most: the directory, its
+// parent, and the two of the walk up to the export root that overlap
+// (`handles::kernel`, `parent`: `walking` and `above`). Four. The server
+// keeps this many per connection out of its connection budget
+// (`crate::startup::connection_budget`), so that a request finds them.
+//
 // Implements the Filesystem trait for local filesystem access.
 //
 // Every operation acts on objects it holds (`handles::Pinned`), never on a
@@ -29,6 +40,10 @@ use super::{
     Applied, DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner, ReadRange,
     Requires, SetAttributes, WriteAt,
 };
+
+/// The most descriptors one request holds open at once; the basis is at
+/// the top of this file.
+pub const DESCRIPTORS_PER_REQUEST: usize = 4;
 
 mod handles;
 use handles::calls::{self, Access, Exclusive};
@@ -3196,5 +3211,201 @@ mod tests {
         let said = refused.to_string();
         assert!(said.contains("is of no format listed"), "{said}");
         assert!(said.contains("format version 9"), "{said}");
+    }
+}
+
+/// [`DESCRIPTORS_PER_REQUEST`] held to: every operation of the backend
+/// works with that many descriptors free, in the form of it that holds the
+/// most, and LOOKUP of `..`, which holds the most, fails with one fewer.
+/// The operations come from `faulty::Op` through a match with no
+/// catch-all, so an operation added to the backend is one this test does
+/// not compile without; a change that makes one hold more fails here.
+#[cfg(test)]
+mod descriptors_per_request {
+    use super::*;
+    use crate::fsal::SetTime;
+    use crate::fsal::faulty::{Op, operation_after};
+    use crate::fsal::name::{checked_entry, checked_lookup};
+
+    /// Lowers this process's soft descriptor limit so that exactly `free`
+    /// more descriptors can be opened; the limit as it was.
+    fn leave_free(free: usize) -> libc::rlimit {
+        // SAFETY: F_GETFD only asks whether a descriptor is open.
+        let is_open = |fd: i32| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
+        let mut numbers = (0..).filter(|fd| !is_open(*fd));
+        let last_free = numbers.nth(free - 1).unwrap();
+        let mut was = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `was` is a valid rlimit for getrlimit to fill in.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut was) }, 0);
+        let lowered = libc::rlimit {
+            rlim_cur: last_free as u64 + 1,
+            rlim_max: was.rlim_max,
+        };
+        // SAFETY: a valid rlimit, for this process, which runs this test
+        // alone.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+        was
+    }
+
+    fn restore(was: libc::rlimit) {
+        // SAFETY: the limit as it was.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &was) }, 0);
+    }
+
+    /// An export to run every operation in, and the handles they need.
+    struct Stage {
+        _export: tempfile::TempDir,
+        fs: LocalFilesystem,
+        root: FileHandle,
+        /// `a/b/c`, three directories down, for LOOKUP of `..`.
+        deep: FileHandle,
+        /// `a/b`, its parent.
+        parent: FileHandle,
+        dir: FileHandle,
+        file: FileHandle,
+        link: FileHandle,
+    }
+
+    impl Stage {
+        async fn new() -> Self {
+            let export = tempfile::TempDir::new().unwrap();
+            let path = export.path();
+            std::fs::create_dir_all(path.join("a/b/c")).unwrap();
+            std::fs::create_dir(path.join("d")).unwrap();
+            std::fs::create_dir(path.join("d/empty")).unwrap();
+            std::fs::write(path.join("d/f"), b"data").unwrap();
+            std::fs::write(path.join("d/gone"), b"").unwrap();
+            std::os::unix::fs::symlink("f", path.join("d/l")).unwrap();
+            let fs = LocalFilesystem::new(path, 1, crate::fsal::HandleKey::for_test()).unwrap();
+            let root = fs.root_file_handle();
+            let a = fs.lookup(&root, &checked_lookup("a")).await.unwrap();
+            let parent = fs.lookup(&a, &checked_lookup("b")).await.unwrap();
+            let deep = fs.lookup(&parent, &checked_lookup("c")).await.unwrap();
+            let dir = fs.lookup(&root, &checked_lookup("d")).await.unwrap();
+            let file = fs.lookup(&dir, &checked_lookup("f")).await.unwrap();
+            let link = fs.lookup(&dir, &checked_lookup("l")).await.unwrap();
+            // The blocking pool's thread, started before any limit.
+            fs.getattr(&root).await.unwrap();
+            Self {
+                _export: export,
+                fs,
+                root,
+                deep,
+                parent,
+                dir,
+                file,
+                link,
+            }
+        }
+
+        /// `op`, in the form of it that holds the most descriptors.
+        async fn perform(&self, op: Op) -> Result<()> {
+            let (fs, dir, file) = (&self.fs, &self.dir, &self.file);
+            let entry = checked_entry;
+            match op {
+                Op::Lookup => {
+                    let up = fs.lookup(&self.deep, &checked_lookup("..")).await?;
+                    anyhow::ensure!(up == self.parent, "LOOKUP .. gave another directory");
+                }
+                Op::Getattr => {
+                    fs.getattr(file).await?;
+                }
+                Op::Read => {
+                    fs.read(file, ReadRange::clamped(0, 4)).await?;
+                }
+                Op::Readdir => {
+                    fs.readdir(dir, 0, 100).await?;
+                }
+                Op::Write => {
+                    fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await?;
+                }
+                Op::Setattr => {
+                    let every = SetAttributes {
+                        mode: Some(0o640),
+                        uid: Some(nix::unistd::geteuid().as_raw()),
+                        gid: Some(nix::unistd::getegid().as_raw()),
+                        size: Some(2),
+                        atime: SetTime::ServerTime,
+                        mtime: SetTime::ServerTime,
+                    };
+                    fs.setattr(file, &every).await?;
+                }
+                Op::Create => {
+                    fs.create(dir, &entry("new"), 0o644, None).await?;
+                }
+                Op::CreateExclusive => {
+                    fs.create_exclusive(dir, &entry("excl"), None, [7; 8])
+                        .await?;
+                }
+                Op::Remove => fs.remove(dir, &entry("gone")).await?,
+                Op::Mkdir => {
+                    fs.mkdir(dir, &entry("sub"), 0o755, None).await?;
+                }
+                Op::Rmdir => fs.rmdir(dir, &entry("empty")).await?,
+                Op::Rename => {
+                    fs.rename(dir, &entry("f"), &self.root, &entry("moved"))
+                        .await?;
+                    fs.rename(&self.root, &entry("moved"), dir, &entry("f"))
+                        .await?;
+                }
+                Op::Symlink => {
+                    fs.symlink(dir, &entry("sym"), "f", None).await?;
+                }
+                Op::Readlink => {
+                    fs.readlink(&self.link).await?;
+                }
+                Op::Link => {
+                    fs.link(file, &self.root, &entry("second")).await?;
+                }
+                Op::Commit => fs.commit(file, 0, 0).await?,
+                Op::Mknod => {
+                    let fifo = FileType::NamedPipe;
+                    fs.mknod(dir, &entry("fifo"), fifo, 0o644, (0, 0), None)
+                        .await?;
+                }
+                Op::FsStats => {
+                    fs.fs_stats(dir).await?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// Every operation of the backend.
+    fn no_request_holds_more_than_descriptors_per_request(_alone) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let k = DESCRIPTORS_PER_REQUEST;
+            let stage = Stage::new().await;
+            let was = leave_free(k - 1);
+            let short = stage.perform(Op::Lookup).await;
+            restore(was);
+            assert!(short.is_err(), "LOOKUP .. with {} free", k - 1);
+
+            let mut failed = Vec::new();
+            let mut done = 0;
+            let mut next = operation_after(None);
+            while let Some(op) = next {
+                next = operation_after(Some(op));
+                let was = leave_free(k);
+                let outcome = stage.perform(op).await;
+                restore(was);
+                if let Err(error) = outcome {
+                    failed.push(format!("{op:?} with {k} descriptors free: {error:#}"));
+                }
+                done += 1;
+            }
+            assert_eq!(done, 18, "every operation of the backend");
+            assert!(failed.is_empty(), "\n{}\n", failed.join("\n"));
+        });
+    }
     }
 }

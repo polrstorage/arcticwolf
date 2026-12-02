@@ -398,6 +398,40 @@ async fn main() -> Result<()> {
         metrics.clone(),
     );
 
+    // The admin socket is bound here, before the connection budget counts
+    // what startup has opened.
+    let admin_future = build_admin_future(
+        &config.admin,
+        admin_context.clone(),
+        shutdown_token.clone(),
+        in_flight.clone(),
+    )?;
+
+    // How many connections the three listeners may hold together: the
+    // smaller of what the descriptor limit (raised to its hard value)
+    // leaves beside what the backend needs and what the memory the process
+    // may use allows, or `[server] max_connections`; worked out now that
+    // everything startup opens is open (listeners, exports, audit log,
+    // admin socket). Too few stops the server here, saying why.
+    let (budget, warnings) = arcticwolf::startup::connection_budget(config.server.max_connections)?;
+    for warning in warnings {
+        eprintln!("Warning: {warning}");
+    }
+    println!("Connections: {budget}");
+    let connections = Arc::new(rpc::connections::ConnectionBudget::new(budget.connections));
+    // An export added at run time holds a descriptor more, one removed
+    // one fewer: the admin commands work the budget out again.
+    let exports_at_start = config.exports.len();
+    let plan =
+        arcticwolf::startup::ConnectionPlan::new(budget, exports_at_start, connections.clone());
+    if admin_context.connection_plan.set(plan).is_err() {
+        anyhow::bail!("the connection plan was set twice");
+    }
+    let budget = connections;
+    let portmap_server = portmap_server.with_budget(budget.clone());
+    let mount_server = mount_server.with_budget(budget.clone());
+    let nfs_server = nfs_server.with_budget(budget);
+
     // Spawn all four servers, each holding a clone of the shutdown token (set
     // up early, above) and the shared in-flight counter. If a signal already
     // fired during init the token is cancelled, so each server breaks out of
@@ -417,15 +451,7 @@ async fn main() -> Result<()> {
         let in_flight = in_flight.clone();
         tokio::spawn(async move { nfs_server.serve(token, in_flight).await })
     };
-    let admin_handle = {
-        let admin_future = build_admin_future(
-            &config.admin,
-            admin_context,
-            shutdown_token.clone(),
-            in_flight.clone(),
-        )?;
-        tokio::spawn(admin_future)
-    };
+    let admin_handle = tokio::spawn(admin_future);
 
     // Block until the shutdown signal fires (the signal task cancels the
     // token). Until then every server is busy in its own task.
