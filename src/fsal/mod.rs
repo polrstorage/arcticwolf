@@ -93,7 +93,12 @@ pub fn boundary(error: &anyhow::Error) -> Option<Boundary> {
 pub struct FileAttributes {
     /// File type
     pub ftype: FileType,
-    /// File mode (permissions)
+    /// The permission bits of the mode, with set-uid, set-gid and sticky
+    /// (`0o7777`), and never the file type, which is [`ftype`](Self::ftype).
+    /// RFC 1813 2.5 defines `fattr3.mode` as these bits alone, and nfsd
+    /// sends `stat->mode & S_IALLUGO` (fs/nfsd/nfs3xdr.c,
+    /// `svcxdr_encode_fattr3`); NFSv4's `mode` attribute is the same 12
+    /// bits (RFC 8881 6.2.4).
     pub mode: u32,
     /// Number of hard links
     pub nlink: u32,
@@ -105,7 +110,10 @@ pub struct FileAttributes {
     pub size: u64,
     /// Disk space used (in bytes)
     pub used: u64,
-    /// Device ID (for special files)
+    /// The device a character or block special file stands for, as its
+    /// major and minor numbers; `(0, 0)` for anything else. RFC 1813 2.5
+    /// carries them as `specdata1` and `specdata2`, nfsd as `MAJOR(rdev)`
+    /// and `MINOR(rdev)`; NFSv4 as `rawdev`'s `specdata1` and `specdata2`.
     pub rdev: (u32, u32),
     /// Filesystem ID
     pub fsid: u64,
