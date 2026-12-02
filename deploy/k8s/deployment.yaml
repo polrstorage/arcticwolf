@@ -88,12 +88,21 @@ spec:
       #       --from-file=handle.key=handle.key
       # The server refuses to start, saying why, when any is missing.
       # The emptyDir arrives root-owned 0755; a root-squashed client could
-      # not create anything in it, so open it up like /tmp before the
-      # server starts.
+      # not create anything in it, so make it world-writable before the
+      # server starts. Not sticky (1777): with fs.protected_regular set,
+      # a Linux client (since v5.7, fs/namei.c do_open() calling
+      # may_create_in_sticky() even for a file this open created; v7.0
+      # namei.c:4655) refuses an O_CREAT open of a regular file in a
+      # world-writable sticky directory when the file is owned by
+      # neither the opener nor the directory's owner. Squashed root's
+      # new file belongs to 65534, so the CREATE succeeds and the open
+      # then fails with EACCES; knfsd shows the same. GNU touch hides it
+      # by falling back to utimensat(), uutils touch (Ubuntu 26.04) does
+      # not. The sticky-bit rules are checked on /data instead.
       initContainers:
         - name: init-scratch
           image: freezevicente/arcticwolf:latest
-          command: ["chmod", "1777", "/tmp/nfs_scratch"]
+          command: ["chmod", "0777", "/tmp/nfs_scratch"]
           volumeMounts:
             - name: nfs-scratch
               mountPath: /tmp/nfs_scratch

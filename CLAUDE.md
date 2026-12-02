@@ -267,6 +267,16 @@ Optional fields:
   `exportfs(8)`: `"root"` (default) maps uid 0 / gid 0 to `anonuid`/`anongid`,
   `"all"` maps every caller, `"none"` trusts the `AUTH_SYS` credential as sent.
   `AUTH_NONE` callers are always anonymous.
+  In a world-writable sticky directory (mode 1777) not owned by
+  `anonuid`, a squashed caller's `open(O_CREAT)` of a new file on a Linux
+  client with `fs.protected_regular` enabled (kernel default 0; systemd's
+  and Ubuntu's sysctl defaults enable it, Ubuntu with 2, which also
+  covers group-writable sticky directories) makes the file and then
+  fails with `EACCES`: since kernel 5.7 the client applies the
+  sticky-directory check to the file the open just created, which the
+  server gave to `anonuid`. knfsd behaves the same; it is the client's
+  check, not the server's. Give the directory to `anonuid` or drop the
+  sticky bit.
 - `anonuid`, `anongid` — the ids that squashed and anonymous callers act as.
   Default `65534` (`nobody`/`nogroup`).
 
