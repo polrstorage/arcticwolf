@@ -63,7 +63,7 @@ pub async fn handle_remove(
 
     // Perform remove operation
     match filesystem.remove(&args.dir.0, &name).await {
-        Ok(()) => {
+        Ok(done) => {
             debug!("REMOVE OK: removed file '{}'", args.name.0);
 
             // Get directory attributes after removal
@@ -72,11 +72,11 @@ pub async fn handle_remove(
                 Err(e) => {
                     warn!("Failed to get dir attributes after remove: {}", e);
                     // Continue anyway, removal succeeded
-                    return reply(nfsstat3::NFS3_OK, None);
+                    return reply(super::durable_ok(&done), None);
                 }
             };
 
-            reply(nfsstat3::NFS3_OK, Some(dir_after))
+            reply(super::durable_ok(&done), Some(dir_after))
         }
         Err(e) => {
             warn!("REMOVE failed for '{}': {}", args.name.0, e);

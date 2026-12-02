@@ -3,6 +3,7 @@
 // Provides a common interface for filesystem operations, abstracting the
 // underlying storage backend (local filesystem, network filesystem, etc.)
 
+pub mod durable;
 #[cfg(test)]
 pub mod faulty;
 pub mod handle;
@@ -25,6 +26,7 @@ use serde::Serialize;
 
 use crate::config::{DEFAULT_ANON_ID, Squash};
 
+pub use durable::{Durable, NotSynced, Synced, not_synced};
 pub use handle::{FileHandle, FileHandleExt, Format, HandleError, Unusable};
 pub use local::{HandleKey, LocalFilesystem};
 pub use multi_export::MultiExportFilesystem;
@@ -389,6 +391,11 @@ pub struct DirEntry {
 /// Note: root handles for individual exports are obtained via
 /// [`ExportRegistry::root_handle_for`] — they don't live on `Filesystem`
 /// because a multi-export backend has no single "the" root handle.
+///
+/// Every method that changes something answers a [`Durable`]: its change
+/// is on stable storage before it returns, as RFC 1813 has every modifying
+/// procedure (1.6, 4.7). A sync that fails after the change was made is the
+/// method's error, and the change stays made (see [`durable`]).
 #[async_trait]
 pub trait Filesystem: Send + Sync {
     /// Look up a name in a directory
@@ -455,8 +462,9 @@ pub trait Filesystem: Send + Sync {
     ///   bytes, never past `crate::limits::MAX_FILE_SIZE`
     ///
     /// # Returns
-    /// Number of bytes actually written
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<u32>;
+    /// Number of bytes actually written, which are on stable storage with
+    /// the file's attributes (NFSv3's FILE_SYNC)
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>>;
 
     /// Set every attribute `attrs` sets on the object `handle` names, and
     /// leave the rest as they are.
@@ -474,7 +482,13 @@ pub trait Filesystem: Send + Sync {
     /// attributes"); the local backend's is in `fsal::local`. Its error
     /// then says what was set before the failure ([`applied`]), which an
     /// NFSv4 SETATTR reports as `attrsset`.
-    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()>;
+    ///
+    /// The object is synced once the whole change is made, a change of
+    /// nothing included: a SETATTR of nothing changes nothing and puts the
+    /// object on stable storage, which is how a front end answers an object
+    /// it did not change but which an earlier request, whose sync may have
+    /// failed, made (CREATE UNCHECKED on a name that is taken).
+    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>>;
 
     /// Create a file
     ///
@@ -501,7 +515,7 @@ pub trait Filesystem: Send + Sync {
         name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
-    ) -> Result<FileHandle>;
+    ) -> Result<Durable<FileHandle>>;
 
     /// Create a file for NFS CREATE EXCLUSIVE (RFC 1813 §3.3.8).
     ///
@@ -510,21 +524,23 @@ pub trait Filesystem: Send + Sync {
     /// second four bytes, big-endian, as knfsd does). If `name` already
     /// exists as an empty regular file carrying the same verifier, it is
     /// the result of an earlier attempt whose reply was lost: its handle
-    /// is returned instead of `AlreadyExists`.
+    /// is returned instead of `AlreadyExists`. Either way the file, and its
+    /// verifier, are on stable storage when it returns (RFC 1813 3.3.8:
+    /// "The verifier must be stored in stable storage").
     async fn create_exclusive(
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
         owner: Option<Owner>,
         verifier: [u8; 8],
-    ) -> Result<FileHandle>;
+    ) -> Result<Durable<FileHandle>>;
 
     /// Remove a file
     ///
     /// # Arguments
     /// * `dir_handle` - Directory handle
     /// * `name` - Name of file to remove
-    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()>;
+    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>>;
 
     /// Create a directory
     ///
@@ -544,14 +560,14 @@ pub trait Filesystem: Send + Sync {
         name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
-    ) -> Result<FileHandle>;
+    ) -> Result<Durable<FileHandle>>;
 
     /// Remove a directory
     ///
     /// # Arguments
     /// * `dir_handle` - Parent directory handle
     /// * `name` - Name of directory to remove
-    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()>;
+    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>>;
 
     /// Rename a file or directory
     ///
@@ -566,7 +582,7 @@ pub trait Filesystem: Send + Sync {
         from_name: &EntryName,
         to_dir_handle: &FileHandle,
         to_name: &EntryName,
-    ) -> Result<()>;
+    ) -> Result<Durable<()>>;
 
     /// Create a symbolic link
     ///
@@ -581,7 +597,7 @@ pub trait Filesystem: Send + Sync {
         name: &EntryName,
         target: &str,
         owner: Option<Owner>,
-    ) -> Result<FileHandle>;
+    ) -> Result<Durable<FileHandle>>;
 
     /// Read a symbolic link
     ///
@@ -606,7 +622,7 @@ pub trait Filesystem: Send + Sync {
         file_handle: &FileHandle,
         dir_handle: &FileHandle,
         name: &EntryName,
-    ) -> Result<FileHandle>;
+    ) -> Result<Durable<FileHandle>>;
 
     /// Commit cached data to stable storage
     ///
@@ -620,7 +636,7 @@ pub trait Filesystem: Send + Sync {
     ///
     /// # Returns
     /// Ok if data is committed to stable storage
-    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<()>;
+    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>>;
 
     /// Create a special file (device, FIFO, socket)
     ///
@@ -642,7 +658,7 @@ pub trait Filesystem: Send + Sync {
         mode: u32,
         rdev: (u32, u32),
         owner: Option<Owner>,
-    ) -> Result<FileHandle>;
+    ) -> Result<Durable<FileHandle>>;
 
     /// Report filesystem-wide statistics for the export that owns `handle`.
     ///

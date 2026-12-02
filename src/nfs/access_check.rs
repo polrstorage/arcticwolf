@@ -29,8 +29,8 @@
 // whatever the export allows.
 
 use crate::fsal::{
-    EntryName, ExportRegistry, FileAttributes, FileHandle, LookupName, NfsBackend, Owner, Requires,
-    SetAttributes,
+    Durable, EntryName, ExportRegistry, FileAttributes, FileHandle, LookupName, NfsBackend, Owner,
+    Requires, SetAttributes,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 use crate::rpc::auth::Credentials;
@@ -258,12 +258,21 @@ pub fn mode_for_new(
 /// What each procedure drops before it asks is its own: MKDIR any size,
 /// CREATE a size of 0, which a new file has. When this fails the object
 /// stays and the status says why, as nfsd leaves it.
+///
+/// `made` is what the creating call answered, on stable storage; what
+/// this answers is what the procedure answers from: `made` itself when
+/// nothing is set, else the same answer made from the SETATTR's own sync,
+/// the last change's. So a reply never comes from a sync that came before
+/// the last change, and a failed SETATTR (its sync included) leaves no
+/// `Durable` to answer a success from but the one it hands back with a
+/// refusal made before anything was set ([`NotSet::Refused`]).
 pub async fn set_on_new(
     backend: &dyn NfsBackend,
-    new: &FileHandle,
+    made: Durable<FileHandle>,
     sent: SetAttributes,
     cred: &Credentials,
-) -> Result<(), nfsstat3> {
+) -> Result<Durable<FileHandle>, NotSet> {
+    let new: &FileHandle = &made;
     let who = identity_for(backend, new, cred);
     let (uid, gid) = if who.is_superuser() {
         (sent.uid, sent.gid)
@@ -277,17 +286,52 @@ pub async fn set_on_new(
         ..sent
     };
     if rest.is_empty() {
-        return Ok(());
+        return Ok(made);
     }
-    let attrs = backend
-        .getattr(new)
-        .await
-        .map_err(|e| classify_handle_error(&e))?;
-    let rest = perm::check_setattr(&attrs, &who, &rest, None)?;
-    backend
-        .setattr(new, &rest)
-        .await
-        .map_err(|e| super::error::setattr_error_status(&e))
+    let attrs = match backend.getattr(new).await {
+        Ok(attrs) => attrs,
+        Err(e) => return Err(NotSet::Refused(classify_handle_error(&e), made)),
+    };
+    let rest = match perm::check_setattr(&attrs, &who, &rest, None) {
+        Ok(rest) => rest,
+        Err(status) => return Err(NotSet::Refused(status, made)),
+    };
+    match backend.setattr(new, &rest).await {
+        Ok(set) => Ok(made.after(set)),
+        Err(e) => {
+            let status = super::error::setattr_error_status(&e);
+            // Something set, or a sync that failed: nothing known on
+            // stable storage. Nothing set (refused, EPERM, EINVAL): the
+            // object is as made, and its answer stands.
+            let set_something = crate::fsal::applied(&e).is_some_and(|set| !set.is_empty());
+            if crate::fsal::not_synced(&e).is_some() || set_something {
+                Err(NotSet::Failed(status))
+            } else {
+                Err(NotSet::Refused(status, made))
+            }
+        }
+    }
+}
+
+/// Why [`set_on_new`] set nothing it was asked to, or not all of it.
+pub enum NotSet {
+    /// Refused with nothing set, with this status (by the rules, or by the
+    /// backend's SETATTR, which set nothing and synced nothing): the object
+    /// is as the creating call made it, on stable storage, and here is its
+    /// answer back.
+    Refused(nfsstat3, Durable<FileHandle>),
+    /// The backend's SETATTR failed, with this status: some of it may be
+    /// set, and none of it is known to be on stable storage.
+    Failed(nfsstat3),
+}
+
+impl NotSet {
+    /// The status, whichever it was.
+    pub fn status(&self) -> nfsstat3 {
+        match self {
+            NotSet::Refused(status, _) | NotSet::Failed(status) => *status,
+        }
+    }
 }
 
 /// Sticky-bit rule for REMOVE / RMDIR / RENAME: in a directory with

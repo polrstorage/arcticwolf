@@ -353,7 +353,7 @@ mod tests {
             .unwrap();
 
         let args = READ3args {
-            file: crate::protocol::v3::nfs::fhandle3(fifo),
+            file: crate::protocol::v3::nfs::fhandle3(fifo.into_inner()),
             offset: 0,
             count: 100,
         };

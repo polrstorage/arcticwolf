@@ -92,34 +92,39 @@ pub async fn handle_mkdir(
         .mkdir(&args.where_dir.0, &name, mode, Some(owner))
         .await
     {
-        Ok(new_dir_handle) => {
+        Ok(made) => {
             debug!("MKDIR OK: created directory '{}'", args.name.0);
 
             // The rest of what it was sent, as nfsd sets it
             // (`access_check::set_on_new`), but any size: nfsd drops it
             // from MKDIR (`nfsd3_proc_mkdir`, fs/nfsd/nfs3proc.c).
+            // The reply is made from the last change's answer.
             let sent = SetAttributes { size: None, ..sent };
-            if let Err(status) =
-                super::access_check::set_on_new(filesystem, &new_dir_handle, sent, cred).await
-            {
-                debug!(
-                    "MKDIR: the new directory's attributes were refused: {:?}",
-                    status
-                );
-                let dir_after = filesystem
-                    .getattr(&args.where_dir.0)
-                    .await
-                    .ok()
-                    .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-                return create_mkdir_response(xid, status, None, None, dir_after);
-            }
+            let new_dir_handle =
+                match super::access_check::set_on_new(filesystem, made, sent, cred).await {
+                    Ok(set) => set,
+                    Err(refused) => {
+                        let status = refused.status();
+                        debug!(
+                            "MKDIR: the new directory's attributes were refused: {:?}",
+                            status
+                        );
+                        let dir_after = filesystem
+                            .getattr(&args.where_dir.0)
+                            .await
+                            .ok()
+                            .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
+                        return create_mkdir_response(xid, status, None, None, dir_after);
+                    }
+                };
 
             // Get new directory attributes
             let new_dir_attr = match filesystem.getattr(&new_dir_handle).await {
                 Ok(attr) => NfsMessage::fsal_to_fattr3(&attr),
                 Err(e) => {
                     warn!("Failed to get new directory attributes: {}", e);
-                    return create_mkdir_response(xid, nfsstat3::NFS3_OK, None, None, None);
+                    let status = super::durable_ok(&new_dir_handle);
+                    return create_mkdir_response(xid, status, None, None, None);
                 }
             };
 
@@ -134,8 +139,8 @@ pub async fn handle_mkdir(
 
             create_mkdir_response(
                 xid,
-                nfsstat3::NFS3_OK,
-                Some(new_dir_handle),
+                super::durable_ok(&new_dir_handle),
+                Some((*new_dir_handle).clone()),
                 Some(new_dir_attr),
                 dir_after,
             )

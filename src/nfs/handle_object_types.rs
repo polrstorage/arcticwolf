@@ -575,7 +575,8 @@ mod tests {
                         let made = backend
                             .symlink(&root, &checked_entry(kind.name()), &text, None)
                             .await
-                            .unwrap();
+                            .unwrap()
+                            .into_inner();
                         match backend.lookup(&root, &checked_lookup(kind.name())).await {
                             Ok(found) => assert_eq!(found, made, "{kind:?}"),
                             Err(_) => lookup_refused.push(kind),

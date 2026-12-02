@@ -29,8 +29,8 @@ use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem};
 use super::name::{EntryName, LookupName};
 use super::{
-    DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem, FsStats, ReadRange,
-    SetAttributes, SquashPolicy, WriteAt,
+    DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem, FsStats,
+    ReadRange, SetAttributes, SquashPolicy, WriteAt,
 };
 
 /// Normalize and validate an export name.
@@ -828,12 +828,14 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<u32> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>> {
         use std::sync::atomic::Ordering::Relaxed;
         let (inner, metrics) = self.inner_for_handle(handle)?;
         match inner.write(handle, at).await {
             Ok(written) => {
-                metrics.bytes_written.fetch_add(u64::from(written), Relaxed);
+                metrics
+                    .bytes_written
+                    .fetch_add(u64::from(*written), Relaxed);
                 Ok(written)
             }
             Err(err) => {
@@ -843,7 +845,7 @@ impl Filesystem for MultiExportFilesystem {
         }
     }
 
-    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()> {
+    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>> {
         let (inner, metrics) = self.inner_for_handle(handle)?;
         let r = inner.setattr(handle, attrs).await;
         metrics.record_result(&r);
@@ -856,7 +858,7 @@ impl Filesystem for MultiExportFilesystem {
         name: &EntryName,
         mode: u32,
         owner: Option<super::Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner.create(dir_handle, name, mode, owner).await;
         metrics.record_result(&r);
@@ -869,7 +871,7 @@ impl Filesystem for MultiExportFilesystem {
         name: &EntryName,
         owner: Option<super::Owner>,
         verifier: [u8; 8],
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner
             .create_exclusive(dir_handle, name, owner, verifier)
@@ -878,7 +880,7 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
+    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner.remove(dir_handle, name).await;
         metrics.record_result(&r);
@@ -891,14 +893,14 @@ impl Filesystem for MultiExportFilesystem {
         name: &EntryName,
         mode: u32,
         owner: Option<super::Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner.mkdir(dir_handle, name, mode, owner).await;
         metrics.record_result(&r);
         r
     }
 
-    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
+    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner.rmdir(dir_handle, name).await;
         metrics.record_result(&r);
@@ -911,7 +913,7 @@ impl Filesystem for MultiExportFilesystem {
         from_name: &EntryName,
         to_dir_handle: &FileHandle,
         to_name: &EntryName,
-    ) -> Result<()> {
+    ) -> Result<Durable<()>> {
         let (inner, metrics) = self.inner_for_same_export_pair(
             from_dir_handle,
             to_dir_handle,
@@ -932,7 +934,7 @@ impl Filesystem for MultiExportFilesystem {
         name: &EntryName,
         target: &str,
         owner: Option<super::Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner.symlink(dir_handle, name, target, owner).await;
         metrics.record_result(&r);
@@ -951,7 +953,7 @@ impl Filesystem for MultiExportFilesystem {
         file_handle: &FileHandle,
         dir_handle: &FileHandle,
         name: &EntryName,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) =
             self.inner_for_same_export_pair(file_handle, dir_handle, "link", "file", "dir")?;
         let r = inner.link(file_handle, dir_handle, name).await;
@@ -959,7 +961,7 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<()> {
+    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>> {
         let (inner, metrics) = self.inner_for_handle(handle)?;
         let r = inner.commit(handle, offset, count).await;
         metrics.record_result(&r);
@@ -974,7 +976,7 @@ impl Filesystem for MultiExportFilesystem {
         mode: u32,
         rdev: (u32, u32),
         owner: Option<super::Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner
             .mknod(dir_handle, name, file_type, mode, rdev, owner)

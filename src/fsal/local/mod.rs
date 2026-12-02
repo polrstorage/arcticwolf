@@ -30,15 +30,15 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use rustix::fs::AtFlags;
 
 use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
-    Applied, DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner, ReadRange,
-    Requires, SetAttributes, WriteAt,
+    Applied, DirEntry, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner,
+    ReadRange, Requires, SetAttributes, Synced, WriteAt, durable::NotSynced,
 };
 
 /// The most descriptors one request holds open at once; the basis is at
@@ -46,7 +46,7 @@ use super::{
 pub const DESCRIPTORS_PER_REQUEST: usize = 4;
 
 mod handles;
-use handles::calls::{self, Access, Exclusive};
+use handles::calls::{self, Access, Exclusive, Sync};
 use handles::kernel::KernelHandles;
 pub use handles::wire::{HandleKey, MIN_KEY_LEN};
 use handles::{Change, HandleScheme, ObjectId, Pinned, Unopened, ftype_of};
@@ -406,7 +406,7 @@ impl Filesystem for LocalFilesystem {
         Ok((entries, eof))
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<u32> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>> {
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
         let (offset, data) = (at.offset(), at.data());
@@ -417,16 +417,17 @@ impl Filesystem for LocalFilesystem {
         // to root on another user's file in a world-writable sticky dir.
         let length = data.len();
         let data = data.to_vec();
-        let bytes_written = blocking(move || {
+        // The data and the file's attributes are synced before the
+        // answer, which is FILE_SYNC whatever the client asked.
+        let (bytes_written, synced) = blocking(move || {
             let file = calls::open_regular(&object, Access::Write)
                 .context(format!("Failed to open file for writing: {id}"))?;
             // Write data, at offset
             let bytes_written = file
                 .write_at(&data, offset)
                 .context("Failed to write file")?;
-            // Flush to disk
-            file.sync_all().context("Failed to sync file")?;
-            Ok::<_, anyhow::Error>(bytes_written)
+            let synced = file.sync_all();
+            Ok::<_, anyhow::Error>((bytes_written, synced))
         })
         .await??;
 
@@ -435,10 +436,10 @@ impl Filesystem for LocalFilesystem {
             id, offset, length, bytes_written
         );
 
-        Ok(bytes_written as u32)
+        durable(bytes_written as u32, synced, || format!("WRITE to {id}"))
     }
 
-    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()> {
+    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>> {
         // A mode is for anything but a link, which has no mode of its own
         // that Linux would set; a size is for a regular file, which the
         // size, the first thing set, makes sure of itself
@@ -451,14 +452,27 @@ impl Filesystem for LocalFilesystem {
         };
         let object = self.pin(handle, requires).await?;
         let (id, attrs) = (object.id(), *attrs);
+        // What cannot be opened to be synced is synced with its
+        // filesystem, through the export root, a directory of the same
+        // filesystem: the handles of an export only ever reach its own
+        // (`calls::Sync`).
+        let filesystem = if syncs_by_itself(&object) {
+            None
+        } else {
+            Some(self.pin(&self.handles.root(), Requires::Directory).await?)
+        };
 
-        blocking(move || set_attributes(&object, attrs))
-            .await?
-            .with_context(|| format!("Failed to set the attributes of {id}"))?;
+        let synced = blocking(move || {
+            set_attributes(&object, attrs)?;
+            let dir = filesystem.as_ref().unwrap_or(&object);
+            Ok::<_, anyhow::Error>(calls::sync(&[Sync::of(&object, dir)]))
+        })
+        .await?
+        .with_context(|| format!("Failed to set the attributes of {id}"))?;
 
         debug!("SETATTR: {} {:?}", id, attrs);
 
-        Ok(())
+        durable((), synced, || format!("SETATTR of {id}"))
     }
 
     async fn create(
@@ -467,7 +481,7 @@ impl Filesystem for LocalFilesystem {
         name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
@@ -475,12 +489,18 @@ impl Filesystem for LocalFilesystem {
         // truncating it, so the caller can tell a file it just made (and
         // may hand to the client) from one that was already there. The
         // handle is that of the object the creating open holds.
+        // The new file, then its directory, as nfsd commits them
+        // (`nfsd_create_setattr`): the file with its owner and mode, set
+        // after it was made, and the entry that names it.
         let made = blocking(move || {
             let made = at(calls::create(&dir, &name, mode, owner), &name)?;
             let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("CREATE: {:?} in {} mode={:o}", name, dir.id(), mode);
-            Ok::<_, anyhow::Error>(handles.handle(&new)?)
+            let synced = calls::sync(&[Sync::Itself(&new), Sync::Itself(&dir)]);
+            durable(handles.handle(&new)?, synced, || {
+                format!("CREATE in {}", dir.id())
+            })
         })
         .await?;
         made.context(format!("Failed to create file in {id}"))
@@ -492,7 +512,7 @@ impl Filesystem for LocalFilesystem {
         name: &EntryName,
         owner: Option<Owner>,
         verifier: [u8; 8],
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
@@ -515,13 +535,25 @@ impl Filesystem for LocalFilesystem {
                     handles.reached(found)?
                 }
             };
-            Ok::<_, anyhow::Error>(handles.handle(&held)?)
+            // The file and its verifier, then its directory, before the
+            // answer (RFC 1813 3.3.8: "The verifier must be stored in
+            // stable storage"). A retransmit is synced too, where nfsd
+            // does not sync again (fs/nfsd/nfs3proc.c, `nfsd3_create_file`:
+            // a file that carries the verifier is answered as it is): the
+            // request that made the file may have failed its sync, and
+            // answered so, and this one answers a success, which is to
+            // come from a sync that worked. It costs a retransmit two
+            // fsyncs of what is most likely already written out.
+            let synced = calls::sync(&[Sync::Itself(&held), Sync::Itself(&dir)]);
+            durable(handles.handle(&held)?, synced, || {
+                format!("CREATE EXCLUSIVE in {}", dir.id())
+            })
         })
         .await?;
         made.context(format!("Failed to create file in {id}"))
     }
 
-    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
+    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
@@ -536,7 +568,7 @@ impl Filesystem for LocalFilesystem {
         name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
@@ -548,13 +580,17 @@ impl Filesystem for LocalFilesystem {
             let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("MKDIR: {:?} in {} mode={:o}", name, dir.id(), mode);
-            Ok::<_, anyhow::Error>(handles.handle(&new)?)
+            // The new directory with its owner, then the one it is in.
+            let synced = calls::sync(&[Sync::Itself(&new), Sync::Itself(&dir)]);
+            durable(handles.handle(&new)?, synced, || {
+                format!("MKDIR in {}", dir.id())
+            })
         })
         .await?;
         made.context(format!("Failed to create directory in {id}"))
     }
 
-    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
+    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
@@ -569,7 +605,7 @@ impl Filesystem for LocalFilesystem {
         from_name: &EntryName,
         to_dir_handle: &FileHandle,
         to_name: &EntryName,
-    ) -> Result<()> {
+    ) -> Result<Durable<()>> {
         let from_dir = self.pin(from_dir_handle, Requires::Directory).await?;
         let to_dir = self.pin(to_dir_handle, Requires::Directory).await?;
         let (from, to) = (from_name.clone(), to_name.clone());
@@ -610,7 +646,16 @@ impl Filesystem for LocalFilesystem {
                 to,
                 to_dir.id()
             );
-            Ok::<_, anyhow::Error>(())
+            // The directory the name went to, then the one it left, as
+            // nfsd commits them; one directory once.
+            let synced = if from_dir.id() == to_dir.id() {
+                calls::sync(&[Sync::Itself(&to_dir)])
+            } else {
+                calls::sync(&[Sync::Itself(&to_dir), Sync::Itself(&from_dir)])
+            };
+            durable((), synced, || {
+                format!("RENAME from {} to {}", from_dir.id(), to_dir.id())
+            })
         })
         .await?
         .context(format!(
@@ -624,7 +669,7 @@ impl Filesystem for LocalFilesystem {
         name: &EntryName,
         target: &str,
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
@@ -637,7 +682,13 @@ impl Filesystem for LocalFilesystem {
             let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("SYMLINK: {:?} in {} -> {}", name, dir.id(), text);
-            Ok::<_, anyhow::Error>(handles.handle(&new)?)
+            // A link cannot be opened to be synced: its filesystem is,
+            // which takes the link, its owner and its entry
+            // (`calls::Sync`).
+            let synced = calls::sync(&[Sync::of(&new, &dir)]);
+            durable(handles.handle(&new)?, synced, || {
+                format!("SYMLINK in {}", dir.id())
+            })
         })
         .await?;
         made.context(format!("Failed to create symlink in {id}"))
@@ -665,7 +716,7 @@ impl Filesystem for LocalFilesystem {
         file_handle: &FileHandle,
         dir_handle: &FileHandle,
         name: &EntryName,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         // Cannot create hard link to a directory (POSIX restriction).
         // Anything else gets the second name itself: a symbolic link is
         // not followed to what it points at.
@@ -674,7 +725,7 @@ impl Filesystem for LocalFilesystem {
         let (handles, name) = (self.scheme(), name.clone());
         let (file_id, dir_id) = (file.id(), dir.id());
 
-        blocking(move || {
+        let synced = blocking(move || {
             // Check if target already exists, without following it: a
             // dangling link has the name as well. Refused with the kind
             // link(2) itself would give.
@@ -699,38 +750,45 @@ impl Filesystem for LocalFilesystem {
                     name: name.as_str().to_string(),
                 },
             );
-            Ok(())
+            // The directory of the new name, then the object, whose link
+            // count and ctime changed, as nfsd commits them. An object
+            // that cannot be opened to be synced is synced with its
+            // filesystem, which takes the directory too: on btrfs a sync
+            // of the directory alone kept a FIFO's new link count but not
+            // its ctime, which the reply carries (`crash_tests`).
+            Ok(if syncs_by_itself(&file) {
+                calls::sync(&[Sync::Itself(&dir), Sync::Itself(&file)])
+            } else {
+                calls::sync(&[Sync::Filesystem(&dir)])
+            })
         })
         .await??;
 
         debug!("LINK: an entry of {} -> {}", dir_id, file_id);
 
         // Return the same file handle (hard links share the same inode)
-        Ok(file_handle.clone())
+        durable(file_handle.clone(), synced, || {
+            format!("LINK of {file_id} in {dir_id}")
+        })
     }
 
-    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<()> {
+    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>> {
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
 
-        // Sync data to disk
-        // Note: For a more sophisticated implementation, we could:
-        // 1. Only sync the specified range (offset, count) if the OS supports it
-        // 2. Use sync_data() instead of sync_all() to skip metadata sync
-        // 3. Track UNSTABLE writes and only sync those
-        //
-        // For now, we sync all data in the file for simplicity
-        blocking(move || {
+        // The whole file, data and attributes: every WRITE has already
+        // synced what it wrote (it answers FILE_SYNC), so this finds
+        // nothing to write of the server's own.
+        let synced = blocking(move || {
             let file = calls::open_regular(&object, Access::Write)
                 .context(format!("Failed to open file for commit: {id}"))?;
-            file.sync_all()
-                .context(format!("Failed to sync file: {id}"))
+            Ok::<_, anyhow::Error>(file.sync_all())
         })
         .await??;
 
         debug!("COMMIT: {} (offset={}, count={})", id, offset, count);
 
-        Ok(())
+        durable((), synced, || format!("COMMIT of {id}"))
     }
 
     async fn fs_stats(&self, handle: &FileHandle) -> Result<FsStats> {
@@ -750,7 +808,7 @@ impl Filesystem for LocalFilesystem {
         mode: u32,
         rdev: (u32, u32),
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, name) = (self.scheme(), name.clone());
 
@@ -795,7 +853,13 @@ impl Filesystem for LocalFilesystem {
             let node = calls::hold_node(&dir, &name, file_type, mode, owner)?;
             let new = handles.reached(node)?;
             created(&*handles, &dir, &name, &new);
-            Ok(handles.handle(&new)?)
+            // A node cannot be opened to be synced: its filesystem is,
+            // which takes the node, its owner, its mode and its entry
+            // (`calls::Sync`).
+            let synced = calls::sync(&[Sync::of(&new, &dir)]);
+            durable(handles.handle(&new)?, synced, || {
+                format!("MKNOD in {}", dir.id())
+            })
         })
         .await?
     }
@@ -808,6 +872,37 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(work)
         .await
         .context("spawn_blocking failed")
+}
+
+/// The answer `value` of a change, made from `synced`, the syncs the change
+/// takes ([`calls::sync`]). When one failed, the change has been made and
+/// is not known to be on stable storage: that is the error, said at the
+/// error level, since nothing a client can see says it, and the change is
+/// left as it is (see `crate::fsal::durable` for what a client may assume
+/// then). The error says so by its type ([`NotSynced`], the sync's OS
+/// error underneath), which a front end answers by. `change` says what it
+/// was, by the identities of the objects and never by an entry's name:
+/// some handlers still choose a status by the words of an error, and a
+/// name is the client's to choose.
+fn durable<T>(
+    value: T,
+    synced: io::Result<Synced>,
+    change: impl FnOnce() -> String,
+) -> Result<Durable<T>> {
+    match synced {
+        Ok(synced) => Ok(Durable::new(value, synced)),
+        Err(failed) => {
+            let change = change();
+            error!("{change} is made, but could not be synced to stable storage: {failed}");
+            Err(anyhow::Error::from(failed).context(NotSynced(change)))
+        }
+    }
+}
+
+/// Whether the object `held` holds can be opened to be synced by itself:
+/// a directory or a regular file ([`Sync::of`]).
+fn syncs_by_itself(held: &Pinned) -> bool {
+    matches!(Sync::of(held, held), Sync::Itself(_))
 }
 
 /// `done`, with the name of the entry it was about in its error.
@@ -847,7 +942,7 @@ fn take_away(
     dir: &Pinned,
     name: &EntryName,
     flags: AtFlags,
-) -> Result<()> {
+) -> Result<Durable<()>> {
     let object = calls::meta(dir, name).map(|meta| (ObjectId::of(&meta), meta.nlink()));
     at(calls::unlink(dir, name, flags), name)?;
     match object {
@@ -868,7 +963,11 @@ fn take_away(
         ),
     }
     debug!("REMOVE: {:?} in {}", name, dir.id());
-    Ok(())
+    // The directory the entry left, as nfsd commits it: the object's link
+    // count, or its removal, changed with the entry.
+    durable((), calls::sync(&[Sync::Itself(dir)]), || {
+        format!("REMOVE in {}", dir.id())
+    })
 }
 
 /// Set `attrs` on `object`, through the descriptor that holds it and never
@@ -896,8 +995,10 @@ fn take_away(
 /// attributes"). The error then carries what was set ([`Applied`],
 /// [`crate::fsal::applied`]).
 ///
-/// Nothing here syncs: the reply may go out before the change is on
-/// stable storage. (nfsd's `nfsd_setattr` ends with `commit_metadata`.)
+/// Nothing here syncs: [`Filesystem::setattr`] syncs the object once the
+/// whole change is made, as nfsd's `nfsd_setattr` ends with
+/// `commit_metadata`. A change that failed part-way is not synced (nor is
+/// nfsd's): the client is answered an error, not told it is made.
 fn set_attributes(object: &Pinned, attrs: SetAttributes) -> Result<()> {
     let SetAttributes {
         mode,
@@ -1039,6 +1140,8 @@ impl ExportRegistry for LocalFilesystem {
     }
 }
 
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod test_environment;
 
@@ -1208,7 +1311,7 @@ mod tests {
             .await
             .expect("Failed to lookup file");
 
-        assert_eq!(file_handle, lookup_handle, "Handles should match");
+        assert_eq!(*file_handle, lookup_handle, "Handles should match");
 
         // Get attributes
         let attr = fs
@@ -1240,7 +1343,7 @@ mod tests {
             .write(&file_handle, WriteAt::new(0, data).unwrap())
             .await
             .expect("Failed to write");
-        assert_eq!(written, data.len() as u32, "Should write all bytes");
+        assert_eq!(*written, data.len() as u32, "Should write all bytes");
 
         // Read data back
         let read_data = fs
@@ -1274,7 +1377,7 @@ mod tests {
             .await
             .expect("Failed to lookup directory");
 
-        assert_eq!(dir_handle, lookup_handle, "Handles should match");
+        assert_eq!(*dir_handle, lookup_handle, "Handles should match");
 
         // Get attributes
         let attr = fs
@@ -1433,42 +1536,6 @@ mod tests {
         assert!(base.path().join("export-was/planted").exists());
         assert!(!path.join("planted").exists());
         assert!(!base.path().join("planted").exists());
-    }
-
-    /// Which operations sync the file to stable storage, and how often,
-    /// before they answer: WRITE once for each write (it answers
-    /// FILE_SYNC, RFC 1813 3.3.7), COMMIT once (3.3.21); READ, and
-    /// SETATTR of the size as it is today, not at all.
-    #[tokio::test]
-    async fn write_and_commit_sync_before_they_answer() {
-        use super::handles::calls::syncs;
-
-        let (fs, temp_dir) = create_test_fs();
-        let root = fs.root_file_handle();
-        let file = fs
-            .create(&root, &checked_entry("synced"), 0o644, None)
-            .await
-            .unwrap();
-        let id = identity_at(&temp_dir.path().join("synced")).unwrap();
-        assert_eq!(syncs::of(id), 0);
-
-        fs.write(&file, WriteAt::new(0, b"one").unwrap())
-            .await
-            .unwrap();
-        assert_eq!(syncs::of(id), 1);
-        fs.write(&file, WriteAt::new(3, b"two").unwrap())
-            .await
-            .unwrap();
-        assert_eq!(syncs::of(id), 2);
-        fs.commit(&file, 0, 0).await.unwrap();
-        assert_eq!(syncs::of(id), 3);
-        fs.read(&file, ReadRange::clamped(0, 16)).await.unwrap();
-        fs.setattr(&file, &size(2)).await.unwrap();
-        assert_eq!(syncs::of(id), 3);
-        assert_eq!(
-            std::fs::read(temp_dir.path().join("synced")).unwrap(),
-            b"on"
-        );
     }
 
     /// Each kind of node MKNOD makes is made as that kind, and a socket
@@ -1660,7 +1727,7 @@ mod tests {
             .create_exclusive(&root, &checked_entry("x"), None, verf)
             .await
             .unwrap();
-        assert_eq!(again, first);
+        assert_eq!(*again, *first);
         // A different one is a genuine collision.
         let other = [0x11, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
         let err = fs
@@ -1757,6 +1824,7 @@ mod tests {
                 .symlink(&self.root, &checked_entry(name), text, None)
                 .await
                 .unwrap()
+                .into_inner()
         }
 
         /// The path of `name` in the tree beside the export, as text.
@@ -2891,8 +2959,12 @@ mod tests {
         async fn perform(&self, op: Op, second: bool) -> Result<Answer, String> {
             let fs = &self.fs;
             let (root, file, dir) = (&self.root, &self.file, &self.dir);
-            let handle = |made: Result<FileHandle>| made.map(Answer::Gave);
-            let done = |result: Result<()>| result.map(|()| Answer::Said("done".to_string()));
+            let handle = |found: Result<FileHandle>| found.map(Answer::Gave);
+            let made = |made: Result<Durable<FileHandle>>| {
+                made.map(|made| Answer::Gave(made.into_inner()))
+            };
+            let done =
+                |result: Result<Durable<()>>| result.map(|_| Answer::Said("done".to_string()));
             let said = |result: Result<String>| result.map(Answer::Said);
             let pipe = FileType::NamedPipe;
             let outcome = match op {
@@ -2920,7 +2992,7 @@ mod tests {
                 Op::Write => said(
                     fs.write(file, WriteAt::new(4, b"WRITTEN").unwrap())
                         .await
-                        .map(|count| format!("{count} bytes")),
+                        .map(|count| format!("{} bytes", *count)),
                 ),
                 Op::Setattr => {
                     // Someone else when that can be done, which takes root.
@@ -2945,13 +3017,13 @@ mod tests {
                     };
                     done(fs.setattr(file, &attrs).await)
                 }
-                Op::Create => handle(fs.create(dir, &checked_entry("new"), 0o644, None).await),
-                Op::CreateExclusive => handle(
+                Op::Create => made(fs.create(dir, &checked_entry("new"), 0o644, None).await),
+                Op::CreateExclusive => made(
                     fs.create_exclusive(dir, &checked_entry("new"), None, [7; 8])
                         .await,
                 ),
                 Op::Remove => done(fs.remove(dir, &checked_entry("entry")).await),
-                Op::Mkdir => handle(fs.mkdir(dir, &checked_entry("new"), 0o755, None).await),
+                Op::Mkdir => made(fs.mkdir(dir, &checked_entry("new"), 0o755, None).await),
                 Op::Rmdir => done(fs.rmdir(dir, &checked_entry("sub")).await),
                 Op::Rename if second => done(
                     fs.rename(root, &checked_entry("spare"), dir, &checked_entry("new"))
@@ -2961,17 +3033,15 @@ mod tests {
                     fs.rename(dir, &checked_entry("entry"), root, &checked_entry("new"))
                         .await,
                 ),
-                Op::Symlink => handle(
+                Op::Symlink => made(
                     fs.symlink(dir, &checked_entry("new"), "anywhere", None)
                         .await,
                 ),
                 Op::Readlink => said(fs.readlink(&self.link).await),
-                Op::Link if second => {
-                    handle(fs.link(&self.spare, dir, &checked_entry("new")).await)
-                }
-                Op::Link => handle(fs.link(file, root, &checked_entry("new")).await),
+                Op::Link if second => made(fs.link(&self.spare, dir, &checked_entry("new")).await),
+                Op::Link => made(fs.link(file, root, &checked_entry("new")).await),
                 Op::Commit => done(fs.commit(file, 0, 0).await),
-                Op::Mknod => handle(
+                Op::Mknod => made(
                     fs.mknod(dir, &checked_entry("new"), pipe, 0o644, (0, 0), None)
                         .await,
                 ),
@@ -3340,11 +3410,15 @@ mod descriptors_per_request {
                     fs.create_exclusive(dir, &entry("excl"), None, [7; 8])
                         .await?;
                 }
-                Op::Remove => fs.remove(dir, &entry("gone")).await?,
+                Op::Remove => {
+                    fs.remove(dir, &entry("gone")).await?;
+                }
                 Op::Mkdir => {
                     fs.mkdir(dir, &entry("sub"), 0o755, None).await?;
                 }
-                Op::Rmdir => fs.rmdir(dir, &entry("empty")).await?,
+                Op::Rmdir => {
+                    fs.rmdir(dir, &entry("empty")).await?;
+                }
                 Op::Rename => {
                     fs.rename(dir, &entry("f"), &self.root, &entry("moved"))
                         .await?;
@@ -3360,7 +3434,9 @@ mod descriptors_per_request {
                 Op::Link => {
                     fs.link(file, &self.root, &entry("second")).await?;
                 }
-                Op::Commit => fs.commit(file, 0, 0).await?,
+                Op::Commit => {
+                    fs.commit(file, 0, 0).await?;
+                }
                 Op::Mknod => {
                     let fifo = FileType::NamedPipe;
                     fs.mknod(dir, &entry("fifo"), fifo, 0o644, (0, 0), None)

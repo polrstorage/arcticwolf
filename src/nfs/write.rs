@@ -79,7 +79,7 @@ pub async fn handle_write(
 
     // Write data to the file
     let bytes_written = match filesystem.write(&args.file.0, at).await {
-        Ok(count) => count,
+        Ok(written) => written,
         Err(e) => {
             debug!("WRITE failed: {}", e);
             // Return appropriate NFS error
@@ -118,7 +118,7 @@ pub async fn handle_write(
 
     debug!(
         "WRITE success: wrote {} bytes (requested {})",
-        bytes_written, args.count
+        *bytes_written, args.count
     );
 
     // Convert FSAL attributes to NFS fattr3
@@ -128,8 +128,8 @@ pub async fn handle_write(
     use xdr_codec::Pack;
     let mut buf = Vec::new();
 
-    // 1. nfsstat3 status = NFS3_OK (0)
-    (nfsstat3::NFS3_OK as i32).pack(&mut buf)?;
+    // 1. nfsstat3 status = NFS3_OK (0), the data being on stable storage
+    (super::durable_ok(&bytes_written) as i32).pack(&mut buf)?;
 
     // 2. file_wcc: wcc_data (weak cache consistency data)
     // For simplicity, we only provide post_op_attr (after)
@@ -141,7 +141,7 @@ pub async fn handle_write(
     nfs_after_attrs.pack(&mut buf)?;
 
     // 3. count (bytes written)
-    bytes_written.pack(&mut buf)?;
+    (*bytes_written).pack(&mut buf)?;
 
     // 4. committed (stable_how) - return same as requested
     // For simplicity, always return FILE_SYNC (2) to indicate data is committed
@@ -498,7 +498,7 @@ mod tests {
 
         let data = b"into the pipe";
         let args = WRITE3args {
-            file: fhandle3(fifo),
+            file: fhandle3(fifo.into_inner()),
             offset: 0,
             count: data.len() as u32,
             stable: stable_how::FILE_SYNC,

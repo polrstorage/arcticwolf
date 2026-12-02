@@ -63,7 +63,7 @@ pub async fn handle_rmdir(
 
     // Perform rmdir operation
     match filesystem.rmdir(&args.dir.0, &name).await {
-        Ok(()) => {
+        Ok(done) => {
             debug!("RMDIR OK: removed directory '{}'", args.name.0);
 
             // Get parent directory attributes after removal
@@ -72,11 +72,11 @@ pub async fn handle_rmdir(
                 Err(e) => {
                     warn!("Failed to get parent dir attributes after rmdir: {}", e);
                     // Continue anyway, removal succeeded
-                    return reply(nfsstat3::NFS3_OK, None);
+                    return reply(super::durable_ok(&done), None);
                 }
             };
 
-            reply(nfsstat3::NFS3_OK, Some(dir_after))
+            reply(super::durable_ok(&done), Some(dir_after))
         }
         Err(e) => {
             warn!("RMDIR failed for '{}': {}", args.name.0, e);
