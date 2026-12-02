@@ -85,6 +85,12 @@ impl Metrics {
                 "rpc_requests_total": self.server.rpc_requests_total.load(Ordering::Relaxed),
                 "rpc_errors_total": self.server.rpc_errors_total.load(Ordering::Relaxed),
                 "rpc_decode_errors_total": self.server.rpc_decode_errors_total.load(Ordering::Relaxed),
+                "connections_closed_for_limit_total": self.server.connections_closed_for_limit_total.load(Ordering::Relaxed),
+                "connections_idle_closed_total": self.server.connections_idle_closed_total.load(Ordering::Relaxed),
+                "connections_write_timeout_total": self.server.connections_write_timeout_total.load(Ordering::Relaxed),
+                "connection_errors_total": self.server.connection_errors_total.load(Ordering::Relaxed),
+                "records_too_long_total": self.server.records_too_long_total.load(Ordering::Relaxed),
+                "records_too_short_total": self.server.records_too_short_total.load(Ordering::Relaxed),
             },
             "nfs_ops": self.nfs_ops.to_json(),
             "exports": exports,
@@ -130,6 +136,22 @@ pub struct ServerMetrics {
     /// counts successful decodes) and from `rpc_errors_total` (which counts
     /// decoded-but-failed requests).
     pub rpc_decode_errors_total: AtomicU64,
+    /// Connections told to close because a listener had too many whose
+    /// peer had not proven it may use the server.
+    pub connections_closed_for_limit_total: AtomicU64,
+    /// Connections closed after the idle timeout without a whole request.
+    pub connections_idle_closed_total: AtomicU64,
+    /// Connections closed because the peer did not take a reply within
+    /// the idle timeout.
+    pub connections_write_timeout_total: AtomicU64,
+    /// Connections that ended on an I/O error, a record cut short among
+    /// them.
+    pub connection_errors_total: AtomicU64,
+    /// Connections closed for a record longer than `limits::MAX_RECORD`.
+    pub records_too_long_total: AtomicU64,
+    /// Connections closed for a record shorter than an xid and a message
+    /// type.
+    pub records_too_short_total: AtomicU64,
 }
 
 /// One [`AtomicU64`] per NFSv3 procedure the dispatcher routes on.
@@ -585,6 +607,12 @@ mod tests {
                     "rpc_requests_total": 0,
                     "rpc_errors_total": 0,
                     "rpc_decode_errors_total": 0,
+                    "connections_closed_for_limit_total": 0,
+                    "connections_idle_closed_total": 0,
+                    "connections_write_timeout_total": 0,
+                    "connection_errors_total": 0,
+                    "records_too_long_total": 0,
+                    "records_too_short_total": 0,
                 },
                 "nfs_ops": {
                     "null": 0,

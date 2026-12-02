@@ -11,6 +11,7 @@
 //!
 //! | Kind | Value | When a request exceeds it |
 //! |------|-------|---------------------------|
+//! | record | [`MAX_RECORD`] | the connection is closed |
 //! | a name, a path, WRITE's data | [`MAX_RECORD`] | decode failure |
 //! | READ count | [`MAX_DATA`] | a short read |
 //! | WRITE data | [`MAX_DATA`] | a short write |
@@ -25,6 +26,32 @@
 //! file handle (64 bytes), a credential or verifier body (400), the
 //! AUTH_SYS machine name (255) and group list (16), a MOUNT path (1024).
 //!
+//! ## What a hostile host can and cannot do
+//!
+//! A connection holds at most one record being read ([`MAX_RECORD`]);
+//! once a record is read whole it is let go, and the reply, for a READ
+//! about [`MAX_DATA`], is held, once, until the peer takes it. A
+//! connection told to close ends at once, but one executing a request,
+//! which finishes it first; the reply of one that succeeded is still
+//! written, abandoned only when the peer does not take it within five
+//! seconds of the close (`crate::rpc::connections`). So:
+//!
+//! - **Unproven connections** (whose peer has made no NFS call answered
+//!   NFS3_OK): at most 64 a listener (`MAX_UNPROVEN_CONNECTIONS`); about
+//!   64 MiB a listener, measured (`what_unproven_connections_hold_is_bounded`).
+//!
+//! What a hostile host still can do: a host that can prove connections
+//! (any host that reaches MOUNT and NFS can: MNT checks no client address
+//! here, and a GETATTR of the root it returns proves the connection) can
+//! open as many as the descriptor limit allows, and the backend, short of
+//! descriptors, then answers every client NFS3ERR_IO. A limit per
+//! address, or lists of clients, would stop that; neither is here.
+//!
+//! Known, and not bounded by this: a request executing in the backend
+//! keeps its connection until the backend returns, and READDIR or
+//! READDIRPLUS with a huge count on a large directory is the long case a
+//! client can cause; the change to READDIR will bound it.
+//!
 //! NFSv4: the rule of the bounds test (`tests/test_xdr_bounds.rs`, every
 //! variable-length field bounded by a record) is not enough for an array
 //! of structures: the decoder reserves its maximum times the element's
@@ -37,8 +64,10 @@
 
 use crate::protocol::v3::{nfs, rpc};
 
-/// The longest RPC record the server is to read, all fragments together
-/// (RFC 5531 section 11, record marking), 1 MiB + 4 KiB.
+/// The longest RPC record the server reads, all fragments together
+/// (RFC 5531 section 11, record marking), 1 MiB + 4 KiB. A record that
+/// would be longer closes the connection once its fragment header says
+/// so, before anything is allocated for it.
 ///
 /// RFC 5531 sets no maximum. nfsd: a service reads records up to
 /// `sv_max_mesg`, which is `roundup(sv_max_payload + PAGE_SIZE,
