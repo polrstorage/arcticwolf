@@ -5,46 +5,56 @@
 
 use anyhow::Result;
 use bytes::BytesMut;
-use tracing::{debug, info};
+use tracing::debug;
 
-use crate::portmap::registry::Registry;
 use crate::protocol::v3::portmap::PortmapMessage;
-use crate::protocol::v3::rpc::{RpcMessage, rpc_call_msg};
+use crate::protocol::v3::rpc::{RpcMessage, auth_stat, rpc_call_msg};
 
-/// Handle Portmapper UNSET procedure
-///
-/// Unregisters a service mapping.
+/// Handle Portmapper UNSET procedure: refused, to every caller, after its
+/// arguments are decoded, as rpcbind refuses a caller that is not local
+/// (MSG_DENIED, AUTH_ERROR, AUTH_TOOWEAK). The basis is at
+/// [`super::set::handle`].
 ///
 /// Arguments: mapping
-/// Returns: bool (true if successfully unregistered)
-pub fn handle(call: &rpc_call_msg, args_data: &[u8], registry: &Registry) -> Result<BytesMut> {
-    debug!(
-        "PORTMAP UNSET: xid={}, prog={}, vers={}, proc={}",
-        call.xid, call.prog, call.vers, call.proc_
-    );
-
-    // Deserialize mapping argument
+pub fn handle(call: &rpc_call_msg, args_data: &[u8]) -> Result<BytesMut> {
     let map = PortmapMessage::deserialize_mapping(args_data)?;
-
-    info!(
-        "PORTMAP UNSET: unregistering prog={}, vers={}, prot={}",
-        map.prog, map.vers, map.prot
+    debug!(
+        "PORTMAP UNSET of prog={} vers={} refused: not a local caller",
+        map.prog, map.vers
     );
+    RpcMessage::create_auth_error_reply(call.xid, auth_stat::AUTH_TOOWEAK)
+}
 
-    // Unregister the service
-    let success = registry.unset(&map);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::portmap::Registry;
+    use crate::portmap::procedures;
+    use crate::portmap::set::tests::{call, mapping_args, words};
+    use crate::protocol::v3::portmap::mapping;
 
-    // Create RPC reply header
-    let rpc_reply = RpcMessage::create_null_reply(call.xid);
-    let rpc_header = RpcMessage::serialize_reply(&rpc_reply)?;
+    /// An UNSET over the network is refused, and the server's own mapping
+    /// stays.
+    #[test]
+    fn an_unset_is_refused_and_changes_nothing() {
+        let registry = Registry::new();
+        let nfs = mapping {
+            prog: 100003,
+            vers: 3,
+            prot: 6,
+            port: 2049,
+        };
+        registry.set(&nfs);
 
-    // Serialize boolean result
-    let result_data = PortmapMessage::serialize_bool(success)?;
+        let reply = crate::portmap::handle_portmap_call(
+            &call(procedures::UNSET),
+            &mapping_args(100003, 0),
+            &registry,
+        )
+        .unwrap();
 
-    // Combine RPC header + result
-    let mut response = BytesMut::with_capacity(rpc_header.len() + result_data.len());
-    response.extend_from_slice(&rpc_header);
-    response.extend_from_slice(&result_data);
-
-    Ok(response)
+        assert_eq!(words(&reply), [3, 1, 1, 1, 5]);
+        assert_eq!(registry.getport(&nfs), 2049);
+        assert!(handle(&call(procedures::UNSET), &[0, 0]).is_err());
+    }
 }

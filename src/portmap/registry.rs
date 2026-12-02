@@ -28,9 +28,14 @@ impl Registry {
         }
     }
 
-    /// Register a service (PMAPPROC_SET)
+    /// Register a service: the server's own, at startup (a SET over the
+    /// network is refused, `super::set`).
     ///
-    /// Returns true if successful
+    /// An existing mapping of the same program, version and protocol is
+    /// not replaced: RFC 1833 section 3.2, PMAPPROC_SET "refuses to
+    /// establish a mapping if one already exists"; rpcbind's `map_set`
+    /// (src/rpcb_svc_com.c) answers TRUE when it is the same mapping and
+    /// FALSE when another port holds it. Returns which.
     pub fn set(&self, map: &mapping) -> bool {
         let key = (map.prog, map.vers, map.prot);
 
@@ -38,6 +43,9 @@ impl Registry {
             .mappings
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        if let Some(&port) = mappings.get(&key) {
+            return port == map.port;
+        }
         mappings.insert(key, map.port);
 
         tracing::info!(
@@ -114,5 +122,30 @@ impl Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(port: u32) -> mapping {
+        mapping {
+            prog: 100003,
+            vers: 3,
+            prot: 6,
+            port,
+        }
+    }
+
+    /// An existing mapping is not replaced: the same one again is TRUE,
+    /// another port is FALSE (RFC 1833 section 3.2; rpcbind `map_set`).
+    #[test]
+    fn an_existing_mapping_is_not_replaced() {
+        let registry = Registry::new();
+        assert!(registry.set(&map(2049)));
+        assert!(registry.set(&map(2049)));
+        assert!(!registry.set(&map(9999)));
+        assert_eq!(registry.getport(&map(0)), 2049);
     }
 }

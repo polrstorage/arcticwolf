@@ -77,11 +77,11 @@ pub fn handle_portmap_call(
         }
         procedures::SET => {
             debug!("Routing to PORTMAP SET handler");
-            set::handle(call, args_data, registry)
+            set::handle(call, args_data)
         }
         procedures::UNSET => {
             debug!("Routing to PORTMAP UNSET handler");
-            unset::handle(call, args_data, registry)
+            unset::handle(call, args_data)
         }
         procedures::GETPORT => {
             debug!("Routing to PORTMAP GETPORT handler");
