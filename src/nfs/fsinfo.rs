@@ -82,11 +82,24 @@ pub async fn handle_fsinfo(
     let dtpref = 8192; // 8 KB - preferred READDIR size
     let maxfilesize = 0xFFFFFFFFFFFFFFFFu64; // Maximum file size (unlimited)
 
-    // Time precision - 1 nanosecond
-    let time_delta_seconds = 0u32;
-    let time_delta_nseconds = 1u32;
+    // The times SETATTR sets are kept to a second: `time_delta` is what
+    // "the server guarantees only to preserve times to" (RFC 1813 3.3.19).
+    // SETATTR hands the nanoseconds a client sends to the filesystem
+    // (`utimensat(2)`), which keeps what its own granularity allows: all
+    // of them on ext4, XFS, Btrfs or tmpfs, less elsewhere (FAT keeps two
+    // seconds of an mtime). The backend does not know which, so this says
+    // what nfsd says for every export ("{1, 0} means the server is
+    // accurate only to the nearest second", `nfs3svc_time_delta` in
+    // fs/nfsd/nfs3xdr.c); the Linux client only stores it
+    // (fs/nfs/client.c). It was {0, 1} while SETATTR set no time at all.
+    // It belongs to the filesystem, not the server: NFSv4's time_delta is
+    // an attribute of each filesystem (RFC 8881 5.8.2.39), which the FSAL
+    // would then have to give per export.
+    let time_delta_seconds = 1u32;
+    let time_delta_nseconds = 0u32;
 
-    // Filesystem properties
+    // Filesystem properties. FSF3_CANSETTIME: SETATTR sets atime and mtime,
+    // to the server's time or to the client's (`Filesystem::setattr`).
     let properties = FSF3_LINK | FSF3_SYMLINK | FSF3_HOMOGENEOUS | FSF3_CANSETTIME;
 
     debug!(
@@ -182,5 +195,46 @@ mod tests {
             result.is_ok(),
             "FSINFO should return error response (not panic)"
         );
+    }
+
+    /// What FSINFO says of times is what SETATTR does: it sets them
+    /// (FSF3_CANSETTIME), and keeps them to the second (`time_delta`).
+    #[tokio::test]
+    async fn fsinfo_says_times_are_set_and_kept_to_the_second() {
+        use crate::protocol::v3::nfs::{FSINFO3args, fattr3, fhandle3};
+        use xdr_codec::{Pack, Unpack};
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let mut args = Vec::new();
+        FSINFO3args {
+            fsroot: fhandle3(fs.root_file_handle()),
+        }
+        .pack(&mut args)
+        .unwrap();
+
+        let reply = handle_fsinfo(1, &args, fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(reply[24..28], [0, 0, 0, 0], "NFS3_OK");
+        let mut body = std::io::Cursor::new(&reply[28..]);
+        assert_eq!(u32::unpack(&mut body).unwrap().0, 1, "attributes follow");
+        fattr3::unpack(&mut body).unwrap();
+        for _ in 0..7 {
+            u32::unpack(&mut body).unwrap(); // rtmax .. dtpref
+        }
+        u64::unpack(&mut body).unwrap(); // maxfilesize
+        let time_delta = (
+            u32::unpack(&mut body).unwrap().0,
+            u32::unpack(&mut body).unwrap().0,
+        );
+        let properties = u32::unpack(&mut body).unwrap().0;
+        assert_eq!(body.position() as usize, reply.len() - 28);
+
+        assert_eq!(time_delta, (1, 0));
+        assert_eq!(properties & FSF3_CANSETTIME, FSF3_CANSETTIME);
     }
 }
