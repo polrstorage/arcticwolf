@@ -313,8 +313,7 @@ mod tests {
     /// `main` does; never in this process.
     #[test]
     fn the_daemon_runs_with_no_umask() {
-        let test = "startup::tests::the_daemon_runs_with_no_umask";
-        let Some(mask) = crate::test_children::under_umasks(test, &["077"]) else {
+        let Some(mask) = crate::test_children::under_umasks(&["077"]) else {
             return;
         };
         assert_eq!(mask, 0o077);

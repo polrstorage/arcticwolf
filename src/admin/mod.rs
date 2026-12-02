@@ -17,7 +17,7 @@ pub mod response;
 pub mod server;
 
 pub use audit::{AuditEvent, AuditWriter, FileAuditWriter, NoopAuditWriter, PeerCreds};
-pub use context::{AdminContext, ServerMetadata};
+pub use context::{AdminContext, LogFilter, ServerMetadata};
 pub use request::AdminRequest;
 pub use response::AdminResponse;
 pub use server::serve_with_shutdown;

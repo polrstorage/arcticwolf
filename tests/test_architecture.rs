@@ -366,3 +366,112 @@ fn no_child_runs_code_between_fork_and_exec() {
     }
     assert!(violations.is_empty(), "\n{}\n", violations.join("\n"));
 }
+
+/// The names through which a `tracing` subscriber is installed, or a
+/// dispatcher registered (which changes how every later reload recomputes
+/// what is wanted), spelled in parts so that this file does not name them.
+/// Names, not call spellings: an import renamed (`set_default as
+/// install`) still names `set_default` where it is imported.
+const INSTALLS: &[&str] = &[
+    concat!("set_", "default"),
+    concat!("with_", "default"),
+    concat!("set_global_", "default"),
+    concat!("SubscriberInit", "Ext"),
+    concat!("fmt::", "init"),
+    concat!("try_", "init"),
+    concat!(".", "init()"),
+    concat!("with_", "subscriber"),
+    concat!("tracing::", "dispatcher"),
+    concat!("tracing_core::", "dispatcher"),
+    concat!("Dispatch", "::"),
+    concat!("tracing::", "Dispatch"),
+    concat!("tracing_core::", "Dispatch"),
+];
+
+/// Every line of `source`, outside comments, that names one of
+/// [`INSTALLS`], with its 1-based number and the name.
+fn installs_in(source: &str) -> Vec<(usize, &'static str)> {
+    let mut found = Vec::new();
+    for (index, line) in source.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        for install in INSTALLS {
+            if code.contains(install) {
+                found.push((index + 1, *install));
+            }
+        }
+    }
+    found
+}
+
+/// A `tracing` subscriber is installed in two places only: `src/main.rs`,
+/// for the daemon, and `src/test_tracing.rs`, for a test that runs in a
+/// process of its own (`crate::test_children::alone_test`). Whether an
+/// event reaches a subscriber is decided by state the whole process
+/// shares, which any thread recomputes on a reload; with a subscriber
+/// installed for one thread of a test binary (`set_default`), another
+/// test's reload could make its events vanish.
+///
+/// What still slips through: a name built at compile time (`concat!`,
+/// as here), a macro from another crate that installs one where it
+/// expands (none is a dependency), a glob import of a module that holds
+/// one (`use tracing::subscriber::*;` then a bare call), and a dependency
+/// installing one by itself.
+#[test]
+fn subscribers_are_installed_only_where_no_other_test_runs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let allowed = ["src/main.rs", "src/test_tracing.rs"];
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    rust_files(&root.join("tests"), &mut files);
+    let mut violations = Vec::new();
+    for file in files {
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        if allowed.contains(&shown.as_str()) || shown == "tests/test_architecture.rs" {
+            continue;
+        }
+        let instead = if shown.starts_with("tests/") {
+            "an integration test cannot run alone: move the test into the \
+             library, beside the code it tests, as a \
+             `crate::test_children::alone_test!` that installs it with \
+             `Alone::install` (src/test_tracing.rs)"
+        } else {
+            "write the test as a `crate::test_children::alone_test!` and \
+             install it with `Alone::install` (src/test_tracing.rs)"
+        };
+        let source = fs::read_to_string(&file).unwrap();
+        for (number, install) in installs_in(&source) {
+            violations.push(format!(
+                "{shown}:{number}: `{install}` installs a subscriber: {instead}"
+            ));
+        }
+    }
+    assert!(violations.is_empty(), "\n{}\n", violations.join("\n"));
+}
+
+/// The check above sees the installs a test is likeliest to write.
+#[test]
+fn installs_in_sees_renamed_and_trait_installs() {
+    let probes = [
+        concat!("    tracing_subscriber::fmt::", "init();"),
+        concat!(
+            "    use tracing::subscriber::set_",
+            "default as install;\n    let _g = install(subscriber);"
+        ),
+        concat!(
+            "    tracing_subscriber::util::SubscriberInit",
+            "Ext::init(subscriber);"
+        ),
+        concat!(
+            "    let _g = tracing::dispatcher::set_",
+            "default(&tracing::Dispatch",
+            "::new(s));"
+        ),
+    ];
+    for probe in probes {
+        assert!(!installs_in(probe).is_empty(), "not seen: {probe}");
+    }
+    assert!(
+        installs_in(concat!("// set_", "default in a comment")).is_empty(),
+        "a comment is not an install"
+    );
+}

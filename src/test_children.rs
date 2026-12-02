@@ -44,6 +44,7 @@ pub(crate) fn no_child_is_starting() -> RwLockReadGuard<'static, ()> {
 
 /// What is done to a child before it runs the test, each by a program
 /// that does it after its own exec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Setup {
     /// Nothing.
     Plain,
@@ -67,10 +68,138 @@ pub(crate) enum Setup {
     WithoutChown,
 }
 
-/// Runs the test `test` (its full name, as `cargo test --exact` takes it)
-/// of this binary again, in a child set up as `setup` says, with `env`
-/// added to its environment; what it said and how it ended.
-pub(crate) fn rerun(test: &str, setup: Setup, env: &[(&str, &OsStr)]) -> Output {
+/// The full name of the test this thread runs, as `cargo test --exact`
+/// takes it: libtest runs each test on a thread it names so, in the test
+/// binary and in a child started with `--test-threads=1` alike. A child
+/// is only ever told to run the test that starts it, by this name: never
+/// by a name a caller typed, which could be another test's, or none.
+pub(crate) fn this_test() -> String {
+    let thread = std::thread::current();
+    match thread.name() {
+        Some(name) if name != "main" => name.to_string(),
+        other => panic!("not on a thread libtest runs a test on (thread {other:?})"),
+    }
+}
+
+/// Set, in a child [`alone_test`] starts, to the full name of the test
+/// it runs.
+const ALONE: &str = "ARCTICWOLF_TEST_ALONE";
+
+/// Set, in a child [`alone_test`] starts in a mount namespace of its own,
+/// to the mount namespace of the test binary, for the child to make sure
+/// it is in another one.
+const PARENT_MOUNTS: &str = "ARCTICWOLF_TEST_PARENT_MOUNTS";
+
+/// How the child this process is was set up, once [`alone`] has
+/// answered it the [`Alone`] of its test.
+static ALONE_AS: std::sync::OnceLock<Setup> = std::sync::OnceLock::new();
+
+/// What the body of an [`alone_test`] holds, in the child where it runs
+/// alone, and nothing else can make: the right to do there what must not
+/// be done in a process other tests share (install a `tracing`
+/// subscriber, `src/test_tracing.rs`; make a volume, `src/test_volumes.rs`,
+/// which takes a child of its own mount namespace).
+pub(crate) struct Alone(());
+
+/// How this process was set up, if it is a child an [`alone_test`]
+/// started and its test is running: `None` anywhere else.
+pub(crate) fn alone_as() -> Option<Setup> {
+    ALONE_AS.get().copied()
+}
+
+/// The mount namespace of this process, as `/proc/self/ns/mnt` reads.
+fn mount_namespace() -> std::ffi::OsString {
+    std::fs::read_link("/proc/self/ns/mnt")
+        .unwrap()
+        .into_os_string()
+}
+
+/// A test whose body runs in a child of its own, set up as `setup` says,
+/// where no other test runs:
+/// `alone_test! { Setup::Plain, /// docs  fn name(alone) { body } }`,
+/// the body holding an [`Alone`] as `alone`. The child runs the test that
+/// started it ([`this_test`]). `#[should_panic]` is refused: the test
+/// would pass when its child failed.
+macro_rules! alone_test {
+    ($setup:expr, $(#[$($attr:tt)*])* fn $name:ident($alone:pat) $body:block) => {
+        $( $crate::test_children::not_should_panic!($($attr)*); )*
+        $(#[$($attr)*])*
+        #[test]
+        fn $name() {
+            if let Some($alone) = $crate::test_children::alone($setup) $body
+        }
+    };
+}
+pub(crate) use alone_test;
+
+/// Refuses `#[should_panic]` on an [`alone_test`].
+macro_rules! not_should_panic {
+    (should_panic $($rest:tt)*) => {
+        compile_error!(
+            "an alone_test cannot be #[should_panic]: it would pass when its child failed"
+        );
+    };
+    ($($other:tt)*) => {};
+}
+pub(crate) use not_should_panic;
+
+/// For [`alone_test`]: in the test binary's own process it runs the test
+/// again ([`rerun`]) in a child set up as `setup` says, and answers
+/// `None`; in that child it answers the [`Alone`] the body holds, once it
+/// has made sure a mount namespace it was promised is its own.
+pub(crate) fn alone(setup: Setup) -> Option<Alone> {
+    let test = this_test();
+    if std::env::var_os(ALONE).is_some_and(|name| name == test.as_str()) {
+        if setup == Setup::MountNamespace {
+            let parent = std::env::var_os(PARENT_MOUNTS);
+            assert!(
+                parent.is_some_and(|parent| parent != mount_namespace()),
+                "{test}: promised a mount namespace of its own, in its parent's"
+            );
+        }
+        assert!(
+            ALONE_AS.set(setup).is_ok(),
+            "{test}: one alone test per child"
+        );
+        return Some(Alone(()));
+    }
+    let parent = mount_namespace();
+    rerun(
+        setup,
+        &[(ALONE, OsStr::new(&test)), (PARENT_MOUNTS, &parent)],
+    );
+    None
+}
+
+/// Runs the test that calls it ([`this_test`]) of this binary again, in a
+/// child set up as `setup` says, with `env` added to its environment (by
+/// which the test knows, in the child, that it is the child); fails
+/// unless the child ran that test and it passed; what the child said.
+pub(crate) fn rerun(setup: Setup, env: &[(&str, &OsStr)]) -> Output {
+    let test = this_test();
+    let out = spawn(&test, setup, env);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        ran_and_passed(&said, &test) && out.status.success(),
+        "{test}, in a child ({setup:?}): {:?}\n{said}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+/// Whether libtest's report `said` (with `--nocapture`) is of exactly
+/// the test `test`, run and passed: it names the test as it starts it
+/// (`test <name> ... `, after which the test's own output, if any, comes
+/// before its verdict) and sums up one test passed.
+fn ran_and_passed(said: &str, test: &str) -> bool {
+    said.contains(&format!("\ntest {test} ... "))
+        && said.contains("\ntest result: ok. 1 passed; 0 failed;")
+}
+
+/// Starts the test binary again as a child set up as `setup` says, to
+/// run the test `test` alone, with `env` added; waits for it.
+fn spawn(test: &str, setup: Setup, env: &[(&str, &OsStr)]) -> Output {
     let exe = std::env::current_exe().unwrap();
     let uid;
     let (program, before): (&OsStr, Vec<&OsStr>) = match setup {
@@ -140,16 +269,20 @@ const UMASK_CHILD: &str = "ARCTICWOLF_TEST_UMASK";
 
 /// For a test of the daemon started under each umask of `masks` (octal
 /// digits): `None` in the test as `cargo test` runs it, after running it
-/// again in a child started under each of them ([`Setup::Umask`]) and
-/// failing if any child failed or ran no test. In such a child: the umask
-/// it was started under, made sure of, once the child has cleared it as
-/// the daemon's `main` does first (`startup::clear_umask`). The test does
-/// its work in the child, when this gives it `Some`.
+/// again ([`rerun`]) in a child started under each of them
+/// ([`Setup::Umask`]). In such a child: the umask it was started under,
+/// made sure of, once the child has cleared it as the daemon's `main`
+/// does first (`startup::clear_umask`). The test does its work in the
+/// child, when this gives it `Some`.
 ///
 /// This and `main` are the only callers of `clear_umask`
 /// (`tests/test_architecture.rs`): here it runs only in a child, so the
 /// umask of the test binary, which every test shares, stays as it is.
-pub(crate) fn under_umasks(test: &str, masks: &[&'static str]) -> Option<u32> {
+pub(crate) fn under_umasks(masks: &[&'static str]) -> Option<u32> {
+    assert!(
+        !masks.is_empty(),
+        "under_umasks with no umask runs no child"
+    );
     if let Some(mask) = std::env::var_os(UMASK_CHILD) {
         let mask = u32::from_str_radix(mask.to_str().unwrap(), 8).unwrap();
         assert_eq!(
@@ -161,13 +294,7 @@ pub(crate) fn under_umasks(test: &str, masks: &[&'static str]) -> Option<u32> {
         return Some(mask);
     }
     for mask in masks {
-        let child = rerun(test, Setup::Umask(mask), &[(UMASK_CHILD, OsStr::new(mask))]);
-        let said = String::from_utf8_lossy(&child.stdout);
-        assert!(
-            child.status.success() && said.contains("test result: ok. 1 passed"),
-            "{test} under umask {mask}:\n{said}\n{}",
-            String::from_utf8_lossy(&child.stderr)
-        );
+        rerun(Setup::Umask(mask), &[(UMASK_CHILD, OsStr::new(mask))]);
     }
     None
 }
@@ -249,5 +376,54 @@ pub(crate) fn holders_of(needle: &str) -> String {
         "none".to_string()
     } else {
         held.join("; ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    alone_test! {
+    Setup::Plain,
+    /// A body that prints is run alone and passes: libtest puts what it
+    /// printed between the test's name and its verdict.
+    fn a_body_that_prints_passes_alone(_alone) {
+        println!("said by the body, on its own line");
+        print!("and some more, ");
+    }
+    }
+
+    /// What libtest says of one test run with `--nocapture` is read as
+    /// that test run and passed only when it is.
+    #[test]
+    fn a_report_is_read_as_run_and_passed_only_when_it_is() {
+        let test = "a::b";
+        let passed = "\nrunning 1 test\ntest a::b ... said by the body\nok\n\n\
+                      test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; \
+                      9 filtered out; finished in 0.00s\n";
+        assert!(ran_and_passed(passed, test));
+        let none = "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; \
+                    0 measured; 10 filtered out; finished in 0.00s\n";
+        assert!(!ran_and_passed(none, test), "no test ran");
+        let other = passed.replace("test a::b ...", "test a::bc ...");
+        assert!(!ran_and_passed(&other, test), "another test ran");
+        let failed = passed.replace("ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed");
+        assert!(!ran_and_passed(&failed, test), "the test failed");
+    }
+
+    /// Under no umask at all, no child would run: refused.
+    #[test]
+    fn under_no_umask_is_refused() {
+        let ran = std::panic::catch_unwind(|| under_umasks(&[]));
+        assert!(ran.is_err(), "under_umasks(&[]) passed with no child run");
+    }
+
+    /// The name a child is told to run is that of the running test.
+    #[test]
+    fn this_test_is_the_running_test() {
+        assert_eq!(
+            this_test(),
+            "test_children::tests::this_test_is_the_running_test"
+        );
     }
 }

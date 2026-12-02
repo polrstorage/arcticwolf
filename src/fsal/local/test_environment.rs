@@ -125,20 +125,12 @@ const CHILD: &str = "ARCTICWOLF_TEST_HANDLE_PROBE_CHILD";
 /// The directory a child is to build an export at.
 const EXPORT: &str = "ARCTICWOLF_TEST_HANDLE_PROBE_EXPORT";
 
-/// Runs the test `name` of this module again in a child set up as
-/// `setup` says (see `crate::test_children`), and expects it to pass.
-fn in_a_child(name: &str, kind: &str, export: &Path, setup: Setup) {
-    let test = format!("fsal::local::test_environment::{name}");
-    let child = rerun(
-        &test,
+/// Runs the calling test again in a child set up as `setup` says (see
+/// `crate::test_children`), and expects it to pass.
+fn in_a_child(kind: &str, export: &Path, setup: Setup) {
+    rerun(
         setup,
         &[(CHILD, OsStr::new(kind)), (EXPORT, export.as_os_str())],
-    );
-    assert!(
-        child.status.success(),
-        "{test} in a child ({kind}):\n{}\n{}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
     );
 }
 
@@ -177,12 +169,7 @@ fn a_process_without_the_capability_is_refused_and_told_so() {
         return;
     }
     let export = open_to_all();
-    in_a_child(
-        "a_process_without_the_capability_is_refused_and_told_so",
-        "setuid",
-        export.path(),
-        Setup::Uid(65534),
-    );
+    in_a_child("setuid", export.path(), Setup::Uid(65534));
 }
 
 /// A process in a user namespace of its own is not in the initial one
@@ -203,12 +190,7 @@ fn a_process_in_another_user_namespace_is_refused_and_told_so() {
         return;
     }
     let export = open_to_all();
-    in_a_child(
-        "a_process_in_another_user_namespace_is_refused_and_told_so",
-        "unshare",
-        export.path(),
-        Setup::UserNamespace,
-    );
+    in_a_child("unshare", export.path(), Setup::UserNamespace);
 }
 
 #[test]

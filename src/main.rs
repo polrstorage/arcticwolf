@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::{EnvFilter, layer::SubscriberExt, reload, util::SubscriberInitExt};
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 use arcticwolf::admin;
 use arcticwolf::config::{self, Config};
@@ -136,9 +136,32 @@ async fn main() -> Result<()> {
     // Priority: config file -> RUST_LOG env -> "info".
     //
     // The filter is an `EnvFilter` wrapped in a `reload::Layer` so the admin
-    // `log-level` commands can swap it at runtime; `log_reload` is threaded
-    // into the `AdminContext` below. The `EnvFilter` layer filters globally
-    // for the registry, so the `fmt` layer only sees events that pass it.
+    // `log-level` commands can swap it at runtime; `log_filter`, the only
+    // thing that can reload it, is threaded into the `AdminContext` below.
+    // The `EnvFilter` layer filters globally for the registry, so the `fmt`
+    // layer only sees events that pass it.
+    //
+    // One race is left, in `tracing` itself: a callsite reached for the
+    // first time computes its cached interest from the filter it reads, and
+    // stores it after; a `log-level set` that swaps the filter and
+    // recomputes every callsite in between is overwritten by the older
+    // answer, and that callsite stays as the old filter had it until the
+    // next `set` (tracing-core `DefaultCallsite::register` against
+    // `rebuild_interest_cache`). A callsite is only reached, and its stale
+    // answer only matters, while the level every event is first held
+    // against admits its level, and a `set` moves that level after its
+    // recomputation. So it takes a thread preempted between reading the
+    // filter and storing, and per-target directives in the old or the new
+    // filter: the old one admitting the callsite's level for some target
+    // (`info,arcticwolf::nfs=debug`, then `debug`: a debug callsite
+    // elsewhere stays "never", fewer lines than asked), or the new one
+    // keeping that level admitted (`debug`, then `info,arcticwolf::nfs=
+    // debug`: a debug callsite elsewhere stays "always", more). Our filter
+    // can have such directives: `logging.level`, `RUST_LOG` and `log-level
+    // set` all take `target=level`. It would be closed by a top layer whose
+    // `register_callsite` answers `Interest::sometimes()`, which makes the
+    // stack cache nothing (`Layered::pick_interest`) and asks the filter's
+    // `enabled` on every event instead.
     let log_filter_str = config.logging.effective_level();
     let env_filter = match EnvFilter::try_new(&log_filter_str) {
         Ok(filter) => filter,
@@ -152,9 +175,9 @@ async fn main() -> Result<()> {
     // The directive that actually took effect — captured here because
     // `env_filter` is moved into the reload layer on the next line. The
     // startup banner surfaces it to operators; the admin `status` command
-    // reads the live value through the reload handle instead.
+    // reads the live value through `log_filter` instead.
     let effective_log_filter = env_filter.to_string();
-    let (filter_layer, log_reload) = reload::Layer::new(env_filter);
+    let (filter_layer, log_filter) = admin::LogFilter::layer(env_filter);
     tracing_subscriber::registry()
         .with(filter_layer)
         .with(tracing_subscriber::fmt::layer())
@@ -368,7 +391,7 @@ async fn main() -> Result<()> {
     let admin_context = admin::AdminContext::shared(
         process_start_instant,
         server_metadata,
-        log_reload,
+        log_filter,
         multi_export.clone(),
         config.clone(),
         audit_writer,

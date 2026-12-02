@@ -23,7 +23,7 @@ async fn spawn() -> (
     Arc<MultiExportFilesystem>,
     tempfile::TempDir,
     tempfile::TempDir,
-    admin::context::TestLogReloadGuard,
+    admin::context::TestLogFilterGuard,
     CancellationToken,
 ) {
     let socket_dir = tempfile::tempdir().expect("socket tempdir");

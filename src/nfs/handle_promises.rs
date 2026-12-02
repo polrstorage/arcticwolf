@@ -619,14 +619,11 @@ mod tests {
             return;
         }
         let s = Stage::new(Kind::RegularFile);
-        let test = "nfs::handle_promises::tests::a_handle_outlives_the_process_that_issued_it";
         let child = crate::test_children::rerun(
-            test,
             crate::test_children::Setup::Plain,
             &[(CHILD_EXPORT, s.a.as_os_str())],
         );
         let out = String::from_utf8_lossy(&child.stdout);
-        assert!(child.status.success(), "{out}");
         let hex = out
             .split("HANDLE=")
             .nth(1)
