@@ -108,6 +108,22 @@ pub fn permit_io(
     }
 }
 
+/// READ's permission: a regular file, which `who` may read, with the owner
+/// override of [`check_io`], or may execute. RFC 1813 4.4: "the server
+/// should allow a client to read a file with execute permission ... so
+/// that it can be executed"; so does nfsd ("Allow read access to binaries
+/// even when mode 111", `nfsd_permission` in fs/nfsd/vfs.c, for the
+/// `NFSD_MAY_READ | NFSD_MAY_OWNER_OVERRIDE` a READ asks). A caller with
+/// neither gets `NFS3ERR_ACCES`.
+pub fn permit_read(attrs: &FileAttributes, who: &Identity) -> Result<(), nfsstat3> {
+    of_kind(attrs, Requires::RegularFile)?;
+    if check_io(attrs, who, READ) || check(attrs, who, EXEC) {
+        Ok(())
+    } else {
+        Err(nfsstat3::NFS3ERR_ACCES)
+    }
+}
+
 /// Does `who` hold every bit in `want` on the object described by `attrs`?
 ///
 /// uid 0 passes read and write unconditionally; execute still needs at
@@ -462,6 +478,33 @@ mod tests {
             check_setattr(&ro_owner, &owner, false, None, None, true),
             Ok(())
         );
+    }
+
+    /// READ: read permission, the owner override, or execute permission.
+    #[test]
+    fn a_file_that_may_be_executed_may_be_read() {
+        let owner = who(1000, 100, &[]);
+        let stranger = who(2000, 200, &[]);
+        let root = who(0, 0, &[]);
+        let executable = attrs(FileType::RegularFile, 0o711, 1000, 100);
+        let readable = attrs(FileType::RegularFile, 0o644, 1000, 100);
+        let private = attrs(FileType::RegularFile, 0o700, 1000, 100);
+        let nothing = attrs(FileType::RegularFile, 0o000, 1000, 100);
+
+        assert_eq!(permit_read(&executable, &stranger), Ok(()));
+        assert_eq!(permit_read(&readable, &stranger), Ok(()));
+        assert_eq!(
+            permit_read(&private, &stranger),
+            Err(nfsstat3::NFS3ERR_ACCES)
+        );
+        assert_eq!(permit_read(&nothing, &owner), Ok(()));
+        assert_eq!(permit_read(&nothing, &root), Ok(()));
+        assert_eq!(
+            permit_read(&nothing, &stranger),
+            Err(nfsstat3::NFS3ERR_ACCES)
+        );
+        let dir = attrs(FileType::Directory, 0o755, 1000, 100);
+        assert_eq!(permit_read(&dir, &owner), Err(nfsstat3::NFS3ERR_ISDIR));
     }
 
     #[test]

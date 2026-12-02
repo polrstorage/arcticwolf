@@ -174,6 +174,20 @@ pub async fn require_io(
     Ok(attrs)
 }
 
+/// The gate of READ: [`attributes`] for a regular file, then
+/// [`perm::permit_read`], which lets a caller read a file it may only
+/// execute.
+pub async fn require_read(
+    backend: &dyn NfsBackend,
+    handle: &FileHandle,
+    cred: &Credentials,
+) -> Result<FileAttributes, nfsstat3> {
+    let attrs = attributes(backend, handle, Requires::RegularFile, ReadOnly::Serves).await?;
+    let who = identity_for(backend, handle, cred);
+    perm::permit_read(&attrs, &who)?;
+    Ok(attrs)
+}
+
 /// Owner for an object the caller is about to create.
 ///
 /// The daemon creates everything as its own uid, so CREATE / MKDIR /
