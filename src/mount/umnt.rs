@@ -27,7 +27,7 @@ pub fn handle(call: &rpc_call_msg, args_data: &[u8]) -> Result<BytesMut> {
     let dirpath = match MountMessage::deserialize_dirpath(args_data) {
         Ok(path) => path,
         Err(e) => {
-            info!("Failed to deserialize dirpath: {}", e);
+            debug!("Failed to deserialize dirpath: {}", e);
             // Even on error, return success (UMNT is idempotent)
             let reply = RpcMessage::create_null_reply(call.xid);
             return RpcMessage::serialize_reply(&reply);
