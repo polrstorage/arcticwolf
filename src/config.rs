@@ -42,6 +42,13 @@ pub struct ServerConfig {
     /// startup: [`DEFAULT_HANDLE_KEY_FILE`] when not given. Every handle is
     /// signed: the server does not start without the key.
     pub handle_key_file: Option<PathBuf>,
+    /// How many connections the server holds at once, all listeners
+    /// together, in place of the number it works out at startup from the
+    /// descriptor limit and the memory the process may use
+    /// (`startup::connection_budget`). At least
+    /// [`crate::startup::FEWEST_CONNECTIONS`]; the server refuses to start
+    /// with more than its descriptor limit allows.
+    pub max_connections: Option<usize>,
 }
 
 /// Where the handle key is read from when `handle_key_file` is not given.
@@ -284,6 +291,7 @@ impl Default for ServerConfig {
             nfs_port: 2049,
             mount_port: 0, // 0 = dynamic (OS-assigned)
             handle_key_file: None,
+            max_connections: None,
         }
     }
 }
@@ -395,6 +403,16 @@ impl Config {
             bail!(
                 "server.handle_key_file '{}' must be absolute",
                 path.display()
+            );
+        }
+
+        if let Some(max) = self.server.max_connections
+            && max < crate::startup::FEWEST_CONNECTIONS
+        {
+            bail!(
+                "server.max_connections = {max} is too few: the server needs at least {}, one \
+                 for each of its listeners (portmap, MOUNT, NFS)",
+                crate::startup::FEWEST_CONNECTIONS
             );
         }
 
@@ -863,6 +881,22 @@ path = "/srv/data"
         Ok(config)
     }
 
+    /// The example configuration loads and validates as shipped, and
+    /// with its commented `max_connections` line put in effect, which
+    /// sits in `[server]`.
+    #[test]
+    fn the_example_configuration_loads() {
+        let example = include_str!("../arcticwolf.example.toml");
+        let config = load_from_str(example).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.server.max_connections, None);
+        let line = "#   max_connections = 60\n";
+        assert_eq!(example.matches(line).count(), 1);
+        let set = load_from_str(&example.replace(line, "max_connections = 60\n")).unwrap();
+        set.validate().unwrap();
+        assert_eq!(set.server.max_connections, Some(60));
+    }
+
     #[test]
     fn test_load_rejects_typo_in_export_level_field() {
         // Inside `[[exports]]`, `ExportConfig` cannot carry
@@ -1274,6 +1308,27 @@ path = "/srv/data"
 
     /// What `handle_key` gives: the key from the file named, or the key
     /// file refused in plain words when it is missing or too short.
+    #[test]
+    fn max_connections_is_read_and_held_to_the_fewest_the_server_serves_with() {
+        let parsed: Config = toml::from_str(
+            "[server]\nmax_connections = 300\n[[exports]]\nname = \"/data\"\nuid = 1\n\
+             backend = \"local\"\npath = \"/srv\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.server.max_connections, Some(300));
+        assert!(parsed.validate().is_ok());
+        assert_eq!(Config::default().server.max_connections, None);
+        let mut few = parsed.clone();
+        few.server.max_connections = Some(2);
+        let refused = few.validate().unwrap_err().to_string();
+        assert!(
+            refused.contains("max_connections = 2 is too few"),
+            "{refused}"
+        );
+        few.server.max_connections = Some(3);
+        assert!(few.validate().is_ok());
+    }
+
     #[test]
     fn the_key_is_read_from_the_file_named() {
         let dir = tempfile::TempDir::new().unwrap();

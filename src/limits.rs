@@ -30,25 +30,53 @@
 //!
 //! A connection holds at most one record being read ([`MAX_RECORD`]);
 //! once a record is read whole it is let go, and the reply, for a READ
-//! about [`MAX_DATA`], is held, once, until the peer takes it. A
-//! connection told to close ends at once, but one executing a request,
-//! which finishes it first; the reply of one that succeeded is still
-//! written, abandoned only when the peer does not take it within five
-//! seconds of the close (`crate::rpc::connections`). So:
+//! about [`MAX_DATA`], is held, once, until the peer takes it. While a
+//! request executes, the copies made of its data count too: at most one
+//! connection makes the server hold `rpc::connections::CONNECTION_MEMORY`
+//! (four records of the longest and 256 KiB; a SYMLINK or a READ of the
+//! most), measured by `rpc::server`'s tests
+//! `what_one_executing_request_holds_at_most` and
+//! `what_one_connection_holds_at_most`. A connection told to close ends
+//! at once, but one executing a request, which finishes it first; the
+//! reply of one that succeeded is still written, abandoned only when the
+//! peer does not take it within five seconds of the close
+//! (`crate::rpc::connections`). So:
 //!
 //! - **Unproven connections** (whose peer has made no NFS call answered
 //!   NFS3_OK): at most 64 a listener (`MAX_UNPROVEN_CONNECTIONS`); about
 //!   64 MiB a listener, measured (`what_unproven_connections_hold_is_bounded`).
+//! - **All connections**, proven or not, of all listeners together: at
+//!   most the budget `crate::startup::connection_budget` sets, the smaller
+//!   of what the descriptor limit allows (keeping per connection the four
+//!   descriptors its request can hold in the backend,
+//!   `fsal::local::DESCRIPTORS_PER_REQUEST`) and what half the memory the
+//!   process may use allows at `CONNECTION_MEMORY` each, or
+//!   `[server] max_connections`. At 1024 descriptors and plenty of memory
+//!   that is 191; in the deployment's pod (512 MiB, 1,048,576
+//!   descriptors), 60. An export added at run time lowers it by what its
+//!   descriptor takes (`crate::startup::ConnectionPlan`). At the budget a
+//!   newcomer takes the place of the oldest unproven connection of any
+//!   listener, which closes at once; it is refused, counted and logged
+//!   when every open connection is proven, or when the spare places are
+//!   taken by connections still finishing a request. The backend never
+//!   runs out of descriptors because of connections, and connections hold
+//!   at most half the memory (unless `max_connections` says more, which
+//!   startup warns of). The memory read is the process's own cgroup's
+//!   limit (and the machine's): a lower limit set on a cgroup above it is
+//!   not seen, and the budget is then too high for it.
 //!
 //! What a hostile host still can do: a host that can prove connections
 //! (any host that reaches MOUNT and NFS can: MNT checks no client address
 //! here, and a GETATTR of the root it returns proves the connection) can
-//! open as many as the descriptor limit allows, and the backend, short of
-//! descriptors, then answers every client NFS3ERR_IO. A limit per
-//! address, or lists of clients, would stop that; neither is here.
+//! take every place in the budget and so keep new clients out, holding up
+//! to `CONNECTION_MEMORY` in each. A host that proves nothing cannot: at the
+//! budget its connections make room for newcomers. Neither can take
+//! descriptors from the backend nor cut off clients already connected. A
+//! limit per address, or lists of clients, would stop the first; neither
+//! is here.
 //!
 //! Known, and not bounded by this: a request executing in the backend
-//! keeps its connection until the backend returns, and READDIR or
+//! keeps its connection's place until the backend returns, and READDIR or
 //! READDIRPLUS with a huge count on a large directory is the long case a
 //! client can cause; the change to READDIR will bound it.
 //!

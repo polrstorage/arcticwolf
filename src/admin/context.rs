@@ -119,6 +119,11 @@ pub struct AdminContext {
     /// admin server also bumps the per-command counters here on every
     /// accepted request.
     pub metrics: Arc<Metrics>,
+    /// The connection budget as exports are added and removed: set by
+    /// `main.rs` once the budget is worked out, after the admin socket is
+    /// bound (it counts that descriptor). Unset, as in tests that do not
+    /// set it, exports are added and removed with no budget to keep.
+    pub connection_plan: std::sync::OnceLock<crate::startup::ConnectionPlan>,
 }
 
 impl AdminContext {
@@ -143,6 +148,7 @@ impl AdminContext {
             config,
             audit,
             metrics,
+            connection_plan: std::sync::OnceLock::new(),
         })
     }
 }

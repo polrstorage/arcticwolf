@@ -11,6 +11,7 @@ use serde_json::json;
 
 use crate::admin::{AdminContext, AdminResponse};
 use crate::config::ExportConfig;
+use crate::fsal::ExportRegistry;
 
 /// `exports add <config>` — add or pre-flight an export.
 pub fn handle(context: &AdminContext, config: &ExportConfig, dry_run: bool) -> AdminResponse {
@@ -29,6 +30,24 @@ pub fn handle(context: &AdminContext, config: &ExportConfig, dry_run: bool) -> A
             },
             Err(err) => AdminResponse::error(format!("exports add (dry-run): {err:#}")),
         };
+    }
+
+    // Each export holds its root open, a descriptor for good: the
+    // connection budget is lowered to what the descriptors then allow,
+    // and the export refused only when that would leave fewer than the
+    // connections open (`startup::ConnectionPlan`).
+    let plan = context.connection_plan.get();
+    let _changing = plan.map(|plan| plan.changing());
+    let exports = context.filesystem.list_exports().len() + 1;
+    if let Some(plan) = plan {
+        if let Err(err) = plan.room_for(exports) {
+            return AdminResponse::error(format!("exports add: {err:#}"));
+        }
+        let connections = plan.exports_now(exports);
+        tracing::info!(
+            "export {}: the server now holds at most {connections} connections",
+            config.name
+        );
     }
 
     match context.filesystem.add_export(config) {
@@ -53,7 +72,12 @@ pub fn handle(context: &AdminContext, config: &ExportConfig, dry_run: bool) -> A
                 },
             }
         }
-        Err(err) => AdminResponse::error(format!("exports add: {err:#}")),
+        Err(err) => {
+            if let Some(plan) = plan {
+                plan.exports_now(exports - 1);
+            }
+            AdminResponse::error(format!("exports add: {err:#}"))
+        }
     }
 }
 
@@ -61,7 +85,6 @@ pub fn handle(context: &AdminContext, config: &ExportConfig, dry_run: bool) -> A
 mod tests {
     use super::*;
     use crate::config::BackendConfig;
-    use crate::fsal::ExportRegistry;
 
     fn cfg(name: &str, uid: u32, path: std::path::PathBuf, read_only: bool) -> ExportConfig {
         ExportConfig {
@@ -129,6 +152,115 @@ mod tests {
             AdminResponse::Err { error } => panic!("add must succeed; got: {error}"),
         }
         assert_eq!(context.filesystem.list_exports().len(), 2);
+    }
+
+    /// The context with a connection plan as `main.rs` sets it: a limit
+    /// of 1024 descriptors, 20 open at startup with its one export, and a
+    /// budget of 191 connections.
+    fn planned() -> (
+        std::sync::Arc<AdminContext>,
+        tempfile::TempDir,
+        crate::admin::context::TestLogFilterGuard,
+        std::sync::Arc<crate::rpc::connections::ConnectionBudget>,
+    ) {
+        let (context, tmp, guard) = AdminContext::for_test();
+        let budget = crate::startup::budget_from(Some(1024), 20, None, None).unwrap();
+        assert_eq!(budget.connections, 191);
+        let connections = std::sync::Arc::new(crate::rpc::connections::ConnectionBudget::new(191));
+        let plan = crate::startup::ConnectionPlan::new(budget, 1, connections.clone());
+        context.connection_plan.set(plan).unwrap();
+        (context, tmp, guard, connections)
+    }
+
+    /// An export added at run time holds a descriptor more: it is taken,
+    /// and the connection budget lowered to what the descriptors then
+    /// allow; one removed raises it again.
+    #[test]
+    fn an_export_added_lowers_the_connection_budget() {
+        let (context, _tmp, _log_guard, connections) = planned();
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        for (at, dir) in dirs.iter().enumerate() {
+            let new = cfg(
+                &format!("/extra{at}"),
+                10 + at as u32,
+                dir.path().to_path_buf(),
+                false,
+            );
+            assert!(matches!(
+                handle(&context, &new, false),
+                AdminResponse::Ok { .. }
+            ));
+        }
+        // (1024 - 22 open - 8) / 5 - 8.
+        assert_eq!(connections.max(), 190);
+        let removed = crate::admin::commands::exports_remove::handle(
+            &context,
+            &crate::fsal::multi_export::ExportSelector::Uid(10),
+            false,
+        );
+        assert!(matches!(removed, AdminResponse::Ok { .. }));
+        assert_eq!(connections.max(), 191);
+    }
+
+    /// An export the filesystem refuses (its uid taken) gives back the
+    /// budget lowered for it. At a limit of 1023, one descriptor more
+    /// takes a connection: (1023 - 20 - 8) / 5 - 8 is 191, one fewer 190.
+    #[test]
+    fn an_export_refused_gives_the_budget_back() {
+        let (context, _tmp, _log_guard) = AdminContext::for_test();
+        let budget = crate::startup::budget_from(Some(1023), 20, None, None).unwrap();
+        let connections = std::sync::Arc::new(crate::rpc::connections::ConnectionBudget::new(191));
+        let plan = crate::startup::ConnectionPlan::new(budget, 1, connections.clone());
+        context.connection_plan.set(plan).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let taken = cfg("/extra", 1, dir.path().to_path_buf(), false);
+        assert!(matches!(
+            handle(&context, &taken, false),
+            AdminResponse::Err { .. }
+        ));
+        assert_eq!(connections.max(), 191);
+        let new = cfg("/extra", 10, dir.path().to_path_buf(), false);
+        assert!(matches!(
+            handle(&context, &new, false),
+            AdminResponse::Ok { .. }
+        ));
+        assert_eq!(connections.max(), 190);
+    }
+
+    /// An export is refused, saying why and what to raise, only when the
+    /// budget it leaves is below the connections open: with 191 open the
+    /// first is taken (the budget stays 191), the second refused, and
+    /// taken once fewer are open.
+    #[test]
+    fn an_export_is_refused_only_when_the_descriptors_cannot_take_it() {
+        let (context, _tmp, _log_guard, connections) = planned();
+        let open = connections.hold_places(191);
+        assert_eq!(open.len(), 191);
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let first = cfg("/extra0", 10, dirs[0].path().to_path_buf(), false);
+        assert!(matches!(
+            handle(&context, &first, false),
+            AdminResponse::Ok { .. }
+        ));
+        let second = cfg("/extra1", 11, dirs[1].path().to_path_buf(), false);
+        match handle(&context, &second, false) {
+            AdminResponse::Err { error } => assert_eq!(
+                error,
+                "exports add: the descriptor limit (RLIMIT_NOFILE Some(1024)) cannot take \
+                 another export: with 3 exports it leaves room for 190 connections, and 191 \
+                 are open (the server needs at least 3); raise the limit (LimitNOFILE=) and \
+                 restart, or remove an export"
+            ),
+            AdminResponse::Ok { data } => panic!("taken: {data}"),
+        }
+        assert_eq!(context.filesystem.list_exports().len(), 2);
+        assert_eq!(connections.max(), 191);
+        drop(open);
+        assert!(matches!(
+            handle(&context, &second, false),
+            AdminResponse::Ok { .. }
+        ));
+        assert_eq!(connections.max(), 190);
     }
 
     crate::test_volumes::volume_test! {

@@ -6,6 +6,7 @@
 use serde_json::json;
 
 use crate::admin::{AdminContext, AdminResponse};
+use crate::fsal::ExportRegistry;
 use crate::fsal::multi_export::ExportSelector;
 
 /// `exports remove <selector>` — remove or pre-flight a removal.
@@ -26,13 +27,21 @@ pub fn handle(context: &AdminContext, selector: &ExportSelector, dry_run: bool) 
     // `remove_export` returns (uid, name) derived from the same locked
     // snapshot that performs the swap, so there is no TOCTOU window
     // between a prefetch and the real mutation.
+    let plan = context.connection_plan.get();
+    let _changing = plan.map(|plan| plan.changing());
     match context.filesystem.remove_export(selector) {
-        Ok(removed) => AdminResponse::Ok {
-            data: json!({
-                "uid": removed.uid,
-                "name": removed.name,
-            }),
-        },
+        Ok(removed) => {
+            // Its root's descriptor is closed: the budget is raised again.
+            if let Some(plan) = plan {
+                plan.exports_now(context.filesystem.list_exports().len());
+            }
+            AdminResponse::Ok {
+                data: json!({
+                    "uid": removed.uid,
+                    "name": removed.name,
+                }),
+            }
+        }
         Err(err) => AdminResponse::error(format!("exports remove: {err:#}")),
     }
 }
@@ -40,7 +49,6 @@ pub fn handle(context: &AdminContext, selector: &ExportSelector, dry_run: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fsal::ExportRegistry;
 
     #[test]
     fn dry_run_returns_would_remove_without_mutating() {

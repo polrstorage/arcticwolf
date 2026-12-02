@@ -19,10 +19,32 @@ mount_port = 0
 #   client has not yet made an NFS call answered OK, closing the oldest
 #   of them past that; a connection with no whole request for six minutes
 #   is closed.
-# So a host that proves nothing can make the server hold about 64 MiB per
-# listener; a host that can prove connections (MNT checks no client
-# address) can open as many as the descriptor limit allows. A limit per
-# address, or lists of clients, would stop that; neither is here.
+# All listeners together hold at most max_connections connections. Without
+# it the server works the number out at startup and prints it with its
+# arithmetic: the smaller of
+#   (descriptor limit - descriptors open at startup - 8 kept aside) / 5
+#   descriptors a connection - 8 spare,
+# the descriptor limit raised to its hard value first (warned of, and the
+# soft one used, when it cannot be), and
+#   the memory the process may use (its own cgroup's limit, else the
+#   machine's; a lower limit on a cgroup above it is not seen) / 2 /
+#   4472832 bytes a connection (what one request of the most can make the
+#   server hold: four copies of 1 MiB + 4 KiB, and 256 KiB).
+# At 1024 descriptors with plenty of memory that is 191; in a pod limited
+# to 512 MiB, 60. An export added at run time (the admin "exports add")
+# holds a descriptor and lowers the number to what the descriptors then
+# allow; it is refused only when that would leave fewer than the
+# connections open. max_connections replaces the number: at least 3; the
+# server refuses to start with more than the descriptors allow, and warns
+# when it is more than the memory allows.
+#   max_connections = 60
+# At the limit a new connection takes the place of the oldest one whose
+# client has proven nothing, which closes at once; it is refused when every
+# one is proven. So a host that proves nothing can make the server hold
+# about 64 MiB per listener; a host that can prove connections (MNT checks
+# no client address) can take every place and keep new clients out, but
+# not take descriptors from the backend nor cut off connected clients. A
+# limit per address, or lists of clients, would stop that; neither is here.
 # PORTMAP SET and UNSET are refused to every caller, as rpcbind refuses
 # them to a caller that is not local; the server registers its own
 # programs at startup.

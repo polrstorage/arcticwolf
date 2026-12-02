@@ -18,7 +18,22 @@ static LIVE: AtomicIsize = AtomicIsize::new(0);
 fn live_add(size: usize, grows: bool) {
     let size = isize::try_from(size).unwrap_or(isize::MAX);
     let delta = if grows { size } else { -size };
-    LIVE.fetch_add(delta, Ordering::Relaxed);
+    let now = LIVE.fetch_add(delta, Ordering::Relaxed) + delta;
+    PEAK.fetch_max(now, Ordering::Relaxed);
+}
+
+/// The most [`LIVE`] has been since [`peak_reset`].
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+
+/// Starts measuring the most the process holds from what it holds now.
+pub(crate) fn peak_reset() {
+    PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// The most the process has held, all threads together, since
+/// [`peak_reset`].
+pub(crate) fn peak_bytes() -> isize {
+    PEAK.load(Ordering::Relaxed)
 }
 
 /// Bytes the process has allocated and not freed, all threads together.
@@ -124,5 +139,10 @@ mod tests {
             live_bytes() - before
         );
         drop(held);
+        // The peak keeps what was held.
+        peak_reset();
+        let base = live_bytes();
+        drop(std::hint::black_box(vec![1u8; 32 << 20]));
+        assert!(peak_bytes() - base >= (32 << 20), "{}", peak_bytes() - base);
     }
 }

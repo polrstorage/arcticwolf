@@ -141,9 +141,557 @@ pub fn clear_umask() {
     rustix::process::umask(rustix::fs::Mode::empty());
 }
 
+/// Admin connections served at once (`admin::server`): the rest wait in
+/// the socket's backlog, or are closed.
+pub const ADMIN_CONNECTIONS: usize = 4;
+
+/// Descriptors kept beside the connections, their requests and those
+/// open once startup is done: the admin connections, and four for what
+/// the runtime or a log opens later. An export added at run time is not
+/// in it: it holds its root open, and the budget is worked out again
+/// with that descriptor counted ([`ConnectionPlan`]).
+pub const DESCRIPTOR_HEADROOM: usize = ADMIN_CONNECTIONS + 4;
+
+/// The fewest connections the server can serve with: one for each of its
+/// three listeners (portmap, MOUNT, NFS), which a client mounting uses.
+pub const FEWEST_CONNECTIONS: usize = 3;
+
+/// The share of the memory the process may use that connections may
+/// hold at worst: the rest is for the backend, the runtime, and a
+/// request's passing copies.
+pub const MEMORY_SHARE_DIVISOR: u64 = 2;
+
+/// The connection budget, and what it was worked out from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// The descriptor limit (`RLIMIT_NOFILE`), raised to its hard value;
+    /// `None` when unlimited.
+    pub limit: Option<u64>,
+    /// The descriptors open once startup had opened all it opens: the
+    /// listeners, the admin socket, each export's held root, the audit
+    /// log, the runtime's own, standard streams.
+    pub open: usize,
+    /// The connections the descriptors allow.
+    pub by_descriptors: usize,
+    /// The memory the process may use, in bytes, when known.
+    pub memory: Option<u64>,
+    /// The connections the memory allows.
+    pub by_memory: usize,
+    /// `[server] max_connections`, when set.
+    pub configured: Option<usize>,
+    /// How many connections the server may hold at once.
+    pub connections: usize,
+}
+
+impl std::fmt::Display for Budget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let per_connection = 1 + crate::fsal::local::DESCRIPTORS_PER_REQUEST;
+        let spare = crate::rpc::connections::SPARE_CONNECTIONS;
+        let bytes = crate::rpc::connections::CONNECTION_MEMORY;
+        write!(
+            f,
+            "at most {} at once, all listeners together",
+            self.connections
+        )?;
+        match self.configured {
+            Some(_) => write!(f, " ([server] max_connections)")?,
+            None => write!(f, ", the smaller of")?,
+        }
+        match self.limit {
+            Some(limit) => write!(
+                f,
+                "; descriptors allow {}: (limit {limit} - {} open - {DESCRIPTOR_HEADROOM} kept \
+                 aside) / {per_connection} a connection - {spare} spare",
+                self.by_descriptors, self.open
+            )?,
+            None => write!(f, "; descriptors: unlimited")?,
+        }
+        match self.memory {
+            Some(memory) => write!(
+                f,
+                "; memory allows {}: {memory} bytes / {MEMORY_SHARE_DIVISOR} / {bytes} a \
+                 connection",
+                self.by_memory
+            ),
+            None => write!(f, "; memory: unknown"),
+        }
+    }
+}
+
+/// Raises this process's soft descriptor limit to its hard one, as
+/// NFS-Ganesha does at startup (src/FSAL/commonlib.c): the budget comes
+/// from it, and memory now bounds the connections too.
+///
+/// A refusal is no reason not to start: as Ganesha does, it is warned of
+/// (the warning returned, for where startup warnings go) and the soft
+/// limit stays.
+pub fn raise_descriptor_limit() -> Option<String> {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let mut limit = getrlimit(Resource::Nofile);
+    if limit.current == limit.maximum {
+        return None;
+    }
+    let soft = limit.current;
+    limit.current = limit.maximum;
+    setrlimit(Resource::Nofile, limit).err().map(|error| {
+        format!(
+            "could not raise the descriptor limit (RLIMIT_NOFILE) from {soft:?} to its hard \
+             limit {:?}: {error}; the connection budget is worked out from {soft:?}",
+            limit.maximum
+        )
+    })
+}
+
+/// How many connections the server may hold at once, all listeners
+/// together, worked out once startup has opened all it opens: the
+/// smaller of what the descriptors allow ([`by_descriptors`]) and what
+/// the memory allows ([`by_memory`]), or `configured`
+/// (`[server] max_connections`) in their place, which may not pass what
+/// the descriptors allow. The soft descriptor limit is raised to the hard
+/// one first. Fails, saying why, when the result is below
+/// [`FEWEST_CONNECTIONS`]. nfsd needs no such budget: its sockets take no
+/// descriptors, and its memory per connection is its threads'.
+///
+/// Also the warnings to print where startup warnings go: the limit that
+/// could not be raised, and a `max_connections` above what the memory
+/// allows (accepted: the operator knows the site).
+pub fn connection_budget(configured: Option<usize>) -> Result<(Budget, Vec<String>)> {
+    let mut warnings: Vec<String> = raise_descriptor_limit().into_iter().collect();
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    // The directory read is itself one descriptor, not counted.
+    let open = std::fs::read_dir("/proc/self/fd")
+        .context("counting the descriptors open at startup in /proc/self/fd")?
+        .count()
+        .saturating_sub(1);
+    let memory = memory_limit();
+    let budget = budget_from(limit, open, memory, configured)?;
+    warnings.extend(budget.memory_warning());
+    Ok((budget, warnings))
+}
+
+impl Budget {
+    /// The warning for a `max_connections` above what the memory allows.
+    pub fn memory_warning(&self) -> Option<String> {
+        let configured = self.configured?;
+        (configured > self.by_memory).then(|| {
+            format!(
+                "[server] max_connections = {configured} is more than the memory the process \
+                 may use allows: {} ({} bytes / {MEMORY_SHARE_DIVISOR} / {} a connection); the \
+                 server holds {configured}",
+                self.by_memory,
+                self.memory.unwrap_or_default(),
+                crate::rpc::connections::CONNECTION_MEMORY
+            )
+        })
+    }
+
+    /// How many connections the server may hold when `extra` descriptors
+    /// more than at startup are held for good (exports added at run time;
+    /// fewer, removed): the descriptors' number worked out again, and the
+    /// memory's or `max_connections` as at startup.
+    pub fn with_more_open(&self, extra: isize) -> usize {
+        let open = self.open.saturating_add_signed(extra);
+        let by_descriptors = by_descriptors(self.limit, open);
+        match self.configured {
+            Some(configured) => configured.min(by_descriptors),
+            None => by_descriptors.min(self.by_memory),
+        }
+    }
+}
+
+/// The connection budget as exports are added and removed at run time:
+/// each export holds its root open, a descriptor for good, so what the
+/// descriptors allow is worked out again from the startup reading with
+/// the exports counted then and now. An export is refused only when the
+/// budget would fall below the connections open, or below
+/// [`FEWEST_CONNECTIONS`]; otherwise it is taken and the budget lowered
+/// (or, for a removal, raised again up to what startup allowed).
+#[derive(Debug)]
+pub struct ConnectionPlan {
+    /// Held from the count of the exports to the change made: two admin
+    /// connections adding at once count each other's export.
+    changing: std::sync::Mutex<()>,
+    budget: Budget,
+    exports_at_start: usize,
+    connections: std::sync::Arc<crate::rpc::connections::ConnectionBudget>,
+}
+
+impl ConnectionPlan {
+    pub fn new(
+        budget: Budget,
+        exports_at_start: usize,
+        connections: std::sync::Arc<crate::rpc::connections::ConnectionBudget>,
+    ) -> Self {
+        Self {
+            changing: std::sync::Mutex::new(()),
+            budget,
+            exports_at_start,
+            connections,
+        }
+    }
+
+    fn allowed(&self, exports: usize) -> usize {
+        let extra = exports as isize - self.exports_at_start as isize;
+        self.budget.with_more_open(extra)
+    }
+
+    /// Held while exports are counted and changed.
+    pub fn changing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.changing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `exports` in all leave room for the connections open and
+    /// the fewest the server serves with: the budget they allow, or the
+    /// refusal, saying why and what to raise.
+    pub fn room_for(&self, exports: usize) -> Result<usize> {
+        let allowed = self.allowed(exports);
+        let open = self.connections.open();
+        let needed = open.max(FEWEST_CONNECTIONS);
+        if allowed < needed {
+            anyhow::bail!(
+                "the descriptor limit (RLIMIT_NOFILE {:?}) cannot take another export: with \
+                 {exports} exports it leaves room for {allowed} connections, and {open} are \
+                 open (the server needs at least {FEWEST_CONNECTIONS}); raise the limit \
+                 (LimitNOFILE=) and restart, or remove an export",
+                self.budget.limit
+            );
+        }
+        Ok(allowed)
+    }
+
+    /// Sets the budget to what `exports` in all allow: before an export
+    /// is added (after [`Self::room_for`]), lower; after one is removed,
+    /// higher again.
+    pub fn exports_now(&self, exports: usize) -> usize {
+        let allowed = self.allowed(exports);
+        self.connections.set_max(allowed);
+        allowed
+    }
+}
+
+/// [`connection_budget`] from its readings.
+pub fn budget_from(
+    limit: Option<u64>,
+    open: usize,
+    memory: Option<u64>,
+    configured: Option<usize>,
+) -> Result<Budget> {
+    let by_descriptors = by_descriptors(limit, open);
+    let by_memory = memory.map_or(usize::MAX, by_memory);
+    let connections = match configured {
+        Some(configured) if configured > by_descriptors => anyhow::bail!(
+            "[server] max_connections = {configured} is more than the descriptor limit \
+             (RLIMIT_NOFILE) allows: {by_descriptors}; raise the limit (LimitNOFILE=) or \
+             lower max_connections"
+        ),
+        Some(configured) => configured,
+        None => by_descriptors.min(by_memory),
+    };
+    if connections < FEWEST_CONNECTIONS {
+        anyhow::bail!(
+            "the server can hold only {connections} connections, and needs at least \
+             {FEWEST_CONNECTIONS}: descriptors allow {by_descriptors} (limit {limit:?}, \
+             {open} open at startup, {DESCRIPTOR_HEADROOM} kept aside), memory allows \
+             {by_memory} ({memory:?} bytes); raise the descriptor limit (ulimit -n, \
+             LimitNOFILE=) or the memory limit"
+        );
+    }
+    Ok(Budget {
+        limit,
+        open,
+        by_descriptors,
+        memory,
+        by_memory,
+        configured,
+        connections,
+    })
+}
+
+/// The connections a soft limit of `limit` descriptors (`None`:
+/// unlimited) allows with `open` open: C + k*C + open + headroom <= limit,
+/// each connection taking its socket and what its request can hold in the
+/// backend (`fsal::local::DESCRIPTORS_PER_REQUEST`, k), less the spare
+/// ones that may be open while connections closed for the budget end
+/// (`rpc::connections::SPARE_CONNECTIONS`).
+pub fn by_descriptors(limit: Option<u64>, open: usize) -> usize {
+    let Some(limit) = limit else {
+        return usize::MAX;
+    };
+    let per_connection = 1 + crate::fsal::local::DESCRIPTORS_PER_REQUEST;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    (limit.saturating_sub(open + DESCRIPTOR_HEADROOM) / per_connection)
+        .saturating_sub(crate::rpc::connections::SPARE_CONNECTIONS)
+}
+
+/// The connections `memory` bytes allow: 1/[`MEMORY_SHARE_DIVISOR`] of
+/// it, at the most one connection can make the server hold
+/// (`rpc::connections::CONNECTION_MEMORY`).
+pub fn by_memory(memory: u64) -> usize {
+    let per_connection = crate::rpc::connections::CONNECTION_MEMORY as u64;
+    usize::try_from(memory / MEMORY_SHARE_DIVISOR / per_connection).unwrap_or(usize::MAX)
+}
+
+/// The memory this process may use, in bytes: its cgroup's limit (v2
+/// `memory.max`, v1 `memory.limit_in_bytes`) where there is one, and no
+/// more than the machine's memory (`MemTotal`). Only the process's own
+/// cgroup is read: a lower limit on a cgroup above it (a pod's, around a
+/// container's) is not seen, and the budget is then too high for it.
+pub fn memory_limit() -> Option<u64> {
+    let read = |path: String| std::fs::read_to_string(path).ok();
+    let cgroups = read("/proc/self/cgroup".to_string()).unwrap_or_default();
+    let v2 = cgroup_path(&cgroups, "0::").and_then(|path| {
+        read(format!("/sys/fs/cgroup{path}/memory.max"))
+            .or_else(|| read("/sys/fs/cgroup/memory.max".to_string()))
+    });
+    let v1 = cgroup_path(&cgroups, ":memory:").and_then(|path| {
+        read(format!("/sys/fs/cgroup/memory{path}/memory.limit_in_bytes"))
+            .or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes".to_string()))
+    });
+    memory_from(v2, v1, read("/proc/meminfo".to_string()))
+}
+
+/// The path of the cgroup whose line in `/proc/self/cgroup` holds `tag`.
+fn cgroup_path<'a>(cgroups: &'a str, tag: &str) -> Option<&'a str> {
+    cgroups.lines().find_map(|line| {
+        let at = line.find(tag)?;
+        line.get(at + tag.len()..)
+    })
+}
+
+/// [`memory_limit`] from what the files read say: a cgroup v2
+/// `memory.max` ("max" when unlimited), a v1 `memory.limit_in_bytes` (a
+/// value near 2^63 when unlimited), and `/proc/meminfo`.
+pub fn memory_from(v2: Option<String>, v1: Option<String>, meminfo: Option<String>) -> Option<u64> {
+    const V1_UNLIMITED: u64 = 1 << 62;
+    let v2 = v2.and_then(|value| value.trim().parse::<u64>().ok());
+    let v1 = v1
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&value| value < V1_UNLIMITED);
+    let total = meminfo.and_then(|meminfo| {
+        let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        kib.checked_mul(1024)
+    });
+    [v2, v1, total].into_iter().flatten().min()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::connections::ConnectionBudget;
+    use std::sync::Arc;
+
+    /// What 512 MiB, the deployment pod's limit, allows: half of it at
+    /// `CONNECTION_MEMORY` a connection.
+    const POD_MEMORY_ALLOWS: usize = 60;
+
+    /// An export added at run time lowers the budget by what its
+    /// descriptor takes from the descriptors' number, and one removed
+    /// raises it again; an export is refused only when the budget would
+    /// fall below the connections open or the fewest the server serves
+    /// with, saying what to raise.
+    #[test]
+    fn an_export_added_shrinks_the_budget_and_is_refused_only_below_what_is_open() {
+        // (1024 - 20 open - 8) / 5 - 8: 191; each descriptor more is a
+        // fifth of a connection.
+        let budget = budget_from(Some(1024), 20, None, None).unwrap();
+        assert_eq!(budget.with_more_open(0), 191);
+        assert_eq!(budget.with_more_open(1), 191);
+        assert_eq!(budget.with_more_open(2), 190);
+        assert_eq!(budget.with_more_open(6), 190);
+        assert_eq!(budget.with_more_open(7), 189);
+        assert_eq!(budget.with_more_open(-20), 195);
+        let held = budget_from(Some(1024), 20, Some(64 << 30), Some(100)).unwrap();
+        assert_eq!(
+            held.with_more_open(500),
+            91,
+            "the descriptors' number, if lower"
+        );
+        assert_eq!(held.with_more_open(1), 100);
+        let by_memory = budget_from(Some(1024), 20, Some(512 << 20), None).unwrap();
+        assert_eq!(by_memory.with_more_open(1), POD_MEMORY_ALLOWS);
+
+        let connections = Arc::new(ConnectionBudget::new(191));
+        let plan = ConnectionPlan::new(budget, 1, connections.clone());
+        let _changing = plan.changing();
+        assert_eq!(plan.room_for(3).unwrap(), 190);
+        assert_eq!(connections.max(), 191, "room_for changes nothing");
+        assert_eq!(plan.exports_now(8), 189);
+        assert_eq!(connections.max(), 189);
+        assert_eq!(plan.exports_now(1), 191, "removed, raised again");
+        assert_eq!(connections.max(), 191);
+        // Room for 3 is left with (1024 - 20 - 8 - x) / 5 - 8 >= 3: 941
+        // exports more at most.
+        assert_eq!(plan.room_for(942).unwrap(), 3);
+        let refused = plan.room_for(947).unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            "the descriptor limit (RLIMIT_NOFILE Some(1024)) cannot take another export: \
+             with 947 exports it leaves room for 2 connections, and 0 are open (the server \
+             needs at least 3); raise the limit (LimitNOFILE=) and restart, or remove an \
+             export"
+        );
+    }
+
+    /// With connections open, an export is taken as long as the budget
+    /// stays at or above them, and refused past that.
+    #[test]
+    fn an_export_is_refused_when_the_budget_would_fall_below_the_connections_open() {
+        let budget = budget_from(Some(1024), 20, None, None).unwrap();
+        let connections = Arc::new(ConnectionBudget::new(191));
+        let slots = connections.hold_places(10);
+        assert_eq!(slots.len(), 10);
+        let plan = ConnectionPlan::new(budget, 1, connections.clone());
+        // 10 connections: (996 - x) / 5 - 8 >= 10 holds up to x = 906.
+        assert_eq!(plan.room_for(907).unwrap(), 10);
+        let refused = plan.room_for(908).unwrap_err().to_string();
+        assert!(
+            refused.contains("leaves room for 9 connections, and 10 are open"),
+            "{refused}"
+        );
+        drop(slots);
+        assert_eq!(plan.room_for(908).unwrap(), 9);
+    }
+
+    #[test]
+    fn the_budget_is_the_smaller_of_what_descriptors_and_memory_allow() {
+        // (1024 - 20 open - 8 kept aside) / 5 a connection - 8 spare.
+        assert_eq!(by_descriptors(Some(1024), 20), 191);
+        assert_eq!(by_descriptors(Some(83), 20), 3);
+        assert_eq!(by_descriptors(Some(10), 20), 0);
+        assert_eq!(by_descriptors(None, 20), usize::MAX);
+        // 512 MiB, half of it, at CONNECTION_MEMORY a connection.
+        let per = crate::rpc::connections::CONNECTION_MEMORY as u64;
+        assert_eq!(by_memory(512 << 20), ((256 << 20) / per) as usize);
+        assert_eq!(by_memory(512 << 20), POD_MEMORY_ALLOWS);
+
+        let pod = budget_from(Some(1_048_576), 20, Some(512 << 20), None).unwrap();
+        assert_eq!(
+            (pod.by_descriptors, pod.by_memory, pod.connections),
+            (209_701, POD_MEMORY_ALLOWS, POD_MEMORY_ALLOWS)
+        );
+        assert_eq!(pod.memory_warning(), None);
+        let plenty = budget_from(Some(1024), 20, Some(64 << 30), None).unwrap();
+        assert_eq!(plenty.connections, 191);
+        let most = budget_from(Some(1024), 20, None, Some(191)).unwrap();
+        assert_eq!(most.connections, 191, "as many as the descriptors allow");
+        let set = budget_from(Some(1024), 20, Some(512 << 20), Some(POD_MEMORY_ALLOWS)).unwrap();
+        assert_eq!(set.connections, POD_MEMORY_ALLOWS);
+        assert_eq!(set.memory_warning(), None);
+        let above = budget_from(Some(1024), 20, Some(512 << 20), Some(150)).unwrap();
+        assert_eq!(above.connections, 150, "more than memory allows, held");
+        assert_eq!(
+            above.memory_warning().unwrap(),
+            format!(
+                "[server] max_connections = 150 is more than the memory the process may use \
+                 allows: {POD_MEMORY_ALLOWS} ({} bytes / 2 / {per} a connection); the server \
+                 holds 150",
+                512u64 << 20
+            )
+        );
+        let too_many = budget_from(Some(1024), 20, None, Some(192)).unwrap_err();
+        assert!(
+            too_many
+                .to_string()
+                .contains("max_connections = 192 is more"),
+            "{too_many}"
+        );
+        let low = budget_from(Some(82), 20, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(low.contains("only 2 connections"), "{low}");
+        assert!(
+            budget_from(None, 20, Some(1 << 20), None).is_err(),
+            "memory too small"
+        );
+        assert!(budget_from(None, 20, None, Some(2)).is_err());
+        assert_eq!(budget_from(None, 20, None, Some(3)).unwrap().connections, 3);
+
+        assert_eq!(
+            plenty.to_string(),
+            format!(
+                "at most 191 at once, all listeners together, the smaller of; descriptors \
+                 allow 191: (limit 1024 - 20 open - 8 kept aside) / 5 a connection - 8 \
+                 spare; memory allows {}: {} bytes / 2 / {per} a connection",
+                by_memory(64 << 30),
+                64u64 << 30
+            )
+        );
+        assert!(set.to_string().contains("([server] max_connections)"));
+        assert_eq!(
+            budget_from(None, 20, None, Some(3))
+                .unwrap()
+                .memory_warning(),
+            None,
+            "memory unknown"
+        );
+        let unknown = budget_from(None, 20, None, None).unwrap().to_string();
+        assert!(unknown.contains("descriptors: unlimited") && unknown.contains("memory: unknown"));
+    }
+
+    #[test]
+    fn the_memory_is_the_cgroups_limit_and_no_more_than_the_machines() {
+        let meminfo = Some("MemTotal:        8000000 kB\nMemFree: 1 kB\n".to_string());
+        let total = 8_000_000 * 1024;
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(
+            memory_from(some("536870912\n"), None, meminfo.clone()),
+            Some(536_870_912)
+        );
+        assert_eq!(
+            memory_from(some("max\n"), None, meminfo.clone()),
+            Some(total)
+        );
+        assert_eq!(
+            memory_from(None, some("268435456"), meminfo.clone()),
+            Some(268_435_456)
+        );
+        assert_eq!(
+            memory_from(None, some("9223372036854771712"), meminfo.clone()),
+            Some(total),
+            "v1 unlimited"
+        );
+        assert_eq!(
+            memory_from(None, some("4611686018427387904"), None),
+            None,
+            "v1 at 2^62: unlimited"
+        );
+        assert_eq!(
+            memory_from(None, some("4611686018427387903"), None),
+            Some(4_611_686_018_427_387_903)
+        );
+        assert_eq!(
+            memory_from(some("99999999999999"), None, meminfo),
+            Some(total)
+        );
+        assert_eq!(memory_from(None, None, None), None);
+        assert_eq!(
+            cgroup_path("0::/kubepods/pod1\n", "0::"),
+            Some("/kubepods/pod1")
+        );
+        assert_eq!(cgroup_path("3:memory:/x\n0::/\n", ":memory:"), Some("/x"));
+        assert_eq!(cgroup_path("0::/\n", ":memory:"), None);
+        assert!(memory_limit().is_some());
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// The soft descriptor limit is raised to the hard one.
+    fn the_descriptor_limit_is_raised_to_the_hard_one(_alone) {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        let mut limit = getrlimit(Resource::Nofile);
+        let hard = limit.maximum;
+        limit.current = Some(256);
+        setrlimit(Resource::Nofile, limit).unwrap();
+        assert_eq!(raise_descriptor_limit(), None);
+        assert_eq!(getrlimit(Resource::Nofile).current, hard);
+        let (budget, warnings) = connection_budget(None).unwrap();
+        assert_eq!(budget.limit, hard);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    }
     use crate::config::{ExportConfig, Handles, ServerConfig};
     use crate::test_volumes::volume_test;
     use std::path::Path;
