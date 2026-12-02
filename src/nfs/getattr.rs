@@ -75,7 +75,7 @@ pub async fn handle_getattr(
 mod tests {
     use super::*;
     use crate::fsal::BackendConfig;
-    use crate::fsal::name::{checked_entry, checked_lookup};
+    use crate::fsal::name::checked_lookup;
     use tempfile::TempDir;
 
     #[tokio::test]

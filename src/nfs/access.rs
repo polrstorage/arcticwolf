@@ -106,7 +106,7 @@ pub async fn handle_access(
 mod tests {
     use super::super::perm::{ACCESS3_LOOKUP, ACCESS3_MODIFY, ACCESS3_READ};
     use super::*;
-    use crate::fsal::name::{checked_entry, checked_lookup};
+    use crate::fsal::name::checked_lookup;
     use crate::fsal::{BackendConfig, Filesystem};
     use std::fs;
     use tempfile::TempDir;

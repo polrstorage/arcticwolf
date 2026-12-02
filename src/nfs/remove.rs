@@ -116,7 +116,7 @@ mod tests {
     use super::*;
     use crate::fsal::faulty::{FaultyBackend, Op};
     use crate::fsal::local::LocalFilesystem;
-    use crate::fsal::name::{checked_entry, checked_lookup};
+    use crate::fsal::name::checked_lookup;
     use crate::fsal::{FileHandle, Filesystem};
     use crate::protocol::v3::nfs::{fhandle3, filename3};
     use std::fs;
