@@ -371,9 +371,11 @@ impl NfsMessage {
         Ok(BytesMut::from(&buf[..]))
     }
 
-    /// Convert FSAL FileAttributes to NFS fattr3
-    ///
-    /// Maps our internal file attributes representation to the NFSv3 wire format
+    /// Convert FSAL FileAttributes to NFS fattr3: the one place that is
+    /// done, for every procedure. Each field is the FSAL's own: `mode` is
+    /// already its permission bits alone, and `rdev` its major and minor,
+    /// which go out as `specdata1` and `specdata2` (here one `uint64`,
+    /// major in its high word: the same eight bytes on the wire).
     pub fn fsal_to_fattr3(attrs: &fsal::FileAttributes) -> fattr3 {
         // Convert FileType to ftype3
         let ftype = match attrs.ftype {

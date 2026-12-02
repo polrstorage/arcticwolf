@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, warn};
@@ -247,15 +247,21 @@ impl LocalFilesystem {
     fn metadata_to_attr(&self, metadata: &fs::Metadata) -> FileAttributes {
         let ftype = ftype_of(metadata.file_type());
 
+        // `st_rdev` is one `dev_t`, which glibc and the kernel pack in
+        // their own way: its major and minor are what a client is told.
+        // Anything but a device has none, and its `st_rdev` is 0.
+        let rdev = metadata.rdev();
+
         FileAttributes {
             ftype,
-            mode: metadata.permissions().mode(),
+            // The file type is `ftype`, and nothing of it is in the mode.
+            mode: metadata.mode() & 0o7777,
             nlink: metadata.nlink() as u32,
             uid: metadata.uid(),
             gid: metadata.gid(),
             size: metadata.len(),
             used: metadata.blocks() * 512, // blocks are typically 512 bytes
-            rdev: (metadata.rdev() as u32, 0),
+            rdev: (rustix::fs::major(rdev), rustix::fs::minor(rdev)),
             fsid: metadata.dev(),
             fileid: metadata.ino(),
             atime: FileTime {
@@ -981,6 +987,7 @@ mod tests {
     use super::*;
     use crate::fsal::name::{checked_entry, checked_lookup};
     use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use tempfile::TempDir;
 

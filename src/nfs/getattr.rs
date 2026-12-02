@@ -214,4 +214,113 @@ mod tests {
             );
         }
     }
+
+    /// Every field of the `fattr3` GETATTR sends, against the object
+    /// itself, for an object of each type: `mode` is the permission bits
+    /// alone (RFC 1813 2.5), and `rdev` the device's major and minor as
+    /// `specdata1` and `specdata2` (the high and the low word of the
+    /// `uint64` here). The devices have a major and a minor that a packed
+    /// `dev_t` would not keep apart.
+    #[tokio::test]
+    async fn every_field_of_the_attributes_is_the_objects_own() {
+        use crate::fsal::Filesystem;
+        use crate::protocol::v3::nfs::{GETATTR3args, fattr3, fhandle3, ftype3};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use xdr_codec::{Pack, Unpack};
+
+        let temp_dir = TempDir::new().unwrap();
+        let path = |name: &str| temp_dir.path().join(name);
+        std::fs::write(path("file"), b"some data").unwrap();
+        std::fs::set_permissions(path("file"), PermissionsExt::from_mode(0o4751)).unwrap();
+        std::fs::create_dir(path("dir")).unwrap();
+        std::fs::set_permissions(path("dir"), PermissionsExt::from_mode(0o1777)).unwrap();
+        std::os::unix::fs::symlink("file", path("link")).unwrap();
+        std::os::unix::net::UnixListener::bind(path("socket")).unwrap();
+        let node = |name: &str, kind, mode, dev| {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &path(name),
+                kind,
+                rustix::fs::Mode::from_raw_mode(mode),
+                dev,
+            )
+            .unwrap()
+        };
+        node("fifo", rustix::fs::FileType::Fifo, 0o2640, 0);
+        let (chr, blk) = ((4, 300), (259, 70_000));
+        node(
+            "chr",
+            rustix::fs::FileType::CharacterDevice,
+            0o620,
+            rustix::fs::makedev(chr.0, chr.1),
+        );
+        node(
+            "blk",
+            rustix::fs::FileType::BlockDevice,
+            0o660,
+            rustix::fs::makedev(blk.0, blk.1),
+        );
+        // The modes they were made with, whatever the umask took away.
+        for (name, mode) in [("fifo", 0o2640), ("chr", 0o620), ("blk", 0o660)] {
+            std::fs::set_permissions(path(name), PermissionsExt::from_mode(mode)).unwrap();
+        }
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let root = fs.root_file_handle();
+
+        // Each with its type, its device, and the mode it was made with,
+        // set-id and sticky bits included (a socket's is the umask's).
+        let objects = [
+            ("file", ftype3::NF3REG, (0, 0), Some(0o4751)),
+            ("dir", ftype3::NF3DIR, (0, 0), Some(0o1777)),
+            ("link", ftype3::NF3LNK, (0, 0), Some(0o777)),
+            ("socket", ftype3::NF3SOCK, (0, 0), None),
+            ("fifo", ftype3::NF3FIFO, (0, 0), Some(0o2640)),
+            ("chr", ftype3::NF3CHR, chr, Some(0o620)),
+            ("blk", ftype3::NF3BLK, blk, Some(0o660)),
+        ];
+        for (name, type_, (major, minor), mode) in objects {
+            let handle = fs.lookup(&root, &checked_lookup(name)).await.unwrap();
+            let mut args = Vec::new();
+            GETATTR3args {
+                object: fhandle3(handle),
+            }
+            .pack(&mut args)
+            .unwrap();
+            let reply = handle_getattr(1, &args, fs.as_ref(), &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(reply[24..28], [0, 0, 0, 0], "{name}: NFS3_OK");
+            let mut body = std::io::Cursor::new(&reply[28..]);
+            let sent = fattr3::unpack(&mut body).unwrap().0;
+            assert_eq!(body.position() as usize, reply.len() - 28, "{name}");
+
+            let meta = std::fs::symlink_metadata(path(name)).unwrap();
+            let time = |seconds: i64, nseconds: i64| crate::protocol::v3::nfs::nfstime3 {
+                seconds: seconds as u32,
+                nseconds: nseconds as u32,
+            };
+            let expected = fattr3 {
+                type_,
+                mode: meta.mode() & 0o7777,
+                nlink: meta.nlink() as u32,
+                uid: meta.uid(),
+                gid: meta.gid(),
+                size: meta.size(),
+                used: meta.blocks() * 512,
+                rdev: (u64::from(major) << 32) | u64::from(minor),
+                fsid: meta.dev(),
+                fileid: meta.ino(),
+                atime: time(meta.atime(), meta.atime_nsec()),
+                mtime: time(meta.mtime(), meta.mtime_nsec()),
+                ctime: time(meta.ctime(), meta.ctime_nsec()),
+            };
+            assert_eq!(sent, expected, "{name}");
+            if let Some(mode) = mode {
+                assert_eq!(sent.mode, mode, "{name}");
+            }
+        }
+    }
 }

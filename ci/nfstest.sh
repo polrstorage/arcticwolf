@@ -312,6 +312,27 @@ cmd_verify() {
   expect_owner "${d}/dangle" "1000:${ugid}"
   echo "permission checks behave as expected on /data"
 
+  # The attributes the client is sent back, as a program on the client
+  # sees them: a device node's major and minor. Only what coreutils and
+  # uutils agree on: `stat -c` with %F %t %T, compared with a local file.
+  log "Verify the attributes a client sees"
+  local a=/mnt/nfs_data/attrs
+  sudo rm -rf "${a}"
+  sudo mkdir -m 0777 "${a}"
+  expect_stat() {
+    local got
+    got=$(stat -c "$2" "$1")
+    if [ "${got}" != "$3" ]; then
+      echo "FAILURE: stat -c '$2' $1 is '${got}', expected '$3'" >&2
+      exit 1
+    fi
+  }
+  # A device node: its major and minor as the local /dev/null has them.
+  sudo mknod "${a}/null" c 1 3
+  expect_stat "${a}/null" '%F %t %T' "$(stat -c '%F %t %T' /dev/null)"
+  sudo rm -rf "${a}"
+  echo "attributes are seen as a client expects"
+
   log "Verify root squash on /scratch"
   sudo mkdir -p /mnt/nfs_scratch
   sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/scratch" /mnt/nfs_scratch
