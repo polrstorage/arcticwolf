@@ -125,15 +125,14 @@ pub async fn handle_lookup(
         }
     };
 
-    // Get attributes for the directory (optional but recommended)
+    // The directory's attributes, which are a `post_op_attr` (RFC 1813
+    // 3.3.3): when they cannot be had, the reply says there are none, and
+    // never sends another object's in their place.
     let dir_attrs = match filesystem.getattr(&args.what_dir.0).await {
-        Ok(attrs) => attrs,
+        Ok(attrs) => Some(attrs),
         Err(e) => {
             debug!("LOOKUP: failed to get directory attributes: {}", e);
-            // We can still return success even if dir attrs fail
-            // For now, use the obj_attrs as a placeholder
-            // TODO: Make dir_attributes optional in response
-            obj_attrs.clone()
+            None
         }
     };
 
@@ -144,7 +143,7 @@ pub async fn handle_lookup(
 
     // Convert FSAL attributes to NFS fattr3
     let nfs_obj_attrs = NfsMessage::fsal_to_fattr3(&obj_attrs);
-    let nfs_dir_attrs = NfsMessage::fsal_to_fattr3(&dir_attrs);
+    let nfs_dir_attrs = dir_attrs.map(|attrs| NfsMessage::fsal_to_fattr3(&attrs));
 
     // Wrap file_handle in fhandle3 (newtype wrapper)
     use crate::protocol::v3::nfs::fhandle3;
@@ -165,8 +164,15 @@ pub async fn handle_lookup(
     nfs_obj_attrs.pack(&mut buf)?;
 
     // 4. post_op_attr (dir_attributes)
-    true.pack(&mut buf)?; // attributes_follow = TRUE
-    nfs_dir_attrs.pack(&mut buf)?;
+    match nfs_dir_attrs {
+        Some(attrs) => {
+            true.pack(&mut buf)?; // attributes_follow = TRUE
+            attrs.pack(&mut buf)?;
+        }
+        None => {
+            false.pack(&mut buf)?; // attributes_follow = FALSE
+        }
+    }
 
     let res_data = BytesMut::from(&buf[..]);
 
@@ -391,5 +397,77 @@ mod tests {
             lookup_status(&fs, &dir, "..").await,
             nfsstat3::NFS3ERR_ACCES
         );
+    }
+
+    /// The reply's `dir_attributes` are the directory's, or none when the
+    /// directory cannot be described by then: never the object's in their
+    /// place. The directory is taken away right after the name is looked
+    /// up, its entry moved out first, so the entry is still there.
+    #[tokio::test]
+    async fn the_directorys_attributes_are_its_own_or_none() {
+        use crate::fsal::Filesystem;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::fsal::name::checked_lookup;
+        use crate::protocol::v3::nfs::{LOOKUP3args, fattr3, fhandle3, filename3};
+        use std::os::unix::fs::MetadataExt;
+        use xdr_codec::{Pack, Unpack};
+
+        let temp_dir = TempDir::new().unwrap();
+        let path = |name: &str| temp_dir.path().join(name);
+        fs::create_dir(path("dir")).unwrap();
+        fs::write(path("dir/entry"), b"data").unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let local = config.create_filesystem(1).unwrap();
+        let dir = local
+            .lookup(&local.root_file_handle(), &checked_lookup("dir"))
+            .await
+            .unwrap();
+        let backend = FaultyBackend::new(*local);
+        let mut args = Vec::new();
+        LOOKUP3args {
+            what_dir: fhandle3(dir),
+            name: filename3("entry".to_string()),
+        }
+        .pack(&mut args)
+        .unwrap();
+        // (obj_attributes, dir_attributes) of a reply that is NFS3_OK.
+        let answered = |reply: &[u8]| {
+            assert_eq!(reply[24..28], [0, 0, 0, 0], "NFS3_OK");
+            let mut body = std::io::Cursor::new(&reply[28..]);
+            let _handle = fhandle3::unpack(&mut body).unwrap();
+            let mut attributes = || {
+                if u32::unpack(&mut body).unwrap().0 == 1 {
+                    Some(fattr3::unpack(&mut body).unwrap().0)
+                } else {
+                    None
+                }
+            };
+            let (object, dir) = (attributes(), attributes());
+            assert_eq!(body.position() as usize, reply.len() - 28);
+            (object, dir)
+        };
+        let ino = |name: &str| fs::symlink_metadata(path(name)).unwrap().ino();
+
+        let reply = handle_lookup(1, &args, &backend, &Credentials::root())
+            .await
+            .unwrap();
+        let (object, attributes) = answered(&reply);
+        assert_eq!(object.map(|object| object.fileid), Some(ino("dir/entry")));
+        assert_eq!(attributes.map(|dir| dir.fileid), Some(ino("dir")));
+
+        let entry = ino("dir/entry");
+        let (from, to, gone) = (path("dir/entry"), path("moved"), path("dir"));
+        backend.after_next(Op::Lookup, move || {
+            fs::rename(&from, &to).unwrap();
+            fs::remove_dir(&gone).unwrap();
+        });
+        let reply = handle_lookup(2, &args, &backend, &Credentials::root())
+            .await
+            .unwrap();
+        let (object, attributes) = answered(&reply);
+        assert_eq!(object.map(|object| object.fileid), Some(entry));
+        assert_eq!(attributes, None);
     }
 }
