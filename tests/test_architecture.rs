@@ -475,3 +475,295 @@ fn installs_in_sees_renamed_and_trait_installs() {
         "a comment is not an install"
     );
 }
+
+/// The NFSv3 procedures that change something (RFC 1813 1.6 lists them,
+/// and SETATTR changes attributes): the files of their handlers.
+const MODIFYING: &[&str] = &[
+    "create", "mkdir", "mknod", "symlink", "remove", "rmdir", "rename", "link", "setattr", "write",
+    "commit",
+];
+
+/// Where, in the code of `source` that ships, a success is spelled out
+/// rather than had from a `Durable`: NFS3_OK named as anything but what a
+/// status is compared with (`== nfsstat3::NFS3_OK`), or a zero written
+/// out as a status word could be (`0i32`, `0u32`, `0_i32`, `0_u32`).
+///
+/// What it does not see: a zero status made some other way (`0`, cast or
+/// computed; `nfsstat3::try_from(0)`), a success built elsewhere (in
+/// `crate::protocol`, from a status a handler passes it, which this does
+/// check where it is chosen), and a handler that answers a success after
+/// a change made through another module. It is a backstop; the types are
+/// the check (`Durable`, `durable_ok`).
+fn ok_named_in(source: &str) -> Vec<usize> {
+    let code = code_of(source);
+    let mut named = Vec::new();
+    for (number, line) in production_lines(&code) {
+        for (at, _) in line.match_indices("NFS3_OK") {
+            if !line[..at].trim_end().ends_with("== nfsstat3::") {
+                named.push(number);
+            }
+        }
+        let zero = ["0i32", "0u32", "0_i32", "0_u32"].iter().any(|literal| {
+            line.match_indices(literal).any(|(at, _)| {
+                !line[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+        });
+        if zero && !named.contains(&number) {
+            named.push(number);
+        }
+    }
+    named
+}
+
+/// A modifying procedure answers its success only once the backend has
+/// put the change on stable storage: from the `Durable` the backend
+/// answered it with (`crate::nfs::durable_ok`), never by naming NFS3_OK
+/// itself. A reply built from the status alone would answer a change no
+/// sync has reached (`src/fsal/durable.rs`).
+#[test]
+fn a_modifying_procedure_answers_success_only_from_a_durable_change() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut violations = Vec::new();
+    for name in MODIFYING {
+        let shown = format!("src/nfs/{name}.rs");
+        let source = fs::read_to_string(root.join(&shown)).unwrap();
+        for number in ok_named_in(&source) {
+            violations.push(format!(
+                "{shown}:{number}: NFS3_OK named: answer a success with \
+                 `super::durable_ok(&done)`, `done` the `Durable` the backend \
+                 answered the change with"
+            ));
+        }
+        if !code_of(&source).contains("super::durable_ok(") {
+            violations.push(format!(
+                "{shown}: answers no success from a `Durable` (`super::durable_ok`)"
+            ));
+        }
+    }
+    assert!(violations.is_empty(), "\n{}\n", violations.join("\n"));
+}
+
+/// The check above tells a status compared with NFS3_OK from one made of
+/// it, and sees no NFS3_OK in a comment, a string or a test.
+#[test]
+fn ok_named_in_tells_a_comparison_from_a_status() {
+    let source = concat!(
+        "fn reply() {\n",
+        "    if status == nfsstat3::NFS3_OK {}\n",
+        "    // NFS3_OK in a comment\n",
+        "    let said = \"NFS3_OK in a string\";\n",
+        "    reply(nfsstat3::NFS3_OK);\n",
+        "    0i32.pack(&mut buf);\n",
+        "    let ten = 10i32;\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    fn t() { reply(nfsstat3::NFS3_OK); }\n",
+        "}\n",
+    );
+    assert_eq!(ok_named_in(source), vec![5, 6]);
+}
+
+/// The methods of a trait in `source`, `trait <name>`, with what each
+/// answers (the text between `->` and the `;` that ends its declaration).
+fn methods_of(source: &str, name: &str) -> Vec<(String, String)> {
+    let code = code_of(source);
+    let start = code
+        .find(&format!("trait {name}"))
+        .unwrap_or_else(|| panic!("no trait {name}"));
+    let mut depth = 0;
+    let mut end = start;
+    for (at, c) in code[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + at;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = &code[start..end];
+    let mut methods = Vec::new();
+    for (at, _) in body.match_indices("fn ") {
+        let rest = &body[at + 3..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        // To the `;` or `{` that ends it, outside any brackets (a
+        // `[u8; 8]` among its arguments).
+        let mut depth = 0i64;
+        let end = rest
+            .char_indices()
+            .find(|(_, c)| {
+                match c {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0 && matches!(c, ';' | '{')
+            })
+            .map_or(rest.len(), |(at, _)| at);
+        let declared = &rest[..end];
+        let answers = declared.rfind("->").map_or(String::new(), |at| {
+            declared[at + 2..].split_whitespace().collect()
+        });
+        methods.push((name, answers));
+    }
+    methods
+}
+
+/// The methods of `Filesystem` that change nothing.
+const READING: &[&str] = &[
+    "lookup", "getattr", "read", "readdir", "readlink", "fs_stats",
+];
+
+/// The methods of `Filesystem` that change something.
+const CHANGING: &[&str] = &[
+    "write",
+    "setattr",
+    "create",
+    "create_exclusive",
+    "remove",
+    "mkdir",
+    "rmdir",
+    "rename",
+    "symlink",
+    "link",
+    "commit",
+    "mknod",
+];
+
+/// `CamelCase` of a `snake_case` name.
+fn camel(name: &str) -> String {
+    name.split('_')
+        .map(|part| {
+            let mut chars = part.chars();
+            chars.next().map_or(String::new(), |first| {
+                first.to_uppercase().chain(chars).collect()
+            })
+        })
+        .collect()
+}
+
+/// Every method of the FSAL's `Filesystem` trait, as its source declares
+/// them, is listed as one that changes something or one that does not; one
+/// that changes something answers a `Durable` (`src/fsal/durable.rs`: its
+/// change is on stable storage before it answers), one that does not, none;
+/// and each has its `faulty::Op`, which the tables of what each operation
+/// syncs and how a power cut tests it are matches over
+/// (`src/fsal/local/sync_tests.rs`, `crash_tests.rs`). So a method added
+/// to the trait fails here until it is put in one list, and, changing
+/// something, until it answers a `Durable` and has the tables' cases.
+#[test]
+fn every_method_of_the_backend_is_classified_and_a_change_answers_durable() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(root.join("src/fsal/mod.rs")).unwrap();
+    let methods = methods_of(&source, "Filesystem");
+    assert!(!methods.is_empty(), "no methods read from the trait");
+    let mut wrong = Vec::new();
+    for (name, answers) in &methods {
+        let changing = CHANGING.contains(&name.as_str());
+        if !changing && !READING.contains(&name.as_str()) {
+            wrong.push(format!(
+                "Filesystem::{name} is neither in READING nor in CHANGING \
+                 (tests/test_architecture.rs): say whether it changes anything"
+            ));
+        }
+        let durable = answers.starts_with("Result<Durable<");
+        if changing && !durable {
+            wrong.push(format!(
+                "Filesystem::{name} changes something and answers {answers}: \
+                 it answers a Durable, made once its change is synced"
+            ));
+        }
+        if !changing && durable {
+            wrong.push(format!(
+                "Filesystem::{name} changes nothing and answers {answers}"
+            ));
+        }
+    }
+    for listed in READING.iter().chain(CHANGING) {
+        if !methods.iter().any(|(name, _)| name == listed) {
+            wrong.push(format!("{listed} is listed and is no method of Filesystem"));
+        }
+    }
+    // `faulty::Op`, one variant per method.
+    let faulty = code_of(&fs::read_to_string(root.join("src/fsal/faulty.rs")).unwrap());
+    let start = faulty.find("pub enum Op {").unwrap();
+    let end = start + faulty[start..].find('}').unwrap();
+    let variants: Vec<String> = faulty[start + "pub enum Op {".len()..end]
+        .split(',')
+        .map(|variant| variant.trim().to_string())
+        .filter(|variant| !variant.is_empty())
+        .collect();
+    let wanted: Vec<String> = methods.iter().map(|(name, _)| camel(name)).collect();
+    for variant in &wanted {
+        if !variants.contains(variant) {
+            wrong.push(format!("faulty::Op has no {variant}"));
+        }
+    }
+    for variant in &variants {
+        if !wanted.contains(variant) {
+            wrong.push(format!("faulty::Op::{variant} is no method of Filesystem"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+}
+
+/// The check above reads a trait's methods and what each answers.
+#[test]
+fn methods_of_reads_a_trait() {
+    let source = concat!(
+        "pub trait Filesystem: Send {\n",
+        "    /// A comment, -> not code.\n",
+        "    async fn lookup(&self, name: &str) -> Result<FileHandle>;\n",
+        "    async fn write(&self, data: &[u8], verifier: [u8; 8])\n",
+        "        -> Result<Durable<u32>>;\n",
+        "    fn defaulted(&self) -> Result<()> { Ok(()) }\n",
+        "}\n",
+        "fn after() -> u8 { 0 }\n",
+    );
+    let methods = methods_of(source, "Filesystem");
+    let names: Vec<(&str, &str)> = methods
+        .iter()
+        .map(|(name, answers)| (name.as_str(), answers.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("lookup", "Result<FileHandle>"),
+            ("write", "Result<Durable<u32>>"),
+            ("defaulted", "Result<()>"),
+        ]
+    );
+    assert_eq!(camel("create_exclusive"), "CreateExclusive");
+}
+
+/// `Durable::unchanged` (an answer that no sync made, for a request that
+/// changed nothing) is named in one place: CREATE UNCHECKED of a name taken
+/// by what is no regular file, which nfsd does not sync either.
+#[test]
+fn an_unchanged_answer_is_made_in_one_place() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        let code = code_of(&fs::read_to_string(&file).unwrap());
+        for (number, line) in production_lines(&code) {
+            if line.contains("Durable::unchanged(") && shown != "src/nfs/create.rs" {
+                found.push(format!("{shown}:{number}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "Durable::unchanged named in {found:?}");
+}
