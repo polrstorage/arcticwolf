@@ -1380,21 +1380,36 @@ mod tests {
                 t.worked(fs.write(file, 0, b"written").await)?,
                 t.failed(fs.write(dir, 0, b"written").await)?,
             ),
-            Op::SetattrSize => (
-                nothing,
-                t.worked(fs.setattr_size(file, 1).await)?,
-                t.failed(fs.setattr_size(dir, 1).await)?,
-            ),
-            Op::SetattrMode => (
-                nothing,
-                t.worked(fs.setattr_mode(file, 0o600).await)?,
-                t.failed(fs.setattr_mode(&t.link, 0o600).await)?,
-            ),
-            Op::SetattrOwner => (
-                nothing,
-                t.worked(fs.setattr_owner(file, Some(uid), Some(gid)).await)?,
-                t.failed(fs.setattr_owner(&never_issued, Some(uid), Some(gid)).await)?,
-            ),
+            Op::Setattr => {
+                let every = crate::fsal::SetAttributes {
+                    mode: Some(0o600),
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    size: Some(1),
+                    atime: crate::fsal::SetTime::ServerTime,
+                    mtime: crate::fsal::SetTime::ServerTime,
+                };
+                let size = crate::fsal::SetAttributes {
+                    size: Some(1),
+                    ..Default::default()
+                };
+                let mode = crate::fsal::SetAttributes {
+                    mode: Some(0o600),
+                    ..Default::default()
+                };
+                let owner = crate::fsal::SetAttributes {
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    ..Default::default()
+                };
+                let worked = t.worked(fs.setattr(file, &every).await)?;
+                // A size of a directory, a mode of a link, and anything of
+                // a handle never issued.
+                let mut failed = t.failed(fs.setattr(dir, &size).await)?;
+                failed.extend(t.failed(fs.setattr(&t.link, &mode).await)?);
+                failed.extend(t.failed(fs.setattr(&never_issued, &owner).await)?);
+                (nothing, worked, failed)
+            }
             Op::Create => {
                 let worked = t.worked(fs.create(root, &checked_entry("new"), 0o644, None).await)?;
                 (
@@ -1601,7 +1616,7 @@ mod tests {
             }
         }
 
-        assert_eq!(cases, 20);
+        assert_eq!(cases, 18);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -1631,9 +1646,7 @@ mod tests {
             | Op::Read
             | Op::Readdir
             | Op::Write
-            | Op::SetattrSize
-            | Op::SetattrMode
-            | Op::SetattrOwner
+            | Op::Setattr
             | Op::Readlink
             | Op::Commit
             | Op::FsStats => return Ok(None),

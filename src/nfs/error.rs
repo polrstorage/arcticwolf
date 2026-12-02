@@ -28,6 +28,19 @@ pub(crate) fn backend_error_status(e: &anyhow::Error) -> nfsstat3 {
         })
 }
 
+/// The status for a change of attributes the backend could not make
+/// (`Filesystem::setattr`): [`backend_error_status`], but `EPERM`, which
+/// Rust gives the same kind as `EACCES`, is `NFS3ERR_PERM`
+/// ([`crate::fsal::not_permitted`]), as nfsd's `nfserrno` has it
+/// (fs/nfsd/vfs.c). A daemon without `CAP_CHOWN` fails a chown that way.
+pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
+    if crate::fsal::not_permitted(e) {
+        nfsstat3::NFS3ERR_PERM
+    } else {
+        backend_error_status(e)
+    }
+}
+
 /// The NFSv3 status that stands for an OS error of `kind`.
 pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
     match kind {
@@ -422,5 +435,34 @@ mod tests {
         let io_err = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");
         let anyhow_err: anyhow::Error = anyhow::Error::from(io_err).context("Failed to read");
         assert_eq!(classify_handle_error(&anyhow_err), nfsstat3::NFS3ERR_IO);
+    }
+
+    /// A change of attributes refused with EPERM is NFS3ERR_PERM, as
+    /// nfsd's `nfserrno` has it, wherever in the error it is; EACCES, of
+    /// the same kind to Rust, stays NFS3ERR_ACCES; anything else is
+    /// answered by its kind.
+    #[test]
+    fn a_change_of_attributes_refused_with_eperm_is_perm() {
+        let os = |errno| {
+            anyhow::Error::from(std::io::Error::from_raw_os_error(errno))
+                .context("Failed to chown")
+                .context("Failed to set the attributes")
+        };
+        assert_eq!(
+            setattr_error_status(&os(libc::EPERM)),
+            nfsstat3::NFS3ERR_PERM
+        );
+        assert_eq!(
+            setattr_error_status(&os(libc::EACCES)),
+            nfsstat3::NFS3ERR_ACCES
+        );
+        assert_eq!(
+            setattr_error_status(&os(libc::ENOSPC)),
+            nfsstat3::NFS3ERR_NOSPC
+        );
+        assert_eq!(
+            setattr_error_status(&anyhow::anyhow!("no OS error")),
+            nfsstat3::NFS3ERR_IO
+        );
     }
 }

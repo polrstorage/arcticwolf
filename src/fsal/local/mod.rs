@@ -25,7 +25,10 @@ use rustix::fs::AtFlags;
 
 use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
-use super::{DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner, Requires};
+use super::{
+    Applied, DirEntry, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner, Requires,
+    SetAttributes,
+};
 
 mod handles;
 use handles::calls::{self, Access, Exclusive};
@@ -156,14 +159,14 @@ impl LocalFilesystem {
             .map_err(unopened)
             .with_context(|| format!("Failed to open root path: {:?}", root_path))?;
 
-        // Opening a file for I/O, setting a mode and making a hard link go
-        // through `/proc/self/fd` (see `handles::proc_fd`). Where that does
+        // Opening a file for I/O, setting a mode or times and making a
+        // hard link go through `/proc/self/fd` (see `handles::proc_fd`). Where that does
         // not lead to the object, those would not work, and the statuses a
         // client got would not say why: so the export root is tried here,
         // and a daemon without `/proc` does not start.
         calls::check_proc(&root).with_context(|| {
             format!(
-                "The local backend needs /proc: it reads, writes, sets the mode of and links \
+                "The local backend needs /proc: it reads, writes, sets the mode and times of and links \
                  the objects of an export through /proc/self/fd, and here that does not lead \
                  to the export root {:?}. Mount /proc where the daemon runs",
                 root_path
@@ -265,15 +268,15 @@ impl LocalFilesystem {
             fsid: metadata.dev(),
             fileid: metadata.ino(),
             atime: FileTime {
-                seconds: metadata.atime() as u64,
+                seconds: metadata.atime(),
                 nseconds: metadata.atime_nsec() as u32,
             },
             mtime: FileTime {
-                seconds: metadata.mtime() as u64,
+                seconds: metadata.mtime(),
                 nseconds: metadata.mtime_nsec() as u32,
             },
             ctime: FileTime {
-                seconds: metadata.ctime() as u64,
+                seconds: metadata.ctime(),
                 nseconds: metadata.ctime_nsec() as u32,
             },
         }
@@ -416,56 +419,25 @@ impl Filesystem for LocalFilesystem {
         Ok(bytes_written as u32)
     }
 
-    async fn setattr_size(&self, handle: &FileHandle, size: u64) -> Result<()> {
-        let object = self.pin(handle, Requires::RegularFile).await?;
-        let id = object.id();
+    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()> {
+        // A mode is for anything but a link, which has no mode of its own
+        // that Linux would set; a size is for a regular file, which the
+        // size, the first thing set, makes sure of itself
+        // (`calls::open_regular`). Either way an object of another kind is
+        // refused before anything is set.
+        let requires = if attrs.mode.is_some() {
+            Requires::NotSymbolicLink
+        } else {
+            Requires::Any
+        };
+        let object = self.pin(handle, requires).await?;
+        let (id, attrs) = (object.id(), *attrs);
 
-        blocking(move || {
-            let file = calls::open_regular(&object, Access::Write)
-                .context(format!("Failed to open file for setattr: {id}"))?;
-            file.set_len(size).context("Failed to set file size")
-        })
-        .await??;
-
-        debug!("SETATTR: {} size={}", id, size);
-
-        Ok(())
-    }
-
-    async fn setattr_mode(&self, handle: &FileHandle, mode: u32) -> Result<()> {
-        // A link has no mode of its own that Linux would set, and the mode
-        // of what it points at is not what the handle names.
-        let object = self.pin(handle, Requires::NotSymbolicLink).await?;
-        let id = object.id();
-
-        blocking(move || calls::set_mode(&object, mode))
+        blocking(move || set_attributes(&object, attrs))
             .await?
-            .context(format!("Failed to set permissions: {id}"))?;
+            .with_context(|| format!("Failed to set the attributes of {id}"))?;
 
-        debug!("SETATTR: {} mode={:o}", id, mode);
-
-        Ok(())
-    }
-
-    async fn setattr_owner(
-        &self,
-        handle: &FileHandle,
-        uid: Option<u32>,
-        gid: Option<u32>,
-    ) -> Result<()> {
-        let object = self.pin(handle, Requires::Any).await?;
-        let id = object.id();
-
-        // On the object held, so a symlink's own owner changes rather than
-        // its target's. `None` leaves the respective id untouched. Changing
-        // the owner needs CAP_CHOWN, so this fails with EPERM when the
-        // daemon is not running as root; the handler maps that to
-        // NFS3ERR_PERM.
-        blocking(move || calls::chown(&object, uid, gid))
-            .await?
-            .context(format!("Failed to chown {} to {:?}:{:?}", id, uid, gid))?;
-
-        debug!("SETATTR: {} uid={:?} gid={:?}", id, uid, gid);
+        debug!("SETATTR: {} {:?}", id, attrs);
 
         Ok(())
     }
@@ -880,6 +852,75 @@ fn take_away(
     Ok(())
 }
 
+/// Set `attrs` on `object`, through the descriptor that holds it and never
+/// by a path, one system call a part, in this order:
+///
+/// 1. The size, through the file opened for writing (`ftruncate(2)`),
+///    which marks the mtime and ctime changed, whatever the size was: what
+///    nfsd asks of its size change too (`ATTR_SIZE | ATTR_CTIME |
+///    ATTR_MTIME`, `__nfsd_setattr` in fs/nfsd/vfs.c).
+/// 2. The mode, then the owner. A change of owner of anything but a
+///    directory clears the set-uid bit, and the set-gid bit of a
+///    group-executable object, of the mode just set (fs/open.c
+///    `chown_common`, fs/attr.c `setattr_should_drop_sgid`), which is what
+///    nfsd does to a mode it sets with an owner (`nfsd_sanitize_attrs`).
+/// 3. The times last (`utimensat(2)`), so they are what the object ends
+///    with: a time set with a size is that time, not the moment of the
+///    truncate.
+///
+/// nfsd makes the same change in two steps: the size in one
+/// `notify_change`, then the mode, owner and times together in a second,
+/// under the inode's lock, which applies all of them or none. Here those
+/// are three calls, and the first that fails ends the change: what was set
+/// before it stays set, as RFC 1813 3.3.2 allows ("SETATTR is not
+/// guaranteed atomic. A failed SETATTR may partially change a file's
+/// attributes"). The error then carries what was set ([`Applied`],
+/// [`crate::fsal::applied`]).
+///
+/// Nothing here syncs: the reply may go out before the change is on
+/// stable storage. (nfsd's `nfsd_setattr` ends with `commit_metadata`.)
+fn set_attributes(object: &Pinned, attrs: SetAttributes) -> Result<()> {
+    let SetAttributes {
+        mode,
+        uid,
+        gid,
+        size,
+        atime,
+        mtime,
+    } = attrs;
+    let mut applied = SetAttributes::default();
+    let stop = |error: anyhow::Error, applied: SetAttributes| error.context(Applied(applied));
+    if let Some(size) = size {
+        calls::open_regular(object, Access::Write)
+            .and_then(|file| file.set_len(size))
+            .with_context(|| format!("Failed to set the size to {size}"))
+            .map_err(|error| stop(error, applied))?;
+        applied.size = Some(size);
+    }
+    if let Some(mode) = mode {
+        calls::set_mode(object, mode)
+            .with_context(|| format!("Failed to set the mode {mode:o}"))
+            .map_err(|error| stop(error, applied))?;
+        applied.mode = Some(mode);
+    }
+    if uid.is_some() || gid.is_some() {
+        // On the object held, so a link's own owner changes rather than
+        // its target's. Changing the owner needs CAP_CHOWN: a daemon
+        // without it fails here with EPERM.
+        calls::chown(object, uid, gid)
+            .with_context(|| format!("Failed to chown to {uid:?}:{gid:?}"))
+            .map_err(|error| stop(error, applied))?;
+        (applied.uid, applied.gid) = (uid, gid);
+    }
+    // Two times kept are two `UTIME_OMIT`, which the kernel answers
+    // without touching the object ("Nothing to do, we must not even check
+    // the path", fs/utimes.c): no need to leave the call out.
+    calls::set_times(object, atime, mtime)
+        .context("Failed to set the times")
+        .map_err(|error| stop(error, applied))?;
+    Ok(())
+}
+
 /// The mtime and atime seconds a CREATE EXCLUSIVE verifier is stored as:
 /// its first and second four bytes, big-endian, as knfsd does.
 fn verifier_times(verifier: [u8; 8]) -> (u32, u32) {
@@ -1005,6 +1046,31 @@ mod tests {
         unsafe { libc::geteuid() == 0 }
     }
 
+    /// A SETATTR of the size alone.
+    fn size(size: u64) -> SetAttributes {
+        SetAttributes {
+            size: Some(size),
+            ..Default::default()
+        }
+    }
+
+    /// A SETATTR of the mode alone.
+    fn mode(mode: u32) -> SetAttributes {
+        SetAttributes {
+            mode: Some(mode),
+            ..Default::default()
+        }
+    }
+
+    /// A SETATTR of the owner, the group, or both, alone.
+    fn owner(uid: Option<u32>, gid: Option<u32>) -> SetAttributes {
+        SetAttributes {
+            uid,
+            gid,
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn test_setattr_owner_changes_uid_gid_without_following_symlinks() {
         if !running_as_root() {
@@ -1022,14 +1088,14 @@ mod tests {
             .await
             .unwrap();
 
-        fs.setattr_owner(&file, Some(1000), Some(1001))
+        fs.setattr(&file, &owner(Some(1000), Some(1001)))
             .await
             .unwrap();
         let meta = std::fs::metadata(temp_dir.path().join("owned")).unwrap();
         assert_eq!((meta.uid(), meta.gid()), (1000, 1001));
 
         // Only the gid, and only on the link itself.
-        fs.setattr_owner(&link, None, Some(2000)).await.unwrap();
+        fs.setattr(&link, &owner(None, Some(2000))).await.unwrap();
         let link_meta = std::fs::symlink_metadata(temp_dir.path().join("link")).unwrap();
         assert_eq!(link_meta.gid(), 2000);
         let target_meta = std::fs::metadata(temp_dir.path().join("owned")).unwrap();
@@ -1368,7 +1434,7 @@ mod tests {
         fs.commit(&file, 0, 0).await.unwrap();
         assert_eq!(syncs::of(id), 3);
         fs.read(&file, 0, 16).await.unwrap();
-        fs.setattr_size(&file, 2).await.unwrap();
+        fs.setattr(&file, &size(2)).await.unwrap();
         assert_eq!(syncs::of(id), 3);
         assert_eq!(
             std::fs::read(temp_dir.path().join("synced")).unwrap(),
@@ -1803,7 +1869,7 @@ mod tests {
             let refused = [
                 ("read", fs.read(handle, 0, 16).await.err()),
                 ("write", fs.write(handle, 0, b"written").await.err()),
-                ("setattr_size", fs.setattr_size(handle, 0).await.err()),
+                ("setattr size", fs.setattr(handle, &size(0)).await.err()),
                 ("commit", fs.commit(handle, 0, 0).await.err()),
             ];
             for (operation, error) in refused {
@@ -1847,8 +1913,8 @@ mod tests {
                     .err(),
             ),
             (
-                "setattr_size",
-                answer_without_opening(&path, fs.setattr_size(&fifo, 0))
+                "setattr size",
+                answer_without_opening(&path, fs.setattr(&fifo, &size(0)))
                     .await
                     .err(),
             ),
@@ -1875,14 +1941,14 @@ mod tests {
         let fs = &trees.fs;
         let export = trees.export.path();
 
-        fs.setattr_mode(&trees.handle("file").await, 0o640)
+        fs.setattr(&trees.handle("file").await, &mode(0o640))
             .await
             .unwrap();
-        fs.setattr_mode(&trees.handle("dir").await, 0o750)
+        fs.setattr(&trees.handle("dir").await, &mode(0o750))
             .await
             .unwrap();
-        let mode = |name: &str| std::fs::metadata(export.join(name)).unwrap().mode() & 0o7777;
-        assert_eq!((mode("file"), mode("dir")), (0o640, 0o750));
+        let mode_of = |name: &str| std::fs::metadata(export.join(name)).unwrap().mode() & 0o7777;
+        assert_eq!((mode_of("file"), mode_of("dir")), (0o640, 0o750));
 
         let links = [
             trees.link("to-file", "file").await,
@@ -1892,7 +1958,7 @@ mod tests {
         ];
         let before = trees.both();
         for link in &links {
-            let error = fs.setattr_mode(link, 0o600).await.unwrap_err();
+            let error = fs.setattr(link, &mode(0o600)).await.unwrap_err();
             assert_eq!(
                 kind_of(&error),
                 Some(io::ErrorKind::InvalidInput),
@@ -1901,6 +1967,113 @@ mod tests {
         }
         // Neither the links nor what they point at.
         assert_eq!(trees.both(), before);
+    }
+
+    /// Times are set on the object the handle names, whatever its type:
+    /// a link's on the link, whether it points in the export, out of it
+    /// or at nothing, and never on what it points at.
+    #[tokio::test]
+    async fn times_are_set_on_the_object_itself_and_never_through_a_link() {
+        let trees = Trees::new();
+        let fs = &trees.fs;
+        let export = trees.export.path();
+        let times_of = |path: &Path| {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            (
+                (meta.atime(), meta.atime_nsec()),
+                (meta.mtime(), meta.mtime_nsec()),
+            )
+        };
+        let stamp = |seconds: i64| SetAttributes {
+            atime: crate::fsal::SetTime::ClientTime(FileTime {
+                seconds,
+                nseconds: 1,
+            }),
+            mtime: crate::fsal::SetTime::ClientTime(FileTime {
+                seconds: seconds + 1,
+                nseconds: 2,
+            }),
+            ..Default::default()
+        };
+        let pipe = FileType::NamedPipe;
+        fs.mknod(
+            &trees.root,
+            &checked_entry("fifo"),
+            pipe,
+            0o600,
+            (0, 0),
+            None,
+        )
+        .await
+        .unwrap();
+        let objects = [
+            ("file", trees.handle("file").await),
+            ("dir", trees.handle("dir").await),
+            ("fifo", trees.handle("fifo").await),
+            ("to-file", trees.link("to-file", "file").await),
+            (
+                "out-file",
+                trees.link("out-file", &trees.outside("file")).await,
+            ),
+            ("dangling", trees.link("dangling", "nothing").await),
+        ];
+        let outside = trees.outside.path().join("file");
+        let (file_before, outside_before) = (times_of(&export.join("file")), times_of(&outside));
+
+        for (seconds, (name, handle)) in (100..).step_by(10).zip(&objects) {
+            fs.setattr(handle, &stamp(seconds)).await.unwrap();
+            let wanted = ((seconds, 1), (seconds + 1, 2));
+            assert_eq!(times_of(&export.join(name)), wanted, "{name}");
+        }
+        // What the links point at kept their own (the file had its own
+        // turn first).
+        assert_eq!(times_of(&export.join("file")), ((100, 1), (101, 2)));
+        assert_ne!(times_of(&export.join("file")), file_before);
+        assert_eq!(times_of(&outside), outside_before);
+    }
+
+    /// A change that fails at its last step leaves what came before it set,
+    /// and its error says what that was (`fsal::applied`): a time whose
+    /// nanoseconds no `utimensat(2)` takes fails after the size, the mode
+    /// and the owner.
+    #[tokio::test]
+    async fn a_change_that_fails_part_way_names_what_it_set() {
+        let (fs, temp_dir) = create_test_fs();
+        let path = temp_dir.path().join("file");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let (uid, gid) = (meta.uid(), meta.gid());
+        let set = SetAttributes {
+            size: Some(4),
+            mode: Some(0o600),
+            uid: Some(uid),
+            gid: Some(gid),
+            ..Default::default()
+        };
+        let bad_time = SetAttributes {
+            mtime: crate::fsal::SetTime::ClientTime(FileTime {
+                seconds: 5,
+                nseconds: 1_000_000_000,
+            }),
+            ..set
+        };
+
+        let error = fs.setattr(&file, &bad_time).await.unwrap_err();
+        assert_eq!(kind_of(&error), Some(io::ErrorKind::InvalidInput));
+        assert_eq!(crate::fsal::applied(&error), Some(set));
+        // And the log, which shows the whole chain, says so too.
+        let logged = format!("{error:#}");
+        assert!(logged.contains("having set SetAttributes {"), "{logged}");
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!((meta.len(), meta.mode() & 0o7777), (4, 0o600));
+        assert_ne!(meta.mtime(), 5);
+        // One that fails at its first step set nothing.
+        let error = fs.setattr(&fs.root_file_handle(), &set).await.unwrap_err();
+        assert_eq!(crate::fsal::applied(&error), Some(SetAttributes::default()));
     }
 
     #[tokio::test]
@@ -2468,9 +2641,7 @@ mod tests {
             | Op::Getattr
             | Op::Read
             | Op::Write
-            | Op::SetattrSize
-            | Op::SetattrMode
-            | Op::SetattrOwner
+            | Op::Setattr
             | Op::Commit
             | Op::FsStats => Held::File,
         }
@@ -2711,9 +2882,7 @@ mod tests {
                         .await
                         .map(|count| format!("{count} bytes")),
                 ),
-                Op::SetattrSize => done(fs.setattr_size(file, 3).await),
-                Op::SetattrMode => done(fs.setattr_mode(file, 0o640).await),
-                Op::SetattrOwner => {
+                Op::Setattr => {
                     // Someone else when that can be done, which takes root.
                     let (uid, gid) = if running_as_root() {
                         (1234, 1234)
@@ -2723,7 +2892,18 @@ mod tests {
                             nix::unistd::getegid().as_raw(),
                         )
                     };
-                    done(fs.setattr_owner(file, Some(uid), Some(gid)).await)
+                    let attrs = SetAttributes {
+                        mode: Some(0o640),
+                        uid: Some(uid),
+                        gid: Some(gid),
+                        size: Some(3),
+                        atime: crate::fsal::SetTime::ServerTime,
+                        mtime: crate::fsal::SetTime::ClientTime(FileTime {
+                            seconds: 1_000_000,
+                            nseconds: 0,
+                        }),
+                    };
+                    done(fs.setattr(file, &attrs).await)
                 }
                 Op::Create => handle(fs.create(dir, &checked_entry("new"), 0o644, None).await),
                 Op::CreateExclusive => handle(
@@ -2929,8 +3109,8 @@ mod tests {
             }
         }
 
-        // Twenty operations, two of them with two handles.
-        assert_eq!(cases, 22);
+        // Eighteen operations, two of them with two handles.
+        assert_eq!(cases, 20);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 

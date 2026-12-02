@@ -66,6 +66,10 @@ pub(crate) enum Setup {
     /// (`setpriv --inh-caps -chown --bounding-set -chown`): a daemon that
     /// cannot give what it makes to its clients.
     WithoutChown,
+    /// It runs as root without `CAP_FOWNER`, which it cannot get back
+    /// (`setpriv --inh-caps -fowner --bounding-set -fowner`): a daemon
+    /// that may not change the mode of an object it does not own.
+    WithoutFowner,
 }
 
 /// The full name of the test this thread runs, as `cargo test --exact`
@@ -218,6 +222,12 @@ fn spawn(test: &str, setup: Setup, env: &[(&str, &OsStr)]) -> Output {
         Setup::WithoutChown => (
             OsStr::new("setpriv"),
             ["--inh-caps", "-chown", "--bounding-set", "-chown", "--"]
+                .map(OsStr::new)
+                .to_vec(),
+        ),
+        Setup::WithoutFowner => (
+            OsStr::new("setpriv"),
+            ["--inh-caps", "-fowner", "--bounding-set", "-fowner", "--"]
                 .map(OsStr::new)
                 .to_vec(),
         ),

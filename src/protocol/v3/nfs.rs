@@ -32,6 +32,26 @@ pub use generated::*;
 /// Wrapper for NFS messages providing serialization helpers
 pub struct NfsMessage;
 
+/// The attributes a request asks to set, as the FSAL takes them; or,
+/// when the server cannot store one of them, the status that refuses the
+/// request (see [`NfsMessage::sattr3_to_fsal`]).
+pub type Requested = std::result::Result<fsal::SetAttributes, nfsstat3>;
+
+#[cfg(test)]
+impl Default for sattr3 {
+    /// A `sattr3` that sets nothing, for tests to set what they send.
+    fn default() -> Self {
+        sattr3 {
+            mode: set_mode3::DONT_SET_MODE,
+            uid: set_uid3::DONT_SET_UID,
+            gid: set_gid3::DONT_SET_GID,
+            size: set_size3::DONT_SET_SIZE,
+            atime: set_atime::DONT_CHANGE,
+            mtime: set_mtime::DONT_CHANGE,
+        }
+    }
+}
+
 impl NfsMessage {
     /// Deserialize GETATTR request
     pub fn deserialize_getattr3args(data: &[u8]) -> Result<GETATTR3args> {
@@ -371,6 +391,107 @@ impl NfsMessage {
         Ok(BytesMut::from(&buf[..]))
     }
 
+    /// What a `sattr3` asks to set, as the FSAL takes it
+    /// ([`fsal::SetAttributes`]): the one place a request's attributes are
+    /// turned into what the server does, every field of it named, so none
+    /// is left behind. Each arm of the request is told from the others by
+    /// the generated decoder (xdr/v3/nfs.x gives each its own case).
+    ///
+    /// What the server cannot store is refused, before anything is done
+    /// with the request:
+    ///
+    /// - a uid or gid of `u32::MAX`, which is `-1` to Linux, "leave it as
+    ///   it is", and no id: `NFS3ERR_INVAL`, which RFC 1813 3.3.2 says
+    ///   "may be returned if the server can not store a uid or gid in its
+    ///   own representation". nfsd drops such an id from the request
+    ///   instead (`uid_valid` in `svcxdr_decode_sattr3`, fs/nfsd/nfs3xdr.c);
+    /// - a time whose nanoseconds are a second or more: `NFS3ERR_INVAL`.
+    ///   nfsd passes those on unchecked; `utimensat(2)` refuses them.
+    ///
+    /// The mode keeps its permission bits, set-id and sticky (`0o7777`),
+    /// as nfsd keeps `S_IALLUGO` of it (`nfsd_sanitize_attrs`). A size is
+    /// taken as it is sent: one larger than a file can be is refused,
+    /// NFS3ERR_FBIG, where nfsd refuses it, once the handle and the
+    /// permissions are settled (`perm::check_setattr`).
+    pub fn sattr3_to_fsal(attrs: &sattr3) -> Requested {
+        let sattr3 {
+            mode,
+            uid,
+            gid,
+            size,
+            atime,
+            mtime,
+        } = attrs;
+        let id = |id: u32| {
+            if id == u32::MAX {
+                Err(nfsstat3::NFS3ERR_INVAL)
+            } else {
+                Ok(id)
+            }
+        };
+        let time = |time: &nfstime3| {
+            if time.nseconds >= 1_000_000_000 {
+                Err(nfsstat3::NFS3ERR_INVAL)
+            } else {
+                Ok(fsal::SetTime::ClientTime(fsal::FileTime {
+                    seconds: i64::from(time.seconds),
+                    nseconds: time.nseconds,
+                }))
+            }
+        };
+        Ok(fsal::SetAttributes {
+            mode: match mode {
+                set_mode3::SET_MODE(mode) => Some(mode & 0o7777),
+                set_mode3::DONT_SET_MODE => None,
+            },
+            uid: match uid {
+                set_uid3::SET_UID(uid) => Some(id(*uid)?),
+                set_uid3::DONT_SET_UID => None,
+            },
+            gid: match gid {
+                set_gid3::SET_GID(gid) => Some(id(*gid)?),
+                set_gid3::DONT_SET_GID => None,
+            },
+            size: match size {
+                set_size3::SET_SIZE(size) => Some(*size),
+                set_size3::DONT_SET_SIZE => None,
+            },
+            atime: match atime {
+                set_atime::SET_TO_CLIENT_TIME(atime) => time(atime)?,
+                set_atime::SET_TO_SERVER_TIME => fsal::SetTime::ServerTime,
+                set_atime::DONT_CHANGE => fsal::SetTime::Keep,
+            },
+            mtime: match mtime {
+                set_mtime::SET_TO_CLIENT_TIME(mtime) => time(mtime)?,
+                set_mtime::SET_TO_SERVER_TIME => fsal::SetTime::ServerTime,
+                set_mtime::DONT_CHANGE => fsal::SetTime::Keep,
+            },
+        })
+    }
+
+    /// The `wcc_attr` of an object (RFC 1813 2.6): its size, mtime and
+    /// ctime, from the same attributes [`fsal_to_fattr3`](Self::fsal_to_fattr3)
+    /// converts.
+    pub fn fsal_to_wcc_attr(attrs: &fsal::FileAttributes) -> super::reply::WccAttr {
+        let fattr3 {
+            size, mtime, ctime, ..
+        } = Self::fsal_to_fattr3(attrs);
+        super::reply::WccAttr { size, mtime, ctime }
+    }
+
+    /// A time of the FSAL as an `nfstime3`, whose seconds are 32 bits
+    /// without a sign: their low 32 bits, what nfsd sends
+    /// (`encode_nfstime3`, fs/nfsd/nfs3xdr.c, `(u32)time->tv_sec`), and
+    /// what the Linux client reads back as the same time from 1970 to
+    /// 2106. A time before 1970 or after 2106 comes out another time
+    /// inside that range; NFSv3 has no way to say it.
+    fn fsal_to_nfstime3(time: fsal::FileTime) -> nfstime3 {
+        nfstime3 {
+            seconds: time.seconds as u32,
+            nseconds: time.nseconds,
+        }
+    }
+
     /// Convert FSAL FileAttributes to NFS fattr3: the one place that is
     /// done, for every procedure. Each field is the FSAL's own: `mode` is
     /// already its permission bits alone, and `rdev` its major and minor,
@@ -402,18 +523,9 @@ impl NfsMessage {
             rdev,
             fsid: attrs.fsid,
             fileid: attrs.fileid,
-            atime: nfstime3 {
-                seconds: attrs.atime.seconds as u32,
-                nseconds: attrs.atime.nseconds,
-            },
-            mtime: nfstime3 {
-                seconds: attrs.mtime.seconds as u32,
-                nseconds: attrs.mtime.nseconds,
-            },
-            ctime: nfstime3 {
-                seconds: attrs.ctime.seconds as u32,
-                nseconds: attrs.ctime.nseconds,
-            },
+            atime: Self::fsal_to_nfstime3(attrs.atime),
+            mtime: Self::fsal_to_nfstime3(attrs.mtime),
+            ctime: Self::fsal_to_nfstime3(attrs.ctime),
         }
     }
 

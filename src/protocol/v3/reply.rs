@@ -82,6 +82,21 @@ impl NfsReply for RemoveReply {
     }
 }
 
+/// `SETATTR3res` (RFC 1813 §3.3.2). Its success and failure arms carry the
+/// same data, so one struct covers both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetattrReply {
+    pub status: nfsstat3,
+    pub obj_wcc: WccData,
+}
+
+impl NfsReply for SetattrReply {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        (self.status as i32).pack(out)?;
+        self.obj_wcc.encode(out)
+    }
+}
+
 /// `RMDIR3res` (RFC 1813 §3.3.13). Its success and failure arms carry the
 /// same data, so one struct covers both.
 #[derive(Clone, Debug, PartialEq, Eq)]

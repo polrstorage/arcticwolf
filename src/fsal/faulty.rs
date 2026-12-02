@@ -16,7 +16,7 @@ use super::handle::{HandleError, Unusable};
 use super::name::{EntryName, LookupName};
 use super::{
     DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType, Filesystem,
-    FsStats, Owner, SquashPolicy,
+    FsStats, Owner, SetAttributes, SquashPolicy,
 };
 
 /// One operation of [`Filesystem`].
@@ -27,9 +27,7 @@ pub enum Op {
     Read,
     Readdir,
     Write,
-    SetattrSize,
-    SetattrMode,
-    SetattrOwner,
+    Setattr,
     Create,
     CreateExclusive,
     Remove,
@@ -55,10 +53,8 @@ pub fn operation_after(op: Option<Op>) -> Option<Op> {
         Some(Op::Getattr) => Some(Op::Read),
         Some(Op::Read) => Some(Op::Readdir),
         Some(Op::Readdir) => Some(Op::Write),
-        Some(Op::Write) => Some(Op::SetattrSize),
-        Some(Op::SetattrSize) => Some(Op::SetattrMode),
-        Some(Op::SetattrMode) => Some(Op::SetattrOwner),
-        Some(Op::SetattrOwner) => Some(Op::Create),
+        Some(Op::Write) => Some(Op::Setattr),
+        Some(Op::Setattr) => Some(Op::Create),
         Some(Op::Create) => Some(Op::CreateExclusive),
         Some(Op::CreateExclusive) => Some(Op::Remove),
         Some(Op::Remove) => Some(Op::Mkdir),
@@ -193,24 +189,9 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         self.inner.write(handle, offset, data).await
     }
 
-    async fn setattr_size(&self, handle: &FileHandle, size: u64) -> Result<()> {
-        self.check(Op::SetattrSize)?;
-        self.inner.setattr_size(handle, size).await
-    }
-
-    async fn setattr_mode(&self, handle: &FileHandle, mode: u32) -> Result<()> {
-        self.check(Op::SetattrMode)?;
-        self.inner.setattr_mode(handle, mode).await
-    }
-
-    async fn setattr_owner(
-        &self,
-        handle: &FileHandle,
-        uid: Option<u32>,
-        gid: Option<u32>,
-    ) -> Result<()> {
-        self.check(Op::SetattrOwner)?;
-        self.inner.setattr_owner(handle, uid, gid).await
+    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()> {
+        self.check(Op::Setattr)?;
+        self.inner.setattr(handle, attrs).await
     }
 
     async fn create(

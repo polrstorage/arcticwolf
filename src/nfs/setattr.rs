@@ -1,30 +1,45 @@
 // NFS SETATTR Procedure (Procedure 2)
 //
-// Sets file attributes (permissions, size, times, etc.)
+// Sets file attributes (permissions, owner, size, times)
 
 use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{FileType, NfsBackend, Requires};
-use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
-use crate::protocol::v3::rpc::RpcMessage;
+use crate::fsal::{FileAttributes, NfsBackend, Requires};
+use crate::protocol::v3::nfs::{NfsMessage, nfsstat3, sattrguard3};
+use crate::protocol::v3::reply::{SetattrReply, WccData, to_rpc_reply};
 use crate::rpc::auth::Credentials;
 
 use super::access_check::ReadOnly;
 
 /// Handle NFS SETATTR procedure (procedure 2)
 ///
-/// Sets file attributes such as mode, uid, gid, size, atime, mtime.
-/// Most commonly used to truncate files before writing.
+/// Sets every attribute the request's `sattr3` sets (RFC 1813 3.3.2), or
+/// none of them when the caller may not set one, the object is not as the
+/// guard says, or the server cannot store a value: the whole request goes
+/// to the backend in one call ([`crate::fsal::Filesystem::setattr`]),
+/// which says in what order it applies the parts and what is left when
+/// one fails.
 ///
-/// # Arguments
-/// * `xid` - Transaction ID from the request
-/// * `args_data` - Serialized SETATTR3args (file handle + new_attributes + guard)
-/// * `filesystem` - Filesystem instance
+/// Every check is asked before anything changes. nfsd does not: it asks
+/// write permission and the kind first (`fh_verify`), truncates, and only
+/// then has `notify_change` ask ownership of the mode, owner and times
+/// (fs/nfsd/vfs.c, `nfsd_setattr` and `__nfsd_setattr`), so a size with a
+/// mode the caller may not set is cut and then answered NFS3ERR_PERM.
+/// Here the same request changes nothing. RFC 1813 3.3.2 lets either be
+/// ("SETATTR is not guaranteed atomic. A failed SETATTR may partially
+/// change a file's attributes"): it allows a partial change and asks for
+/// none; refusing first leaves the file as the client last saw it.
 ///
-/// # Returns
-/// Serialized RPC reply message with status and attributes
+/// The reply's `wcc_data` has the object before (as the permission check
+/// saw it) and after, on success and on a failure once anything could
+/// have changed, as nfsd sends it: "Some client implementations depend on
+/// receiving wcc_data, however, to sort out partial updates" (fs/nfsd/vfs.c,
+/// `nfsd_setattr`).
+///
+/// Nothing is synced before the reply: the change may not be on stable
+/// storage yet when the client is told it is made.
 pub async fn handle_setattr(
     xid: u32,
     args_data: &[u8],
@@ -33,21 +48,30 @@ pub async fn handle_setattr(
 ) -> Result<BytesMut> {
     debug!("NFS SETATTR called (xid={})", xid);
 
-    // Deserialize arguments
     let args = NfsMessage::deserialize_setattr3args(args_data)?;
+    let wanted = NfsMessage::sattr3_to_fsal(&args.new_attributes);
+    let reply = |status, before: Option<&FileAttributes>, after: Option<FileAttributes>| {
+        let obj_wcc = WccData {
+            before: before.map(NfsMessage::fsal_to_wcc_attr),
+            after: after.map(|after| NfsMessage::fsal_to_fattr3(&after)),
+        };
+        to_rpc_reply(xid, &SetattrReply { status, obj_wcc })
+    };
 
-    debug!("SETATTR: file_handle={} bytes", args.object.0.len(),);
-
-    let new_attrs = &args.new_attributes;
-    let want_size = matches!(
-        new_attrs.size,
-        crate::protocol::v3::nfs::set_size3::SET_SIZE(_)
-    );
+    // A value the server cannot store refuses the request before the
+    // handle is looked at (`NfsMessage::sattr3_to_fsal`).
+    let wanted = match wanted {
+        Ok(wanted) => wanted,
+        Err(status) => {
+            debug!("SETATTR refused a value: {:?}", status);
+            return reply(status, None, None);
+        }
+    };
 
     // A size is set on a regular file and on nothing else; without one
     // SETATTR takes any object. That is what nfsd asks for too
-    // (`nfsd_setattr` in vfs.c), ahead of the guard and of any permission.
-    let kind = if want_size {
+    // (`nfsd_setattr` in vfs.c), ahead of any permission.
+    let kind = if wanted.size.is_some() {
         Requires::RegularFile
     } else {
         Requires::Any
@@ -57,6 +81,15 @@ pub async fn handle_setattr(
     // below need them, so an object we cannot stat is not touched at all.
     // Once its kind is settled a read-only export refuses the request,
     // whatever it would set.
+    //
+    // What each refusal carries is what nfsd's does
+    // (`svcxdr_encode_wcc_data`, fs/nfsd/nfs3xdr.c): a refusal of
+    // `fh_verify` (the kind, ISDIR or INVAL; a read-only export, ROFS;
+    // write permission, ACCES) the attributes after alone, when the handle
+    // reaches the object (a stale or malformed one, none); a refusal once
+    // nfsd holds the attributes before (the guard, NOT_SYNC; a size too
+    // large, FBIG; ownership, PERM) both. Nothing has changed by then, so
+    // both are the object as it is.
     let before =
         match super::access_check::attributes(filesystem, &args.object.0, kind, ReadOnly::Refuses)
             .await
@@ -64,155 +97,51 @@ pub async fn handle_setattr(
             Ok(attrs) => attrs,
             Err(status) => {
                 debug!("SETATTR denied: {:?}", status);
-                let res_data = NfsMessage::create_setattr_error_response(status)?;
-                return RpcMessage::create_success_reply_with_data(xid, res_data);
+                let after = filesystem.getattr(&args.object.0).await.ok();
+                return reply(status, None, after);
             }
         };
 
-    // Check guard if requested (guard is a union: CHECK with ctime or DONT_CHECK)
-    if let crate::protocol::v3::nfs::sattrguard3::CHECK(guard_ctime) = &args.guard {
-        // Compare ctime - if different, file was modified
-        if before.ctime.seconds != guard_ctime.seconds as u64
-            || before.ctime.nseconds != guard_ctime.nseconds
-        {
-            debug!("SETATTR: guard check failed - file was modified");
-            let error_status = nfsstat3::NFS3ERR_NOT_SYNC;
-            let res_data = NfsMessage::create_setattr_error_response(error_status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    }
-
-    // A symbolic link has no mode of its own to set, and the mode of what
-    // it points at is not this request's to change. Like nfsd
-    // (`nfsd_sanitize_attrs` in vfs.c) the mode is dropped from the
-    // request before anyone is asked for the right to set it, and the
-    // rest of the request goes ahead.
-    let mode = match &new_attrs.mode {
-        crate::protocol::v3::nfs::set_mode3::SET_MODE(mode)
-            if before.ftype != FileType::SymbolicLink =>
-        {
-            Some(*mode)
-        }
-        _ => None,
-    };
-    let want_mode = mode.is_some();
-    let uid = match &new_attrs.uid {
-        crate::protocol::v3::nfs::set_uid3::SET_UID(u) => Some(*u),
-        _ => None,
-    };
-    let gid = match &new_attrs.gid {
-        crate::protocol::v3::nfs::set_gid3::SET_GID(g) => Some(*g),
-        _ => None,
+    // On a symbolic link the mode is dropped, before anyone is asked for
+    // the right to set it (`SetAttributes::for_object`).
+    let wanted = wanted.for_object(before.ftype);
+    let guard = match &args.guard {
+        sattrguard3::CHECK(ctime) => Some(ctime),
+        sattrguard3::DONT_CHECK => None,
     };
 
-    // chmod/chown need ownership (or root), truncate needs write
-    // permission; see `perm::check_setattr` for the exact rules.
+    // Who may set what, and the guard, in nfsd's order
+    // (`perm::check_setattr`). Its refusals carry the attributes as said
+    // above.
     let who = super::access_check::identity_for(filesystem, &args.object.0, cred);
-    if let Err(status) = super::perm::check_setattr(&before, &who, want_mode, uid, gid, want_size) {
-        debug!("SETATTR denied: {:?}", status);
-        let res_data = NfsMessage::create_setattr_error_response(status)?;
-        return RpcMessage::create_success_reply_with_data(xid, res_data);
-    }
-
-    // Handle size change (truncate/extend)
-    if let crate::protocol::v3::nfs::set_size3::SET_SIZE(new_size) = &new_attrs.size {
-        debug!("SETATTR: setting size to {}", new_size);
-
-        if let Err(e) = filesystem.setattr_size(&args.object.0, *new_size).await {
-            debug!("SETATTR: failed to set size: {}", e);
-            let error_status = if e.to_string().contains("not found") {
-                nfsstat3::NFS3ERR_STALE
-            } else if e.to_string().contains("Permission denied") {
-                nfsstat3::NFS3ERR_ACCES
-            } else if e.to_string().contains("Read-only") {
-                nfsstat3::NFS3ERR_ROFS
-            } else {
-                nfsstat3::NFS3ERR_IO
+    let wanted = match super::perm::check_setattr(&before, &who, &wanted, guard) {
+        Ok(wanted) => wanted,
+        Err(status) => {
+            debug!("SETATTR denied: {:?}", status);
+            return match status {
+                nfsstat3::NFS3ERR_NOT_SYNC | nfsstat3::NFS3ERR_FBIG | nfsstat3::NFS3ERR_PERM => {
+                    reply(status, Some(&before), Some(before.clone()))
+                }
+                _ => reply(status, None, Some(before.clone())),
             };
-            let res_data = NfsMessage::create_setattr_error_response(error_status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    }
-
-    // Handle mode change (permissions)
-    if let Some(mode) = mode {
-        debug!("SETATTR: setting mode to {:o}", mode);
-
-        if let Err(e) = filesystem.setattr_mode(&args.object.0, mode).await {
-            debug!("SETATTR: failed to set mode: {}", e);
-            let error_status = if e.to_string().contains("not found") {
-                nfsstat3::NFS3ERR_STALE
-            } else if e.to_string().contains("Permission denied") {
-                nfsstat3::NFS3ERR_ACCES
-            } else {
-                nfsstat3::NFS3ERR_IO
-            };
-            let res_data = NfsMessage::create_setattr_error_response(error_status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    }
-
-    // Handle uid/gid change
-    if uid.is_some() || gid.is_some() {
-        debug!("SETATTR: setting uid={:?}, gid={:?}", uid, gid);
-
-        if let Err(e) = filesystem.setattr_owner(&args.object.0, uid, gid).await {
-            debug!("SETATTR: failed to set owner: {}", e);
-            // chown(2) reports EPERM ("Operation not permitted") both for
-            // a non-owner and for a daemon without CAP_CHOWN.
-            let error_status = if e.to_string().contains("not found") {
-                nfsstat3::NFS3ERR_STALE
-            } else if e.to_string().contains("Permission denied")
-                || e.to_string().contains("not permitted")
-            {
-                nfsstat3::NFS3ERR_PERM
-            } else {
-                nfsstat3::NFS3ERR_IO
-            };
-            let res_data = NfsMessage::create_setattr_error_response(error_status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    }
-
-    // Handle atime/mtime changes
-    // For simplicity, we'll skip time changes for now as they require more complex handling
-    // (SET_TO_SERVER_TIME vs SET_TO_CLIENT_TIME)
-
-    // Get file attributes after setattr
-    let after_attrs = match filesystem.getattr(&args.object.0).await {
-        Ok(attrs) => attrs,
-        Err(e) => {
-            debug!("SETATTR: failed to get attributes after setattr: {}", e);
-            let error_status = nfsstat3::NFS3ERR_IO;
-            let res_data = NfsMessage::create_setattr_error_response(error_status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
         }
     };
 
-    debug!("SETATTR success");
-
-    // Convert FSAL attributes to NFS fattr3
-    let nfs_after_attrs = NfsMessage::fsal_to_fattr3(&after_attrs);
-
-    // Create SETATTR response with wcc_data
-    use xdr_codec::Pack;
-    let mut buf = Vec::new();
-
-    // 1. nfsstat3 status = NFS3_OK (0)
-    (nfsstat3::NFS3_OK as i32).pack(&mut buf)?;
-
-    // 2. obj_wcc: wcc_data
-    // pre_op_attr (optional)
-    false.pack(&mut buf)?; // pre_op_attr = FALSE
-
-    // post_op_attr (after attributes)
-    true.pack(&mut buf)?; // attributes_follow = TRUE
-    nfs_after_attrs.pack(&mut buf)?;
-
-    let res_data = BytesMut::from(&buf[..]);
-
-    // Wrap in RPC reply
-    RpcMessage::create_success_reply_with_data(xid, res_data)
+    let done = filesystem.setattr(&args.object.0, &wanted).await;
+    let after = filesystem.getattr(&args.object.0).await.ok();
+    match done {
+        Ok(()) => {
+            debug!("SETATTR success");
+            reply(nfsstat3::NFS3_OK, Some(&before), after)
+        }
+        Err(e) => {
+            // What was set before the failure stays set: the attributes
+            // after say what the object has now.
+            debug!("SETATTR failed: {:#}", e);
+            let status = super::error::setattr_error_status(&e);
+            reply(status, Some(&before), after)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -345,22 +274,13 @@ mod tests {
         assert!(result.is_ok(), "SETATTR should succeed");
     }
 
-    /// SETATTR3args that only change the uid, with no guard. xdrgen cannot
-    /// pack the `default` arms, so the DONT_SET / DONT_CHANGE / DONT_CHECK
-    /// discriminators are written by hand.
+    /// SETATTR3args that only change the uid, with no guard.
     fn chown_args(handle: &crate::fsal::FileHandle, uid: u32) -> Vec<u8> {
-        use crate::protocol::v3::nfs::{fhandle3, set_uid3};
-        use xdr_codec::Pack;
-        let mut buf = Vec::new();
-        fhandle3(handle.clone()).pack(&mut buf).unwrap();
-        0i32.pack(&mut buf).unwrap(); // mode: DONT_SET_MODE
-        set_uid3::SET_UID(uid).pack(&mut buf).unwrap();
-        0i32.pack(&mut buf).unwrap(); // gid: DONT_SET_GID
-        0i32.pack(&mut buf).unwrap(); // size: DONT_SET_SIZE
-        0i32.pack(&mut buf).unwrap(); // atime: DONT_CHANGE
-        0i32.pack(&mut buf).unwrap(); // mtime: DONT_CHANGE
-        0i32.pack(&mut buf).unwrap(); // guard: DONT_CHECK
-        buf
+        let sattr = sattr3 {
+            uid: set_uid3::SET_UID(uid),
+            ..Default::default()
+        };
+        args(handle, sattr, None)
     }
 
     /// NFS status of a reply: it follows the 24-byte accepted RPC header.
@@ -369,40 +289,18 @@ mod tests {
     }
 
     /// SETATTR3args that set a mode, a size, both or neither, and nothing
-    /// else, with no guard. Written by hand like `chown_args`.
+    /// else, with no guard.
     fn mode_and_size_args(
         handle: &crate::fsal::FileHandle,
         mode: Option<u32>,
         size: Option<u64>,
     ) -> Vec<u8> {
-        use crate::protocol::v3::nfs::fhandle3;
-        use xdr_codec::Pack;
-        let mut buf = Vec::new();
-        fhandle3(handle.clone()).pack(&mut buf).unwrap();
-        match mode {
-            Some(mode) => {
-                1i32.pack(&mut buf).unwrap(); // mode: SET_MODE
-                mode.pack(&mut buf).unwrap();
-            }
-            None => {
-                0i32.pack(&mut buf).unwrap(); // mode: DONT_SET_MODE
-            }
-        }
-        0i32.pack(&mut buf).unwrap(); // uid: DONT_SET_UID
-        0i32.pack(&mut buf).unwrap(); // gid: DONT_SET_GID
-        match size {
-            Some(size) => {
-                1i32.pack(&mut buf).unwrap(); // size: SET_SIZE
-                size.pack(&mut buf).unwrap();
-            }
-            None => {
-                0i32.pack(&mut buf).unwrap(); // size: DONT_SET_SIZE
-            }
-        }
-        0i32.pack(&mut buf).unwrap(); // atime: DONT_CHANGE
-        0i32.pack(&mut buf).unwrap(); // mtime: DONT_CHANGE
-        0i32.pack(&mut buf).unwrap(); // guard: DONT_CHECK
-        buf
+        let sattr = sattr3 {
+            mode: mode.map_or(set_mode3::DONT_SET_MODE, set_mode3::SET_MODE),
+            size: size.map_or(set_size3::DONT_SET_SIZE, set_size3::SET_SIZE),
+            ..Default::default()
+        };
+        args(handle, sattr, None)
     }
 
     /// A size is set on a regular file. A link to one is not one: the
@@ -583,5 +481,853 @@ mod tests {
         .unwrap();
         assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_STALE as i32);
         assert!(!link.exists() && fs::symlink_metadata(&link).is_err());
+    }
+
+    // ===== Times, wcc_data, and what cannot be stored =====
+
+    use crate::protocol::v3::nfs::{
+        nfstime3, sattr3, set_atime, set_gid3, set_mode3, set_mtime, set_size3, set_uid3,
+    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+
+    /// SETATTR3args for `handle`: `sattr`, and the guard when there is one.
+    fn args(handle: &crate::fsal::FileHandle, sattr: sattr3, guard: Option<(u32, u32)>) -> Vec<u8> {
+        use crate::protocol::v3::nfs::{SETATTR3args, fhandle3, sattrguard3};
+        use xdr_codec::Pack;
+        let guard = match guard {
+            Some((seconds, nseconds)) => sattrguard3::CHECK(nfstime3 { seconds, nseconds }),
+            None => sattrguard3::DONT_CHECK,
+        };
+        let mut buf = Vec::new();
+        SETATTR3args {
+            object: fhandle3(handle.clone()),
+            new_attributes: sattr,
+            guard,
+        }
+        .pack(&mut buf)
+        .unwrap();
+        buf
+    }
+
+    /// An export with one regular file in it, `file`, holding `data`, of
+    /// mode `mode` and owned by `uid`; and the file's handle.
+    async fn export_with_file(
+        data: &[u8],
+        mode: u32,
+        uid: u32,
+    ) -> (
+        TempDir,
+        Box<crate::fsal::LocalFilesystem>,
+        crate::fsal::FileHandle,
+    ) {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("file");
+        fs::write(&path, data).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        std::os::unix::fs::chown(&path, Some(uid), None).unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let handle = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        (temp_dir, fs, handle)
+    }
+
+    /// (atime, mtime) of what is at `path` itself, a link as a link.
+    fn times_of(path: &Path) -> ((i64, i64), (i64, i64)) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        (
+            (meta.atime(), meta.atime_nsec()),
+            (meta.mtime(), meta.mtime_nsec()),
+        )
+    }
+
+    /// The mtime and ctime of the file at `path`: what a change of its
+    /// attributes would move (reading it moves the atime).
+    fn changed(path: &Path) -> (i64, i64, i64, i64) {
+        let meta = fs::metadata(path).unwrap();
+        (
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    }
+
+    /// Set the times of the file at `path` to `seconds`, both.
+    fn age(path: &Path, seconds: u64) {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        let times = fs::FileTimes::new().set_accessed(time).set_modified(time);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    }
+
+    /// The time the kernel stamps a file with now, on the filesystem `dir`
+    /// is on, as (seconds, nanoseconds): the mtime of a file made there.
+    /// Its clock is the one a time set to "the server's time" comes from
+    /// (`current_time`, the coarse realtime clock, cut to the filesystem's
+    /// granularity), which lags the process's `SystemTime` by up to a
+    /// tick: so a time the kernel stamped is compared with times the same
+    /// kernel stamped, never with the process's clock.
+    fn file_clock(dir: &Path) -> (i64, i64) {
+        let clock = dir.join(".clock");
+        let _ = fs::remove_file(&clock);
+        fs::write(&clock, b"tick").unwrap();
+        let meta = fs::metadata(&clock).unwrap();
+        fs::remove_file(&clock).unwrap();
+        (meta.mtime(), meta.mtime_nsec())
+    }
+
+    /// Assert that `time` is a time the kernel stamped between `before` and
+    /// `after`, both read with [`file_clock`] around the request.
+    fn stamped_between(time: (i64, i64), before: (i64, i64), after: (i64, i64)) {
+        assert!(
+            before <= time && time <= after,
+            "{time:?} is not the time of the change, which was between {before:?} and {after:?}"
+        );
+    }
+
+    /// The `wcc_attr` of a reply: size, mtime, ctime.
+    type Before = Option<(u64, (u32, u32), (u32, u32))>;
+
+    /// The `wcc_data` of a SETATTR reply: before and after, when present.
+    fn wcc_of(reply: &[u8]) -> (Before, Option<crate::protocol::v3::nfs::fattr3>) {
+        use crate::protocol::v3::nfs::fattr3;
+        use xdr_codec::Unpack;
+        let mut cursor = std::io::Cursor::new(&reply[28..]);
+        let mut word = || u32::unpack(&mut cursor).unwrap().0;
+        let before = if word() == 1 {
+            let size = (u64::from(word()) << 32) | u64::from(word());
+            let mtime = (word(), word());
+            let ctime = (word(), word());
+            Some((size, mtime, ctime))
+        } else {
+            None
+        };
+        let after = if u32::unpack(&mut cursor).unwrap().0 == 1 {
+            Some(fattr3::unpack(&mut cursor).unwrap().0)
+        } else {
+            None
+        };
+        assert_eq!(
+            cursor.position() as usize,
+            reply.len() - 28,
+            "trailing bytes"
+        );
+        (before, after)
+    }
+
+    /// A time of the client's is set as it is given, to the nanosecond,
+    /// each on its own; the server's time is the time of the change.
+    #[tokio::test]
+    async fn the_times_are_set_as_asked() {
+        let (temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+        let path = temp_dir.path().join("file");
+        let root = Credentials::root();
+        age(&path, 1000);
+
+        let both = sattr3 {
+            atime: set_atime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 1_000_000_000,
+                nseconds: 5,
+            }),
+            mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 1_234_567_890,
+                nseconds: 123_456_789,
+            }),
+            ..Default::default()
+        };
+        let reply = handle_setattr(1, &args(&file, both, None), fs.as_ref(), &root)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert_eq!(
+            times_of(&path),
+            ((1_000_000_000, 5), (1_234_567_890, 123_456_789))
+        );
+
+        // The mtime alone, to the server's time: the atime stays.
+        let before = file_clock(temp_dir.path());
+        let mtime = sattr3 {
+            mtime: set_mtime::SET_TO_SERVER_TIME,
+            ..Default::default()
+        };
+        let reply = handle_setattr(2, &args(&file, mtime, None), fs.as_ref(), &root)
+            .await
+            .unwrap();
+        let after = file_clock(temp_dir.path());
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        let (atime, mtime) = times_of(&path);
+        assert_eq!(atime, (1_000_000_000, 5));
+        stamped_between(mtime, before, after);
+
+        // The atime alone, to the server's time: the mtime stays.
+        age(&path, 1000);
+        let before = file_clock(temp_dir.path());
+        let atime = sattr3 {
+            atime: set_atime::SET_TO_SERVER_TIME,
+            ..Default::default()
+        };
+        let reply = handle_setattr(3, &args(&file, atime, None), fs.as_ref(), &root)
+            .await
+            .unwrap();
+        let after = file_clock(temp_dir.path());
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        let (atime, mtime) = times_of(&path);
+        stamped_between(atime, before, after);
+        assert_eq!(mtime, (1000, 0));
+    }
+
+    /// `touch`: anyone who may write the file sets its times to the
+    /// server's (NFS3ERR_ACCES for anyone else); a time of the client's
+    /// is the owner's alone (NFS3ERR_PERM). A refused request sets none.
+    #[tokio::test]
+    async fn the_servers_time_takes_write_permission_and_the_clients_ownership() {
+        let (temp_dir, fs, file) = export_with_file(b"data", 0o666, 1000).await;
+        let path = temp_dir.path().join("file");
+        let stranger = Credentials::sys(2000, 2000);
+        let touch = sattr3 {
+            atime: set_atime::SET_TO_SERVER_TIME,
+            mtime: set_mtime::SET_TO_SERVER_TIME,
+            ..Default::default()
+        };
+        let stamp = sattr3 {
+            mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 5,
+                nseconds: 0,
+            }),
+            ..Default::default()
+        };
+
+        age(&path, 1000);
+        let before = file_clock(temp_dir.path());
+        let reply = handle_setattr(1, &args(&file, touch, None), fs.as_ref(), &stranger)
+            .await
+            .unwrap();
+        let after = file_clock(temp_dir.path());
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        let (atime, mtime) = times_of(&path);
+        stamped_between(atime, before, after);
+        stamped_between(mtime, before, after);
+
+        age(&path, 1000);
+        let reply = handle_setattr(2, &args(&file, stamp, None), fs.as_ref(), &stranger)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_PERM as i32);
+        assert_eq!(times_of(&path), ((1000, 0), (1000, 0)));
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let reply = handle_setattr(3, &args(&file, touch, None), fs.as_ref(), &stranger)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_ACCES as i32);
+        assert_eq!(times_of(&path), ((1000, 0), (1000, 0)));
+
+        // The owner sets either, whatever the mode.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let owner = Credentials::sys(1000, 1000);
+        let reply = handle_setattr(4, &args(&file, stamp, None), fs.as_ref(), &owner)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert_eq!(times_of(&path).1, (5, 0));
+    }
+
+    /// A size change marks the mtime changed, as truncate(2) does, unless
+    /// the same request sets the mtime: then it ends with that.
+    #[tokio::test]
+    async fn a_size_moves_the_mtime_unless_one_is_set() {
+        let (temp_dir, fs, file) = export_with_file(b"0123456789", 0o644, 0).await;
+        let path = temp_dir.path().join("file");
+        let root = Credentials::root();
+
+        age(&path, 1000);
+        let before = file_clock(temp_dir.path());
+        let cut = sattr3 {
+            size: set_size3::SET_SIZE(4),
+            ..Default::default()
+        };
+        let reply = handle_setattr(1, &args(&file, cut, None), fs.as_ref(), &root)
+            .await
+            .unwrap();
+        let after = file_clock(temp_dir.path());
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert_eq!(fs::read(&path).unwrap(), b"0123");
+        stamped_between(times_of(&path).1, before, after);
+
+        let cut_and_stamp = sattr3 {
+            size: set_size3::SET_SIZE(2),
+            mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 77,
+                nseconds: 7,
+            }),
+            ..Default::default()
+        };
+        let reply = handle_setattr(2, &args(&file, cut_and_stamp, None), fs.as_ref(), &root)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert_eq!(fs::read(&path).unwrap(), b"01");
+        assert_eq!(times_of(&path).1, (77, 7));
+    }
+
+    /// The times of a symbolic link are its own: they are set on the link,
+    /// and what it points at keeps its own.
+    #[tokio::test]
+    async fn a_links_times_are_set_on_the_link() {
+        let (temp_dir, fs, _file) = export_with_file(b"data", 0o644, 0).await;
+        let target = temp_dir.path().join("file");
+        age(&target, 1000);
+        let link = fs
+            .symlink(&fs.root_file_handle(), &checked_entry("link"), "file", None)
+            .await
+            .unwrap();
+        let stamp = sattr3 {
+            atime: set_atime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 3,
+                nseconds: 4,
+            }),
+            mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 5,
+                nseconds: 6,
+            }),
+            ..Default::default()
+        };
+
+        let reply = handle_setattr(
+            1,
+            &args(&link, stamp, None),
+            fs.as_ref(),
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert_eq!(times_of(&temp_dir.path().join("link")), ((3, 4), (5, 6)));
+        assert_eq!(times_of(&target), ((1000, 0), (1000, 0)));
+    }
+
+    /// The reply has the object before the change (size, mtime, ctime, as
+    /// the permission check saw them) and after it.
+    #[tokio::test]
+    async fn the_reply_says_the_object_before_and_after() {
+        let (temp_dir, fs, file) = export_with_file(b"0123456789", 0o644, 0).await;
+        let path = temp_dir.path().join("file");
+        age(&path, 1000);
+        let ctime = fs::metadata(&path).unwrap();
+        let ctime = (ctime.ctime() as u32, ctime.ctime_nsec() as u32);
+        let cut = sattr3 {
+            size: set_size3::SET_SIZE(3),
+            mode: set_mode3::SET_MODE(0o600),
+            ..Default::default()
+        };
+
+        let reply = handle_setattr(
+            1,
+            &args(&file, cut, None),
+            fs.as_ref(),
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        let (before, after) = wcc_of(&reply);
+        assert_eq!(before, Some((10, (1000, 0), ctime)));
+        let after = after.expect("the attributes after");
+        assert_eq!((after.size, after.mode), (3, 0o600));
+    }
+
+    /// A guard that does not hold sets nothing, and the reply says what
+    /// the object is now; one that holds lets the request through.
+    #[tokio::test]
+    async fn a_guard_that_does_not_hold_sets_nothing() {
+        let (temp_dir, fs, file) = export_with_file(b"0123456789", 0o644, 0).await;
+        let path = temp_dir.path().join("file");
+        let meta = fs::metadata(&path).unwrap();
+        let ctime = (meta.ctime() as u32, meta.ctime_nsec() as u32);
+        let cut = sattr3 {
+            size: set_size3::SET_SIZE(1),
+            mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 9,
+                nseconds: 9,
+            }),
+            ..Default::default()
+        };
+        let root = Credentials::root();
+
+        let stale = (ctime.0, ctime.1 ^ 1);
+        let reply = handle_setattr(1, &args(&file, cut, Some(stale)), fs.as_ref(), &root)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_NOT_SYNC as i32);
+        assert_eq!(fs::read(&path).unwrap(), b"0123456789");
+        let (before, after) = wcc_of(&reply);
+        assert_eq!(
+            before.map(|(size, _, ctime)| (size, ctime)),
+            Some((10, ctime))
+        );
+        assert_eq!(after.map(|after| after.size), Some(10));
+
+        let reply = handle_setattr(2, &args(&file, cut, Some(ctime)), fs.as_ref(), &root)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert_eq!(fs::read(&path).unwrap(), b"0");
+        assert_eq!(times_of(&path).1, (9, 9));
+    }
+
+    /// A refusal for want of permission carries the attributes the checks
+    /// saw, as nfsd's does: before and after for ownership (NFS3ERR_PERM),
+    /// after alone for write permission (NFS3ERR_ACCES).
+    #[tokio::test]
+    async fn a_refusal_carries_the_attributes_it_saw() {
+        let (_temp_dir, fs, file) = export_with_file(b"data", 0o644, 1000).await;
+        let mode = sattr3 {
+            mode: set_mode3::SET_MODE(0o600),
+            ..Default::default()
+        };
+        let reply = handle_setattr(
+            1,
+            &args(&file, mode, None),
+            fs.as_ref(),
+            &Credentials::sys(2000, 2000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_PERM as i32);
+        let (before, after) = wcc_of(&reply);
+        assert_eq!(before.map(|(size, _, _)| size), Some(4));
+        assert_eq!(
+            after.map(|after| (after.mode, after.uid)),
+            Some((0o644, 1000))
+        );
+
+        // Write permission is asked before the attributes before are
+        // taken (nfsd's `fh_verify`): the reply has those after alone.
+        let touch = sattr3 {
+            mtime: set_mtime::SET_TO_SERVER_TIME,
+            ..Default::default()
+        };
+        let reply = handle_setattr(
+            2,
+            &args(&file, touch, None),
+            fs.as_ref(),
+            &Credentials::sys(2000, 2000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_ACCES as i32);
+        let (before, after) = wcc_of(&reply);
+        assert_eq!(before, None);
+        assert_eq!(after.map(|after| after.size), Some(4));
+    }
+
+    /// When the backend fails, the status is its error's, and the reply
+    /// says what the object is now: what was set before the failure is.
+    #[tokio::test]
+    async fn a_failed_change_says_what_the_object_is_now() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        let (_temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+        let backend = FaultyBackend::new(*fs);
+        backend.fail(Op::Setattr, std::io::ErrorKind::StorageFull);
+        let mode = sattr3 {
+            mode: set_mode3::SET_MODE(0o600),
+            ..Default::default()
+        };
+
+        let reply = handle_setattr(1, &args(&file, mode, None), &backend, &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_NOSPC as i32);
+        let (before, after) = wcc_of(&reply);
+        assert_eq!(before.map(|(size, _, _)| size), Some(4));
+        assert_eq!(after.map(|after| after.mode), Some(0o644));
+    }
+
+    /// What the server cannot store is refused before anything is set: an
+    /// id of -1 and nanoseconds of a second or more with NFS3ERR_INVAL, a
+    /// size `off_t` cannot hold with NFS3ERR_FBIG, as nfsd answers it.
+    #[tokio::test]
+    async fn what_cannot_be_stored_is_inval_and_sets_nothing() {
+        let (temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+        let path = temp_dir.path().join("file");
+        age(&path, 1000);
+        let before = (
+            fs::read(&path).unwrap(),
+            fs::metadata(&path).unwrap().mode(),
+            changed(&path),
+        );
+        let (inval, fbig) = (nfsstat3::NFS3ERR_INVAL, nfsstat3::NFS3ERR_FBIG);
+        let refused = [
+            (
+                inval,
+                sattr3 {
+                    uid: set_uid3::SET_UID(u32::MAX),
+                    mode: set_mode3::SET_MODE(0o600),
+                    ..Default::default()
+                },
+            ),
+            (
+                inval,
+                sattr3 {
+                    gid: set_gid3::SET_GID(u32::MAX),
+                    mode: set_mode3::SET_MODE(0o600),
+                    ..Default::default()
+                },
+            ),
+            (
+                fbig,
+                sattr3 {
+                    size: set_size3::SET_SIZE(1 << 63),
+                    ..Default::default()
+                },
+            ),
+            (
+                inval,
+                sattr3 {
+                    atime: set_atime::SET_TO_CLIENT_TIME(nfstime3 {
+                        seconds: 5,
+                        nseconds: 1_000_000_000,
+                    }),
+                    mode: set_mode3::SET_MODE(0o600),
+                    ..Default::default()
+                },
+            ),
+            (
+                inval,
+                sattr3 {
+                    mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                        seconds: 5,
+                        nseconds: 1_000_000_000,
+                    }),
+                    mode: set_mode3::SET_MODE(0o600),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (status, sattr) in refused {
+            let reply = handle_setattr(
+                1,
+                &args(&file, sattr, None),
+                fs.as_ref(),
+                &Credentials::root(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status_of(&reply), status as i32, "{sattr:?}");
+            let now = (
+                fs::read(&path).unwrap(),
+                fs::metadata(&path).unwrap().mode(),
+                changed(&path),
+            );
+            assert_eq!(now, before, "{sattr:?}");
+        }
+
+        // The largest nanoseconds are stored.
+        let largest = sattr3 {
+            size: set_size3::SET_SIZE(0),
+            mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                seconds: 5,
+                nseconds: 999_999_999,
+            }),
+            uid: set_uid3::SET_UID(1234),
+            ..Default::default()
+        };
+        let reply = handle_setattr(
+            2,
+            &args(&file, largest, None),
+            fs.as_ref(),
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert_eq!(times_of(&path).1, (5, 999_999_999));
+        assert_eq!(fs::metadata(&path).unwrap().uid(), 1234);
+    }
+
+    /// A `time_how` that is none of the three cannot be decoded: the
+    /// handler fails, and nothing is set. (RFC 5531 answers arguments that
+    /// do not decode GARBAGE_ARGS; this server answers a handler's failure
+    /// PROG_UNAVAIL, the known gap `dispatcher.rs` describes.)
+    #[tokio::test]
+    async fn a_time_how_that_is_none_of_the_three_is_not_decoded() {
+        let (temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+        let path = temp_dir.path().join("file");
+        let sattr = sattr3 {
+            mode: set_mode3::SET_MODE(0o600),
+            ..Default::default()
+        };
+        for raw in [3u32, 0xFFFF_FFFF] {
+            // The mtime's `time_how` is the word before the guard's.
+            let mut wire = args(&file, sattr, None);
+            let at = wire.len() - 8;
+            wire[at..at + 4].copy_from_slice(&raw.to_be_bytes());
+            let answer = handle_setattr(1, &wire, fs.as_ref(), &Credentials::root()).await;
+            assert!(answer.is_err(), "{raw}");
+        }
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o644);
+    }
+
+    /// A new owner takes the set-uid bit away from the mode set with it,
+    /// and the set-gid bit of a group-executable one, as nfsd does; a mode
+    /// set alone keeps them.
+    #[tokio::test]
+    async fn a_new_owner_takes_the_set_id_bits_of_the_mode_set_with_it() {
+        let (temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+        let path = temp_dir.path().join("file");
+        let root = Credentials::root();
+        let mode_of = || fs::metadata(&path).unwrap().mode() & 0o7777;
+        let set = |mode, uid: Option<u32>, gid: Option<u32>| sattr3 {
+            mode: set_mode3::SET_MODE(mode),
+            uid: uid.map_or(set_uid3::DONT_SET_UID, set_uid3::SET_UID),
+            gid: gid.map_or(set_gid3::DONT_SET_GID, set_gid3::SET_GID),
+            ..Default::default()
+        };
+
+        for (sattr, ends) in [
+            (set(0o6755, None, None), 0o6755),
+            (set(0o6755, Some(1234), None), 0o0755),
+            (set(0o6755, None, Some(1234)), 0o0755),
+            (set(0o6745, Some(4321), None), 0o2745),
+        ] {
+            let reply = handle_setattr(1, &args(&file, sattr, None), fs.as_ref(), &root)
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+            assert_eq!(mode_of(), ends, "{sattr:?}");
+        }
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (4321, 1234));
+    }
+
+    /// A guard whose discriminant is neither DONT_CHECK nor CHECK is no
+    /// request: XDR's bool is 0 or 1 (RFC 4506 4.4). The request is not
+    /// decoded and nothing is set, where it was once read as "no guard"
+    /// and the mode set past a stale ctime.
+    #[tokio::test]
+    async fn a_guard_that_is_neither_is_not_decoded() {
+        let (temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+        let path = temp_dir.path().join("file");
+        let mode = sattr3 {
+            mode: set_mode3::SET_MODE(0o600),
+            ..Default::default()
+        };
+        // The guard is the last word; then a stale ctime after it.
+        let mut wire = args(&file, mode, None);
+        let at = wire.len() - 4;
+        wire[at..].copy_from_slice(&2u32.to_be_bytes());
+        wire.extend_from_slice(&[0, 0, 0, 9, 0, 0, 0, 9]);
+        let answer = handle_setattr(1, &wire, fs.as_ref(), &Credentials::root()).await;
+        assert!(answer.is_err());
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o644);
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::WithoutChown,
+    /// A change that fails part-way, in a daemon without CAP_CHOWN: the
+    /// size and the mode are set, the owner is refused (EPERM, so
+    /// NFS3ERR_PERM), and the times, which come after, are not set. The
+    /// reply's attributes after say so, and the backend's error names what
+    /// was set (`fsal::applied`).
+    fn a_change_that_fails_part_way_says_what_was_set(_alone) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (temp_dir, fs, file) = export_with_file(b"0123456789", 0o644, 0).await;
+            let path = temp_dir.path().join("file");
+            age(&path, 1000);
+            let sent = sattr3 {
+                mode: set_mode3::SET_MODE(0o600),
+                uid: set_uid3::SET_UID(1234),
+                size: set_size3::SET_SIZE(3),
+                mtime: set_mtime::SET_TO_CLIENT_TIME(nfstime3 {
+                    seconds: 77,
+                    nseconds: 0,
+                }),
+                ..Default::default()
+            };
+
+            let reply = handle_setattr(1, &args(&file, sent, None), fs.as_ref(), &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_PERM as i32);
+            let (before, after) = wcc_of(&reply);
+            assert_eq!(before.map(|(size, _, _)| size), Some(10));
+            let after = after.expect("the attributes after");
+            assert_eq!((after.size, after.mode, after.uid), (3, 0o600, 0));
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!((meta.len(), meta.mode() & 0o7777, meta.uid()), (3, 0o600, 0));
+            assert_ne!(meta.mtime(), 77);
+
+            let wanted = NfsMessage::sattr3_to_fsal(&sent).unwrap();
+            let error = fs.setattr(&file, &wanted).await.unwrap_err();
+            let set = crate::fsal::SetAttributes {
+                size: Some(3),
+                mode: Some(0o600),
+                ..Default::default()
+            };
+            assert_eq!(crate::fsal::applied(&error), Some(set));
+        });
+    }
+    }
+
+    /// A refusal by the kind of object, or by a read-only export, carries
+    /// the object's attributes after, as nfsd's does; a handle that reaches
+    /// nothing, none.
+    #[tokio::test]
+    async fn a_refusal_by_kind_or_export_carries_the_attributes_after() {
+        use crate::config::{BackendConfig as ConfigBackend, ExportConfig, Handles};
+        use crate::fsal::{ExportRegistry, MultiExportFilesystem};
+        use crate::protocol::v3::nfs::ftype3;
+
+        let size = sattr3 {
+            size: set_size3::SET_SIZE(0),
+            ..Default::default()
+        };
+        let root = Credentials::root();
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let dir = fs.root_file_handle();
+        let reply = handle_setattr(1, &args(&dir, size, None), fs.as_ref(), &root)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_ISDIR as i32);
+        let (before, after) = wcc_of(&reply);
+        assert_eq!(before, None);
+        assert_eq!(after.map(|after| after.type_), Some(ftype3::NF3DIR));
+
+        let read_only = TempDir::new().unwrap();
+        fs::write(read_only.path().join("file"), b"data").unwrap();
+        let export = ExportConfig {
+            name: "/ro".to_string(),
+            uid: 2,
+            read_only: true,
+            squash: crate::config::Squash::None,
+            anonuid: crate::config::DEFAULT_ANON_ID,
+            anongid: crate::config::DEFAULT_ANON_ID,
+            backend: ConfigBackend::Local {
+                path: read_only.path().to_path_buf(),
+                handles: Handles::Kernel,
+            },
+        };
+        let router =
+            MultiExportFilesystem::build_from_config(&[export], crate::fsal::HandleKey::for_test())
+                .unwrap();
+        let ro_root = router.root_handle_for("/ro").unwrap();
+        let file = router
+            .lookup(&ro_root, &checked_lookup("file"))
+            .await
+            .unwrap();
+        let reply = handle_setattr(2, &args(&file, size, None), &router, &root)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_ROFS as i32);
+        let (before, after) = wcc_of(&reply);
+        assert_eq!(before, None);
+        assert_eq!(after.map(|after| after.size), Some(4));
+
+        // A handle whose object is gone: STALE, with a size too large for
+        // a file too (FBIG is asked once the handle is settled), and no
+        // attributes.
+        let (temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+        fs::remove_file(temp_dir.path().join("file")).unwrap();
+        let huge = sattr3 {
+            size: set_size3::SET_SIZE(1 << 63),
+            ..Default::default()
+        };
+        let reply = handle_setattr(3, &args(&file, huge, None), fs.as_ref(), &root)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_STALE as i32);
+        assert_eq!(wcc_of(&reply), (None, None));
+    }
+
+    /// A size too large for a file is refused once the permissions and the
+    /// guard are settled, as nfsd refuses it, and carries the attributes
+    /// before and after; a caller who may not write is refused that first.
+    #[tokio::test]
+    async fn a_size_too_large_comes_after_the_permissions() {
+        let (_temp_dir, fs, file) = export_with_file(b"data", 0o644, 1000).await;
+        let huge = sattr3 {
+            size: set_size3::SET_SIZE(1 << 63),
+            ..Default::default()
+        };
+        let reply = handle_setattr(
+            1,
+            &args(&file, huge, None),
+            fs.as_ref(),
+            &Credentials::sys(2000, 2000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_ACCES as i32);
+        let reply = handle_setattr(
+            2,
+            &args(&file, huge, Some((9, 9))),
+            fs.as_ref(),
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_NOT_SYNC as i32);
+        let reply = handle_setattr(
+            3,
+            &args(&file, huge, None),
+            fs.as_ref(),
+            &Credentials::root(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_FBIG as i32);
+        let (before, after) = wcc_of(&reply);
+        assert_eq!(before.map(|(size, _, _)| size), Some(4));
+        assert_eq!(after.map(|after| after.size), Some(4));
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::WithoutFowner,
+    /// A change whose mode step fails after its size took effect, in a
+    /// daemon without CAP_FOWNER on a file it does not own: the size is
+    /// set, the mode is not (EPERM, NFS3ERR_PERM), and the backend's error
+    /// names the size alone as set.
+    fn a_change_whose_mode_fails_after_the_size_says_so(_alone) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (temp_dir, fs, file) = export_with_file(b"0123456789", 0o666, 1234).await;
+            let path = temp_dir.path().join("file");
+            let sent = sattr3 {
+                size: set_size3::SET_SIZE(3),
+                mode: set_mode3::SET_MODE(0o600),
+                ..Default::default()
+            };
+
+            let reply = handle_setattr(1, &args(&file, sent, None), fs.as_ref(), &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_PERM as i32);
+            let after = wcc_of(&reply).1.expect("the attributes after");
+            assert_eq!((after.size, after.mode), (3, 0o666));
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!((meta.len(), meta.mode() & 0o7777), (3, 0o666));
+
+            let wanted = NfsMessage::sattr3_to_fsal(&sent).unwrap();
+            let error = fs.setattr(&file, &wanted).await.unwrap_err();
+            let set = crate::fsal::SetAttributes {
+                size: Some(3),
+                ..Default::default()
+            };
+            assert_eq!(crate::fsal::applied(&error), Some(set));
+        });
+    }
     }
 }

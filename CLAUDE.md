@@ -168,7 +168,12 @@ handles, across a kernel upgrade; XFS, nothing (`XFS_IOC_FSGEOMETRY`,
 asked as the older request 124 where the kernel predates 5.2: the same
 UUID); btrfs, nothing (`BTRFS_IOC_FS_INFO`), and from 6.7 on the
 temporary identity below is checked. A call too new for the kernel is
-named in the refusal, with the version that has it. An ext4 whose UUID has
+named in the refusal, with the version that has it. What the server does to
+an object it holds needs nothing newer either: reading, writing, setting a
+mode or times and linking go through `/proc/self/fd`
+(`src/fsal/local/handles/proc_fd.rs`), not `fchmodat` (6.6) or
+`utimensat` (5.8) with `AT_EMPTY_PATH`; an export is refused at startup
+where `/proc` does not lead to its root. An ext4 whose UUID has
 two equal halves folds to an identity of zero and is refused, saying so:
 give it another UUID (`tune2fs -U random`, unmounted).
 
