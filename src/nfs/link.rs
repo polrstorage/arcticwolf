@@ -101,7 +101,7 @@ pub async fn handle_link(
 
     // Perform link operation
     match filesystem.link(&args.file.0, &args.link_dir.0, &name).await {
-        Ok(_file_handle) => {
+        Ok(done) => {
             debug!("LINK OK: created hard link '{}'", args.name.0);
 
             // Get source file attributes after operation (link count should increase)
@@ -122,7 +122,7 @@ pub async fn handle_link(
                 }
             };
 
-            create_link_response(xid, nfsstat3::NFS3_OK, file_after, dir_after)
+            create_link_response(xid, super::durable_ok(&done), file_after, dir_after)
         }
         Err(e) => {
             warn!("LINK failed: {}", e);

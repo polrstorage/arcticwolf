@@ -7,7 +7,7 @@ use bytes::BytesMut;
 use tracing::debug;
 
 use crate::fsal::{
-    EntryName, FileHandle, FileType, LookupName, NfsBackend, Requires, SetAttributes,
+    Durable, EntryName, FileHandle, FileType, LookupName, NfsBackend, Requires, SetAttributes,
 };
 use crate::protocol::v3::nfs::{CreateHow, NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
@@ -122,6 +122,13 @@ pub async fn handle_create(
     // A name that is already taken is NFS3ERR_EXIST for GUARDED and for an
     // EXCLUSIVE create with another verifier; UNCHECKED keeps that file as
     // it is (see `reuse_existing`).
+    //
+    // Syncs: the backend's create syncs the new file, then the directory
+    // (two fsyncs); the rest of what was sent, set after, syncs the file
+    // again (a third), which covers the file's first sync but not the
+    // directory's. The create cannot know a SETATTR follows: that one
+    // fsync too many is on a CREATE sent a size or times, which Linux
+    // clients do not send (they set times with a SETATTR of their own).
     let file_handle = match created {
         Ok(handle) => {
             // The rest of what an UNCHECKED or GUARDED create was sent,
@@ -129,26 +136,33 @@ pub async fn handle_create(
             // created file already has a file size of zero", so a size
             // of 0 is not set again (`nfsd3_create_file`, fs/nfsd/nfs3proc.c).
             // EXCLUSIVE was sent nothing; its times hold the verifier.
-            if let CreateHow::Unchecked(sent) | CreateHow::Guarded(sent) = how {
-                let sent = SetAttributes {
-                    size: sent.size.filter(|size| *size != 0),
-                    ..sent
-                };
-                if let Err(status) =
-                    super::access_check::set_on_new(filesystem, &handle, sent, cred).await
-                {
-                    debug!(
-                        "CREATE: the new file's attributes were refused: {:?}",
-                        status
-                    );
-                    // The file is made: the directory is sent as it is
-                    // now, as nfsd's reply carries it (`fh_fill_post_attrs`
-                    // after `vfs_create`, `nfsd3_create_file`).
-                    let dir_after = filesystem.getattr(&args.where_dir.0).await.ok();
-                    return failure_with_directory(xid, status, dir_after);
+            // What the reply is made from is the last change's answer
+            // (`set_on_new`).
+            match how {
+                CreateHow::Unchecked(sent) | CreateHow::Guarded(sent) => {
+                    let sent = SetAttributes {
+                        size: sent.size.filter(|size| *size != 0),
+                        ..sent
+                    };
+                    match super::access_check::set_on_new(filesystem, handle, sent, cred).await {
+                        Ok(set) => set,
+                        Err(refused) => {
+                            let status = refused.status();
+                            debug!(
+                                "CREATE: the new file's attributes were refused: {:?}",
+                                status
+                            );
+                            // The file is made: the directory is sent as it
+                            // is now, as nfsd's reply carries it
+                            // (`fh_fill_post_attrs` after `vfs_create`,
+                            // `nfsd3_create_file`).
+                            let dir_after = filesystem.getattr(&args.where_dir.0).await.ok();
+                            return failure_with_directory(xid, status, dir_after);
+                        }
+                    }
                 }
+                CreateHow::Exclusive(_) => handle,
             }
-            handle
         }
         Err(e) if is_exists(&e) => match how {
             CreateHow::Unchecked(sent) => {
@@ -184,6 +198,7 @@ pub async fn handle_create(
             };
             // A name too long for the filesystem is NAMETOOLONG, whatever
             // the message says.
+            let error_status = super::error::not_synced_status(&e).unwrap_or(error_status);
             let error_status = super::error::too_long(&e).unwrap_or(error_status);
             let res_data = NfsMessage::create_create_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
@@ -225,8 +240,9 @@ pub async fn handle_create(
     use xdr_codec::Pack;
     let mut buf = Vec::new();
 
-    // 1. nfsstat3 status = NFS3_OK (0)
-    (nfsstat3::NFS3_OK as i32).pack(&mut buf)?;
+    // 1. nfsstat3 status = NFS3_OK (0), the file and its directory being
+    // on stable storage
+    (super::durable_ok(&file_handle) as i32).pack(&mut buf)?;
 
     // 2. CREATE3resok
     // obj: post_op_fh3 (optional file handle)
@@ -285,39 +301,61 @@ fn is_exists(e: &anyhow::Error) -> bool {
 /// the file the client meant to create, not a chmod of this one. Only a
 /// requested size is applied, as knfsd does, and only to a regular file
 /// the caller may write (owner override included, as for WRITE).
+///
+/// A regular file found is synced, then its directory, before the answer,
+/// as nfsd commits them for UNCHECKED on a regular file whether or not
+/// anything was set (`nfsd3_create_file` goes to `nfsd_create_setattr`:
+/// "Callers expect new file metadata to be committed even if the
+/// attributes have not changed"): the file may be what an earlier CREATE
+/// made, whose sync failed and which was answered so. A SETATTR of nothing
+/// changes nothing and syncs the object ([`Filesystem::setattr`]). What is
+/// not a regular file nfsd leaves as it is, synced or not
+/// (fs/nfsd/nfs3proc.c, `if (!d_is_reg(child)) break;`): so do we, and
+/// answer it unchanged ([`Durable::unchanged`]).
+///
+/// [`Filesystem::setattr`]: crate::fsal::Filesystem::setattr
 async fn reuse_existing(
     filesystem: &dyn NfsBackend,
     dir_handle: &FileHandle,
     name: &EntryName,
     attrs: &SetAttributes,
     cred: &Credentials,
-) -> Result<FileHandle, nfsstat3> {
+) -> Result<Durable<FileHandle>, nfsstat3> {
     let found = LookupName::Entry(name.clone());
     let handle = filesystem.lookup(dir_handle, &found).await.map_err(|e| {
         debug!("CREATE: {:?} vanished after reporting EEXIST: {}", name, e);
         nfsstat3::NFS3ERR_IO
     })?;
-    let Some(size) = attrs.size else {
-        return Ok(handle);
-    };
     let existing = filesystem
         .getattr(&handle)
         .await
         .map_err(|e| super::error::classify_handle_error(&e))?;
     if existing.ftype != FileType::RegularFile {
-        return Ok(handle);
+        return Ok(Durable::unchanged(handle));
     }
-    let who = super::access_check::identity_for(filesystem, &handle, cred);
-    super::perm::permit_io(&existing, &who, Requires::RegularFile, super::perm::WRITE)?;
-    let size = SetAttributes {
-        size: Some(size),
-        ..Default::default()
-    };
-    filesystem.setattr(&handle, &size).await.map_err(|e| {
-        debug!("CREATE: failed to truncate existing {:?}: {}", name, e);
-        nfsstat3::NFS3ERR_IO
+    let mut change = SetAttributes::default();
+    if let Some(size) = attrs.size {
+        let who = super::access_check::identity_for(filesystem, &handle, cred);
+        super::perm::permit_io(&existing, &who, Requires::RegularFile, super::perm::WRITE)?;
+        change.size = Some(size);
+    }
+    // The file, then its directory; the answer is the directory's, the
+    // last sync.
+    let file = filesystem.setattr(&handle, &change).await.map_err(|e| {
+        debug!(
+            "CREATE: failed to truncate or sync existing {:?}: {}",
+            name, e
+        );
+        super::error::not_synced_status(&e).unwrap_or(nfsstat3::NFS3ERR_IO)
     })?;
-    Ok(handle)
+    let directory = filesystem
+        .setattr(dir_handle, &SetAttributes::default())
+        .await
+        .map_err(|e| {
+            debug!("CREATE: failed to sync the directory of {:?}: {}", name, e);
+            super::error::not_synced_status(&e).unwrap_or(nfsstat3::NFS3ERR_IO)
+        })?;
+    Ok(file.after(directory).carrying(handle))
 }
 
 #[cfg(test)]

@@ -134,29 +134,32 @@ pub async fn handle_mknod(
         .mknod(&args.where_dir.0, name, file_type, mode, rdev, Some(owner))
         .await
     {
-        Ok(handle) => {
+        Ok(made) => {
             debug!("MKNOD OK: created {:?}", name);
 
             // The rest of what it was sent, as nfsd sets it
             // (`access_check::set_on_new`): a size is refused, as on any
             // object that is no regular file, and the node stays.
-            if let Err(status) =
-                super::access_check::set_on_new(filesystem, &handle, sent, cred).await
-            {
-                debug!(
-                    "MKNOD: the new node's attributes were refused: {:?}",
-                    status
-                );
-                // The node is made: the directory is sent as it is now,
-                // as nfsd's reply carries it (`fh_fill_post_attrs` after
-                // `vfs_mknod`, `nfsd_create`), whatever `set_on_new` met.
-                let dir_after = filesystem
-                    .getattr(&args.where_dir.0)
-                    .await
-                    .ok()
-                    .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-                return create_mknod_response(xid, status, None, None, dir_after);
-            }
+            // The reply is made from the last change's answer.
+            let handle = match super::access_check::set_on_new(filesystem, made, sent, cred).await {
+                Ok(set) => set,
+                Err(refused) => {
+                    let status = refused.status();
+                    debug!(
+                        "MKNOD: the new node's attributes were refused: {:?}",
+                        status
+                    );
+                    // The node is made: the directory is sent as it is now,
+                    // as nfsd's reply carries it (`fh_fill_post_attrs` after
+                    // `vfs_mknod`, `nfsd_create`), whatever `set_on_new` met.
+                    let dir_after = filesystem
+                        .getattr(&args.where_dir.0)
+                        .await
+                        .ok()
+                        .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
+                    return create_mknod_response(xid, status, None, None, dir_after);
+                }
+            };
 
             // Get attributes of the created special file
             let obj_attr = match filesystem.getattr(&handle).await {
@@ -176,7 +179,13 @@ pub async fn handle_mknod(
                 }
             };
 
-            create_mknod_response(xid, nfsstat3::NFS3_OK, Some(handle), obj_attr, dir_after)
+            create_mknod_response(
+                xid,
+                super::durable_ok(&handle),
+                Some((*handle).clone()),
+                obj_attr,
+                dir_after,
+            )
         }
         Err(e) => {
             warn!("MKNOD failed: {}", e);
@@ -272,6 +281,9 @@ fn create_mknod_response(
 
 /// Map filesystem errors to NFS status codes
 fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
+    if let Some(status) = super::error::not_synced_status(error) {
+        return status;
+    }
     let error_msg = error.to_string().to_lowercase();
 
     if error_msg.contains("not found") || error_msg.contains("no such file") {

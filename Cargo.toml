@@ -95,6 +95,12 @@ arcticwolf = { path = ".", features = ["test-util"] }
 # drain-timeout test runs on paused time to stay deterministic on slow CI.
 tokio = { version = "1", features = ["test-util"] }
 
+# A `Durable` (src/fsal/durable.rs) left unread is a change answered from
+# another change's sync, or not answered at all: an error, not a warning,
+# whatever flags a build is given. Test builds do not mark it (`cfg_attr`).
+[lints.rust]
+unused_must_use = "deny"
+
 # Everything that ships reports errors as values: a request must not be
 # able to panic the daemon. Test code is not linted (`make lint` runs clippy
 # without `--all-targets`).

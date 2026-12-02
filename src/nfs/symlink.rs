@@ -92,7 +92,7 @@ pub async fn handle_symlink(
         )
         .await
     {
-        Ok(new_symlink_handle) => {
+        Ok(made) => {
             debug!("SYMLINK OK: created symlink '{}'", args.name.0);
 
             // The rest of what it was sent, as nfsd sets it
@@ -100,15 +100,35 @@ pub async fn handle_symlink(
             // superuser gives it; a link takes no mode. What cannot be set
             // leaves the link made and the reply a success, its attributes
             // saying what the link has: nfsd's `nfsd_symlink` does not
-            // look at what `nfsd_create_setattr` answers.
-            if let Err(status) =
-                super::access_check::set_on_new(filesystem, &new_symlink_handle, sent, cred).await
-            {
-                debug!(
-                    "SYMLINK: the new link's attributes were refused: {:?}",
-                    status
-                );
-            }
+            // look at what `nfsd_create_setattr` answers (fs/nfsd/vfs.c,
+            // `nfsd_symlink`). So here, for every refusal with nothing set
+            // (by the rules, or by the backend: EPERM, EINVAL), which
+            // hands back the link's own answer. Where we are stricter: a
+            // SETATTR that set something and failed, or whose sync failed,
+            // is answered its error, since a success would tell the client
+            // that change is on stable storage, which it is not known to
+            // be (nfsd answers success there, not looking). The reply is
+            // made from the last change's answer.
+            let new_symlink_handle =
+                match super::access_check::set_on_new(filesystem, made, sent, cred).await {
+                    Ok(set) => set,
+                    Err(super::access_check::NotSet::Refused(status, made)) => {
+                        debug!(
+                            "SYMLINK: the new link's attributes were refused: {:?}",
+                            status
+                        );
+                        made
+                    }
+                    Err(super::access_check::NotSet::Failed(status)) => {
+                        debug!("SYMLINK: the new link's attributes failed: {:?}", status);
+                        let dir_after = filesystem
+                            .getattr(&args.where_dir.0)
+                            .await
+                            .ok()
+                            .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
+                        return create_symlink_response(xid, status, None, None, dir_after);
+                    }
+                };
 
             // Get new symlink attributes
             let symlink_attr = match filesystem.getattr(&new_symlink_handle).await {
@@ -130,8 +150,8 @@ pub async fn handle_symlink(
 
             create_symlink_response(
                 xid,
-                nfsstat3::NFS3_OK,
-                Some(new_symlink_handle),
+                super::durable_ok(&new_symlink_handle),
+                Some((*new_symlink_handle).clone()),
                 symlink_attr,
                 dir_after,
             )
@@ -368,5 +388,89 @@ mod tests {
                 .unwrap()
                 .is_symlink()
         );
+    }
+
+    /// The backend's SETATTR of the times sent refused with nothing set
+    /// (EPERM, EINVAL: here a backend told to fail it): the link is as it
+    /// was made and synced, and the reply a success, as nfsd's SYMLINK
+    /// does not look at `nfsd_create_setattr`.
+    #[tokio::test]
+    async fn a_setattr_refused_with_nothing_set_leaves_the_link_and_a_success() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::{nfstime3, sattr3, set_atime};
+
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::InvalidInput,
+        ] {
+            let root = TempDir::new().unwrap();
+            let fs = FaultyBackend::new(
+                LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap(),
+            );
+            fs.fail(Op::Setattr, kind);
+            let mut args = Vec::new();
+            xdr_codec::pack_opaque_flex(&fs.inner().root_file_handle(), None, &mut args).unwrap();
+            xdr_codec::pack_opaque_flex(b"link", None, &mut args).unwrap();
+            sattr3 {
+                atime: set_atime::SET_TO_CLIENT_TIME(nfstime3 {
+                    seconds: 31,
+                    nseconds: 32,
+                }),
+                ..Default::default()
+            }
+            .pack(&mut args)
+            .unwrap();
+            xdr_codec::pack_opaque_flex(b"target", None, &mut args).unwrap();
+            let reply = handle_symlink(1, &args, &fs, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32, "{kind:?}");
+            assert!(
+                std::fs::symlink_metadata(root.path().join("link"))
+                    .unwrap()
+                    .is_symlink()
+            );
+        }
+    }
+    /// A backend SETATTR that failed having set the times: an error, since
+    /// what it set is not known to be on stable storage (stricter than
+    /// nfsd); having set nothing, the link's own success.
+    #[tokio::test]
+    async fn a_setattr_failed_having_set_something_is_answered_its_error() {
+        use crate::fsal::SetAttributes;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::{nfstime3, sattr3, set_atime};
+
+        let times = SetAttributes {
+            atime: crate::fsal::SetTime::ServerTime,
+            ..Default::default()
+        };
+        for (set, expected) in [
+            (times, nfsstat3::NFS3ERR_ACCES as i32),
+            (SetAttributes::default(), nfsstat3::NFS3_OK as i32),
+        ] {
+            let root = TempDir::new().unwrap();
+            let fs = FaultyBackend::new(
+                LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap(),
+            );
+            fs.fail_having_set(Op::Setattr, std::io::ErrorKind::PermissionDenied, set);
+            let mut args = Vec::new();
+            xdr_codec::pack_opaque_flex(&fs.inner().root_file_handle(), None, &mut args).unwrap();
+            xdr_codec::pack_opaque_flex(b"link", None, &mut args).unwrap();
+            sattr3 {
+                atime: set_atime::SET_TO_CLIENT_TIME(nfstime3 {
+                    seconds: 31,
+                    nseconds: 32,
+                }),
+                ..Default::default()
+            }
+            .pack(&mut args)
+            .unwrap();
+            xdr_codec::pack_opaque_flex(b"target", None, &mut args).unwrap();
+            let reply = handle_symlink(1, &args, &fs, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), expected, "{set:?}");
+        }
     }
 }

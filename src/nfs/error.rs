@@ -20,6 +20,16 @@ use crate::protocol::v3::nfs::nfsstat3;
 ///
 /// For a handle that does not resolve use [`classify_handle_error`]: there
 /// a missing object means the handle is stale, not that an entry is absent.
+/// The status of a change the backend made and could not sync
+/// (`fsal::NotSynced`): the status of its sync's OS error, as nfsd answers
+/// `nfserrno` of its commit's error (fs/nfsd/vfs.c): NFS3ERR_NOSPC,
+/// NFS3ERR_ROFS, NFS3ERR_DQUOT, or NFS3ERR_IO for EIO and what has no
+/// status of its own. By the error's type, never its words: every handler
+/// of a modifying procedure asks this first of a backend error.
+pub(crate) fn not_synced_status(e: &anyhow::Error) -> Option<nfsstat3> {
+    crate::fsal::not_synced(e).map(status_for_kind)
+}
+
 pub(crate) fn backend_error_status(e: &anyhow::Error) -> nfsstat3 {
     e.chain()
         .find_map(|cause| cause.downcast_ref::<std::io::Error>())
@@ -34,7 +44,9 @@ pub(crate) fn backend_error_status(e: &anyhow::Error) -> nfsstat3 {
 /// ([`crate::fsal::not_permitted`]), as nfsd's `nfserrno` has it
 /// (fs/nfsd/vfs.c). A daemon without `CAP_CHOWN` fails a chown that way.
 pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
-    if crate::fsal::not_permitted(e) {
+    if let Some(status) = not_synced_status(e) {
+        status
+    } else if crate::fsal::not_permitted(e) {
         nfsstat3::NFS3ERR_PERM
     } else {
         backend_error_status(e)

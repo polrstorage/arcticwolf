@@ -73,7 +73,7 @@ pub async fn handle_commit(
         .commit(&args.file.0, args.offset, args.count)
         .await
     {
-        Ok(()) => {
+        Ok(done) => {
             debug!("COMMIT OK");
 
             // Get file attributes after operation
@@ -93,7 +93,7 @@ pub async fn handle_commit(
             // For now, we use a constant value
             let writeverf: [u8; 8] = [0; 8];
 
-            create_commit_response(xid, nfsstat3::NFS3_OK, file_after, Some(writeverf))
+            create_commit_response(xid, super::durable_ok(&done), file_after, Some(writeverf))
         }
         Err(e) => {
             warn!("COMMIT failed: {}", e);
@@ -166,6 +166,9 @@ fn create_commit_response(
 
 /// Map filesystem errors to NFS status codes
 fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
+    if let Some(status) = super::error::not_synced_status(error) {
+        return status;
+    }
     let error_msg = error.to_string().to_lowercase();
 
     if error_msg.contains("not found") || error_msg.contains("no such file") {
@@ -253,8 +256,11 @@ mod tests {
             .await
             .unwrap();
 
-        let reply =
-            answer_without_opening(&temp_dir.path().join("fifo"), commit(fs.as_ref(), fifo)).await;
+        let reply = answer_without_opening(
+            &temp_dir.path().join("fifo"),
+            commit(fs.as_ref(), fifo.into_inner()),
+        )
+        .await;
 
         assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_INVAL as i32);
     }

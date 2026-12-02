@@ -48,8 +48,8 @@ use std::sync::OnceLock;
 
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
-    DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType, Filesystem,
-    FsStats, NfsBackend, Owner, ReadRange, SetAttributes, SquashPolicy, WriteAt,
+    DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType,
+    Filesystem, FsStats, NfsBackend, Owner, ReadRange, SetAttributes, SquashPolicy, WriteAt,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -169,11 +169,11 @@ impl Filesystem for Watched<'_> {
         )
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<u32> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>> {
         self.note(self.backend.write(handle, at).await, &[handle])
     }
 
-    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()> {
+    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>> {
         self.note(self.backend.setattr(handle, attrs).await, &[handle])
     }
 
@@ -183,7 +183,7 @@ impl Filesystem for Watched<'_> {
         name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         self.note(
             self.backend.create(dir_handle, name, mode, owner).await,
             &[dir_handle],
@@ -196,7 +196,7 @@ impl Filesystem for Watched<'_> {
         name: &EntryName,
         owner: Option<Owner>,
         verifier: [u8; 8],
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let made = self
             .backend
             .create_exclusive(dir_handle, name, owner, verifier)
@@ -204,7 +204,7 @@ impl Filesystem for Watched<'_> {
         self.note(made, &[dir_handle])
     }
 
-    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
+    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
         self.note(self.backend.remove(dir_handle, name).await, &[dir_handle])
     }
 
@@ -214,14 +214,14 @@ impl Filesystem for Watched<'_> {
         name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         self.note(
             self.backend.mkdir(dir_handle, name, mode, owner).await,
             &[dir_handle],
         )
     }
 
-    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
+    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
         self.note(self.backend.rmdir(dir_handle, name).await, &[dir_handle])
     }
 
@@ -231,7 +231,7 @@ impl Filesystem for Watched<'_> {
         from_name: &EntryName,
         to_dir_handle: &FileHandle,
         to_name: &EntryName,
-    ) -> Result<()> {
+    ) -> Result<Durable<()>> {
         let done = self
             .backend
             .rename(from_dir_handle, from_name, to_dir_handle, to_name)
@@ -245,7 +245,7 @@ impl Filesystem for Watched<'_> {
         name: &EntryName,
         target: &str,
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         self.note(
             self.backend.symlink(dir_handle, name, target, owner).await,
             &[dir_handle],
@@ -261,14 +261,14 @@ impl Filesystem for Watched<'_> {
         file_handle: &FileHandle,
         dir_handle: &FileHandle,
         name: &EntryName,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         self.note(
             self.backend.link(file_handle, dir_handle, name).await,
             &[file_handle, dir_handle],
         )
     }
 
-    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<()> {
+    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>> {
         self.note(self.backend.commit(handle, offset, count).await, &[handle])
     }
 
@@ -280,7 +280,7 @@ impl Filesystem for Watched<'_> {
         mode: u32,
         rdev: (u32, u32),
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         let made = self
             .backend
             .mknod(dir_handle, name, file_type, mode, rdev, owner)

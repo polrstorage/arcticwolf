@@ -33,8 +33,20 @@ mod write;
 
 pub use dispatcher::dispatch;
 
+/// The status a modifying procedure answers its success with, NFS3_OK,
+/// had from the [`Durable`](crate::fsal::Durable) the backend answered the
+/// change with: RFC 1813 has the change on stable storage before the reply
+/// (1.6, 4.7), and a `Durable` is made only once it is
+/// (`crate::fsal::durable`). A modifying procedure names NFS3_OK nowhere
+/// else (`tests/test_architecture.rs` holds it to that).
+fn durable_ok<T>(_done: &crate::fsal::Durable<T>) -> crate::protocol::v3::nfs::nfsstat3 {
+    crate::protocol::v3::nfs::nfsstat3::NFS3_OK
+}
+
 // Last, so that nothing after it is taken for test code by
 // tests/test_architecture.rs.
+#[cfg(test)]
+mod durability;
 #[cfg(test)]
 mod entry_names;
 #[cfg(test)]

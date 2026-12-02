@@ -73,7 +73,7 @@ async fn metrics_counts_admin_commands_and_per_export_io() {
         .write(&file, WriteAt::new(0, b"hello world").unwrap())
         .await
         .expect("write");
-    assert_eq!(written, 11, "write must report the byte count");
+    assert_eq!(*written, 11, "write must report the byte count");
     let read_back = fs
         .read(&file, ReadRange::clamped(0, 11))
         .await

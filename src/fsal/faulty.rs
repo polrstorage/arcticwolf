@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use super::handle::{HandleError, Unusable};
 use super::name::{EntryName, LookupName};
 use super::{
-    DirEntry, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType, Filesystem,
-    FsStats, Owner, ReadRange, SetAttributes, SquashPolicy, WriteAt,
+    DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType,
+    Filesystem, FsStats, Owner, ReadRange, SetAttributes, SquashPolicy, WriteAt,
 };
 
 /// One operation of [`Filesystem`].
@@ -78,6 +78,9 @@ type After = (Op, Box<dyn FnOnce() + Send>);
 enum Fault {
     /// With an OS error of this kind.
     Os(ErrorKind),
+    /// With an OS error of this kind, having set these attributes first
+    /// (a SETATTR that failed part of the way: [`super::Applied`]).
+    Partly(ErrorKind, SetAttributes),
     /// Refusing the handle it was given, for this reason.
     Handle(Unusable),
 }
@@ -121,6 +124,16 @@ impl<B> FaultyBackend<B> {
         self.faults.lock().unwrap().insert(op, Fault::Os(kind));
     }
 
+    /// From now on `op` fails with an OS error of `kind`, saying it had
+    /// set `set` before it failed ([`super::applied`]), as a SETATTR that
+    /// fails part of the way does.
+    pub fn fail_having_set(&self, op: Op, kind: ErrorKind, set: SetAttributes) {
+        self.faults
+            .lock()
+            .unwrap()
+            .insert(op, Fault::Partly(kind, set));
+    }
+
     /// From now on `op` fails as a backend fails for a handle that
     /// reaches no object, saying `why` ([`HandleError`]).
     pub fn refuse(&self, op: Op, why: Unusable) {
@@ -137,6 +150,9 @@ impl<B> FaultyBackend<B> {
     fn check(&self, op: Op) -> Result<()> {
         match self.faults.lock().unwrap().get(&op) {
             Some(Fault::Os(kind)) => Err(anyhow::Error::from(std::io::Error::from(*kind))
+                .context(format!("injected failure of {op:?}"))),
+            Some(Fault::Partly(kind, set)) => Err(anyhow::Error::from(std::io::Error::from(*kind))
+                .context(super::Applied(*set))
                 .context(format!("injected failure of {op:?}"))),
             Some(Fault::Handle(why)) => {
                 let error = match why {
@@ -184,12 +200,12 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         self.inner.readdir(dir_handle, cookie, count).await
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<u32> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>> {
         self.check(Op::Write)?;
         self.inner.write(handle, at).await
     }
 
-    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<()> {
+    async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>> {
         self.check(Op::Setattr)?;
         self.inner.setattr(handle, attrs).await
     }
@@ -200,7 +216,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         self.check(Op::Create)?;
         self.inner.create(dir_handle, name, mode, owner).await
     }
@@ -211,14 +227,14 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         name: &EntryName,
         owner: Option<Owner>,
         verifier: [u8; 8],
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         self.check(Op::CreateExclusive)?;
         self.inner
             .create_exclusive(dir_handle, name, owner, verifier)
             .await
     }
 
-    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
+    async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
         self.check(Op::Remove)?;
         self.inner.remove(dir_handle, name).await
     }
@@ -229,12 +245,12 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         name: &EntryName,
         mode: u32,
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         self.check(Op::Mkdir)?;
         self.inner.mkdir(dir_handle, name, mode, owner).await
     }
 
-    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<()> {
+    async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
         self.check(Op::Rmdir)?;
         self.inner.rmdir(dir_handle, name).await
     }
@@ -245,7 +261,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         from_name: &EntryName,
         to_dir_handle: &FileHandle,
         to_name: &EntryName,
-    ) -> Result<()> {
+    ) -> Result<Durable<()>> {
         self.check(Op::Rename)?;
         self.inner
             .rename(from_dir_handle, from_name, to_dir_handle, to_name)
@@ -258,7 +274,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         name: &EntryName,
         target: &str,
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         self.check(Op::Symlink)?;
         self.inner.symlink(dir_handle, name, target, owner).await
     }
@@ -273,12 +289,12 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         file_handle: &FileHandle,
         dir_handle: &FileHandle,
         name: &EntryName,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         self.check(Op::Link)?;
         self.inner.link(file_handle, dir_handle, name).await
     }
 
-    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<()> {
+    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>> {
         self.check(Op::Commit)?;
         self.inner.commit(handle, offset, count).await
     }
@@ -291,7 +307,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         mode: u32,
         rdev: (u32, u32),
         owner: Option<Owner>,
-    ) -> Result<FileHandle> {
+    ) -> Result<Durable<FileHandle>> {
         self.check(Op::Mknod)?;
         self.inner
             .mknod(dir_handle, name, file_type, mode, rdev, owner)

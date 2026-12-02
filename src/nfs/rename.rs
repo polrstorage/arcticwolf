@@ -147,7 +147,7 @@ pub async fn handle_rename(
         .rename(&args.from_dir.0, &from_name, &args.to_dir.0, &to_name)
         .await
     {
-        Ok(()) => {
+        Ok(done) => {
             debug!("RENAME OK: '{}' -> '{}'", args.from_name.0, args.to_name.0);
 
             // Get source directory attributes after operation
@@ -172,7 +172,7 @@ pub async fn handle_rename(
                 }
             };
 
-            create_rename_response(xid, nfsstat3::NFS3_OK, fromdir_after, todir_after)
+            create_rename_response(xid, super::durable_ok(&done), fromdir_after, todir_after)
         }
         Err(e) => {
             warn!("RENAME failed for '{}': {}", args.from_name.0, e);
@@ -218,6 +218,7 @@ pub async fn handle_rename(
             };
             // A name too long for the filesystem is NAMETOOLONG, whatever
             // the message says.
+            let status = super::error::not_synced_status(&e).unwrap_or(status);
             let status = super::error::too_long(&e).unwrap_or(status);
 
             // Try to get current directory attributes for wcc_data

@@ -27,7 +27,8 @@ use std::time::{Duration, SystemTime};
 use rustix::fs::{AtFlags, Dev, Dir, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
 use tracing::warn;
 
-use super::{HOLD, Pinned, Reached, ftype_of, proc_fd};
+use super::{HOLD, HandleScheme, Pinned, Reached, ftype_of, proc_fd};
+use crate::fsal::durable::{self, Answered, Canary, Synced};
 use crate::fsal::name::EntryName;
 use crate::fsal::{DirEntry, FileType, FsStats, Owner, Requires, SetTime};
 
@@ -46,6 +47,47 @@ const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+
+/// For tests: note that the object `held` holds was changed
+/// (`crate::fsal::durable::record`), so that a test sees the syncs come
+/// after the change. Not in a build that ships.
+#[cfg(test)]
+fn changed(held: &Pinned) {
+    let id = held.id();
+    crate::fsal::durable::record::changed((id.dev, id.ino));
+}
+
+/// For tests: note that the object `file` holds was changed.
+#[cfg(test)]
+fn changed_file(file: &fs::File) {
+    crate::fsal::durable::record::changed_file(file);
+}
+
+/// For tests: what a test has done between the making of a new object and
+/// its handing over to its owner, and between every change and its first
+/// sync, for the test that has the filesystem write out its log, or fail,
+/// just then (`crate::fsal::local::crash_tests`, in a process of its own).
+/// Not in a build that ships.
+#[cfg(test)]
+pub(in crate::fsal::local) mod between {
+    use std::sync::{Mutex, PoisonError};
+
+    type Hook = Box<dyn FnMut() + Send>;
+
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// From now on, do `hook` between the making of each new object and its
+    /// handing over; `None`, nothing.
+    pub(in crate::fsal::local) fn set(hook: Option<Hook>) {
+        *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    pub(super) fn now() {
+        if let Some(hook) = HOOK.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            hook();
+        }
+    }
+}
 
 /// The entry `name` of `dir`, opened with `flags`.
 fn open(dir: &Pinned, name: &EntryName, flags: OFlags) -> io::Result<fs::File> {
@@ -151,6 +193,8 @@ fn hand_over(
     owner: Option<Owner>,
     set_mode: fn(&fs::File, u32) -> io::Result<()>,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    between::now();
     let Some(owner) = owner else {
         return Ok(());
     };
@@ -180,7 +224,11 @@ pub(in crate::fsal::local) fn create(
     owner: Option<Owner>,
 ) -> io::Result<Reached> {
     let file = create_new(dir, name, mode)?;
+    #[cfg(test)]
+    changed(dir);
     hand_over(&file, mode, owner, set_file_mode)?;
+    #[cfg(test)]
+    changed_file(&file);
     Ok(Reached(file.into()))
 }
 
@@ -219,8 +267,12 @@ pub(in crate::fsal::local) fn create_exclusive(
             let times = fs::FileTimes::new()
                 .set_accessed(SystemTime::UNIX_EPOCH + Duration::from_secs(atime.into()))
                 .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime.into()));
+            #[cfg(test)]
+            changed(dir);
             hand_over(&file, 0, owner, set_file_mode)?;
             file.set_times(times)?;
+            #[cfg(test)]
+            changed_file(&file);
             return Ok(Exclusive::Made(Reached(file.into())));
         }
         Err(error) => error,
@@ -265,9 +317,15 @@ pub(in crate::fsal::local) fn make_directory(
 ) -> io::Result<Reached> {
     rustix::fs::mkdirat(dir.fd(), name.as_str(), asked(mode))?;
     let made = hold_new(dir, name, FileType::Directory)?;
+    #[cfg(test)]
+    changed(dir);
+    #[cfg(test)]
+    between::now();
     if let Some(owner) = owner {
         chown_new(&made, owner);
     }
+    #[cfg(test)]
+    changed_file(&made);
     Ok(Reached(made.into()))
 }
 
@@ -281,9 +339,15 @@ pub(in crate::fsal::local) fn make_symlink(
 ) -> io::Result<Reached> {
     rustix::fs::symlinkat(text, dir.fd(), name.as_str())?;
     let made = hold_new(dir, name, FileType::SymbolicLink)?;
+    #[cfg(test)]
+    changed(dir);
+    #[cfg(test)]
+    between::now();
     if let Some(owner) = owner {
         chown_new(&made, owner);
     }
+    #[cfg(test)]
+    changed_file(&made);
     Ok(Reached(made.into()))
 }
 
@@ -297,6 +361,8 @@ pub(in crate::fsal::local) fn make_node(
     dev: Dev,
 ) -> io::Result<()> {
     rustix::fs::mknodat(dir.fd(), name.as_str(), kind, made_with(mode), dev)?;
+    #[cfg(test)]
+    changed(dir);
     Ok(())
 }
 
@@ -313,6 +379,8 @@ pub(in crate::fsal::local) fn hold_node(
 ) -> io::Result<Reached> {
     let made = hold_new(dir, name, want)?;
     hand_over(&made, mode, owner, proc_fd::set_new_mode)?;
+    #[cfg(test)]
+    changed_file(&made);
     Ok(Reached(made.into()))
 }
 
@@ -322,7 +390,10 @@ pub(in crate::fsal::local) fn unlink(
     name: &EntryName,
     flags: AtFlags,
 ) -> io::Result<()> {
-    Ok(rustix::fs::unlinkat(dir.fd(), name.as_str(), flags)?)
+    rustix::fs::unlinkat(dir.fd(), name.as_str(), flags)?;
+    #[cfg(test)]
+    changed(dir);
+    Ok(())
 }
 
 /// The entry `from` of `from_dir` becomes the entry `to` of `to_dir`.
@@ -332,12 +403,13 @@ pub(in crate::fsal::local) fn rename(
     to_dir: &Pinned,
     to: &EntryName,
 ) -> io::Result<()> {
-    Ok(rustix::fs::renameat(
-        from_dir.fd(),
-        from.as_str(),
-        to_dir.fd(),
-        to.as_str(),
-    )?)
+    rustix::fs::renameat(from_dir.fd(), from.as_str(), to_dir.fd(), to.as_str())?;
+    #[cfg(test)]
+    {
+        changed(from_dir);
+        changed(to_dir);
+    }
+    Ok(())
 }
 
 /// Give the object `held` holds the second name `name` in `dir`.
@@ -346,7 +418,13 @@ pub(in crate::fsal::local) fn link(
     dir: &Pinned,
     name: &EntryName,
 ) -> io::Result<()> {
-    proc_fd::link(held, dir, name)
+    proc_fd::link(held, dir, name)?;
+    #[cfg(test)]
+    {
+        changed(dir);
+        changed(held);
+    }
+    Ok(())
 }
 
 /// Up to `count` entries of the directory `dir`, starting after the first
@@ -361,7 +439,7 @@ pub(in crate::fsal::local) fn list(
     cookie: u64,
     count: u32,
 ) -> io::Result<(Vec<DirEntry>, bool)> {
-    let fd = rustix::fs::openat(dir.fd(), ".", OPEN_DIRECTORY, Mode::empty())?;
+    let fd = std::os::fd::OwnedFd::from(open_itself(dir)?);
     let mut entries = Vec::new();
     let mut index: u64 = 0;
     for entry in Dir::new(fd)? {
@@ -452,6 +530,8 @@ pub(in crate::fsal::local) fn chown(
         gid.map(Gid::from_raw_unchecked),
         AtFlags::EMPTY_PATH,
     )?;
+    #[cfg(test)]
+    changed(held);
     Ok(())
 }
 
@@ -488,7 +568,10 @@ fn chown_new(file: &fs::File, owner: Owner) -> bool {
 
 /// Set the mode of the object `held` holds, which is no symbolic link.
 pub(in crate::fsal::local) fn set_mode(held: &Pinned, mode: u32) -> io::Result<()> {
-    proc_fd::set_mode(held, mode)
+    proc_fd::set_mode(held, mode)?;
+    #[cfg(test)]
+    changed(held);
+    Ok(())
 }
 
 /// Set the last access and modification times of the object `held`
@@ -508,7 +591,13 @@ pub(in crate::fsal::local) fn set_times(
         last_access: timespec(atime),
         last_modification: timespec(mtime),
     };
-    proc_fd::set_times(held, &times)
+    proc_fd::set_times(held, &times)?;
+    // Two times kept change nothing ("Nothing to do", fs/utimes.c).
+    #[cfg(test)]
+    if (atime, mtime) != (SetTime::Keep, SetTime::Keep) {
+        changed(held);
+    }
+    Ok(())
 }
 
 /// What `utimensat(2)` is given for `time`.
@@ -540,54 +629,159 @@ impl RegularFile {
 
     /// `data` at `offset`, as much of it as one `pwrite(2)` takes.
     pub(in crate::fsal::local) fn write_at(&self, data: &[u8], offset: u64) -> io::Result<usize> {
-        self.0.write_at(data, offset)
+        let written = self.0.write_at(data, offset)?;
+        #[cfg(test)]
+        changed_file(&self.0);
+        Ok(written)
     }
 
     /// Cut or extend the file to `size` bytes.
     pub(in crate::fsal::local) fn set_len(&self, size: u64) -> io::Result<()> {
-        self.0.set_len(size)
+        self.0.set_len(size)?;
+        #[cfg(test)]
+        changed_file(&self.0);
+        Ok(())
     }
 
-    /// Its data and attributes to stable storage. In a test build, a sync
-    /// that worked is counted against the file's identity
-    /// ([`syncs::of`]), so tests can see which operations sync, and how
-    /// often; the count is not in a build that ships.
-    pub(in crate::fsal::local) fn sync_all(&self) -> io::Result<()> {
-        let synced = self.0.sync_all();
-        #[cfg(test)]
-        let () = syncs::record(&self.0, &synced);
-        synced
+    /// Its data and attributes to stable storage (`fsync(2)`): what WRITE,
+    /// which answers FILE_SYNC, and COMMIT answer from.
+    pub(in crate::fsal::local) fn sync_all(&self) -> io::Result<Answered> {
+        durable::fsync(&self.0)
     }
 }
 
-/// For tests: the syncs [`RegularFile::sync_all`] made, by the identity of
-/// the file. Kept by identity, so that tests running side by side, each
-/// on files of its own, see only their own.
-#[cfg(test)]
-pub(in crate::fsal::local) mod syncs {
-    use std::fs;
-    use std::io;
-    use std::sync::{Mutex, PoisonError};
+// Syncs
+//
+// A change is answered once the objects it changed are on stable storage
+// (`crate::fsal::durable`). An object held is synced by itself where it can
+// be opened to be: a directory, opened to be read through `.` of its own
+// descriptor (as a listing opens it), and a regular file, opened again for
+// reading through /proc (`proc_fd::reopen`). Neither follows a link or
+// leaves the export; an `O_PATH` descriptor, which is how objects are held,
+// cannot be synced (`fsync(2)` refuses it, EBADF).
+//
+// What cannot be opened at all or without harm (a symbolic link; a FIFO,
+// which waits for its other end; a device, whose driver an open acts on;
+// a socket) is synced with the whole filesystem it is on (`syncfs(2)`),
+// through a directory of that filesystem: nothing narrower reaches its
+// change on every filesystem the backend is meant for. A change of owner
+// of a link or of a FIFO, made after the object (as every new object is
+// given to its client after it is made) or long after it (SETATTR), was
+// lost in a power cut on XFS after an fsync of its directory or of the
+// export root, once XFS had written out its log between the object and the
+// change, and on btrfs after such an fsync of an existing object; and the
+// ctime of a FIFO given a second name (LINK) was lost on btrfs after an
+// fsync of the directory, which kept the link count. ext4, whose fsync of
+// a directory commits its whole journal, kept all of it. A `syncfs(2)`
+// kept it on all three. Measured with the power cut of
+// `crate::fsal::local::crash_tests`, which holds the backend to it.
+//
+// Not done yet, and measured (in review, same power cut):
+//
+// - Making a new object as its client (the thread's fsuid and fsgid
+//   around the call that makes it), as nfsd does, puts the owner in the
+//   transaction that makes the object, with no chown after: then an fsync
+//   of the directory alone would do for SYMLINK and MKNOD in place of the
+//   `syncfs`. Neither nfsd nor NFS-Ganesha syncs a whole filesystem for a
+//   request: nfsd makes the object as the caller and commits single
+//   inodes in the kernel; Ganesha (V15.13) makes it as the caller and
+//   fsyncs the directory. It is the change planned after this one.
+// - For SETATTR and LINK of a link, a FIFO or a device, an fsync of an
+//   `O_TMPFILE` made on the same filesystem in place of the `syncfs` kept
+//   every change on ext4 and XFS (it forces their journal or log), and
+//   lost everything on btrfs: not a way for all three.
+// - One set of syncs per request: a CREATE sent a size or times syncs its
+//   file twice (the create's, then the SETATTR's); a backend call that
+//   took the attributes with the create would sync once.
 
-    use super::super::ObjectId;
+/// One sync a change takes before it is answered ([`sync`]).
+pub(in crate::fsal::local) enum Sync<'a> {
+    /// The object held, a directory or a regular file, by itself
+    /// (`fsync(2)`).
+    Itself(&'a Pinned),
+    /// The filesystem the directory held is on, everything on it
+    /// (`syncfs(2)`): for an object that cannot be opened to be synced.
+    Filesystem(&'a Pinned),
+}
 
-    static SYNCED: Mutex<Vec<ObjectId>> = Mutex::new(Vec::new());
-
-    /// Count a sync of `file` that worked.
-    pub(super) fn record(file: &fs::File, synced: &io::Result<()>) {
-        if let (Ok(()), Ok(meta)) = (synced, file.metadata()) {
-            SYNCED
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(ObjectId::of(&meta));
+impl<'a> Sync<'a> {
+    /// The sync that reaches the change of the object `held`: by itself
+    /// when it is a directory or a regular file; with its filesystem,
+    /// through the directory `dir` of that filesystem, when it is not.
+    pub(in crate::fsal::local) fn of(held: &'a Pinned, dir: &'a Pinned) -> Self {
+        match ftype_of(held.meta().file_type()) {
+            FileType::Directory | FileType::RegularFile => Sync::Itself(held),
+            FileType::SymbolicLink
+            | FileType::NamedPipe
+            | FileType::CharDevice
+            | FileType::BlockDevice
+            | FileType::Socket => Sync::Filesystem(dir),
         }
     }
+}
 
-    /// How many syncs of the file with identity `id` worked so far.
-    pub(in crate::fsal::local) fn of(id: ObjectId) -> usize {
-        let synced = SYNCED.lock().unwrap_or_else(PoisonError::into_inner);
-        synced.iter().filter(|each| **each == id).count()
+/// Make each sync of `syncs`, in order, stopping at the first that fails,
+/// then have `canary` confirm that the filesystem can still commit
+/// (`crate::fsal::durable::Canary`): what the last answers. With none,
+/// nothing is synced and nothing can be answered (`InvalidInput`).
+///
+/// For creating as the caller (planned): the confirm runs with the
+/// daemon's own credentials, whatever the change was made with. Without
+/// `CAP_FOWNER` the witness is refused on a sticky export root not owned
+/// (EPERM: `durable::tests::the_witness_is_refused_on_a_sticky_root_to_one_without_cap_fowner`),
+/// and every change on a full filesystem there would be answered an error.
+pub(in crate::fsal::local) fn sync(canary: &Canary, syncs: &[Sync<'_>]) -> io::Result<Synced> {
+    #[cfg(test)]
+    between::now();
+    let mut last = None;
+    for each in syncs {
+        last = Some(match each {
+            Sync::Itself(held) => durable::fsync(&opened_to_sync(held)?)?,
+            Sync::Filesystem(dir) => {
+                Requires::Directory.check(ftype_of(dir.meta().file_type()))?;
+                durable::syncfs(&open_itself(dir)?)?
+            }
+        });
     }
+    let last =
+        last.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nothing to sync"))?;
+    canary.confirm(last)
+}
+
+/// The canary of the export whose root is `root`
+/// (`crate::fsal::durable::Canary`), in the root as `handles` holds it, or,
+/// where the scheme holds no descriptor to share, a duplicate of `root`'s.
+/// Not made yet.
+pub(in crate::fsal::local) fn canary(
+    handles: &dyn HandleScheme,
+    root: &Pinned,
+) -> io::Result<Canary> {
+    let dir = match handles.held_root() {
+        Some(held) => held,
+        None => std::sync::Arc::new(rustix::io::fcntl_dupfd_cloexec(root.fd(), 0)?),
+    };
+    Ok(Canary::in_dir(dir))
+}
+
+/// The object `held` holds, opened so that it can be synced: a directory
+/// through `.` of its own descriptor, a regular file again, for reading,
+/// through /proc. Anything else is refused (`InvalidInput`) unopened.
+fn opened_to_sync(held: &Pinned) -> io::Result<fs::File> {
+    match ftype_of(held.meta().file_type()) {
+        FileType::Directory => open_itself(held),
+        FileType::RegularFile => proc_fd::reopen(held, Access::Read),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a {other:?} cannot be opened to be synced by itself"),
+        )),
+    }
+}
+
+/// The directory `dir` holds, opened for reading through `.` of its own
+/// descriptor: the entry itself, never what a link there points at.
+fn open_itself(dir: &Pinned) -> io::Result<fs::File> {
+    let fd = rustix::fs::openat(dir.fd(), ".", OPEN_DIRECTORY, Mode::empty())?;
+    Ok(fs::File::from(fd))
 }
 
 /// Open the object `held` holds for reading or for writing, if it is a
@@ -947,7 +1141,7 @@ mod tests {
         let file = open_regular(&held, Access::Write).unwrap();
         assert_eq!(file.write_at(b"XY", 1).unwrap(), 2);
         file.set_len(5).unwrap();
-        file.sync_all().unwrap();
+        let _synced = file.sync_all().unwrap();
         assert_eq!(std::fs::read(t.join("file")).unwrap(), b"cXYte");
     }
 

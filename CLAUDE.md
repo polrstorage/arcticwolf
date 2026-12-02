@@ -114,8 +114,16 @@ Using structs for optional fields causes "failed to fill whole buffer" errors wi
 1. Update `xdr/v3/nfs.x` if new types needed
 2. Create `src/nfs/operation_name.rs` with handler
 3. Register in `src/nfs/dispatcher.rs` (match proc number)
-4. Add FSAL method to `src/fsal/mod.rs` trait if needed
-5. Implement in `src/fsal/local/mod.rs`
+4. Add FSAL method to `src/fsal/mod.rs` trait if needed. A method that
+   changes something answers a `Durable` (`src/fsal/durable.rs`), and the
+   handler answers its success only from the last change's
+   (`super::durable_ok`). List the method in `READING` or `CHANGING` and
+   give it its `fsal::faulty::Op` (`tests/test_architecture.rs` fails
+   until it is).
+5. Implement in `src/fsal/local/mod.rs`; a change syncs what it changed
+   (`handles::calls::sync`). The operation tables of `sync_tests.rs` and
+   `crash_tests.rs` (by `fsal::faulty::Op`) do not compile until they say
+   what it syncs and how a power cut tests it.
 6. Add tests in the handler's own `#[cfg(test)]` module (run by `make test`);
    behaviour a real client must observe goes in `ci/nfstest.sh verify`
 
@@ -309,6 +317,113 @@ Optional fields:
 
 and the server then refuses to start when the handle key cannot be read, or
 an export's handles cannot be served.
+
+### Every export is synchronous
+
+A change a client is told is made is on stable storage before the reply
+goes out, as RFC 1813 has every modifying procedure ("when a data
+modifying procedure returns to the client, the client can assume that the
+operation has completed and any modified data associated with the request
+is now on stable storage", 1.6; 4.7). The server syncs the objects Linux
+nfsd commits (`commit_metadata`, fs/nfsd/vfs.c), and each WRITE is synced
+as it is written (answered FILE_SYNC). There is no `async`: nfsd's export
+option of that name (exports(5): it "allows the NFS server to violate the
+NFS protocol and reply to requests before any changes made by that request
+have been committed to stable storage") is deliberately not offered.
+
+Syncs made before the reply:
+
+| Procedure | Syncs |
+|---|---|
+| CREATE, MKDIR | 2 fsyncs: the new object, then its directory; sent a size or times (CREATE) or times (MKDIR), 3 |
+| CREATE EXCLUSIVE | 2 fsyncs, a retransmit too (nfsd: none for a retransmit) |
+| CREATE UNCHECKED of a name taken | a regular file: 2 fsyncs, the file then the directory; anything else: none, as nfsd |
+| SYMLINK, MKNOD | 1 `syncfs` of the filesystem; sent times or an owner, 2 |
+| REMOVE, RMDIR | 1 fsync of the directory |
+| RENAME | 2 fsyncs, both directories (1 within one directory) |
+| LINK | 2 fsyncs, the directory then the file; of a link, FIFO or device: 1 `syncfs` |
+| SETATTR | 1 fsync of the object; of a link, FIFO or device: 1 `syncfs` |
+| WRITE, COMMIT | 1 fsync of the file |
+
+After its syncs, every change takes two size changes of an unnamed file
+the export holds in its root (`src/fsal/durable.rs`, `Canary`), which fail
+once the filesystem can no longer commit. It is made with the export and
+kept: one inode per export, which READDIR does not list and the daemon's
+quota counts, and one descriptor (an export holds two: its root and this;
+the connection budget counts them). An export where it cannot be made,
+for anything but a read-only mount or a full filesystem (no `O_TMPFILE`),
+is refused at startup or when added. Measured in the Linux 7.0 and 6.8
+VMs, loop devices, 2000 confirms: about 2 µs each, uncontended, on ext4,
+XFS and btrfs. What one leaves behind (1000 confirms, then one): on ext4 a
+transaction, so the next fsync of an otherwise unchanged directory
+commits it and flushes the device twice, where it would write nothing; an
+fsync of a file whose data is on stable storage costs no more. On XFS a
+log write for the next `syncfs` or the log's timer; fsyncs unchanged.
+btrfs: not measured.
+
+Which syncs cost a commit: on ext4 and XFS the directory's fsync after the
+new object's finds nothing left to write, so a CREATE costs about one
+fsync; on btrfs both cost about the same. That held in every run, on both
+kernels. One measurement, as ratios (in review, Linux 6.8 Lima VM, images
+on loop devices on the VM's virtio disk, median of 150 per request): a
+CREATE took about as long as one fsync of the file (ext4 1.07 ms against
+0.75, XFS 1.62 against 1.72, btrfs 8.70 against 3.49 plus 5.61 for the
+directory); CREATE, WRITE of 4 KiB, COMMIT and SETATTR of a file, what
+unpacking an archive does per file, 1.6 times as long as without the
+metadata syncs on ext4, 2.1 on XFS, 2.2 on btrfs. Absolute times on the
+VMs' disks vary several-fold between runs of the same build (an ext4
+CREATE in the 7.0 VM took 0.7-0.9 ms earlier in the day and 3.4-5.0 ms
+at night): read them as orders of magnitude, not as figures.
+
+A symbolic link, a FIFO or a device cannot be opened to be synced by
+itself, and nothing narrower than a `syncfs` reached its change on XFS
+and btrfs (`src/fsal/local/handles/calls.rs` says what was tried). A
+`syncfs` writes out everything dirty on the filesystem, whoever wrote it:
+with 64 MiB of another process's unsynced data on the same filesystem, a
+SYMLINK took about a hundred milliseconds on ext4, tens on XFS and btrfs,
+where a CREATE, which fsyncs its own objects, took a few. Any client with
+write access to a directory
+can ask for that once per request (SYMLINK, MKNOD; and SETATTR of a link
+it owns), and nothing bounds how often. So **put each export on a
+filesystem of its own**: there, every WRITE is already synced and a
+`syncfs` finds little else to write. On a filesystem shared with other
+writers, every such request makes their dirty data be written out, at the
+rate the clients choose, and waits for it.
+
+When a sync fails the change stays made, and the reply is the status of
+the sync's error, as nfsd answers `nfserrno` of its commit: NFS3ERR_NOSPC,
+NFS3ERR_ROFS, NFS3ERR_DQUOT, or NFS3ERR_IO (EIO and anything else), for
+every procedure alike (`src/nfs/error.rs`, `not_synced_status`);
+`src/fsal/durable.rs` says what a client may assume then. Once a commit
+has failed, a sync may answer 0 for what it had nothing left to write
+(ext4's fsync of a directory, btrfs's `syncfs` once it is read-only): the
+unnamed file above is what answers then, EROFS or EIO. Where it cannot be
+made or changed for want of space or quota, that says nothing either way
+(a REMOVE on a full filesystem has to be answered): removing an extended
+attribute the export root does not have, which needs no room and which
+ext4, XFS and btrfs refuse once they cannot commit, answers instead. It
+is not the only check because it takes the export root's inode lock
+(with 4 threads creating files in the root, a p99 of 5 ms on XFS) and is
+refused on a sticky root the caller does not own; for that reason the
+checks run with the daemon's own credentials. An export on a read-only
+mount makes no such file and takes no change; once it is mounted
+read-write again, the next change makes it. ext4 without a journal is not
+covered: a transaction cannot fail to start there, and only the syncs'
+own errors tell.
+
+After a device failure, even a passing one, the filesystem stays failed
+until it is mounted again: ext4 answers EROFS to every change, btrfs EROFS
+or EIO, XFS EIO even to GETATTR. Nothing a client was told is made is
+lost. The server does not pick the filesystem up again: it holds the
+export root (and the unnamed file) open on the failed mount, which keeps
+it from being unmounted. Recovery is: stop the server, unmount, repair,
+mount, start the server.
+
+The crash tests (`src/fsal/local/crash_tests.rs`)
+cut the power under ext4, XFS and btrfs after each modifying operation,
+and with the device failing every write, and check everything a client
+was told: they need `dmsetup` (Earthfile `test-env`) and the host
+kernel's `dm-flakey` module, which CI loads (`ci/dm-flakey.sh`).
 
 ### The umask the daemon is started under is ignored
 

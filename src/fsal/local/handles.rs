@@ -389,6 +389,14 @@ pub(super) trait HandleScheme: Send + Sync {
 
     /// What to warn of at startup about that identity, if anything.
     fn volume_warning(&self) -> Option<String>;
+
+    /// The descriptor the scheme holds the export root by, shared: the
+    /// canary is made there (`crate::fsal::durable::Canary`), with no
+    /// descriptor of its own for the root. `None` when the scheme holds
+    /// none; the backend then holds one for it.
+    fn held_root(&self) -> Option<std::sync::Arc<OwnedFd>> {
+        None
+    }
 }
 
 /// An OS error with what was being done when it came: what `anyhow`'s

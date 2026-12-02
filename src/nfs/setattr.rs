@@ -130,9 +130,9 @@ pub async fn handle_setattr(
     let done = filesystem.setattr(&args.object.0, &wanted).await;
     let after = filesystem.getattr(&args.object.0).await.ok();
     match done {
-        Ok(()) => {
+        Ok(changed) => {
             debug!("SETATTR success");
-            reply(nfsstat3::NFS3_OK, Some(&before), after)
+            reply(super::durable_ok(&changed), Some(&before), after)
         }
         Err(e) => {
             // What was set before the failure stays set: the attributes
