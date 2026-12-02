@@ -27,8 +27,8 @@ use std::time::{Duration, SystemTime};
 use rustix::fs::{AtFlags, Dev, Dir, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
 use tracing::warn;
 
-use super::{HOLD, Pinned, Reached, ftype_of, proc_fd};
-use crate::fsal::durable::{self, Synced};
+use super::{HOLD, HandleScheme, Pinned, Reached, ftype_of, proc_fd};
+use crate::fsal::durable::{self, Answered, Canary, Synced};
 use crate::fsal::name::EntryName;
 use crate::fsal::{DirEntry, FileType, FsStats, Owner, Requires, SetTime};
 
@@ -613,7 +613,7 @@ impl RegularFile {
 
     /// Its data and attributes to stable storage (`fsync(2)`): what WRITE,
     /// which answers FILE_SYNC, and COMMIT answer from.
-    pub(in crate::fsal::local) fn sync_all(&self) -> io::Result<Synced> {
+    pub(in crate::fsal::local) fn sync_all(&self) -> io::Result<Answered> {
         durable::fsync(&self.0)
     }
 }
@@ -688,10 +688,17 @@ impl<'a> Sync<'a> {
     }
 }
 
-/// Make each sync of `syncs`, in order, stopping at the first that fails:
-/// what the last answers. With none, nothing is synced and nothing can be
-/// answered (`InvalidInput`).
-pub(in crate::fsal::local) fn sync(syncs: &[Sync<'_>]) -> io::Result<Synced> {
+/// Make each sync of `syncs`, in order, stopping at the first that fails,
+/// then have `canary` confirm that the filesystem can still commit
+/// (`crate::fsal::durable::Canary`): what the last answers. With none,
+/// nothing is synced and nothing can be answered (`InvalidInput`).
+///
+/// For creating as the caller (planned): the confirm runs with the
+/// daemon's own credentials, whatever the change was made with. Without
+/// `CAP_FOWNER` the witness is refused on a sticky export root not owned
+/// (EPERM: `durable::tests::the_witness_is_refused_on_a_sticky_root_to_one_without_cap_fowner`),
+/// and every change on a full filesystem there would be answered an error.
+pub(in crate::fsal::local) fn sync(canary: &Canary, syncs: &[Sync<'_>]) -> io::Result<Synced> {
     let mut last = None;
     for each in syncs {
         last = Some(match each {
@@ -702,7 +709,24 @@ pub(in crate::fsal::local) fn sync(syncs: &[Sync<'_>]) -> io::Result<Synced> {
             }
         });
     }
-    last.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nothing to sync"))
+    let last =
+        last.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nothing to sync"))?;
+    canary.confirm(last)
+}
+
+/// The canary of the export whose root is `root`
+/// (`crate::fsal::durable::Canary`), in the root as `handles` holds it, or,
+/// where the scheme holds no descriptor to share, a duplicate of `root`'s.
+/// Not made yet.
+pub(in crate::fsal::local) fn canary(
+    handles: &dyn HandleScheme,
+    root: &Pinned,
+) -> io::Result<Canary> {
+    let dir = match handles.held_root() {
+        Some(held) => held,
+        None => std::sync::Arc::new(rustix::io::fcntl_dupfd_cloexec(root.fd(), 0)?),
+    };
+    Ok(Canary::in_dir(dir))
 }
 
 /// The object `held` holds, opened so that it can be synced: a directory

@@ -1577,7 +1577,7 @@ mod tests {
             // SAFETY: a valid rlimit, lowering this process's limits (root
             // may raise the hard one again); it runs this test alone.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
-            let budget = crate::startup::connection_budget(None)
+            let budget = crate::startup::connection_budget(None, 0)
                 .unwrap()
                 .0
                 .connections;

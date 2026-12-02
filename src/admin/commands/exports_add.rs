@@ -32,8 +32,9 @@ pub fn handle(context: &AdminContext, config: &ExportConfig, dry_run: bool) -> A
         };
     }
 
-    // Each export holds its root open, a descriptor for good: the
-    // connection budget is lowered to what the descriptors then allow,
+    // Each export holds its root and its canary open, descriptors for
+    // good (`fsal::local::DESCRIPTORS_PER_EXPORT`): the connection budget
+    // is lowered to what the descriptors then allow,
     // and the export refused only when that would leave fewer than the
     // connections open (`startup::ConnectionPlan`).
     let plan = context.connection_plan.get();
@@ -155,7 +156,7 @@ mod tests {
     }
 
     /// The context with a connection plan as `main.rs` sets it: a limit
-    /// of 1024 descriptors, 20 open at startup with its one export, and a
+    /// of 1025 descriptors, 20 open at startup with its one export, and a
     /// budget of 191 connections.
     fn planned() -> (
         std::sync::Arc<AdminContext>,
@@ -164,7 +165,7 @@ mod tests {
         std::sync::Arc<crate::rpc::connections::ConnectionBudget>,
     ) {
         let (context, tmp, guard) = AdminContext::for_test();
-        let budget = crate::startup::budget_from(Some(1024), 20, None, None).unwrap();
+        let budget = crate::startup::budget_from(Some(1025), 20, None, None).unwrap();
         assert_eq!(budget.connections, 191);
         let connections = std::sync::Arc::new(crate::rpc::connections::ConnectionBudget::new(191));
         let plan = crate::startup::ConnectionPlan::new(budget, 1, connections.clone());
@@ -172,7 +173,8 @@ mod tests {
         (context, tmp, guard, connections)
     }
 
-    /// An export added at run time holds a descriptor more: it is taken,
+    /// An export added at run time holds its descriptors more
+    /// (`fsal::local::DESCRIPTORS_PER_EXPORT`, two): it is taken,
     /// and the connection budget lowered to what the descriptors then
     /// allow; one removed raises it again.
     #[test]
@@ -191,7 +193,7 @@ mod tests {
                 AdminResponse::Ok { .. }
             ));
         }
-        // (1024 - 22 open - 8) / 5 - 8.
+        // (1025 - 20 open - 2 * 2 - 8) / 5 - 8.
         assert_eq!(connections.max(), 190);
         let removed = crate::admin::commands::exports_remove::handle(
             &context,
@@ -203,8 +205,9 @@ mod tests {
     }
 
     /// An export the filesystem refuses (its uid taken) gives back the
-    /// budget lowered for it. At a limit of 1023, one descriptor more
-    /// takes a connection: (1023 - 20 - 8) / 5 - 8 is 191, one fewer 190.
+    /// budget lowered for it. At a limit of 1023, an export's two
+    /// descriptors take a connection: (1023 - 20 - 8) / 5 - 8 is 191,
+    /// with two more 190.
     #[test]
     fn an_export_refused_gives_the_budget_back() {
         let (context, _tmp, _log_guard) = AdminContext::for_test();
@@ -246,7 +249,7 @@ mod tests {
         match handle(&context, &second, false) {
             AdminResponse::Err { error } => assert_eq!(
                 error,
-                "exports add: the descriptor limit (RLIMIT_NOFILE Some(1024)) cannot take \
+                "exports add: the descriptor limit (RLIMIT_NOFILE Some(1025)) cannot take \
                  another export: with 3 exports it leaves room for 190 connections, and 191 \
                  are open (the server needs at least 3); raise the limit (LimitNOFILE=) and \
                  restart, or remove an export"

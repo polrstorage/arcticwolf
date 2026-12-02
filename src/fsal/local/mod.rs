@@ -38,12 +38,19 @@ use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
     Applied, DirEntry, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner,
-    ReadRange, Requires, SetAttributes, Synced, WriteAt, durable::NotSynced,
+    ReadRange, Requires, SetAttributes, Synced, WriteAt,
+    durable::{Canary, NotSynced},
 };
 
 /// The most descriptors one request holds open at once; the basis is at
 /// the top of this file.
 pub const DESCRIPTORS_PER_REQUEST: usize = 4;
+
+/// The descriptors an export holds for as long as it is served: its root,
+/// held by the handle scheme, and the canary made there
+/// (`crate::fsal::durable::Canary`), which shares the root's. What the
+/// connection budget counts for each export (`crate::startup::ConnectionPlan`).
+pub const DESCRIPTORS_PER_EXPORT: usize = 2;
 
 mod handles;
 use handles::calls::{self, Access, Exclusive, Sync};
@@ -101,6 +108,10 @@ pub struct LocalFilesystem {
     /// How the handles of this export work: everything that concerns a
     /// handle goes through it.
     handles: Arc<dyn HandleScheme>,
+    /// What tells that the export's filesystem can still commit
+    /// (`crate::fsal::durable::Canary`): every change is confirmed through
+    /// it before it is answered.
+    canary: Arc<Canary>,
     /// For tests: what to do the moment [`pin`](Self::pin) has taken hold
     /// of an object. See [`when_pinned`](Self::when_pinned).
     #[cfg(test)]
@@ -188,10 +199,27 @@ impl LocalFilesystem {
             )
         })?;
 
+        // The canary (`crate::fsal::durable::Canary`), made now in the
+        // export root. Where it cannot be made for a read-only mount or
+        // for want of room, the first change that can makes it; anything
+        // else (no `O_TMPFILE`) would leave every change made and answered
+        // an error, so the export is refused here.
+        let canary = calls::canary(&*handles, &root)
+            .with_context(|| format!("The export {} cannot be served", root_path.display()))?;
+        canary.make_now().map_err(|error| {
+            anyhow!(
+                "The export {} cannot be served: no unnamed file (O_TMPFILE) can be made \
+                 in its root ({error}), which the server checks its filesystem can still \
+                 commit with before it answers a change",
+                root_path.display()
+            )
+        })?;
+
         debug!("LocalFilesystem created with root: {:?}", root_path);
 
         Ok(Self {
             handles,
+            canary: Arc::new(canary),
             #[cfg(test)]
             pinned_hook: std::sync::Mutex::new(None),
         })
@@ -230,6 +258,13 @@ impl LocalFilesystem {
         self.handles.volume_warning()
     }
 
+    /// The descriptors this export will hold that it does not hold yet:
+    /// its canary's, where it could not be made yet (a read-only mount, a
+    /// full filesystem). The connection budget counts them at startup.
+    pub fn descriptors_to_come(&self) -> usize {
+        usize::from(!self.canary.made())
+    }
+
     /// The object `handle` names, held open: the one way from a handle to
     /// what an operation acts on. `requires` is the kind of object the
     /// operation takes for this handle. An object of another kind is
@@ -254,6 +289,11 @@ impl LocalFilesystem {
         self.just_pinned(pinned.id());
 
         Ok(pinned)
+    }
+
+    /// The canary, for work on the blocking pool.
+    fn canary(&self) -> Arc<Canary> {
+        Arc::clone(&self.canary)
     }
 
     /// The handle scheme, for work on the blocking pool.
@@ -407,6 +447,7 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>> {
+        let canary = self.canary();
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
         let (offset, data) = (at.offset(), at.data());
@@ -426,7 +467,10 @@ impl Filesystem for LocalFilesystem {
             let bytes_written = file
                 .write_at(&data, offset)
                 .context("Failed to write file")?;
-            let synced = file.sync_all();
+            let synced = file
+                .sync_all()
+                // With the daemon's own credentials (`calls::sync`).
+                .and_then(|answered| canary.confirm(answered));
             Ok::<_, anyhow::Error>((bytes_written, synced))
         })
         .await??;
@@ -440,6 +484,7 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>> {
+        let canary = self.canary();
         // A mode is for anything but a link, which has no mode of its own
         // that Linux would set; a size is for a regular file, which the
         // size, the first thing set, makes sure of itself
@@ -465,7 +510,7 @@ impl Filesystem for LocalFilesystem {
         let synced = blocking(move || {
             set_attributes(&object, attrs)?;
             let dir = filesystem.as_ref().unwrap_or(&object);
-            Ok::<_, anyhow::Error>(calls::sync(&[Sync::of(&object, dir)]))
+            Ok::<_, anyhow::Error>(calls::sync(&canary, &[Sync::of(&object, dir)]))
         })
         .await?
         .with_context(|| format!("Failed to set the attributes of {id}"))?;
@@ -482,6 +527,7 @@ impl Filesystem for LocalFilesystem {
         mode: u32,
         owner: Option<Owner>,
     ) -> Result<Durable<FileHandle>> {
+        let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
@@ -497,7 +543,7 @@ impl Filesystem for LocalFilesystem {
             let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("CREATE: {:?} in {} mode={:o}", name, dir.id(), mode);
-            let synced = calls::sync(&[Sync::Itself(&new), Sync::Itself(&dir)]);
+            let synced = calls::sync(&canary, &[Sync::Itself(&new), Sync::Itself(&dir)]);
             durable(handles.handle(&new)?, synced, || {
                 format!("CREATE in {}", dir.id())
             })
@@ -513,6 +559,7 @@ impl Filesystem for LocalFilesystem {
         owner: Option<Owner>,
         verifier: [u8; 8],
     ) -> Result<Durable<FileHandle>> {
+        let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
@@ -544,7 +591,7 @@ impl Filesystem for LocalFilesystem {
             // answered so, and this one answers a success, which is to
             // come from a sync that worked. It costs a retransmit two
             // fsyncs of what is most likely already written out.
-            let synced = calls::sync(&[Sync::Itself(&held), Sync::Itself(&dir)]);
+            let synced = calls::sync(&canary, &[Sync::Itself(&held), Sync::Itself(&dir)]);
             durable(handles.handle(&held)?, synced, || {
                 format!("CREATE EXCLUSIVE in {}", dir.id())
             })
@@ -554,10 +601,11 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
+        let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
-        blocking(move || take_away(&*handles, &dir, &name, AtFlags::empty()))
+        blocking(move || take_away(&*handles, &canary, &dir, &name, AtFlags::empty()))
             .await?
             .context(format!("Failed to remove file in {id}"))
     }
@@ -569,6 +617,7 @@ impl Filesystem for LocalFilesystem {
         mode: u32,
         owner: Option<Owner>,
     ) -> Result<Durable<FileHandle>> {
+        let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
@@ -581,7 +630,7 @@ impl Filesystem for LocalFilesystem {
             created(&*handles, &dir, &name, &new);
             debug!("MKDIR: {:?} in {} mode={:o}", name, dir.id(), mode);
             // The new directory with its owner, then the one it is in.
-            let synced = calls::sync(&[Sync::Itself(&new), Sync::Itself(&dir)]);
+            let synced = calls::sync(&canary, &[Sync::Itself(&new), Sync::Itself(&dir)]);
             durable(handles.handle(&new)?, synced, || {
                 format!("MKDIR in {}", dir.id())
             })
@@ -591,10 +640,11 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
+        let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
-        blocking(move || take_away(&*handles, &dir, &name, AtFlags::REMOVEDIR))
+        blocking(move || take_away(&*handles, &canary, &dir, &name, AtFlags::REMOVEDIR))
             .await?
             .context(format!("Failed to remove directory in {id}"))
     }
@@ -606,6 +656,7 @@ impl Filesystem for LocalFilesystem {
         to_dir_handle: &FileHandle,
         to_name: &EntryName,
     ) -> Result<Durable<()>> {
+        let canary = self.canary();
         let from_dir = self.pin(from_dir_handle, Requires::Directory).await?;
         let to_dir = self.pin(to_dir_handle, Requires::Directory).await?;
         let (from, to) = (from_name.clone(), to_name.clone());
@@ -649,9 +700,9 @@ impl Filesystem for LocalFilesystem {
             // The directory the name went to, then the one it left, as
             // nfsd commits them; one directory once.
             let synced = if from_dir.id() == to_dir.id() {
-                calls::sync(&[Sync::Itself(&to_dir)])
+                calls::sync(&canary, &[Sync::Itself(&to_dir)])
             } else {
-                calls::sync(&[Sync::Itself(&to_dir), Sync::Itself(&from_dir)])
+                calls::sync(&canary, &[Sync::Itself(&to_dir), Sync::Itself(&from_dir)])
             };
             durable((), synced, || {
                 format!("RENAME from {} to {}", from_dir.id(), to_dir.id())
@@ -670,6 +721,7 @@ impl Filesystem for LocalFilesystem {
         target: &str,
         owner: Option<Owner>,
     ) -> Result<Durable<FileHandle>> {
+        let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
@@ -685,7 +737,7 @@ impl Filesystem for LocalFilesystem {
             // A link cannot be opened to be synced: its filesystem is,
             // which takes the link, its owner and its entry
             // (`calls::Sync`).
-            let synced = calls::sync(&[Sync::of(&new, &dir)]);
+            let synced = calls::sync(&canary, &[Sync::of(&new, &dir)]);
             durable(handles.handle(&new)?, synced, || {
                 format!("SYMLINK in {}", dir.id())
             })
@@ -717,6 +769,7 @@ impl Filesystem for LocalFilesystem {
         dir_handle: &FileHandle,
         name: &EntryName,
     ) -> Result<Durable<FileHandle>> {
+        let canary = self.canary();
         // Cannot create hard link to a directory (POSIX restriction).
         // Anything else gets the second name itself: a symbolic link is
         // not followed to what it points at.
@@ -757,9 +810,9 @@ impl Filesystem for LocalFilesystem {
             // of the directory alone kept a FIFO's new link count but not
             // its ctime, which the reply carries (`crash_tests`).
             Ok(if syncs_by_itself(&file) {
-                calls::sync(&[Sync::Itself(&dir), Sync::Itself(&file)])
+                calls::sync(&canary, &[Sync::Itself(&dir), Sync::Itself(&file)])
             } else {
-                calls::sync(&[Sync::Filesystem(&dir)])
+                calls::sync(&canary, &[Sync::Filesystem(&dir)])
             })
         })
         .await??;
@@ -773,6 +826,7 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>> {
+        let canary = self.canary();
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
 
@@ -782,7 +836,11 @@ impl Filesystem for LocalFilesystem {
         let synced = blocking(move || {
             let file = calls::open_regular(&object, Access::Write)
                 .context(format!("Failed to open file for commit: {id}"))?;
-            Ok::<_, anyhow::Error>(file.sync_all())
+            Ok::<_, anyhow::Error>(
+                // With the daemon's own credentials (`calls::sync`).
+                file.sync_all()
+                    .and_then(|answered| canary.confirm(answered)),
+            )
         })
         .await??;
 
@@ -809,6 +867,7 @@ impl Filesystem for LocalFilesystem {
         rdev: (u32, u32),
         owner: Option<Owner>,
     ) -> Result<Durable<FileHandle>> {
+        let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, name) = (self.scheme(), name.clone());
 
@@ -856,7 +915,7 @@ impl Filesystem for LocalFilesystem {
             // A node cannot be opened to be synced: its filesystem is,
             // which takes the node, its owner, its mode and its entry
             // (`calls::Sync`).
-            let synced = calls::sync(&[Sync::of(&new, &dir)]);
+            let synced = calls::sync(&canary, &[Sync::of(&new, &dir)]);
             durable(handles.handle(&new)?, synced, || {
                 format!("MKNOD in {}", dir.id())
             })
@@ -939,6 +998,7 @@ fn created(handles: &dyn HandleScheme, dir: &Pinned, name: &EntryName, made: &Pi
 /// succeeds as it did.
 fn take_away(
     handles: &dyn HandleScheme,
+    canary: &Canary,
     dir: &Pinned,
     name: &EntryName,
     flags: AtFlags,
@@ -965,7 +1025,7 @@ fn take_away(
     debug!("REMOVE: {:?} in {}", name, dir.id());
     // The directory the entry left, as nfsd commits it: the object's link
     // count, or its removal, changed with the entry.
-    durable((), calls::sync(&[Sync::Itself(dir)]), || {
+    durable((), calls::sync(canary, &[Sync::Itself(dir)]), || {
         format!("REMOVE in {}", dir.id())
     })
 }
@@ -3282,6 +3342,71 @@ mod tests {
         assert!(said.contains("is of no format listed"), "{said}");
         assert!(said.contains("format version 9"), "{said}");
     }
+
+    /// The kernel's scheme, sharing as the export root's descriptor one of
+    /// a regular file, where no unnamed file can be made (ENOTDIR): the
+    /// seam for a filesystem without `O_TMPFILE` (EOPNOTSUPP), as none the
+    /// tests can make, and serve, lacks it.
+    struct NoTmpfile(KernelHandles, Arc<std::os::fd::OwnedFd>);
+
+    impl HandleScheme for NoTmpfile {
+        fn root(&self) -> FileHandle {
+            self.0.root()
+        }
+        fn open(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned, Unopened> {
+            self.0.open(handle, requires)
+        }
+        fn check(&self, handle: &FileHandle) -> Result<(), HandleError> {
+            self.0.check(handle)
+        }
+        fn reached(&self, reached: handles::Reached) -> io::Result<Pinned> {
+            self.0.reached(reached)
+        }
+        fn parent(&self, dir: &Pinned) -> io::Result<Pinned> {
+            self.0.parent(dir)
+        }
+        fn handle(&self, object: &Pinned) -> io::Result<FileHandle> {
+            self.0.handle(object)
+        }
+        fn changed(&self, change: Change) -> io::Result<()> {
+            self.0.changed(change)
+        }
+        fn volume(&self) -> String {
+            self.0.volume()
+        }
+        fn volume_warning(&self) -> Option<String> {
+            self.0.volume_warning()
+        }
+        fn held_root(&self) -> Option<Arc<std::os::fd::OwnedFd>> {
+            Some(Arc::clone(&self.1))
+        }
+    }
+
+    /// An export where no canary can be made, for anything but a
+    /// read-only mount or want of room, is refused when it is made, saying
+    /// why: every change would be made there and answered an error.
+    #[test]
+    fn an_export_where_no_canary_can_be_made_is_refused() {
+        let export = TempDir::new().unwrap();
+        let file = export.path().join("not-a-directory");
+        std::fs::write(&file, b"").unwrap();
+        let held = Arc::new(std::os::fd::OwnedFd::from(
+            std::fs::File::open(&file).unwrap(),
+        ));
+        let refused = LocalFilesystem::with_handles(export.path(), |root| {
+            let kernel = KernelHandles::new(1, root, crate::fsal::HandleKey::for_test())?;
+            let scheme: Arc<dyn HandleScheme> = Arc::new(NoTmpfile(kernel, held));
+            Ok(scheme)
+        })
+        .err()
+        .unwrap();
+        let said = format!("{refused:#}");
+        assert!(
+            said.contains("no unnamed file (O_TMPFILE) can be made in its root"),
+            "{said}"
+        );
+        assert!(said.contains("Not a directory"), "{said}");
+    }
 }
 
 /// [`DESCRIPTORS_PER_REQUEST`] held to: every operation of the backend
@@ -3448,6 +3573,31 @@ mod descriptors_per_request {
             }
             Ok(())
         }
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// [`DESCRIPTORS_PER_EXPORT`] held to, as the connection budget counts
+    /// it: an export made holds that many descriptors more (its root and
+    /// its canary, made with it), none to come, as many after a change,
+    /// and none once it is gone.
+    fn an_export_holds_descriptors_per_export(_alone) {
+        let count = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let export = tempfile::TempDir::new().unwrap();
+        let before = count();
+        let fs = LocalFilesystem::new(export.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        assert_eq!(count() - before, DESCRIPTORS_PER_EXPORT);
+        assert_eq!(fs.descriptors_to_come(), 0);
+        let root = fs.root_file_handle();
+        let made = runtime.block_on(fs.create(&root, &checked_entry("new"), 0o644, None));
+        assert!(made.is_ok(), "{:#}", made.err().unwrap());
+        assert_eq!(count() - before, DESCRIPTORS_PER_EXPORT);
+        drop(fs);
+        assert_eq!(count(), before);
+    }
     }
 
     crate::test_children::alone_test! {

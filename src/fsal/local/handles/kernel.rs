@@ -253,8 +253,9 @@ pub(in crate::fsal::local) struct KernelHandles {
     export_uid: u32,
     key: HandleKey,
     /// The export root, held (see [`ROOT`]): what every handle is opened
-    /// on, and what tells the root from every other directory.
-    mount: OwnedFd,
+    /// on, and what tells the root from every other directory; shared
+    /// with the canary ([`HandleScheme::held_root`]).
+    mount: std::sync::Arc<OwnedFd>,
     /// The identity of the root held.
     root_id: ObjectId,
     /// The kernel handle of the root held, which signatures cover.
@@ -319,7 +320,7 @@ impl KernelHandles {
         Ok(Self {
             export_uid,
             key,
-            mount,
+            mount: std::sync::Arc::new(mount),
             root_id,
             root_fh,
             volume,
@@ -412,6 +413,10 @@ fn at(boundary: Boundary) -> io::Error {
 }
 
 impl HandleScheme for KernelHandles {
+    fn held_root(&self) -> Option<std::sync::Arc<OwnedFd>> {
+        Some(std::sync::Arc::clone(&self.mount))
+    }
+
     fn root(&self) -> FileHandle {
         self.root_handle.clone()
     }

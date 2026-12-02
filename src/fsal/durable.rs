@@ -48,9 +48,11 @@
 use std::fs;
 use std::io;
 use std::ops::Deref;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
 
-/// A sync that worked: an `fsync(2)` or a `syncfs(2)` that returned 0.
-/// Only [`fsync`] and [`syncfs`] make one.
+/// A sync that worked: an `fsync(2)` or a `syncfs(2)` that returned 0, on
+/// a filesystem that can still commit. Only [`Canary::confirm`] makes one.
 #[derive(Debug)]
 #[must_use = "a sync made is what a change is answered from"]
 pub struct Synced(());
@@ -152,29 +154,262 @@ pub fn not_synced(error: &anyhow::Error) -> Option<io::ErrorKind> {
         .map(io::Error::kind)
 }
 
+/// A sync that answered 0: not yet a [`Synced`]. A sync's 0 does not say
+/// its filesystem could commit what it was for (see [`Canary`]): only
+/// [`Canary::confirm`] makes a `Synced` of it.
+#[derive(Debug)]
+#[must_use = "a sync that answered is confirmed before a change is answered from it"]
+pub struct Answered(());
+
 /// `fsync(2)` of `file`: its data and its metadata, and for a directory
 /// its entries, on stable storage. Never `fdatasync(2)`, which may leave
 /// out what a metadata change changed (on ext4, the transaction of a mode,
 /// an owner or a time: `i_datasync_tid` in fs/ext4/fsync.c).
-pub(super) fn fsync(file: &fs::File) -> io::Result<Synced> {
+pub(super) fn fsync(file: &fs::File) -> io::Result<Answered> {
     #[cfg(test)]
     record::refuse(file)?;
     file.sync_all()?;
     #[cfg(test)]
     record::synced(file, How::Fsync);
-    Ok(Synced(()))
+    Ok(Answered(()))
 }
 
 /// `syncfs(2)` of the filesystem `file` is on: everything it holds, on
 /// stable storage. For an object that cannot be opened to be synced by
 /// itself; see the local backend (`local::handles::calls::sync`).
-pub(super) fn syncfs(file: &fs::File) -> io::Result<Synced> {
+pub(super) fn syncfs(file: &fs::File) -> io::Result<Answered> {
     #[cfg(test)]
     record::refuse(file)?;
     rustix::fs::syncfs(file)?;
     #[cfg(test)]
     record::synced(file, How::Syncfs);
-    Ok(Synced(()))
+    Ok(Answered(()))
+}
+
+/// What tells that a filesystem can still commit: an unnamed file of its
+/// own (`O_TMPFILE`, in the export root), whose size is changed after the
+/// syncs of a change, which takes a transaction of the filesystem's
+/// journal or log and fails once that cannot commit, without forcing a
+/// commit (no I/O).
+///
+/// Why a sync's 0 is not enough. Once the device fails, the first sync to
+/// commit takes the failure, and the filesystem marks its journal or log
+/// failed; a sync after that may answer 0 for what it had nothing left to
+/// write, though the change it was for is gone with the failed commit:
+/// - ext4: an fsync of a directory forces a commit of the journal
+///   (`ext4_force_commit`, fs/ext4/fsync.c), and with no transaction
+///   running or committing, its own having failed, there is nothing to
+///   wait for and it answers 0 (`__jbd2_journal_force_commit`,
+///   fs/jbd2/journal.c, v6.12); the mount stays writable.
+/// - btrfs: `syncfs` answers 0 once it has gone read-only (`sync_filesystem`,
+///   fs/sync.c: "if (sb_rdonly(sb)) return 0").
+///
+/// No window: a commit that fails marks the journal aborted
+/// (`jbd2_journal_abort`) before it advances `j_commit_sequence` and wakes
+/// its waiters (fs/jbd2/commit.c, v6.12), so a sync that answers 0 because
+/// its transaction is no longer running or committing answers after the
+/// abort, and the transaction this then takes is refused
+/// (`ext4_journal_check_start`: EROFS once aborted). XFS shuts down its
+/// log, btrfs aborts its transaction and turns read-only, before their
+/// syncs return.
+///
+/// What each candidate answered there, on Linux 6.8 and 7.0, with
+/// dm-flakey failing every write, after a directory's change and another
+/// sync that took the failure (its fsync answered 0 on ext4 and XFS):
+/// - this (the size of a file of its own changed): ext4 EROFS, XFS EIO,
+///   btrfs EIO, on the first call;
+/// - a mode or times changed on such a file: XFS and btrfs failed, ext4
+///   answered 0 the first time (`ext4_dirty_inode` drops the error);
+/// - a write and fsync of it: failed on all three, at a commit's cost;
+/// - `syncfs`: ext4 and XFS EIO, btrfs 0;
+/// - an fsync of the export root: 0 on all three.
+///
+/// Made when the export is, and kept. Where it cannot be made then for a
+/// read-only mount, or for want of space or quota, the first change that
+/// can makes it; for anything else (a filesystem without `O_TMPFILE`) the
+/// export is refused ([`Canary::make_now`]). Where it cannot be made, or
+/// its size cannot be changed, for want of space or quota (ENOSPC,
+/// EDQUOT), that says nothing either way: a full filesystem can commit,
+/// and a REMOVE on it, which is how room is made, has to be answered.
+/// Then the witness decides ([`witness`]), which needs no room. Any other
+/// error is the change's: it was made, and is not known to be on stable
+/// storage.
+///
+/// Why not the witness alone: it was as strong in every dead-device case
+/// on Linux 7.0 and 6.8 (the crash tests in `local::crash_tests`, run with
+/// `confirm` answering from the witness only), but it takes the export
+/// root's inode lock: with 4 threads creating and removing files in the
+/// root, a confirm took a p99 of 5.0 ms on XFS and 0.53 ms on btrfs, where
+/// the canary took 0.010 and 0.043 ms (7.0 VM, 2000 confirms). And it is
+/// refused (EPERM) on a sticky export root the caller does not own, where
+/// the canary is made.
+///
+/// What it costs: one inode in the export root, which no READDIR lists and
+/// the daemon's quota counts; one descriptor (it is made in the export
+/// root the handle scheme holds). A confirm took about 2 µs uncontended,
+/// canary and witness alike, on ext4, XFS and btrfs (mean of 2000, loop
+/// devices in the Linux 7.0 and 6.8 VMs). What one leaves behind: on ext4
+/// a running transaction (the witness's empty handle leaves one too), so
+/// the next fsync of an otherwise unchanged directory commits it and
+/// flushes the device twice, where without it nothing is written; an
+/// fsync of a file whose data is on stable storage costs no more (one
+/// flush either way). On XFS the canary leaves a log write for the next
+/// `syncfs` or the log's timer, the witness nothing; neither changes what
+/// an fsync of an unchanged directory or a stable file does. btrfs: not
+/// measured.
+///
+/// After a device failure, even a passing one, the filesystem stays failed
+/// until it is mounted again: ext4 answers EROFS to every change, btrfs
+/// EROFS or EIO, XFS EIO even to a GETATTR; nothing answered made is lost.
+/// The server does not pick it up again: it holds the export root (and
+/// this) open on the failed mount. Recovery is a restart around a remount.
+///
+/// Not covered: ext4 without a journal, where a transaction cannot fail to
+/// start (fs/ext4/ext4_jbd2.c, `ext4_journal_check_start`), so the canary
+/// says nothing there; the syncs' own errors are what tells.
+///
+/// Run with the daemon's own credentials: a confirm under a client's
+/// (creating as the caller, planned) would be refused the witness on a
+/// sticky export root the client does not own (EPERM, measured; the test
+/// `the_witness_is_refused_on_a_sticky_root_to_one_without_cap_fowner`).
+pub struct Canary {
+    /// The export root, to make the canary in and to ask the witness of:
+    /// the descriptor the handle scheme holds it by, shared.
+    dir: Arc<OwnedFd>,
+    /// The canary, once made.
+    file: std::sync::Mutex<Option<fs::File>>,
+}
+
+/// The extended attribute the witness asks to remove, which nobody is
+/// expected to set: if someone has, it is removed.
+const WITNESS: &str = "user.arcticwolf.absent";
+
+impl Canary {
+    /// The canary of the filesystem `dir`, an export root, is on: not made
+    /// yet ([`make_now`](Self::make_now)).
+    pub(super) fn in_dir(dir: Arc<OwnedFd>) -> Self {
+        Self {
+            dir,
+            file: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Make the canary now, as an export is made: the error that kept it
+    /// from being made, for the export to be refused, where nothing would
+    /// make it later. A read-only mount (EROFS) or a filesystem without
+    /// room (ENOSPC, EDQUOT) is no reason: the first change that can makes
+    /// it, and until then a change is refused, or confirmed by the witness.
+    pub(super) fn make_now(&self) -> io::Result<()> {
+        let mut held = self.held();
+        if held.is_none() {
+            match self.make() {
+                Ok(file) => *held = Some(file),
+                Err(error) if later(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the canary is made: its descriptor is open.
+    pub(super) fn made(&self) -> bool {
+        self.held().is_some()
+    }
+
+    /// `answered`, the syncs of a change, confirmed: the filesystem can
+    /// still commit. The canary's size goes to 1 and back to 0, two
+    /// transactions, each a change, so neither is skipped as nothing to
+    /// do; it is made first if it is not yet.
+    pub(super) fn confirm(&self, answered: Answered) -> io::Result<Synced> {
+        let Answered(()) = answered;
+        let mut held = self.held();
+        let changed = match held.as_ref() {
+            Some(file) => resize(file),
+            None => self.make().and_then(|file| resize(held.insert(file))),
+        };
+        match changed {
+            Ok(()) => Ok(Synced(())),
+            Err(error) if wants_room(&error) => witness(self.dir.as_fd()).map(|()| Synced(())),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<fs::File>> {
+        self.file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A canary of `dir`, `file` made already (tests).
+    #[cfg(test)]
+    fn holding(dir: Arc<OwnedFd>, file: fs::File) -> Self {
+        let canary = Self::in_dir(dir);
+        *canary.held() = Some(file);
+        canary
+    }
+
+    /// A new canary: an unnamed file in the export root.
+    fn make(&self) -> io::Result<fs::File> {
+        use rustix::fs::{Mode, OFlags};
+        let made = rustix::fs::openat(
+            &*self.dir,
+            ".",
+            OFlags::TMPFILE.union(OFlags::RDWR).union(OFlags::CLOEXEC),
+            Mode::from_raw_mode(0o600),
+        )?;
+        Ok(fs::File::from(made))
+    }
+}
+
+/// Whether a canary not made for `error` can be made later: on a read-only
+/// mount once it is read-write, on a full filesystem once it has room.
+fn later(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EROFS) || wants_room(error)
+}
+
+/// The canary's size to 1 and back.
+fn resize(file: &fs::File) -> io::Result<()> {
+    file.set_len(1)?;
+    file.set_len(0)
+}
+
+/// An error for want of space or quota.
+fn wants_room(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+}
+
+/// The witness, for where the canary cannot be made or changed for want
+/// of room: the removal of an extended attribute the export root does not
+/// have ([`WITNESS`]), which changes nothing and needs no room, and which
+/// each filesystem refuses once it cannot commit, before it looks for the
+/// attribute or for room:
+/// - ext4 starts a journal handle first (`ext4_xattr_set`, fs/ext4/
+///   xattr.c, v6.12): EROFS once the journal is aborted;
+/// - XFS asks whether it is shut down first (`xfs_attr_change`,
+///   fs/xfs/xfs_xattr.c): EIO. It then reserves blocks, and on a full XFS
+///   answers ENOSPC; that comes after the question, so it is taken as the
+///   answer of a live filesystem, as ENODATA is;
+/// - btrfs, read-only once it has failed, is refused by the VFS before it
+///   is asked: EROFS.
+///
+/// Measured (Linux 7.0 and 6.8, dm-flakey, after another sync took the
+/// failure): ext4 EROFS, XFS EIO, btrfs EROFS, full or not; live: ENODATA,
+/// and ENOSPC on a full XFS.
+fn witness(dir: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::fs::OFlags;
+    let opened = rustix::fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY
+            .union(OFlags::DIRECTORY)
+            .union(OFlags::CLOEXEC),
+        rustix::fs::Mode::empty(),
+    )?;
+    match rustix::fs::fremovexattr(&opened, WITNESS) {
+        Ok(()) | Err(rustix::io::Errno::NODATA) => Ok(()),
+        Err(errno) if wants_room(&errno.into()) => Ok(()),
+        Err(errno) => Err(errno.into()),
+    }
 }
 
 /// For tests: how an object was synced.
@@ -314,5 +549,166 @@ pub(crate) mod record {
     pub(crate) fn at(path: &std::path::Path) -> Identity {
         let meta = fs::symlink_metadata(path).unwrap();
         (meta.dev(), meta.ino())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::fd::AsFd;
+    use std::process::Command;
+
+    use std::os::fd::{BorrowedFd, OwnedFd};
+    use std::sync::Arc;
+
+    use super::{Canary, fsync, syncfs};
+    use crate::test_volumes::volume_test;
+
+    /// `dir`, held by a descriptor of its own, as a canary holds an export
+    /// root.
+    fn held(dir: BorrowedFd<'_>) -> Arc<OwnedFd> {
+        Arc::new(rustix::io::fcntl_dupfd_cloexec(dir, 0).unwrap())
+    }
+
+    /// A canary whose size cannot be changed for anything but room (here:
+    /// open for reading only) answers that error, though the witness, not
+    /// asked, would answer that the filesystem commits.
+    #[test]
+    fn a_canary_that_fails_for_anything_but_room_answers_its_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("canary"), b"").unwrap();
+        let held = fs::File::open(dir.path()).unwrap();
+        let read_only = fs::File::open(dir.path().join("canary")).unwrap();
+        assert!(super::witness(held.as_fd()).is_ok());
+        let canary = Canary::holding(self::held(held.as_fd()), read_only);
+        let answered = canary.confirm(fsync(&held).unwrap());
+        assert_eq!(
+            answered.err().and_then(|e| e.raw_os_error()),
+            Some(libc::EINVAL)
+        );
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::WithoutFowner,
+    /// Why a confirm runs with the daemon's own credentials: without
+    /// `CAP_FOWNER` (as a daemon acting as a client would be), the witness
+    /// is refused, EPERM, on a sticky export root it does not own, where
+    /// the canary is made.
+    fn the_witness_is_refused_on_a_sticky_root_to_one_without_cap_fowner(_alone) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let sticky = dir.path().join("sticky");
+        fs::create_dir(&sticky).unwrap();
+        fs::set_permissions(&sticky, fs::Permissions::from_mode(0o1777)).unwrap();
+        std::os::unix::fs::chown(&sticky, Some(1000), Some(1000)).unwrap();
+        let root = fs::File::open(&sticky).unwrap();
+        let refused = super::witness(root.as_fd()).err();
+        assert_eq!(refused.and_then(|e| e.raw_os_error()), Some(libc::EPERM));
+        let canary = Canary::in_dir(held(root.as_fd()));
+        assert!(canary.make_now().is_ok());
+        assert!(canary.made());
+    }
+    }
+
+    volume_test! {
+    /// An export on a read-only mount (here a read-only bind mount of the
+    /// tests' own filesystem, in this test's mount namespace) is served:
+    /// its changes are refused, nothing made; and once it is mounted
+    /// read-write again, a change is made and answered, the canary made
+    /// then. The witness: ENODATA where writes are taken, which is no
+    /// error, and the refusal where they are not.
+    fn a_read_only_export_mounted_read_write_again_takes_changes() {
+        use crate::fsal::Filesystem;
+        use crate::fsal::name::checked_entry;
+
+        let base = tempfile::TempDir::new().unwrap();
+        let (inner, at) = (base.path().join("inner"), base.path().join("ro"));
+        fs::create_dir(&inner).unwrap();
+        fs::create_dir(&at).unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("mount").args(args).status().unwrap();
+            assert!(status.success(), "mount {args:?}");
+        };
+        let (inner_s, at_s) = (inner.to_str().unwrap(), at.to_str().unwrap());
+        run(&["--bind", inner_s, at_s]);
+        run(&["-o", "remount,ro,bind", at_s]);
+
+        let writable = fs::File::open(&inner).unwrap();
+        let read_only = fs::File::open(&at).unwrap();
+        assert!(super::witness(writable.as_fd()).is_ok());
+        let refused = super::witness(read_only.as_fd()).err();
+        assert_eq!(refused.and_then(|e| e.raw_os_error()), Some(libc::EROFS));
+        let canary = Canary::in_dir(held(read_only.as_fd()));
+        assert!(canary.make_now().is_ok(), "a read-only mount is no reason");
+        assert!(!canary.made());
+        let erofs = canary
+            .confirm(syncfs(&read_only).unwrap())
+            .err()
+            .and_then(|error| error.raw_os_error());
+        assert_eq!(erofs, Some(libc::EROFS));
+        let alive = Canary::in_dir(held(writable.as_fd()));
+        assert!(alive.make_now().is_ok());
+        assert!(alive.made());
+        assert!(alive.confirm(fsync(&writable).unwrap()).is_ok());
+        assert!(alive.confirm(fsync(&writable).unwrap()).is_ok());
+        drop((canary, alive));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let export = crate::fsal::local::LocalFilesystem::new(
+                &at,
+                1,
+                crate::fsal::HandleKey::for_test(),
+            )
+            .unwrap();
+            let root = export.root_file_handle();
+            let refused = export
+                .create(&root, &checked_entry("before"), 0o644, None)
+                .await
+                .unwrap_err();
+            assert!(super::not_synced(&refused).is_none(), "{refused:#}");
+            assert!(!inner.join("before").exists());
+            // Its canary is to come, which the connection budget counts:
+            // one for this export, and one for each read-only export.
+            assert_eq!(export.descriptors_to_come(), 1);
+            let second = base.path().join("ro2");
+            fs::create_dir(&second).unwrap();
+            let second_s = second.to_str().unwrap();
+            run(&["--bind", inner_s, second_s]);
+            run(&["-o", "remount,ro,bind", second_s]);
+            let both = [(2, &at), (3, &second)].map(|(uid, path)| crate::config::ExportConfig {
+                name: format!("/ro{uid}"),
+                uid,
+                read_only: false,
+                squash: Default::default(),
+                anonuid: crate::config::DEFAULT_ANON_ID,
+                anongid: crate::config::DEFAULT_ANON_ID,
+                backend: crate::config::BackendConfig::Local {
+                    path: path.clone(),
+                    handles: crate::config::Handles::Kernel,
+                },
+            });
+            let multi = crate::fsal::multi_export::MultiExportFilesystem::build_from_config(
+                &both,
+                crate::fsal::HandleKey::for_test(),
+            )
+            .unwrap();
+            assert_eq!(multi.descriptors_to_come(), 2);
+            drop(multi);
+            let _ = Command::new("umount").arg(&second).status();
+            run(&["-o", "remount,rw,bind", at_s]);
+            let made = export
+                .create(&root, &checked_entry("after"), 0o644, None)
+                .await;
+            assert!(made.is_ok(), "{:#}", made.err().unwrap());
+            assert!(inner.join("after").exists());
+            assert_eq!(export.descriptors_to_come(), 0, "made by the change");
+        });
+        drop((writable, read_only));
+        let _ = Command::new("umount").arg(&at).status();
+    }
     }
 }

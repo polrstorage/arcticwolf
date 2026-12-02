@@ -148,8 +148,9 @@ pub const ADMIN_CONNECTIONS: usize = 4;
 /// Descriptors kept beside the connections, their requests and those
 /// open once startup is done: the admin connections, and four for what
 /// the runtime or a log opens later. An export added at run time is not
-/// in it: it holds its root open, and the budget is worked out again
-/// with that descriptor counted ([`ConnectionPlan`]).
+/// in it: it holds its root and its canary open
+/// (`fsal::local::DESCRIPTORS_PER_EXPORT`), and the budget is worked out
+/// again with those counted ([`ConnectionPlan`]).
 pub const DESCRIPTOR_HEADROOM: usize = ADMIN_CONNECTIONS + 4;
 
 /// The fewest connections the server can serve with: one for each of its
@@ -168,8 +169,9 @@ pub struct Budget {
     /// `None` when unlimited.
     pub limit: Option<u64>,
     /// The descriptors open once startup had opened all it opens: the
-    /// listeners, the admin socket, each export's held root, the audit
-    /// log, the runtime's own, standard streams.
+    /// listeners, the admin socket, each export's held root and canary
+    /// (one not made yet counted as open), the audit log, the runtime's
+    /// own, standard streams.
     pub open: usize,
     /// The connections the descriptors allow.
     pub by_descriptors: usize,
@@ -252,17 +254,25 @@ pub fn raise_descriptor_limit() -> Option<String> {
 /// [`FEWEST_CONNECTIONS`]. nfsd needs no such budget: its sockets take no
 /// descriptors, and its memory per connection is its threads'.
 ///
+/// `to_come`: descriptors the exports will hold that are not open yet
+/// (a canary not made yet: `MultiExportFilesystem::descriptors_to_come`),
+/// counted as open.
+///
 /// Also the warnings to print where startup warnings go: the limit that
 /// could not be raised, and a `max_connections` above what the memory
 /// allows (accepted: the operator knows the site).
-pub fn connection_budget(configured: Option<usize>) -> Result<(Budget, Vec<String>)> {
+pub fn connection_budget(
+    configured: Option<usize>,
+    to_come: usize,
+) -> Result<(Budget, Vec<String>)> {
     let mut warnings: Vec<String> = raise_descriptor_limit().into_iter().collect();
     let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
     // The directory read is itself one descriptor, not counted.
     let open = std::fs::read_dir("/proc/self/fd")
         .context("counting the descriptors open at startup in /proc/self/fd")?
         .count()
-        .saturating_sub(1);
+        .saturating_sub(1)
+        .saturating_add(to_come);
     let memory = memory_limit();
     let budget = budget_from(limit, open, memory, configured)?;
     warnings.extend(budget.memory_warning());
@@ -300,9 +310,10 @@ impl Budget {
 }
 
 /// The connection budget as exports are added and removed at run time:
-/// each export holds its root open, a descriptor for good, so what the
-/// descriptors allow is worked out again from the startup reading with
-/// the exports counted then and now. An export is refused only when the
+/// each export holds `fsal::local::DESCRIPTORS_PER_EXPORT` descriptors
+/// for good (its root and its canary), so what the descriptors allow is
+/// worked out again from the startup reading with the exports counted
+/// then and now. An export is refused only when the
 /// budget would fall below the connections open, or below
 /// [`FEWEST_CONNECTIONS`]; otherwise it is taken and the budget lowered
 /// (or, for a removal, raised again up to what startup allowed).
@@ -331,7 +342,8 @@ impl ConnectionPlan {
     }
 
     fn allowed(&self, exports: usize) -> usize {
-        let extra = exports as isize - self.exports_at_start as isize;
+        let per_export = crate::fsal::local::DESCRIPTORS_PER_EXPORT as isize;
+        let extra = (exports as isize - self.exports_at_start as isize) * per_export;
         self.budget.with_more_open(extra)
     }
 
@@ -513,23 +525,26 @@ mod tests {
         let by_memory = budget_from(Some(1024), 20, Some(512 << 20), None).unwrap();
         assert_eq!(by_memory.with_more_open(1), POD_MEMORY_ALLOWS);
 
+        // Each export added holds two descriptors (its root and its
+        // canary: `fsal::local::DESCRIPTORS_PER_EXPORT`).
+        assert_eq!(crate::fsal::local::DESCRIPTORS_PER_EXPORT, 2);
         let connections = Arc::new(ConnectionBudget::new(191));
         let plan = ConnectionPlan::new(budget, 1, connections.clone());
         let _changing = plan.changing();
         assert_eq!(plan.room_for(3).unwrap(), 190);
         assert_eq!(connections.max(), 191, "room_for changes nothing");
-        assert_eq!(plan.exports_now(8), 189);
-        assert_eq!(connections.max(), 189);
+        assert_eq!(plan.exports_now(8), 188);
+        assert_eq!(connections.max(), 188);
         assert_eq!(plan.exports_now(1), 191, "removed, raised again");
         assert_eq!(connections.max(), 191);
-        // Room for 3 is left with (1024 - 20 - 8 - x) / 5 - 8 >= 3: 941
+        // Room for 3 is left with (1024 - 20 - 8 - 2x) / 5 - 8 >= 3: 470
         // exports more at most.
-        assert_eq!(plan.room_for(942).unwrap(), 3);
-        let refused = plan.room_for(947).unwrap_err().to_string();
+        assert_eq!(plan.room_for(471).unwrap(), 3);
+        let refused = plan.room_for(472).unwrap_err().to_string();
         assert_eq!(
             refused,
             "the descriptor limit (RLIMIT_NOFILE Some(1024)) cannot take another export: \
-             with 947 exports it leaves room for 2 connections, and 0 are open (the server \
+             with 472 exports it leaves room for 2 connections, and 0 are open (the server \
              needs at least 3); raise the limit (LimitNOFILE=) and restart, or remove an \
              export"
         );
@@ -544,15 +559,16 @@ mod tests {
         let slots = connections.hold_places(10);
         assert_eq!(slots.len(), 10);
         let plan = ConnectionPlan::new(budget, 1, connections.clone());
-        // 10 connections: (996 - x) / 5 - 8 >= 10 holds up to x = 906.
-        assert_eq!(plan.room_for(907).unwrap(), 10);
-        let refused = plan.room_for(908).unwrap_err().to_string();
+        // 10 connections: (996 - 2x) / 5 - 8 >= 10 holds up to x = 453
+        // exports more.
+        assert_eq!(plan.room_for(454).unwrap(), 10);
+        let refused = plan.room_for(455).unwrap_err().to_string();
         assert!(
             refused.contains("leaves room for 9 connections, and 10 are open"),
             "{refused}"
         );
         drop(slots);
-        assert_eq!(plan.room_for(908).unwrap(), 9);
+        assert_eq!(plan.room_for(455).unwrap(), 9);
     }
 
     #[test]
@@ -687,7 +703,7 @@ mod tests {
         setrlimit(Resource::Nofile, limit).unwrap();
         assert_eq!(raise_descriptor_limit(), None);
         assert_eq!(getrlimit(Resource::Nofile).current, hard);
-        let (budget, warnings) = connection_budget(None).unwrap();
+        let (budget, warnings) = connection_budget(None, 0).unwrap();
         assert_eq!(budget.limit, hard);
         assert!(warnings.is_empty(), "{warnings:?}");
     }

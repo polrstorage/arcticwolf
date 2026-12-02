@@ -413,14 +413,18 @@ async fn main() -> Result<()> {
     // may use allows, or `[server] max_connections`; worked out now that
     // everything startup opens is open (listeners, exports, audit log,
     // admin socket). Too few stops the server here, saying why.
-    let (budget, warnings) = arcticwolf::startup::connection_budget(config.server.max_connections)?;
+    let (budget, warnings) = arcticwolf::startup::connection_budget(
+        config.server.max_connections,
+        multi_export.descriptors_to_come(),
+    )?;
     for warning in warnings {
         eprintln!("Warning: {warning}");
     }
     println!("Connections: {budget}");
     let connections = Arc::new(rpc::connections::ConnectionBudget::new(budget.connections));
-    // An export added at run time holds a descriptor more, one removed
-    // one fewer: the admin commands work the budget out again.
+    // An export added at run time holds its descriptors more
+    // (`fsal::local::DESCRIPTORS_PER_EXPORT`), one removed as many fewer:
+    // the admin commands work the budget out again.
     let exports_at_start = config.exports.len();
     let plan =
         arcticwolf::startup::ConnectionPlan::new(budget, exports_at_start, connections.clone());

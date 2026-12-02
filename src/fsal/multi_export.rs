@@ -313,6 +313,17 @@ impl MultiExportFilesystem {
             .and_then(|entry| entry.fs.volume_warning())
     }
 
+    /// The descriptors the exports will hold that they do not hold yet
+    /// (see [`LocalFilesystem::descriptors_to_come`]).
+    pub fn descriptors_to_come(&self) -> usize {
+        let snapshot = self.state.load();
+        snapshot
+            .by_uid
+            .values()
+            .map(|entry| entry.fs.descriptors_to_come())
+            .sum()
+    }
+
     pub fn build_from_config(exports: &[ExportConfig], key: HandleKey) -> Result<Self> {
         if exports.is_empty() {
             return Err(anyhow!(
