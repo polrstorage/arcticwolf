@@ -84,6 +84,10 @@ lint:
     RUN rustup component add clippy rustfmt
     RUN cargo fmt -- --check
     RUN cargo clippy -- -D warnings
+    # The test code, which clippy above does not see (its deny set, `unwrap`
+    # and the rest, is for what ships): the compiler's own warnings only,
+    # an unused import among them.
+    RUN RUSTFLAGS="-D warnings" cargo check --tests
 
 # earthly -P --secret-file mutants_diff=<diff> +mutants --ARGS="--in-diff /tmp/mutants.diff"
 # Mutation testing. Run it through `make mutants` (ci/mutants.sh), which

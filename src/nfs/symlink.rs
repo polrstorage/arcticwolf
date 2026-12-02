@@ -205,7 +205,7 @@ mod tests {
     use super::*;
     use crate::fsal::Filesystem;
     use crate::fsal::local::LocalFilesystem;
-    use crate::fsal::name::{checked_entry, checked_lookup};
+    use crate::fsal::name::checked_lookup;
     use tempfile::TempDir;
     use xdr_codec::Pack;
 

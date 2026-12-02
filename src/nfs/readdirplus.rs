@@ -207,7 +207,7 @@ pub async fn handle_readdirplus(
 mod tests {
     use super::*;
     use crate::fsal::local::LocalFilesystem;
-    use crate::fsal::name::{checked_entry, checked_lookup};
+    use crate::fsal::name::checked_lookup;
     use std::fs;
 
     #[tokio::test]

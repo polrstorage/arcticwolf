@@ -172,7 +172,7 @@ mod tests {
     use crate::fsal::Filesystem;
     use crate::fsal::faulty::{FaultyBackend, Op};
     use crate::fsal::local::LocalFilesystem;
-    use crate::fsal::name::{checked_entry, checked_lookup};
+    use crate::fsal::name::checked_lookup;
     use crate::protocol::v3::nfs::fhandle3;
     use tempfile::TempDir;
     use xdr_codec::Pack;
