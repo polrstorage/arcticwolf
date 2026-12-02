@@ -1,12 +1,30 @@
-//! The largest allocation a piece of code makes, for the tests that hold
-//! a request to what it may make the server allocate
+//! The largest allocation a piece of code makes, and the bytes the whole
+//! process holds, for the tests that hold a request, or a client, to what
+//! it may make the server allocate
 //!
 //! The test binary's allocator is the system's, behind a wrapper that,
-//! on a thread that asks it to, keeps the largest size it was asked for.
-//! It changes nothing else; the shipped binaries do not have it.
+//! on a thread that asks it to, keeps the largest size it was asked for,
+//! and keeps the sum of what is allocated and not yet freed. It changes
+//! nothing else; the shipped binaries do not have it. The sum is the
+//! whole process's: a test that reads it runs alone (`alone_test!`).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+/// Bytes allocated and not yet freed, by every thread.
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+fn live_add(size: usize, grows: bool) {
+    let size = isize::try_from(size).unwrap_or(isize::MAX);
+    let delta = if grows { size } else { -size };
+    LIVE.fetch_add(delta, Ordering::Relaxed);
+}
+
+/// Bytes the process has allocated and not freed, all threads together.
+pub(crate) fn live_bytes() -> isize {
+    LIVE.load(Ordering::Relaxed)
+}
 
 struct Measuring;
 
@@ -31,22 +49,36 @@ unsafe impl GlobalAlloc for Measuring {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         note(layout.size());
         // SAFETY: the caller's guarantees for `alloc`, passed on.
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            live_add(layout.size(), true);
+        }
+        ptr
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         note(layout.size());
         // SAFETY: the caller's guarantees for `alloc_zeroed`, passed on.
-        unsafe { System.alloc_zeroed(layout) }
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            live_add(layout.size(), true);
+        }
+        ptr
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         note(new_size);
         // SAFETY: the caller's guarantees for `realloc`, passed on.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let moved = unsafe { System.realloc(ptr, layout, new_size) };
+        if !moved.is_null() {
+            live_add(layout.size(), false);
+            live_add(new_size, true);
+        }
+        moved
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        live_add(layout.size(), false);
         // SAFETY: the caller's guarantees for `dealloc`, passed on.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -78,5 +110,19 @@ mod tests {
         assert_eq!(largest, 1 << 20);
         let ((), largest) = largest_allocation_in(|| {});
         assert_eq!(largest, 0);
+    }
+
+    #[test]
+    fn it_counts_what_is_held() {
+        // Other tests allocate meanwhile; a megabyte held shows above
+        // their noise only as a lower bound on the rise.
+        let before = live_bytes();
+        let held = vec![1u8; 64 << 20];
+        assert!(
+            live_bytes() - before >= (32 << 20),
+            "{}",
+            live_bytes() - before
+        );
+        drop(held);
     }
 }

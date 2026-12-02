@@ -3,11 +3,11 @@
 // Implements Sun RPC over TCP with record marking protocol (RFC 5531)
 
 use anyhow::{Result, anyhow};
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BytesMut};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinSet;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -16,7 +16,9 @@ use crate::metrics::Metrics;
 use crate::portmap::Registry;
 use crate::protocol::v3::rpc::{RpcMessage, rpc_call_msg};
 use crate::rpc::auth;
-use crate::shutdown::{InFlight, InFlightGuard};
+use crate::rpc::connections::{self, Connection, ConnectionLimits, Listener, Listening};
+use crate::rpc::record::{self, Next, RecordError};
+use crate::shutdown::InFlight;
 
 /// RPC server handling TCP connections with record marking
 ///
@@ -28,7 +30,13 @@ pub struct RpcServer {
     filesystem: Arc<dyn NfsBackend>,
     allowed_programs: Vec<u32>,
     metrics: Arc<Metrics>,
+    limits: ConnectionLimits,
 }
+
+/// The capacity a connection's record buffer starts with and is brought
+/// back to after a request: a large record's buffer is not kept while the
+/// connection waits for the next.
+const RECORD_BUFFER: usize = 8192;
 
 impl RpcServer {
     /// Bind to the given address and create an RPC server.
@@ -50,6 +58,7 @@ impl RpcServer {
             filesystem,
             allowed_programs,
             metrics,
+            limits: ConnectionLimits::default(),
         })
     }
 
@@ -76,113 +85,126 @@ impl RpcServer {
     ///
     /// The accept loop races `shutdown.cancelled()` against the next
     /// `accept()`: a cancellation breaks the loop so no new connections are
-    /// taken, while connections already accepted continue to run. Every
-    /// per-connection handler is tracked in a [`JoinSet`]; after the loop
-    /// breaks we await the set so in-flight requests drain before returning.
-    /// The whole-daemon drain timeout lives in `main.rs`, so this await is
-    /// intentionally unbounded here.
+    /// taken, while connections already accepted continue to run. After the
+    /// loop breaks we wait for every connection's task, so in-flight requests
+    /// drain before returning: a connection waiting for a request closes at
+    /// once, one with a request answers it first. The whole-daemon drain
+    /// timeout lives in `main.rs`, so this wait is intentionally unbounded
+    /// here.
     ///
-    /// Known limitation (follow-up to #25): per-connection handlers do not
-    /// currently check `shutdown` between requests, so a *connected but idle*
-    /// client (no traffic, handler parked in `read_exact`) keeps its task
-    /// alive and blocks the drain until the whole-daemon timeout ceiling fires.
-    /// Active connections drain promptly; only silent-idle ones hit the
-    /// ceiling. Nudging idle connections on cancel is tracked as a follow-up.
+    /// How many connections are held, for how long, and what a failed
+    /// `accept` does: `crate::rpc::connections`. A failed accept never ends
+    /// this loop.
     ///
     /// `in_flight` is the process-wide handler counter shared by all four
-    /// servers; each spawned handler holds an [`InFlightGuard`] so the
+    /// servers; each spawned handler holds a [`crate::shutdown::InFlightGuard`] so the
     /// drain-timeout warn can report the aggregate still-running count. (Fix 9)
     pub async fn serve(&self, shutdown: CancellationToken, in_flight: Arc<InFlight>) -> Result<()> {
-        let label = self.service_label();
         info!(
             "RPC server listening on {} for programs {:?}",
             self.listener.local_addr()?,
             self.allowed_programs
         );
 
-        let mut tasks: JoinSet<()> = JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                accept_result = self.listener.accept() => {
-                    let (socket, peer_addr) = accept_result?;
-                    info!("New connection from {}", peer_addr);
+        self.serve_from(&self.listener, shutdown, in_flight).await;
+        Ok(())
+    }
 
-                    let registry = self.registry.clone();
-                    let filesystem = self.filesystem.clone();
-                    let allowed_programs = self.allowed_programs.clone();
-                    let metrics = self.metrics.clone();
-                    // Count this handler in the shared in-flight gauge; the
-                    // guard moves into the task and decrements on completion
-                    // (including panic), so the gauge always settles. (Fix 9)
-                    let guard = InFlightGuard::new(in_flight.clone());
-                    tasks.spawn(async move {
-                        let _in_flight = guard;
-                        if let Err(e) = handle_connection(
-                            socket,
-                            registry,
-                            filesystem,
-                            &allowed_programs,
-                            metrics,
-                        )
-                        .await
-                        {
-                            error!("Connection error from {}: {}", peer_addr, e);
-                        }
-                    });
+    /// [`Self::serve`], taking connections from `listener`: the bound one,
+    /// or in tests one whose accepts can be made to fail.
+    async fn serve_from<L: Listener>(
+        &self,
+        listener: L,
+        shutdown: CancellationToken,
+        in_flight: Arc<InFlight>,
+    ) {
+        let listening = Listening {
+            label: self.service_label(),
+            limits: self.limits,
+            metrics: &self.metrics,
+            shutdown: &shutdown,
+            in_flight: &in_flight,
+        };
+        connections::accept_until_shutdown(listener, listening, |socket, peer_addr, connection| {
+            let registry = self.registry.clone();
+            let filesystem = self.filesystem.clone();
+            let allowed_programs = self.allowed_programs.clone();
+            let metrics = self.metrics.clone();
+            async move {
+                if let Err(e) = handle_connection(
+                    socket,
+                    registry,
+                    filesystem,
+                    &allowed_programs,
+                    metrics,
+                    connection,
+                )
+                .await
+                {
+                    debug!("Connection error from {}: {}", peer_addr, e);
                 }
             }
-        }
-
-        info!(
-            server = label,
-            in_flight = tasks.len(),
-            "shutdown requested, draining in-flight requests"
-        );
-        while tasks.join_next().await.is_some() {}
-        info!(server = label, "drain complete");
-        Ok(())
+        })
+        .await;
     }
 }
 
-/// Handle a single TCP connection
-async fn handle_connection(
-    mut socket: TcpStream,
+/// Handle a single connection
+async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut socket: S,
     registry: Registry,
     filesystem: Arc<dyn NfsBackend>,
     allowed_programs: &[u32],
     metrics: Arc<Metrics>,
+    connection: Connection,
 ) -> Result<()> {
-    let mut buffer = BytesMut::with_capacity(8192);
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut buffer = BytesMut::with_capacity(RECORD_BUFFER);
+    let idle = connection.idle_timeout;
+    let counters = &metrics.server;
 
     loop {
-        // TODO(follow-up to #25): nudge idle connections on cancel. This loop
-        // blocks in `read_exact` waiting for the next request; it does not race
-        // the shutdown token, so an idle client holds its handler (and the
-        // drain) open until the whole-daemon timeout ceiling.
-        // Read record marking fragment header (4 bytes)
-        let mut header = [0u8; 4];
-        if socket.read_exact(&mut header).await.is_err() {
-            debug!("Connection closed by peer");
-            break;
+        // The next record, whole, of `record::MIN_RECORD` to
+        // `limits::MAX_RECORD` bytes (any other is an error, which closes
+        // the connection). None whole within `idle` closes it, as does
+        // `connection.close`, heeded until a record is whole
+        // (`record::read_record`).
+        match timeout(
+            idle,
+            record::read_record(&mut socket, &mut buffer, &connection.close),
+        )
+        .await
+        {
+            Ok(Ok(Next::Record)) => {}
+            Ok(Ok(Next::PeerClosed)) => {
+                debug!("Connection closed by peer");
+                break;
+            }
+            Ok(Ok(Next::CloseRequested)) => {
+                debug!("Closing the connection, as asked");
+                break;
+            }
+            Ok(Err(e)) => {
+                let counter = match &e {
+                    RecordError::TooLong { .. } => &counters.records_too_long_total,
+                    RecordError::TooShort(_) => &counters.records_too_short_total,
+                    RecordError::Io(_) => &counters.connection_errors_total,
+                };
+                counter.fetch_add(1, Relaxed);
+                if connection.reports.logs(&e, tokio::time::Instant::now()) {
+                    warn!("{e}");
+                }
+                return Err(e.into());
+            }
+            Err(_) => {
+                counters.connections_idle_closed_total.fetch_add(1, Relaxed);
+                debug!("Closing the connection: no whole request for {:?}", idle);
+                break;
+            }
         }
 
-        // Parse record marking header
-        // Bit 31: last fragment (1 = last, 0 = more fragments)
-        // Bits 0-30: fragment length
-        let header_u32 = u32::from_be_bytes(header);
-        let is_last = (header_u32 & 0x80000000) != 0;
-        let fragment_len = (header_u32 & 0x7FFFFFFF) as usize;
-
-        debug!("Record marking: last={}, length={}", is_last, fragment_len);
-
-        // Read fragment data
-        let mut fragment = vec![0u8; fragment_len];
-        socket.read_exact(&mut fragment).await?;
-        buffer.put_slice(&fragment);
-
-        // If this is the last fragment, process the complete RPC message
-        if is_last {
+        // One request: answered, and the answer sent.
+        {
             debug!("Complete RPC message received ({} bytes)", buffer.len());
 
             let response = match handle_rpc_message(
@@ -196,46 +218,99 @@ async fn handle_connection(
             {
                 Ok(response) => response,
                 Err(e) => {
-                    error!("Failed to handle RPC message: {}", e);
+                    debug!("Failed to handle RPC message: {}", e);
 
-                    // Try to parse XID from buffer to send proper error response
-                    if let Some(xid) = buffer.first_chunk().copied().map(u32::from_be_bytes) {
-                        // Send PROG_UNAVAIL error response
-                        match RpcMessage::create_prog_unavail_reply(xid) {
-                            Ok(error_response) => {
-                                warn!("Sending PROG_UNAVAIL error response for xid={}", xid);
-                                error_response
-                            }
-                            Err(serialize_err) => {
-                                error!("Failed to create error response: {}", serialize_err);
-                                continue; // Skip this message and wait for next one
-                            }
+                    // The xid, for a proper error response: a record holds
+                    // at least `record::MIN_RECORD` bytes, so it is there.
+                    let xid = buffer.first_chunk().copied().map_or(0, u32::from_be_bytes);
+                    // Send PROG_UNAVAIL error response
+                    match RpcMessage::create_prog_unavail_reply(xid) {
+                        Ok(error_response) => {
+                            debug!("Sending PROG_UNAVAIL error response for xid={}", xid);
+                            error_response
                         }
-                    } else {
-                        error!("Buffer too short to extract XID");
-                        continue; // Skip this message and wait for next one
+                        Err(serialize_err) => {
+                            error!("Failed to create error response: {}", serialize_err);
+                            continue; // Skip this message and wait for next one
+                        }
                     }
                 }
             };
 
-            // Send response with record marking
-            // IMPORTANT: Record mark and payload must be sent in a single write()
-            // to avoid TCP fragmentation causing client parsing issues
-            let response_len = response.len() as u32;
-            let record_header = response_len | 0x80000000; // Set last fragment bit
+            // A peer that proved it may use the server is no longer
+            // counted or closed for the limit (`connections`). The same
+            // test says whether this request may have changed something
+            // a retransmission would then be answered differently for: a
+            // reply to keep writing for a while when told to close.
+            let succeeded = connection.answered(&buffer, &response);
+            // The request is done with: its record, which may be as long
+            // as the longest, is not held while the reply is.
+            drop(std::mem::take(&mut buffer));
 
-            // Combine record mark + payload into single buffer
-            let mut full_response = Vec::with_capacity(4 + response.len());
-            full_response.extend_from_slice(&record_header.to_be_bytes());
-            full_response.extend_from_slice(&response);
+            // The record mark and the reply, in one write (`writev`), and
+            // no second copy of the reply beside it.
+            // The last-fragment bit, and the length below it: a reply is
+            // far shorter than 2^31 bytes, so adding is setting the bit.
+            let mark = 0x8000_0000u32
+                .wrapping_add(response.len() as u32)
+                .to_be_bytes();
+            let mut record = (&mark[..]).chain(&response[..]);
 
-            socket.write_all(&full_response).await?;
-            socket.flush().await?;
+            // The reply is written whole before the next request is read:
+            // a peer that takes no replies sends nothing more that is
+            // read. The reply of a request that succeeded is written even
+            // when the connection is told to close meanwhile: only a write
+            // the peer has not taken within `CLOSE_GRACE` of the close
+            // loses to it. Any other reply loses to the close at once
+            // (`connections`, "Closing"). A reply the peer has not taken
+            // all of within `idle` is not being delivered either: both
+            // close the connection.
+            let write = timeout(idle, async {
+                socket.write_all_buf(&mut record).await?;
+                socket.flush().await
+            });
+            let closing = async {
+                connection.close.cancelled().await;
+                if succeeded {
+                    tokio::time::sleep(connections::CLOSE_GRACE).await;
+                }
+            };
+            let written = tokio::select! {
+                biased;
+                written = write => Some(written),
+                () = closing => None,
+            };
+            match written {
+                Some(Ok(Ok(()))) => {}
+                Some(Ok(Err(e))) => {
+                    counters.connection_errors_total.fetch_add(1, Relaxed);
+                    return Err(e.into());
+                }
+                Some(Err(_)) => {
+                    counters
+                        .connections_write_timeout_total
+                        .fetch_add(1, Relaxed);
+                    debug!(
+                        "Closing the connection: a reply not taken within {:?}",
+                        idle
+                    );
+                    break;
+                }
+                None => {
+                    debug!(
+                        "Closing the connection, as asked: its reply not taken within {:?}",
+                        connections::CLOSE_GRACE
+                    );
+                    break;
+                }
+            }
 
             debug!("Sent response ({} bytes)", response.len());
 
-            // Clear buffer for next message
-            buffer.clear();
+            // A large record's buffer is not kept while the connection
+            // waits for the next one: a fresh one, of the size it starts
+            // with, for each request.
+            buffer = BytesMut::with_capacity(RECORD_BUFFER);
         }
     }
 
@@ -309,7 +384,7 @@ async fn route_rpc_call(
 ) -> Result<BytesMut> {
     // Check if this program is allowed on this server instance
     if !allowed_programs.contains(&call.prog) {
-        warn!(
+        debug!(
             "Program {} not allowed on this port (allowed: {:?})",
             call.prog, allowed_programs
         );
@@ -322,7 +397,7 @@ async fn route_rpc_call(
     let cred = match auth::parse_credentials(&call.cred, &call.verf) {
         Ok(cred) => cred,
         Err(stat) => {
-            warn!(
+            debug!(
                 "Denying xid={} prog={} proc={}: cred flavor {:?} rejected with {:?}",
                 call.xid, call.prog, call.proc_, call.cred.flavor, stat
             );
@@ -359,7 +434,7 @@ async fn route_rpc_call(
             crate::nfs::dispatch(call, args_data, filesystem, metrics, &cred).await
         }
         _ => {
-            warn!("Unknown program number: {}", call.prog);
+            debug!("Unknown program number: {}", call.prog);
             Err(anyhow!("Unknown program number: {}", call.prog))
         }
     }
@@ -519,5 +594,785 @@ mod tests {
         // xid, REPLY, MSG_ACCEPTED, verf AUTH_NONE (flavor, len), SUCCESS
         assert_eq!(words, vec![9, 1, 0, 0, 0, 0]);
         assert_eq!(metrics.server.rpc_errors_total.load(Relaxed), 0);
+    }
+
+    /// The connection tests, end to end through `serve`: what a client is
+    /// answered, and when its connection is closed.
+    mod connections {
+        use super::*;
+        use crate::rpc::connections::tests::{Scripted, emfile, settle};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+        use tokio::net::TcpStream;
+        use tokio::sync::mpsc;
+
+        /// The longest a test waits for what it waits for: only a server
+        /// that does not do it gets there. A test of paused time gets
+        /// there at once, when nothing else is left to run.
+        const CEILING: Duration = Duration::from_secs(5);
+
+        /// An NFS server on a loopback port, with an empty export.
+        async fn nfs_server(limits: ConnectionLimits) -> (tempfile::TempDir, RpcServer) {
+            let tmp = tempfile::tempdir().unwrap();
+            let exports = vec![ExportConfig {
+                name: "/data".to_string(),
+                uid: 1,
+                read_only: false,
+                squash: Default::default(),
+                anonuid: crate::config::DEFAULT_ANON_ID,
+                anongid: crate::config::DEFAULT_ANON_ID,
+                backend: BackendConfig::Local {
+                    path: tmp.path().to_path_buf(),
+                    handles: crate::config::Handles::Kernel,
+                },
+            }];
+            let filesystem: Arc<dyn NfsBackend> = Arc::new(
+                MultiExportFilesystem::build_from_config(
+                    &exports,
+                    crate::fsal::HandleKey::for_test(),
+                )
+                .unwrap(),
+            );
+            let mut server = RpcServer::bind(
+                "127.0.0.1:0",
+                Registry::new(),
+                filesystem,
+                vec![100003],
+                Arc::new(Metrics::new()),
+            )
+            .await
+            .unwrap();
+            server.limits = limits;
+            (tmp, server)
+        }
+
+        /// An NFS NULL call of `xid`, with its record mark.
+        fn null_call(xid: u32) -> Vec<u8> {
+            let mut call = 0x8000_0028u32.to_be_bytes().to_vec();
+            for word in [xid, 0, 2, 100003, 3, 0, 0, 0, 0, 0] {
+                call.extend_from_slice(&word.to_be_bytes());
+            }
+            call
+        }
+
+        /// Reads one reply and gives its xid; `None` when the connection
+        /// was closed instead.
+        async fn reply_xid<S: AsyncRead + Unpin>(client: &mut S) -> Option<u32> {
+            let mut reply = [0u8; 28];
+            tokio::time::timeout(CEILING, client.read_exact(&mut reply))
+                .await
+                .expect("a reply, or the end of the connection")
+                .ok()?;
+            assert_eq!(&reply[..4], &0x8000_0018u32.to_be_bytes(), "one NULL reply");
+            Some(u32::from_be_bytes(reply[4..8].try_into().unwrap()))
+        }
+
+        /// Whether the server has closed `client`: it reads the end, or
+        /// is reset. Waits as long as it takes, up to a ceiling that only
+        /// a server that never closes reaches.
+        async fn closed<S: AsyncRead + Unpin>(client: &mut S) -> bool {
+            let mut rest = Vec::new();
+            match tokio::time::timeout(CEILING, client.read_to_end(&mut rest)).await {
+                Ok(Ok(_)) | Ok(Err(_)) => true,
+                Err(_) => false,
+            }
+        }
+
+        /// A server serving `limits` on connections the test hands it.
+        struct Served {
+            accepts: mpsc::UnboundedSender<std::io::Result<DuplexStream>>,
+            shutdown: CancellationToken,
+            task: tokio::task::JoinHandle<()>,
+            in_flight: Arc<InFlight>,
+            metrics: Arc<Metrics>,
+            /// The export root's handle, for a call that proves a peer.
+            root: Vec<u8>,
+            _export: tempfile::TempDir,
+        }
+
+        async fn served(limits: ConnectionLimits) -> Served {
+            let (export, server) = nfs_server(limits).await;
+            served_by(export, server)
+        }
+
+        fn served_by(export: tempfile::TempDir, server: RpcServer) -> Served {
+            let root = server.filesystem.root_handle_for("/data").unwrap();
+            let metrics = server.metrics.clone();
+            let in_flight = Arc::new(InFlight::new());
+            let (accepts, script) = mpsc::unbounded_channel();
+            let shutdown = CancellationToken::new();
+            let task = {
+                let (shutdown, in_flight) = (shutdown.clone(), in_flight.clone());
+                tokio::spawn(async move {
+                    server
+                        .serve_from(Scripted(script), shutdown, in_flight)
+                        .await
+                })
+            };
+            Served {
+                accepts,
+                shutdown,
+                task,
+                in_flight,
+                metrics,
+                root,
+                _export: export,
+            }
+        }
+
+        /// An NFS GETATTR call of `xid` for `handle`, with its record mark.
+        fn getattr_call(xid: u32, handle: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            for word in [xid, 0, 2, 100003, 3, 1, 0, 0, 0, 0] {
+                body.extend_from_slice(&word.to_be_bytes());
+            }
+            body.extend_from_slice(&(handle.len() as u32).to_be_bytes());
+            body.extend_from_slice(handle);
+            body.resize(body.len().next_multiple_of(4), 0);
+            let mut call = (body.len() as u32 | 0x8000_0000).to_be_bytes().to_vec();
+            call.extend_from_slice(&body);
+            call
+        }
+
+        /// Reads one reply of any length and gives its NFS status; `None`
+        /// when the connection was closed instead.
+        async fn nfs_status<S: AsyncRead + Unpin>(client: &mut S) -> Option<u32> {
+            let mut mark = [0u8; 4];
+            let read = tokio::time::timeout(CEILING, client.read_exact(&mut mark)).await;
+            read.expect("a reply, or the end of the connection").ok()?;
+            let mut body = vec![0u8; (u32::from_be_bytes(mark) & 0x7fff_ffff) as usize];
+            let read = tokio::time::timeout(CEILING, client.read_exact(&mut body)).await;
+            read.expect("the rest of the reply").ok()?;
+            Some(u32::from_be_bytes(body[24..28].try_into().unwrap()))
+        }
+
+        impl Served {
+            fn connect(&self) -> DuplexStream {
+                self.connect_buffered(4096)
+            }
+
+            /// A connection whose two directions each buffer `bytes`.
+            fn connect_buffered(&self, bytes: usize) -> DuplexStream {
+                let (client, server) = tokio::io::duplex(bytes);
+                self.accepts.send(Ok(server)).unwrap();
+                client
+            }
+
+            /// A connection that sends `calls` NULL calls and reads no
+            /// reply: once the replies fill what the connection buffers,
+            /// the server's write of the next waits on it. Its writer, to
+            /// keep it open.
+            fn pinned(&self, calls: u32) -> tokio::task::JoinHandle<DuplexStream> {
+                let mut client = self.connect_buffered(64);
+                tokio::spawn(async move {
+                    for xid in 0..calls {
+                        if client.write_all(&null_call(xid)).await.is_err() {
+                            break;
+                        }
+                    }
+                    client
+                })
+            }
+
+            async fn stop(self) {
+                self.shutdown.cancel();
+                tokio::time::timeout(CEILING + crate::rpc::connections::CLOSE_GRACE, self.task)
+                    .await
+                    .expect("the drain ends")
+                    .unwrap();
+            }
+        }
+
+        const LIMITS: ConnectionLimits = ConnectionLimits {
+            max_unproven: 2,
+            idle_timeout: Duration::from_secs(60),
+        };
+
+        /// A record mark claiming 2 GiB closes the connection when it is
+        /// read, before anything is allocated or read for it.
+        #[tokio::test]
+        async fn a_fragment_header_claiming_2_gib_closes_the_connection() {
+            let (_export, server) = nfs_server(ConnectionLimits::default()).await;
+            let port = server.local_port().unwrap();
+            let shutdown = CancellationToken::new();
+            let serving = {
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move { server.serve(shutdown, Arc::new(InFlight::new())).await })
+            };
+
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            client
+                .write_all(&0xffff_ffffu32.to_be_bytes())
+                .await
+                .unwrap();
+            client.write_all(b"a few bytes of it").await.unwrap();
+
+            assert!(closed(&mut client).await, "the connection is closed");
+            // The listener goes on.
+            let mut next = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            next.write_all(&null_call(5)).await.unwrap();
+            assert_eq!(reply_xid(&mut next).await, Some(5));
+            shutdown.cancel();
+            let drained = tokio::time::timeout(CEILING, serving).await;
+            drained.expect("the drain ends").unwrap().unwrap();
+        }
+
+        /// Small fragments without end close the connection once the
+        /// record would pass `limits::MAX_RECORD`.
+        #[tokio::test]
+        async fn a_record_of_endless_small_fragments_closes_the_connection() {
+            let (_export, server) = nfs_server(ConnectionLimits::default()).await;
+            let port = server.local_port().unwrap();
+            let shutdown = CancellationToken::new();
+            let serving = {
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move { server.serve(shutdown, Arc::new(InFlight::new())).await })
+            };
+
+            let client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (mut reader, mut writer) = client.into_split();
+            let fragment = vec![0u8; 64 * 1024];
+            let writing = tokio::spawn(async move {
+                let mut sent = 0;
+                while sent <= 4 * crate::limits::MAX_RECORD {
+                    let header = (fragment.len() as u32).to_be_bytes();
+                    if writer.write_all(&header).await.is_err()
+                        || writer.write_all(&fragment).await.is_err()
+                    {
+                        break;
+                    }
+                    sent += fragment.len();
+                }
+                (sent, writer)
+            });
+
+            assert!(closed(&mut reader).await, "the connection is closed");
+            let (sent, _writer) = tokio::time::timeout(CEILING, writing)
+                .await
+                .expect("the writer is stopped")
+                .unwrap();
+            assert!(
+                sent < 4 * crate::limits::MAX_RECORD,
+                "{sent} bytes were taken"
+            );
+            shutdown.cancel();
+            let drained = tokio::time::timeout(CEILING, serving).await;
+            drained.expect("the drain ends").unwrap().unwrap();
+        }
+
+        /// A connection with no whole request for the idle timeout is
+        /// closed, one in the middle of a record as much as one between
+        /// records; one that made a request since is not.
+        #[tokio::test(start_paused = true)]
+        async fn an_idle_connection_is_closed() {
+            let server = served(LIMITS).await;
+            let mut idle = server.connect();
+            let mut begun = server.connect();
+            idle.write_all(&null_call(1)).await.unwrap();
+            assert_eq!(reply_xid(&mut idle).await, Some(1));
+            begun.write_all(&null_call(2)[..10]).await.unwrap();
+
+            tokio::time::sleep(LIMITS.idle_timeout + Duration::from_secs(1)).await;
+
+            assert!(closed(&mut idle).await, "idle between records");
+            assert!(closed(&mut begun).await, "idle in a record");
+            let mut active = server.connect();
+            for xid in 3..6 {
+                tokio::time::sleep(LIMITS.idle_timeout - Duration::from_secs(1)).await;
+                active.write_all(&null_call(xid)).await.unwrap();
+                assert_eq!(reply_xid(&mut active).await, Some(xid));
+            }
+            server.stop().await;
+        }
+
+        /// The reviewer's probe: unproven connections that each keep a
+        /// record begun, and finish it just inside the idle timeout, are
+        /// still bounded by the limit: past it the oldest is closed at
+        /// once, in the middle of its record. The one idle client among
+        /// them is closed as well, as the oldest.
+        #[tokio::test(start_paused = true)]
+        async fn unproven_connections_past_the_limit_close_even_mid_record() {
+            let server = served(LIMITS).await;
+            let mut idle = server.connect();
+            idle.write_all(&null_call(1)).await.unwrap();
+            assert_eq!(reply_xid(&mut idle).await, Some(1));
+            let mut trickling = Vec::new();
+            for _ in 0..40 {
+                let mut client = server.connect();
+                client.write_all(&null_call(0)[..1]).await.unwrap();
+                settle().await;
+                trickling.push(client);
+            }
+            for round in 0..5u32 {
+                tokio::time::sleep(LIMITS.idle_timeout - Duration::from_secs(1)).await;
+                for (at, client) in trickling.iter_mut().enumerate() {
+                    let xid = round * 100 + at as u32;
+                    let mut rest = null_call(xid)[1..].to_vec();
+                    rest.push(0x80);
+                    let wrote = client.write_all(&rest).await.is_ok();
+                    let answered = wrote && reply_xid(client).await == Some(xid);
+                    assert_eq!(answered, at >= 38, "round {round}, connection {at}");
+                }
+            }
+            assert!(closed(&mut idle).await, "the idle client is closed");
+            server.stop().await;
+        }
+
+        /// A connection whose peer has proven it may use the server (an
+        /// NFS call answered NFS3_OK) is neither counted nor closed for the
+        /// limit; unproven ones past it are.
+        #[tokio::test(start_paused = true)]
+        async fn a_proven_connection_is_not_closed_for_the_limit() {
+            let server = served(LIMITS).await;
+            let mut proven = server.connect();
+            proven
+                .write_all(&getattr_call(1, &server.root))
+                .await
+                .unwrap();
+            assert_eq!(nfs_status(&mut proven).await, Some(0), "GETATTR OK");
+            let mut others = Vec::new();
+            for xid in 2..6 {
+                let mut client = server.connect();
+                client.write_all(&null_call(xid)).await.unwrap();
+                assert_eq!(reply_xid(&mut client).await, Some(xid));
+                settle().await;
+                others.push(client);
+            }
+            proven.write_all(&null_call(9)).await.unwrap();
+            assert_eq!(reply_xid(&mut proven).await, Some(9), "the proven stays");
+            for (at, client) in others.iter_mut().enumerate() {
+                assert_eq!(closed_now(client).await, at < 2, "unproven {at}");
+            }
+            server.stop().await;
+        }
+
+        /// A server on a backend whose GETATTR, once it has answered, runs
+        /// what the test asks: to tell a connection to close while its
+        /// request is being executed.
+        async fn faulty_served(
+            limits: ConnectionLimits,
+        ) -> (
+            Served,
+            Arc<crate::fsal::faulty::FaultyBackend<MultiExportFilesystem>>,
+        ) {
+            let (export, plain) = nfs_server(limits).await;
+            let root = plain.filesystem.root_handle_for("/data").unwrap();
+            let exports = vec![ExportConfig {
+                name: "/data".to_string(),
+                uid: 1,
+                read_only: false,
+                squash: Default::default(),
+                anonuid: crate::config::DEFAULT_ANON_ID,
+                anongid: crate::config::DEFAULT_ANON_ID,
+                backend: BackendConfig::Local {
+                    path: export.path().to_path_buf(),
+                    handles: crate::config::Handles::Kernel,
+                },
+            }];
+            drop(plain);
+            let faulty = Arc::new(crate::fsal::faulty::FaultyBackend::new(
+                MultiExportFilesystem::build_from_config(
+                    &exports,
+                    crate::fsal::HandleKey::for_test(),
+                )
+                .unwrap(),
+            ));
+            let filesystem: Arc<dyn NfsBackend> = faulty.clone();
+            let mut server = RpcServer::bind(
+                "127.0.0.1:0",
+                Registry::new(),
+                filesystem,
+                vec![100003],
+                Arc::new(Metrics::new()),
+            )
+            .await
+            .unwrap();
+            server.limits = limits;
+            assert_eq!(server.filesystem.root_handle_for("/data").unwrap(), root);
+            (served_by(export, server), faulty)
+        }
+
+        /// The reviewer's probe of a request executed while its connection
+        /// is told to close: shutdown comes while the GETATTR is executed,
+        /// and the client, which reads its replies, still gets the reply.
+        #[tokio::test(start_paused = true)]
+        async fn a_request_executed_at_shutdown_is_answered() {
+            let (server, faulty) = faulty_served(LIMITS).await;
+            let shutdown = server.shutdown.clone();
+            faulty.after_next(crate::fsal::faulty::Op::Getattr, move || shutdown.cancel());
+            let mut client = server.connect();
+            client
+                .write_all(&getattr_call(4, &server.root))
+                .await
+                .unwrap();
+            assert_eq!(nfs_status(&mut client).await, Some(0), "answered");
+            assert!(closed(&mut client).await, "then closed");
+            server.stop().await;
+        }
+
+        /// A connection told to close while the reply of a request that
+        /// succeeded is being written, to a client that reads it slowly,
+        /// still delivers the reply.
+        #[tokio::test(start_paused = true)]
+        async fn a_reply_being_written_when_told_to_close_is_delivered() {
+            let server = served(LIMITS).await;
+            let mut slow = server.connect_buffered(16);
+            // A GETATTR that succeeds: its reply, over a hundred bytes,
+            // does not fit the 16 the connection buffers.
+            slow.write_all(&getattr_call(5, &server.root))
+                .await
+                .unwrap();
+            settle().await;
+            server.shutdown.cancel();
+            settle().await;
+            assert_eq!(nfs_status(&mut slow).await, Some(0), "the reply is whole");
+            assert!(closed(&mut slow).await, "then closed");
+            server.stop().await;
+        }
+
+        /// A connection told to close for the limit while the reply of a
+        /// NULL call is being written closes at once: the reply changed
+        /// nothing a retransmission would be answered differently for.
+        #[tokio::test(start_paused = true)]
+        async fn an_unproven_reply_being_written_when_told_to_close_is_dropped() {
+            let server = served(LIMITS).await;
+            let mut slow = server.connect_buffered(16);
+            // Its reply, 32 bytes with its mark, does not fit the 16 the
+            // connection buffers.
+            slow.write_all(&null_call(5)).await.unwrap();
+            settle().await;
+            let _second = server.connect();
+            let _third = server.connect();
+            settle().await;
+            let closed_for_limit = &server.metrics.server.connections_closed_for_limit_total;
+            assert_eq!(
+                closed_for_limit.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+            assert_eq!(server.in_flight.load(), 2, "closed with no grace");
+            assert_eq!(reply_xid(&mut slow).await, None, "the reply cut short");
+            server.stop().await;
+        }
+
+        /// The reviewer's first probe: connections that take no replies,
+        /// past the limit of two unproven, are closed when told, their
+        /// reply unsent; they do not stay, pinned in a write.
+        #[tokio::test(start_paused = true)]
+        async fn connections_that_take_no_replies_close_when_told() {
+            let server = served(LIMITS).await;
+            let writers: Vec<_> = (0..20).map(|_| server.pinned(8)).collect();
+            // Until every task waits on its peer or on a timer.
+            tokio::time::sleep(crate::rpc::connections::CLOSE_GRACE + Duration::from_secs(1)).await;
+            assert_eq!(server.in_flight.load(), 2, "the two newest stay");
+            let closed = &server.metrics.server.connections_closed_for_limit_total;
+            assert_eq!(closed.load(std::sync::atomic::Ordering::Relaxed), 18);
+            drop(writers);
+            server.stop().await;
+        }
+
+        /// The reviewer's second probe: with connections that take no
+        /// replies, a newcomer in the middle of its request is not closed
+        /// in their place by the next connections.
+        #[tokio::test(start_paused = true)]
+        async fn a_newcomer_mid_request_is_not_closed_in_place_of_pinned_ones() {
+            let server = served(LIMITS).await;
+            let pinned = [server.pinned(8), server.pinned(8)];
+            tokio::time::sleep(crate::rpc::connections::CLOSE_GRACE + Duration::from_secs(1)).await;
+            let mut midway = server.connect();
+            let call = null_call(7);
+            midway.write_all(&call[..20]).await.unwrap();
+            settle().await;
+            for xid in [8, 9, 10] {
+                let mut next = server.connect();
+                next.write_all(&null_call(xid)).await.unwrap();
+                assert_eq!(reply_xid(&mut next).await, Some(xid));
+                // A connection told to close for this one, unproven, ends
+                // at once: it has no reply to finish writing.
+                drop(next);
+                settle().await;
+            }
+            midway.write_all(&call[20..]).await.unwrap();
+            assert_eq!(reply_xid(&mut midway).await, Some(7), "not closed midway");
+            drop(pinned);
+            server.stop().await;
+        }
+
+        /// A record too long, one too short, and an idle connection are
+        /// each counted.
+        #[tokio::test(start_paused = true)]
+        async fn closes_for_records_and_idleness_are_counted() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let server = served(LIMITS).await;
+            let counters = &server.metrics.server;
+            let mut long = server.connect();
+            long.write_all(&0xffff_ffffu32.to_be_bytes()).await.unwrap();
+            assert!(closed(&mut long).await);
+            let mut short = server.connect();
+            short
+                .write_all(&0x8000_0001u32.to_be_bytes())
+                .await
+                .unwrap();
+            short.write_all(b"x").await.unwrap();
+            assert!(closed(&mut short).await);
+            let mut idle = server.connect();
+            tokio::time::sleep(LIMITS.idle_timeout + Duration::from_secs(1)).await;
+            assert!(closed(&mut idle).await);
+            let mut cut = server.connect();
+            cut.write_all(&null_call(1)[..10]).await.unwrap();
+            drop(cut);
+            settle().await;
+            assert_eq!(counters.records_too_long_total.load(Relaxed), 1);
+            assert_eq!(counters.records_too_short_total.load(Relaxed), 1);
+            assert_eq!(counters.connections_idle_closed_total.load(Relaxed), 1);
+            assert_eq!(counters.connection_errors_total.load(Relaxed), 1);
+            server.stop().await;
+        }
+
+        /// A peer that takes no reply within the idle timeout is closed,
+        /// and counted.
+        #[tokio::test(start_paused = true)]
+        async fn a_reply_not_taken_closes_the_connection() {
+            let server = served(ConnectionLimits {
+                max_unproven: 64,
+                idle_timeout: Duration::from_secs(60),
+            })
+            .await;
+            let writer = server.pinned(8);
+            tokio::time::sleep(Duration::from_secs(61)).await;
+            assert_eq!(server.in_flight.load(), 0);
+            let timeouts = &server.metrics.server.connections_write_timeout_total;
+            assert_eq!(timeouts.load(std::sync::atomic::Ordering::Relaxed), 1);
+            drop(writer);
+            server.stop().await;
+        }
+
+        crate::test_children::alone_test! {
+        crate::test_children::Setup::Plain,
+        /// What 64 unproven connections, the most a listener holds, make
+        /// the process hold, measured: each with a record of the most the
+        /// server reads begun, about 64 records; each pinned in a reply
+        /// after a record of the most, no record at all, only what the
+        /// connection buffers, the record's buffer not kept. Ten more
+        /// connections than that are closed in both.
+        fn what_unproven_connections_hold_is_bounded(_alone) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(what_unproven_connections_hold());
+        }
+        }
+
+        async fn what_unproven_connections_hold() {
+            use crate::limits::MAX_RECORD;
+            use crate::test_allocations::live_bytes;
+            const MOST: usize = crate::rpc::connections::MAX_UNPROVEN_CONNECTIONS;
+            let limits = ConnectionLimits::default();
+
+            // Begun records.
+            let server = served(limits).await;
+            let before = live_bytes();
+            let mut clients = Vec::new();
+            for _ in 0..MOST + 10 {
+                let mut client = server.connect();
+                let header = (MAX_RECORD as u32) | 0x8000_0000;
+                client.write_all(&header.to_be_bytes()).await.unwrap();
+                clients.push(client);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let held = usize::try_from(live_bytes() - before).unwrap();
+            println!("{MOST} begun records: {held} bytes held");
+            assert_eq!(server.in_flight.load(), MOST);
+            assert!(held >= (MOST - 4) * MAX_RECORD, "{held}");
+            assert!(
+                held <= MOST * (MAX_RECORD + 16 * 1024) + (1 << 20),
+                "{held}"
+            );
+            server.stop().await;
+            drop(clients);
+
+            // Pinned after a record of the most.
+            let server = served(limits).await;
+            let before = live_bytes();
+            let mut writers = Vec::new();
+            for _ in 0..MOST + 10 {
+                let mut client = server.connect_buffered(64 * 1024);
+                writers.push(tokio::spawn(async move {
+                    // The test's own copy of the record is not kept.
+                    let wrote = {
+                        let mut big = null_call(1);
+                        big.resize(MAX_RECORD + 4, 0);
+                        let length = (MAX_RECORD as u32) | 0x8000_0000;
+                        big[..4].copy_from_slice(&length.to_be_bytes());
+                        client.write_all(&big).await.is_ok()
+                    };
+                    if wrote {
+                        for xid in 2..4000 {
+                            if client.write_all(&null_call(xid)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    client
+                }));
+            }
+            tokio::time::sleep(crate::rpc::connections::CLOSE_GRACE + Duration::from_secs(1)).await;
+            let held = usize::try_from(live_bytes() - before).unwrap();
+            println!("{MOST} pinned connections: {held} bytes held");
+            assert_eq!(server.in_flight.load(), MOST);
+            // What the test's connection buffers each way, here 64 KiB,
+            // in buffers that grow by doubling, and a little; no record:
+            // at most five times 64 KiB a connection.
+            assert!(held <= MOST * 5 * 64 * 1024, "{held}");
+            drop(writers);
+            server.stop().await;
+        }
+
+        /// Whether `client` has been closed: it answers a NULL call
+        /// otherwise.
+        async fn closed_now(client: &mut DuplexStream) -> bool {
+            if client.write_all(&null_call(77)).await.is_err() {
+                return true;
+            }
+            reply_xid(client).await.is_none()
+        }
+
+        /// A record shorter than an xid and a message type closes the
+        /// connection, as nfsd's `svc_tcp_recvfrom` does.
+        #[tokio::test(start_paused = true)]
+        async fn a_record_under_eight_bytes_closes_the_connection() {
+            let server = served(LIMITS).await;
+            let mut client = server.connect();
+            client
+                .write_all(&0x8000_0004u32.to_be_bytes())
+                .await
+                .unwrap();
+            client.write_all(b"abcd").await.unwrap();
+            assert!(closed(&mut client).await);
+            server.stop().await;
+        }
+
+        /// Shutdown closes a connection waiting for a request at once.
+        #[tokio::test(start_paused = true)]
+        async fn shutdown_closes_a_waiting_connection() {
+            let server = served(LIMITS).await;
+            let mut client = server.connect();
+            client.write_all(&null_call(1)).await.unwrap();
+            assert_eq!(reply_xid(&mut client).await, Some(1));
+            let start = tokio::time::Instant::now();
+            server.stop().await;
+            assert!(closed(&mut client).await);
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+
+        /// A failed accept does not stop the listener.
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_accept_does_not_stop_the_listener() {
+            let server = served(LIMITS).await;
+            server.accepts.send(Err(emfile())).unwrap();
+            let mut client = server.connect();
+            client.write_all(&null_call(3)).await.unwrap();
+            assert_eq!(reply_xid(&mut client).await, Some(3));
+            assert!(!server.task.is_finished());
+            server.stop().await;
+        }
+
+        /// A listener passing on what the bound one accepts, and saying
+        /// which accepts failed with which OS error.
+        struct Reporting<'a> {
+            listener: &'a TcpListener,
+            failed: mpsc::UnboundedSender<Option<i32>>,
+        }
+
+        impl Listener for Reporting<'_> {
+            type Stream = TcpStream;
+            fn accept(
+                &mut self,
+            ) -> impl std::future::Future<
+                Output = std::io::Result<(TcpStream, std::net::SocketAddr)>,
+            > + Send {
+                async move {
+                    let accepted = self.listener.accept().await;
+                    if let Err(error) = &accepted {
+                        let _ = self.failed.send(error.raw_os_error());
+                    }
+                    accepted
+                }
+            }
+        }
+
+        crate::test_children::alone_test! {
+        crate::test_children::Setup::Plain,
+        /// A real EMFILE, in a child of its own, which lowers its own limit
+        /// of descriptors so that the client's socket takes the last one
+        /// and the server's accept finds none. The listener waits, and
+        /// accepts the connection once the limit is raised again.
+        fn an_accept_without_a_descriptor_waits_and_goes_on(_alone) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(emfile_in_this_process());
+        }
+        }
+
+        async fn emfile_in_this_process() {
+            let (_export, server) = nfs_server(LIMITS).await;
+            let port = server.local_port().unwrap();
+            let (failed, mut failures) = mpsc::unbounded_channel();
+            let shutdown = CancellationToken::new();
+            let serving = {
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    let listener = Reporting {
+                        listener: &server.listener,
+                        failed,
+                    };
+                    server
+                        .serve_from(listener, shutdown, Arc::new(InFlight::new()))
+                        .await
+                })
+            };
+
+            // The lowest descriptor free is the last one allowed.
+            let probe = std::fs::File::open("/dev/null").unwrap();
+            let lowest = std::os::fd::AsRawFd::as_raw_fd(&probe) as u64;
+            drop(probe);
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is a valid rlimit for getrlimit to fill in.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            let lowered = libc::rlimit {
+                rlim_cur: lowest + 1,
+                rlim_max: limit.rlim_max,
+            };
+            // SAFETY: a valid rlimit; lowering the soft limit of this
+            // process, which runs this test alone.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let error = tokio::time::timeout(CEILING, failures.recv())
+                .await
+                .expect("the accept failed")
+                .unwrap();
+
+            // SAFETY: as above, the limit as it was.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            assert_eq!(error, Some(libc::EMFILE));
+            client.write_all(&null_call(11)).await.unwrap();
+            assert_eq!(reply_xid(&mut client).await, Some(11));
+            assert!(!serving.is_finished());
+            shutdown.cancel();
+            tokio::time::timeout(CEILING, serving)
+                .await
+                .expect("the drain ends")
+                .unwrap();
+        }
     }
 }

@@ -10,6 +10,23 @@ nfs_port = 2049
 # Portmapper is always on port 111 (RFC 1833)
 mount_port = 0
 
+# Request sizes and the limit on unproven connections are not
+# configuration; they follow Linux nfsd (src/limits.rs and
+# src/rpc/connections.rs give the basis):
+# - a record (one request) of more than 1 MiB + 4 KiB closes the
+#   connection; READ and WRITE move at most 1 MiB (FSINFO rtmax/wtmax);
+# - each listener (portmap, MOUNT, NFS) keeps at most 64 connections whose
+#   client has not yet made an NFS call answered OK, closing the oldest
+#   of them past that; a connection with no whole request for six minutes
+#   is closed.
+# So a host that proves nothing can make the server hold about 64 MiB per
+# listener; a host that can prove connections (MNT checks no client
+# address) can open as many as the descriptor limit allows. A limit per
+# address, or lists of clients, would stop that; neither is here.
+# PORTMAP SET and UNSET are refused to every caller, as rpcbind refuses
+# them to a caller that is not local; the server registers its own
+# programs at startup.
+
 # File handles. Every handle the server issues is the kernel's handle for
 # the object (name_to_handle_at(2)), with the export's uid in front; the
 # server opens it again with open_by_handle_at(2). That needs the
@@ -111,9 +128,7 @@ level = "info"
 # in 5ms. Hitting the ceiling logs a warning but still exits 0 (a slow
 # drain is not a failure). Default: 30.
 #
-# Note: per-connection handlers do not yet check for shutdown between
-# requests, so a connected-but-idle client (one holding a connection open
-# without sending traffic) keeps its handler alive and will make the drain
-# run all the way to this ceiling. Active clients drain promptly; only
-# silent-idle ones hit the ceiling. Tracked as a follow-up to #25.
+# At shutdown every connection closes as soon as it waits on its client;
+# one executing a request finishes it first, and writes the reply of one
+# that succeeded unless its client takes none of it for five seconds.
 drain_timeout_seconds = 30
