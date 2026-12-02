@@ -61,6 +61,12 @@ enum LogLevelAction {
     /// Print the tracing filter currently in effect.
     Get,
     /// Set the daemon's log level (error/warn/info/debug/trace/off).
+    ///
+    /// When the old or the new filter has per-target directives
+    /// (`target=level`), a log statement the daemon reaches for the first
+    /// time at the very moment of the set can keep following the previous
+    /// filter, logging more or fewer lines than asked. If one does, set
+    /// the level again.
     Set {
         /// The log level to apply.
         level: String,

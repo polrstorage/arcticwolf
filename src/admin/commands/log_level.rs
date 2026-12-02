@@ -1,7 +1,7 @@
 //! `log-level` commands — inspect and live-reload the tracing filter.
 //!
 //! `get` reports the `EnvFilter` directive currently in effect; `set` swaps
-//! it through the [`reload::Handle`](tracing_subscriber::reload::Handle) on
+//! it through the [`LogFilter`](crate::admin::context::LogFilter) on
 //! [`AdminContext`], changing daemon verbosity without a restart.
 
 use std::str::FromStr;
@@ -14,7 +14,7 @@ use crate::admin::{AdminContext, AdminResponse};
 
 /// `log-level get` — report the tracing filter directive in effect.
 pub fn handle_get(context: &AdminContext) -> AdminResponse {
-    match context.log_reload.with_current(|filter| filter.to_string()) {
+    match context.log_filter.current() {
         Ok(directive) => AdminResponse::Ok {
             data: json!({ "level": directive }),
         },
@@ -107,7 +107,7 @@ pub fn handle_set(context: &AdminContext, level: &str) -> AdminResponse {
     };
     let directive = filter.to_string();
 
-    match context.log_reload.reload(filter) {
+    match context.log_filter.set(filter) {
         Ok(()) => AdminResponse::Ok {
             data: json!({ "level": directive }),
         },
@@ -120,6 +120,7 @@ pub fn handle_set(context: &AdminContext, level: &str) -> AdminResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::LogFilter;
 
     /// Pull the `level` string out of an `Ok` response, panicking with the
     /// error message if the response is an `Err`.
@@ -281,74 +282,50 @@ mod tests {
         );
     }
 
-    /// Behavioral assertion for issue #25's acceptance criterion: a
-    /// successful `handle_set` must actually change which events the
-    /// `EnvFilter` admits, not just the directive string echoed back.
-    ///
-    /// We can't lean on `AdminContext::for_test` for this — its reload
-    /// handle is intentionally never attached to a live subscriber. Instead
-    /// we build a one-off `Registry` with the reload layer + an in-memory
-    /// capture layer, drive `set_default` for the test's scope, and
-    /// construct a minimal `AdminContext` over the same handle so the
-    /// real handler runs against the real subscriber.
-    #[test]
-    fn handle_set_actually_changes_event_filtering() {
-        use std::fmt::Write;
-        use std::sync::{Arc, Mutex};
-        use std::time::Instant;
-        use tracing::{debug, warn};
-        use tracing_subscriber::{Layer, Registry, layer::SubscriberExt, reload};
+    /// Records the text of every event that reaches it.
+    #[derive(Clone, Default)]
+    struct CaptureLayer(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
-        use crate::admin::context::{LogReloadHandle, ServerMetadata};
+    impl CaptureLayer {
+        fn joined(&self) -> String {
+            self.0.lock().expect("capture mutex not poisoned").join("|")
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Visit<'a>(&'a mut String);
+            impl tracing::field::Visit for Visit<'_> {
+                fn record_str(&mut self, _: &tracing::field::Field, value: &str) {
+                    self.0.push_str(value);
+                }
+                fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    use std::fmt::Write;
+                    let _ = write!(self.0, "{value:?}");
+                }
+            }
+            let mut rendered = String::new();
+            event.record(&mut Visit(&mut rendered));
+            self.0
+                .lock()
+                .expect("capture layer mutex not poisoned")
+                .push(rendered);
+        }
+    }
+
+    /// An `AdminContext` over `filter`, which the caller has wired into the
+    /// subscriber it installed, so the handlers act on a live filter (the
+    /// one `AdminContext::for_test` carries is attached to no subscriber).
+    fn context_over(filter: LogFilter) -> (std::sync::Arc<AdminContext>, tempfile::TempDir) {
+        use crate::admin::context::ServerMetadata;
         use crate::config::{BackendConfig, Config, ExportConfig};
         use crate::fsal::MultiExportFilesystem;
+        use std::sync::Arc;
 
-        #[derive(Clone, Default)]
-        struct CaptureLayer(Arc<Mutex<Vec<String>>>);
-
-        impl<S> Layer<S> for CaptureLayer
-        where
-            S: tracing::Subscriber,
-        {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _ctx: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                struct Visit<'a>(&'a mut String);
-                impl<'a> tracing::field::Visit for Visit<'a> {
-                    fn record_str(&mut self, _: &tracing::field::Field, value: &str) {
-                        self.0.push_str(value);
-                    }
-                    fn record_debug(
-                        &mut self,
-                        _: &tracing::field::Field,
-                        value: &dyn std::fmt::Debug,
-                    ) {
-                        let _ = write!(self.0, "{value:?}");
-                    }
-                }
-                let mut rendered = String::new();
-                event.record(&mut Visit(&mut rendered));
-                self.0
-                    .lock()
-                    .expect("capture layer mutex not poisoned")
-                    .push(rendered);
-            }
-        }
-
-        // Subscriber with the reloadable EnvFilter wired into the same
-        // capture stack a test can read back from.
-        let capture = CaptureLayer::default();
-        let (filter_layer, handle) =
-            reload::Layer::<EnvFilter, Registry>::new(EnvFilter::new("warn"));
-        let subscriber = Registry::default().with(filter_layer).with(capture.clone());
-        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
-
-        // Minimal AdminContext that carries the live reload handle. We
-        // build it by hand (rather than using `for_test`) so the handler
-        // operates on the same subscriber the capture layer observes.
-        let handle: LogReloadHandle = handle;
         let tmp = tempfile::tempdir().expect("tempdir for behavioral test");
         let config = Config {
             exports: vec![ExportConfig {
@@ -378,30 +355,77 @@ mod tests {
             portmap_port: 111,
         });
         let context = AdminContext::shared(
-            Instant::now(),
+            std::time::Instant::now(),
             metadata,
-            handle,
+            filter,
             filesystem,
             Arc::new(config),
             Arc::new(crate::admin::NoopAuditWriter),
             Arc::new(crate::metrics::Metrics::new()),
         );
+        (context, tmp)
+    }
+
+    fn expect_ok(response: AdminResponse, what: &str) {
+        if let AdminResponse::Err { error } = response {
+            panic!("{what} failed: {error}");
+        }
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// Behavioral assertion for issue #25's acceptance criterion: a
+    /// successful `handle_set` must actually change which events the
+    /// `EnvFilter` admits, not just the directive string echoed back.
+    ///
+    /// The subscriber (the reloadable filter and a capture layer) is
+    /// installed for the whole of a process of its own, as the daemon's
+    /// is; see `crate::test_tracing` for why. Throughout, another thread
+    /// reloads the filter of an `AdminContext::for_test`, as the other
+    /// admin tests do: when this test shared a process with them and
+    /// installed its subscriber for its own thread only, such a reload
+    /// landing as `debug-post-reload` was first logged cached that event
+    /// as wanted by no one, about one run in sixty. Here it is harmless:
+    /// that thread's reload asks the process's subscriber, and waits for
+    /// this test's own (`LogFilter::set`).
+    fn handle_set_actually_changes_event_filtering(alone) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        use tracing::{debug, warn};
+        use tracing_subscriber::{Registry, layer::SubscriberExt};
+
+        let capture = CaptureLayer::default();
+        let (filter_layer, filter) = LogFilter::layer(EnvFilter::new("warn"));
+        alone.install(Registry::default().with(filter_layer).with(capture.clone()));
+        let (context, _tmp) = context_over(filter);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (reloading, has_reloaded) = mpsc::channel();
+        let other = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let (other, _tmp, _guard) = AdminContext::for_test();
+                let _ = reloading.send(());
+                while !stop.load(Ordering::Relaxed) {
+                    expect_ok(handle_set(&other, "info"), "the other context's set");
+                }
+            })
+        };
+        has_reloaded.recv().expect("the other thread reloads");
 
         // Filter starts at `warn`: debug is suppressed, warn passes.
         debug!("debug-pre-reload");
         warn!("warn-pre-reload");
 
         // Reload through the public admin handler, exactly as a client would.
-        match handle_set(&context, "debug") {
-            AdminResponse::Ok { .. } => {}
-            AdminResponse::Err { error } => panic!("handle_set('debug') failed: {error}"),
-        }
+        expect_ok(handle_set(&context, "debug"), "handle_set('debug')");
 
         // Same debug event now passes the relaxed filter.
         debug!("debug-post-reload");
 
-        let events = capture.0.lock().expect("capture mutex not poisoned");
-        let combined = events.join("|");
+        stop.store(true, Ordering::Relaxed);
+        other.join().expect("the other thread");
+        let combined = capture.joined();
         assert!(
             !combined.contains("debug-pre-reload"),
             "debug-pre-reload should be filtered by the initial `warn` directive; \
@@ -417,5 +441,135 @@ mod tests {
             "debug-post-reload should pass after `handle_set` swapped the filter to `debug`; \
              captured events: {combined}",
         );
+    }
+    }
+
+    /// Where [`Gate`] stands.
+    #[derive(Clone, Copy, PartialEq)]
+    enum GateState {
+        Open,
+        Armed,
+        Holding,
+        Released,
+    }
+
+    /// A layer that, once armed, holds the first thread to ask it about a
+    /// callsite of target `gate` (which a rebuild of the interest cache
+    /// does, after it has read the filter's level and before it sets the
+    /// process's) until it is released.
+    #[derive(Clone)]
+    struct Gate(std::sync::Arc<(std::sync::Mutex<GateState>, std::sync::Condvar)>);
+
+    impl Gate {
+        fn new() -> Self {
+            Self(std::sync::Arc::new((
+                std::sync::Mutex::new(GateState::Open),
+                std::sync::Condvar::new(),
+            )))
+        }
+
+        fn set(&self, to: GateState) {
+            *self.0.0.lock().expect("gate mutex") = to;
+            self.0.1.notify_all();
+        }
+
+        /// Waits for the gate to reach `state`, failing the test if it
+        /// has not within ten seconds (a `set` that recomputes nothing
+        /// never reaches it).
+        fn wait_for(&self, state: GateState) {
+            let (lock, changed) = &*self.0;
+            let now = lock.lock().expect("gate mutex");
+            let (_now, waited) = changed
+                .wait_timeout_while(now, std::time::Duration::from_secs(10), |now| *now != state)
+                .expect("gate mutex");
+            assert!(
+                !waited.timed_out(),
+                "no `set` reached the recomputation of the interest cache"
+            );
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Gate {
+        fn register_callsite(
+            &self,
+            metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if metadata.target() == "gate" {
+                let (lock, changed) = &*self.0;
+                let mut now = lock.lock().expect("gate mutex");
+                if *now == GateState::Armed {
+                    *now = GateState::Holding;
+                    changed.notify_all();
+                    while *now != GateState::Released {
+                        now = changed.wait(now).expect("gate mutex");
+                    }
+                }
+            }
+            tracing::subscriber::Interest::always()
+        }
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// Two `log-level set`s at once leave the level every event is first
+    /// held against matching the filter set last. A reload recomputes that
+    /// level, process-wide, from the installed subscriber, and one that
+    /// read the old filter and finished last used to put the old level
+    /// back: the daemon then dropped every event the new filter admits
+    /// above it, until the next `set`.
+    ///
+    /// The first `set` is held mid-recomputation (by [`Gate`]) while the
+    /// second runs, and they go through two filters, as two tests of one
+    /// binary do (the first's attached to no subscriber, as
+    /// `AdminContext::for_test`'s): what orders them has to be the
+    /// process's, not a filter's. The second is given a second to finish:
+    /// it does when nothing orders the two, and then the first finishes
+    /// last.
+    fn concurrent_sets_leave_the_event_level_matching_the_last_filter(alone) {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tracing::{debug, warn};
+        use tracing_subscriber::{Registry, layer::SubscriberExt};
+
+        let gate = Gate::new();
+        let capture = CaptureLayer::default();
+        let (filter_layer, filter) = LogFilter::layer(EnvFilter::new("warn"));
+        alone.install(
+            Registry::default()
+                .with(filter_layer)
+                .with(gate.clone())
+                .with(capture.clone()),
+        );
+        let (context, _tmp) = context_over(filter);
+        let (_detached_layer, detached) = LogFilter::layer(EnvFilter::new("warn"));
+        let (other, _other_tmp) = context_over(detached);
+        warn!(target: "gate", "the gate's callsite, registered");
+
+        gate.set(GateState::Armed);
+        let first = std::thread::spawn(move || handle_set(&other, "warn"));
+        gate.wait_for(GateState::Holding);
+        let (finished, second_finished) = mpsc::channel();
+        let second = {
+            let context = context.clone();
+            std::thread::spawn(move || {
+                let response = handle_set(&context, "debug");
+                let _ = finished.send(());
+                response
+            })
+        };
+        let _ = second_finished.recv_timeout(Duration::from_secs(1));
+        gate.set(GateState::Released);
+        expect_ok(first.join().expect("first set"), "the first set");
+        expect_ok(second.join().expect("second set"), "the second set");
+
+        assert_eq!(ok_level(&handle_get(&context)), "debug");
+        debug!("debug-after-both");
+        let combined = capture.joined();
+        assert!(
+            combined.contains("debug-after-both"),
+            "with the filter at `debug`, a debug event must be logged; \
+             captured events: {combined}",
+        );
+    }
     }
 }

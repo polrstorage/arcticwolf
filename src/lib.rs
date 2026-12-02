@@ -19,6 +19,8 @@ pub mod startup;
 #[cfg(test)]
 pub(crate) mod test_children;
 #[cfg(test)]
+pub(crate) mod test_tracing;
+#[cfg(test)]
 pub(crate) mod test_volumes;
 
 // Re-export commonly used types

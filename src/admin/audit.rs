@@ -590,8 +590,7 @@ mod tests {
     /// process's umask is not changed.
     #[test]
     fn the_audit_log_is_made_with_its_mode_under_any_umask() {
-        let test = "admin::audit::tests::the_audit_log_is_made_with_its_mode_under_any_umask";
-        let Some(mask) = crate::test_children::under_umasks(test, &["000", "077"]) else {
+        let Some(mask) = crate::test_children::under_umasks(&["000", "077"]) else {
             return;
         };
         use std::os::unix::fs::PermissionsExt;

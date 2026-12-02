@@ -2126,9 +2126,7 @@ mod tests {
     /// umask is not changed.
     #[test]
     fn every_new_object_has_the_mode_nfsd_gives_it_under_any_umask() {
-        let test =
-            "fsal::local::tests::every_new_object_has_the_mode_nfsd_gives_it_under_any_umask";
-        let Some(mask) = crate::test_children::under_umasks(test, &["077", "000"]) else {
+        let Some(mask) = crate::test_children::under_umasks(&["077", "000"]) else {
             return;
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2223,17 +2221,9 @@ mod tests {
                 eprintln!("skipping: needs root to give up CAP_CHOWN alone");
                 return;
             }
-            let test = "fsal::local::tests::an_object_not_handed_over_gets_no_set_id_bits";
-            let child = crate::test_children::rerun(
-                test,
+            crate::test_children::rerun(
                 crate::test_children::Setup::WithoutChown,
                 &[(WITHOUT_CHOWN, std::ffi::OsStr::new("1"))],
-            );
-            let said = String::from_utf8_lossy(&child.stdout);
-            assert!(
-                child.status.success() && said.contains("test result: ok. 1 passed"),
-                "{said}\n{}",
-                String::from_utf8_lossy(&child.stderr)
             );
             return;
         }
@@ -2272,23 +2262,15 @@ mod tests {
     /// directory to make its root.
     const JAIL: &str = "ARCTICWOLF_TEST_JAIL";
 
-    /// Run the test `name` of this module again in a process of its own,
-    /// which is to make `jail` its root directory: what that does to a
-    /// process must not happen to the one the other tests run in. The
-    /// child finds `jail` in its environment and takes the other branch
-    /// of the same test.
-    fn in_a_process_of_its_own(name: &str, jail: &Path) {
-        let test = format!("fsal::local::tests::{name}");
-        let child = crate::test_children::rerun(
-            &test,
+    /// Run the calling test again in a process of its own, which is to
+    /// make `jail` its root directory: what that does to a process must
+    /// not happen to the one the other tests run in. The child finds
+    /// `jail` in its environment and takes the other branch of the same
+    /// test.
+    fn in_a_process_of_its_own(jail: &Path) {
+        crate::test_children::rerun(
             crate::test_children::Setup::Plain,
             &[(JAIL, jail.as_os_str())],
-        );
-        assert!(
-            child.status.success(),
-            "{test} in a process of its own:\n{}\n{}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
         );
     }
 
@@ -2304,10 +2286,7 @@ mod tests {
             }
             let jail = TempDir::new().unwrap();
             std::fs::create_dir(jail.path().join("export")).unwrap();
-            in_a_process_of_its_own(
-                "an_export_is_not_built_where_proc_is_not_mounted",
-                jail.path(),
-            );
+            in_a_process_of_its_own(jail.path());
             return;
         };
 
@@ -2344,10 +2323,7 @@ mod tests {
                 let entry = jail.path().join(format!("proc/self/fd/{descriptor}"));
                 std::os::unix::fs::symlink("/elsewhere", entry).unwrap();
             }
-            in_a_process_of_its_own(
-                "an_export_is_not_built_where_proc_leads_to_another_object",
-                jail.path(),
-            );
+            in_a_process_of_its_own(jail.path());
             return;
         };
 
@@ -2380,10 +2356,7 @@ mod tests {
             }
             let jail = TempDir::new().unwrap();
             std::fs::create_dir_all(jail.path().join("export/dir")).unwrap();
-            in_a_process_of_its_own(
-                "a_directory_moved_out_is_refused_its_parent_at_the_top",
-                jail.path(),
-            );
+            in_a_process_of_its_own(jail.path());
             return;
         };
 

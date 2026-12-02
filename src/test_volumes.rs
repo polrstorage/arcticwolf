@@ -1,7 +1,7 @@
 //! Real filesystems on loop devices, for the tests that need one
 //!
 //! A test that makes a volume runs its body in a child process of its own
-//! mount namespace ([`in_a_mount_namespace_of_its_own`]), and attaches
+//! mount namespace ([`volume_test`]), and attaches
 //! its images with autoclear set ([`Loop`]). Why both:
 //!
 //! - An unmount is refused as busy while any process holds a descriptor
@@ -37,61 +37,20 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Set, to the test's full name, in the child that runs a volume test.
-const CHILD: &str = "ARCTICWOLF_TEST_VOLUME_CHILD";
-
 /// A test whose body runs in a child of its own mount namespace (see the
-/// top of this file): `volume_test! { /// docs  fn name() { body } }`.
-/// The child is told which test to run by the name libtest knows it by,
-/// built here from where the test is and what it is called, never typed:
-/// a test renamed or moved still runs itself.
+/// top of this file): `volume_test! { /// docs  fn name() { body } }`,
+/// an [`alone_test`](crate::test_children::alone_test) set up with
+/// `Setup::MountNamespace`.
 macro_rules! volume_test {
-    ($(#[$meta:meta])* fn $name:ident() $body:block) => {
-        $(#[$meta])*
-        #[test]
-        fn $name() {
-            if $crate::test_volumes::in_a_mount_namespace_of_its_own(
-                module_path!(),
-                stringify!($name),
-            ) $body
+    ($(#[$($attr:tt)*])* fn $name:ident() $body:block) => {
+        $crate::test_children::alone_test! {
+            $crate::test_children::Setup::MountNamespace,
+            $(#[$($attr)*])*
+            fn $name(_) $body
         }
     };
 }
 pub(crate) use volume_test;
-
-/// Whether this process is the one to run the body of the test `function`
-/// of the module `module` (`module_path!()`). Called by [`volume_test`]
-/// first: in the test binary's own process it runs the test again in a
-/// child of its own, private mount namespace, killed if the thread that
-/// waits for it goes, waits for it, fails as it fails (or when the child
-/// did not run exactly that test), and answers `false`; in that child it
-/// answers `true`.
-pub(crate) fn in_a_mount_namespace_of_its_own(module: &str, function: &str) -> bool {
-    // libtest names a test by its path without the crate's name.
-    let module = module
-        .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
-        .unwrap_or(module);
-    let test = format!("{module}::{function}");
-    let test = test.as_str();
-    if std::env::var_os(CHILD).is_some_and(|name| name == test) {
-        return true;
-    }
-    let out = crate::test_children::rerun(
-        test,
-        crate::test_children::Setup::MountNamespace,
-        &[(CHILD, std::ffi::OsStr::new(test))],
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success()
-            && stdout.contains("1 passed")
-            && stdout.contains(&format!("test {test} ... ok")),
-        "{test}, in a mount namespace of its own: {:?}\n{stdout}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    false
-}
 
 /// A loop device with an image attached, for as long as it lives: the
 /// device is had from the kernel (`LOOP_CTL_GET_FREE` on
@@ -202,9 +161,10 @@ impl Volume {
 
     /// A fresh `kind` filesystem in `dir`, named `name`, mounted.
     pub(crate) fn make(kind: &'static str, dir: &Path, name: &str) -> Self {
-        assert!(
-            std::env::var_os(CHILD).is_some(),
-            "a volume is made only in a test's own mount namespace"
+        assert_eq!(
+            crate::test_children::alone_as(),
+            Some(crate::test_children::Setup::MountNamespace),
+            "a volume is made only in a test's own mount namespace (a `volume_test!`)"
         );
         let image = dir.join(format!("{name}.img"));
         // Sparse: what mkfs writes is all it takes. XFS wants 300 MiB.
@@ -346,5 +306,36 @@ pub(crate) fn tmpfs_shown(path: &Path) -> String {
                 &hex[20..]
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where a volume would be made, refused: the panic `Volume::make`
+    /// gives, or `None` if it made one.
+    fn refused_here() -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let made = std::panic::catch_unwind(|| Volume::make("ext4", dir.path(), "refused"));
+        made.err()
+            .map(|panic| panic.downcast_ref::<String>().cloned().unwrap_or_default())
+    }
+
+    /// In the process all the tests share, no volume is made.
+    #[test]
+    fn no_volume_is_made_in_the_shared_process() {
+        let said = refused_here().expect("a volume was made in the shared process");
+        assert!(said.contains("own mount namespace"), "{said}");
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// Alone in a child, but in the mount namespace of the test binary (and
+    /// with no death signal): no volume is made there either.
+    fn no_volume_is_made_alone_in_the_shared_mount_namespace(_alone) {
+        let said = refused_here().expect("a volume was made in the shared mount namespace");
+        assert!(said.contains("own mount namespace"), "{said}");
+    }
     }
 }

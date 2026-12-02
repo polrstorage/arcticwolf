@@ -207,26 +207,90 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn drain_with_timeout_fires_when_handler_is_stuck() {
-        // Model a handler that sleeps far longer than the ceiling. The drain
-        // must give up at ~the timeout, not wait for the handler.
-        let in_flight = InFlight::new();
-        let start = Instant::now();
-        let outcome = drain_with_timeout(
-            tokio::time::sleep(Duration::from_secs(60)),
-            Duration::from_secs(1),
-            &in_flight,
-        )
-        .await;
-        let elapsed = start.elapsed();
-        match outcome {
-            DrainOutcome::TimedOut(_) => {}
-            DrainOutcome::Completed(_) => panic!("a 60s handler must trip the 1s ceiling"),
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// A handler that sleeps far longer than the ceiling: the drain gives
+    /// up at the ceiling, not waiting for the handler, and says so in a
+    /// `warn` carrying the in-flight count.
+    fn drain_timeout_fires_and_warns_when_handler_is_stuck(alone) {
+        use std::io::Write;
+        use std::sync::Mutex;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        // A `MakeWriter` that appends every formatted log line into a shared
+        // buffer, so the test can assert the drain-timeout `warn!` was emitted.
+        #[derive(Clone)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
+        impl<'a> MakeWriter<'a> for CaptureWriter {
+            type Writer = CaptureWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CaptureWriter(buf.clone()))
+            .with_ansi(false)
+            .finish();
+        // Installed for the whole of a process of its own (see
+        // `crate::test_tracing`).
+        alone.install(subscriber);
+
+        // Model one stuck in-flight handler: hold an `InFlightGuard` so the shared
+        // counter reads 1, and stand in for the wedged handler with a 60s sleep
+        // bounded by a 1s ceiling. The runtime's clock is paused: it runs in
+        // virtual time and auto-advances to the next timer whenever the
+        // runtime is otherwise idle, so the 1s ceiling fires deterministically with
+        // no real wall-clock wait — removing the slow-CI flake risk the old
+        // `elapsed < 1500ms` assertion guarded against. (Fix 23)
+        let in_flight = Arc::new(InFlight::new());
+        let _guard = InFlightGuard::new(in_flight.clone());
+        assert_eq!(in_flight.load(), 1, "one live guard → in-flight count 1");
+
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a current-thread runtime")
+            .block_on(async {
+                drain_with_timeout(
+                    tokio::time::sleep(Duration::from_secs(60)),
+                    Duration::from_secs(1),
+                    &in_flight,
+                )
+                .await
+            });
+
         assert!(
-            elapsed < Duration::from_millis(1500),
-            "drain must abort at ~the 1s ceiling, not wait for the 60s handler; took {elapsed:?}",
+            matches!(outcome, DrainOutcome::TimedOut(_)),
+            "a 60s handler under a 1s ceiling must time out",
         );
+
+        let logs = String::from_utf8(buf.lock().unwrap_or_else(|p| p.into_inner()).clone())
+            .expect("captured logs are UTF-8");
+        assert!(
+            logs.contains("drain timeout exceeded"),
+            "the drain-timeout warn must be emitted; captured logs:\n{logs}",
+        );
+        // The warn must carry the aggregate in-flight count so operators see how
+        // much work was abandoned, not just that the ceiling fired. (Fix 9)
+        assert!(
+            logs.contains("in_flight=1"),
+            "the drain-timeout warn must report the non-zero in-flight count; captured logs:\n{logs}",
+        );
+    }
     }
 }

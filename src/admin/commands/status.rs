@@ -10,12 +10,12 @@ use crate::fsal::ExportRegistry;
 /// The reported ports come from [`AdminContext::server_metadata`], which is
 /// resolved after `bind(2)` — so a configured port of `0` (dynamic
 /// allocation) is reported as the concrete port in use. `log_level` is read
-/// live from the tracing reload handle, so it reflects any `log-level set`
+/// live from the tracing filter, so it reflects any `log-level set`
 /// applied since startup rather than the configured value.
 pub fn handle(context: &AdminContext) -> AdminResponse {
     let log_level = context
-        .log_reload
-        .with_current(|filter| filter.to_string())
+        .log_filter
+        .current()
         .unwrap_or_else(|_| "unknown".to_string());
     let data = json!({
         "daemon_version": env!("CARGO_PKG_VERSION"),
