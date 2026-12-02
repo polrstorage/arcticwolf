@@ -6,6 +6,10 @@
 const FHSIZE3 = 64;          /* Maximum file handle size */
 const MNTPATHLEN = 1024;     /* Maximum path length */
 const MNTNAMLEN = 255;       /* Maximum name length */
+/* The most auth flavors a MNT reply lists: the Linux client reads no
+ * more (fs/nfs/internal.h, NFS_MAX_SECFLAVORS). RFC 1813 gives none;
+ * every variable-length field has a maximum (tests/test_xdr_bounds.rs). */
+const MNT_MAXFLAVORS = 12;
 
 const MOUNT_PROGRAM = 100005;
 const MOUNT_V3 = 3;
@@ -41,7 +45,7 @@ enum mountstat3 {
  */
 struct mountres3_ok {
     fhandle3 fhandle;
-    int auth_flavors<>;  /* Supported authentication flavors */
+    int auth_flavors<MNT_MAXFLAVORS>;  /* Supported authentication flavors */
 };
 
 union mountres3 switch (mountstat3 fhs_status) {

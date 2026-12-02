@@ -12,6 +12,23 @@ const COOKIEVERFSIZE = 8;
 const CREATEVERFSIZE = 8;
 const WRITEVERFSIZE = 8;
 
+/*
+ * Every variable-length field has a maximum: the generated decoder
+ * reserves the length a request claims before it reads a byte, and
+ * refuses a claim above the maximum first (tests/test_xdr_bounds.rs
+ * fails on a field without one). The values and their basis are in
+ * src/limits.rs, which reads them from here.
+ *
+ * NFS3_MAXDATA: the most READ returns and WRITE writes, advertised as
+ * FSINFO rtmax and wtmax (nfsd: NFSSVC_MAXBLKSIZE).
+ * RPC_MAXRECORD: the longest record the server reads (rpc.x holds the
+ * same number; src/limits.rs fails the build if they differ). No field
+ * of a request can be longer than the record that carries it, so the
+ * fields RFC 1813 gives no maximum of their own are bounded by it.
+ */
+const NFS3_MAXDATA = 1048576;
+const RPC_MAXRECORD = 1052672;
+
 /* ===== Common Types ===== */
 
 typedef opaque fhandle3<FHSIZE3>;
@@ -19,8 +36,8 @@ typedef unsigned hyper uint64;
 typedef hyper int64;
 typedef unsigned int uint32;
 typedef int int32;
-typedef string filename3<>;
-typedef string nfspath3<>;
+typedef string filename3<RPC_MAXRECORD>;
+typedef string nfspath3<RPC_MAXRECORD>;
 typedef unsigned hyper fileid3;
 typedef unsigned hyper cookie3;
 typedef opaque cookieverf3[COOKIEVERFSIZE];
@@ -274,7 +291,7 @@ struct READ3resok {
     fattr3 file_attributes;
     uint32 count;
     bool eof;
-    opaque data<>;
+    opaque data<NFS3_MAXDATA>;
 };
 
 struct READ3resfail {
@@ -301,7 +318,7 @@ struct WRITE3args {
     uint64 offset;
     uint32 count;
     stable_how stable;
-    opaque data<>;
+    opaque data<RPC_MAXRECORD>;
 };
 
 struct WRITE3resok {

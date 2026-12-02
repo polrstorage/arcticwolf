@@ -8,6 +8,7 @@ compile_error!("Arctic Wolf NFS server only supports Linux");
 pub mod admin;
 pub mod config;
 pub mod fsal;
+pub mod limits;
 pub mod metrics;
 pub mod mount;
 pub mod nfs;
@@ -16,6 +17,8 @@ pub mod protocol;
 pub mod rpc;
 pub mod shutdown;
 pub mod startup;
+#[cfg(test)]
+pub(crate) mod test_allocations;
 #[cfg(test)]
 pub(crate) mod test_children;
 #[cfg(test)]
