@@ -110,9 +110,9 @@ pub async fn handle_setattr(
         sattrguard3::DONT_CHECK => None,
     };
 
-    // Who may set what, and the guard, in nfsd's order
-    // (`perm::check_setattr`). Its refusals carry the attributes as said
-    // above.
+    // Who may set what, and the guard, in nfsd's order; and the mode as
+    // the caller may set it (`perm::check_setattr`). Its refusals carry
+    // the attributes as said above.
     let who = super::access_check::identity_for(filesystem, &args.object.0, cred);
     let wanted = match super::perm::check_setattr(&before, &who, &wanted, guard) {
         Ok(wanted) => wanted,
@@ -1132,6 +1132,39 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o644);
     }
 
+    /// The owner of a file of a group it is not in sets a mode without its
+    /// set-gid bit, the rest as asked (`setattr_prepare`): 2755 is 0755 and
+    /// 6755 is 4755. In the group, by a supplementary gid, it keeps it.
+    #[tokio::test]
+    async fn a_setgid_bit_is_set_only_by_a_member_of_the_files_group() {
+        let (temp_dir, fs, file) = export_with_file(b"data", 0o755, 1000).await;
+        let path = temp_dir.path().join("file");
+        std::os::unix::fs::chown(&path, None, Some(4321)).unwrap();
+        let outsider = Credentials::sys(1000, 1000);
+        let member = Credentials::Sys {
+            uid: 1000,
+            gid: 1000,
+            gids: vec![4321],
+        };
+        for (caller, asked, set) in [
+            (&outsider, 0o2755, 0o0755),
+            (&outsider, 0o6755, 0o4755),
+            (&member, 0o2755, 0o2755),
+        ] {
+            let mode = sattr3 {
+                mode: set_mode3::SET_MODE(asked),
+                ..Default::default()
+            };
+            let reply = handle_setattr(1, &args(&file, mode, None), fs.as_ref(), caller)
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32, "{asked:o}");
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!(meta.mode() & 0o7777, set, "{asked:o} by {caller:?}");
+            assert_eq!((meta.uid(), meta.gid()), (1000, 4321));
+        }
+    }
+
     crate::test_children::alone_test! {
     crate::test_children::Setup::WithoutChown,
     /// A change that fails part-way, in a daemon without CAP_CHOWN: the
@@ -1177,6 +1210,64 @@ mod tests {
             assert_eq!(crate::fsal::applied(&error), Some(set));
         });
     }
+    }
+
+    /// The owner, outside the group of a set-gid file that is not
+    /// group-executable, changes its owner or its group with no mode: the
+    /// file loses its set-gid bit, as nfsd's `setattr_should_drop_sgid`
+    /// has it, and its set-uid bit, as any chown does. A member of the
+    /// group keeps the set-gid bit; a directory keeps it whoever asks.
+    #[tokio::test]
+    async fn a_new_owner_or_group_from_outside_the_group_drops_the_setgid_bit() {
+        let outsider = Credentials::sys(1000, 1000);
+        let member = Credentials::Sys {
+            uid: 1000,
+            gid: 1000,
+            gids: vec![4321],
+        };
+        let chown = sattr3 {
+            uid: set_uid3::SET_UID(1000),
+            ..Default::default()
+        };
+        let chgrp = sattr3 {
+            gid: set_gid3::SET_GID(1000),
+            ..Default::default()
+        };
+        for (caller, sattr, ends) in [
+            (&outsider, chown, 0o0745),
+            (&outsider, chgrp, 0o0745),
+            (&member, chown, 0o2745),
+        ] {
+            let (temp_dir, fs, file) = export_with_file(b"data", 0o6745, 1000).await;
+            let path = temp_dir.path().join("file");
+            std::os::unix::fs::chown(&path, None, Some(4321)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o6745)).unwrap();
+            let reply = handle_setattr(1, &args(&file, sattr, None), fs.as_ref(), caller)
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+            let mode = fs::metadata(&path).unwrap().mode() & 0o7777;
+            assert_eq!(mode, ends, "{sattr:?} by {caller:?}");
+        }
+
+        let temp_dir = TempDir::new().unwrap();
+        let dir = temp_dir.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::chown(&dir, Some(1000), Some(4321)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o2745)).unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let handle = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("dir"))
+            .await
+            .unwrap();
+        let reply = handle_setattr(1, &args(&handle, chgrp, None), fs.as_ref(), &outsider)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o2745);
     }
 
     /// A refusal by the kind of object, or by a read-only export, carries

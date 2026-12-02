@@ -89,7 +89,8 @@ pub async fn handle_mknod(
 
     // Extract file type and device numbers from union. The mode is the
     // one the caller sent, or 0 (`mode_for_new` says why).
-    let mode = super::access_check::mode_for_new(&sent);
+    let mode =
+        super::access_check::mode_for_new(filesystem, &args.where_dir.0, &dir_before, cred, &sent);
     let (file_type, rdev) = match &args.what {
         crate::protocol::v3::nfs::mknoddata3::NF3CHR(dev) => {
             debug!(

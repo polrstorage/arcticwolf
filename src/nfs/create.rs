@@ -99,7 +99,13 @@ pub async fn handle_create(
         super::access_check::owner_for_new(filesystem, &args.where_dir.0, &dir_before, cred);
     let created = match how {
         CreateHow::Unchecked(sent) | CreateHow::Guarded(sent) => {
-            let mode = super::access_check::mode_for_new(&sent);
+            let mode = super::access_check::mode_for_new(
+                filesystem,
+                &args.where_dir.0,
+                &dir_before,
+                cred,
+                &sent,
+            );
             filesystem
                 .create(&args.where_dir.0, &filename, mode, Some(owner))
                 .await
@@ -701,5 +707,52 @@ mod tests {
             .unwrap();
         assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_INVAL as i32);
         assert!(!temp_dir.path().join("never").exists());
+    }
+
+    /// A file asked to be group-executable and set-gid, in a set-gid
+    /// directory of a group the caller is not in, is made without the
+    /// set-gid bit, with the directory's group (`mode_strip_sgid`); a
+    /// member, by a supplementary gid, gets it.
+    #[tokio::test]
+    async fn a_new_file_takes_a_setgid_bit_only_from_a_member_of_the_group() {
+        use crate::fsal::Filesystem;
+        let (fs, temp_dir) = open_export();
+        let dir = temp_dir.path().join("shared");
+        fs::create_dir(&dir).unwrap();
+        chown(&dir, 0, 4321);
+        fs::set_permissions(&dir, PermissionsExt::from_mode(0o2777)).unwrap();
+        let shared = fs
+            .lookup(
+                &fs.root_file_handle(),
+                &crate::fsal::name::checked_lookup("shared"),
+            )
+            .await
+            .unwrap();
+        let member = Credentials::Sys {
+            uid: 2000,
+            gid: 2000,
+            gids: vec![4321],
+        };
+        for (name, caller, mode) in [
+            ("outsider", Credentials::sys(2000, 2000), 0o0755),
+            ("member", member, 0o2755),
+        ] {
+            let sent = sattr3 {
+                mode: set_mode3::SET_MODE(0o2755),
+                ..Default::default()
+            };
+            let reply = handle_create(
+                1,
+                &create_with(&shared, name, 1, sent),
+                fs.as_ref(),
+                &caller,
+            )
+            .await
+            .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32, "{name}");
+            let meta = fs::metadata(dir.join(name)).unwrap();
+            assert_eq!(meta.mode() & 0o7777, mode, "{name}");
+            assert_eq!((meta.uid(), meta.gid()), (2000, 4321), "{name}");
+        }
     }
 }
