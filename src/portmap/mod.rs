@@ -14,7 +14,7 @@ pub mod unset;
 
 use anyhow::{Result, anyhow};
 use bytes::BytesMut;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::protocol::v3::rpc::rpc_call_msg;
 pub use registry::Registry;
@@ -48,7 +48,7 @@ pub fn handle_portmap_call(
 
     // Verify this is actually a PORTMAP call
     if call.prog != PORTMAP_PROGRAM {
-        warn!(
+        debug!(
             "Expected PORTMAP program {}, got {}",
             PORTMAP_PROGRAM, call.prog
         );
@@ -61,7 +61,7 @@ pub fn handle_portmap_call(
 
     // Verify version 2
     if call.vers != PORTMAP_V2 {
-        warn!("Expected PORTMAP version {}, got {}", PORTMAP_V2, call.vers);
+        debug!("Expected PORTMAP version {}, got {}", PORTMAP_V2, call.vers);
         return Err(anyhow!(
             "Unsupported PORTMAP version: expected {}, got {}",
             PORTMAP_V2,
@@ -88,16 +88,46 @@ pub fn handle_portmap_call(
             getport::handle(call, args_data, registry)
         }
         procedures::DUMP => {
-            warn!("PORTMAP DUMP not yet implemented");
+            debug!("PORTMAP DUMP not yet implemented");
             Err(anyhow!("PORTMAP DUMP procedure not implemented"))
         }
         procedures::CALLIT => {
-            warn!("PORTMAP CALLIT not supported");
+            debug!("PORTMAP CALLIT not supported");
             Err(anyhow!("PORTMAP CALLIT procedure not supported"))
         }
         _ => {
-            warn!("Unknown PORTMAP procedure: {}", call.proc_);
+            debug!("Unknown PORTMAP procedure: {}", call.proc_);
             Err(anyhow!("Unknown PORTMAP procedure: {}", call.proc_))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::v3::rpc::RpcMessage;
+
+    fn call(vers: u32, proc_: u32) -> rpc_call_msg {
+        let mut bytes = Vec::new();
+        for word in [5u32, 0, 2, PORTMAP_PROGRAM, vers, proc_, 0, 0, 0, 0] {
+            bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        RpcMessage::deserialize_call(&bytes).unwrap()
+    }
+
+    /// Calls it does not serve are errors, each saying which; logged at
+    /// debug only, so a flood of them is no flood of log lines.
+    #[test]
+    fn calls_it_does_not_serve_are_errors() {
+        let registry = Registry::new();
+        let error = |vers, proc_| {
+            handle_portmap_call(&call(vers, proc_), &[], &registry)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error(3, 0).contains("Unsupported PORTMAP version"));
+        assert!(error(2, procedures::DUMP).contains("DUMP procedure not implemented"));
+        assert!(error(2, procedures::CALLIT).contains("CALLIT procedure not supported"));
+        assert!(error(2, 9).contains("Unknown PORTMAP procedure"));
     }
 }

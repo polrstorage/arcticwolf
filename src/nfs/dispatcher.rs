@@ -10,7 +10,7 @@
 
 use anyhow::{Result, anyhow};
 use bytes::BytesMut;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::fsal::NfsBackend;
 use crate::metrics::Metrics;
@@ -57,7 +57,7 @@ pub async fn dispatch(
 
     // Verify NFS version
     if call.vers != 3 {
-        warn!("Unsupported NFS version: {}", call.vers);
+        debug!("Unsupported NFS version: {}", call.vers);
         return Err(anyhow!("NFS version {} not supported", call.vers));
     }
 
@@ -171,7 +171,7 @@ pub async fn dispatch(
             commit::handle_commit(xid, args_data, backend, cred).await
         }
         _ => {
-            warn!("Unknown NFS procedure: {}", procedure);
+            debug!("Unknown NFS procedure: {}", procedure);
             create_notsupp_response(xid)
         }
     };

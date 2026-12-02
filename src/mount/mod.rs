@@ -14,7 +14,7 @@ pub mod umnt;
 
 use anyhow::{Result, anyhow};
 use bytes::BytesMut;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::fsal::ExportRegistry;
 use crate::protocol::v3::rpc::rpc_call_msg;
@@ -54,7 +54,7 @@ pub async fn handle_mount_call(
     );
 
     if call.prog != MOUNT_PROGRAM {
-        warn!(
+        debug!(
             "Expected MOUNT program {}, got {}",
             MOUNT_PROGRAM, call.prog
         );
@@ -66,7 +66,7 @@ pub async fn handle_mount_call(
     }
 
     if call.vers != MOUNT_V3 {
-        warn!("Expected MOUNT version {}, got {}", MOUNT_V3, call.vers);
+        debug!("Expected MOUNT version {}, got {}", MOUNT_V3, call.vers);
         return Err(anyhow!(
             "Unsupported MOUNT version: expected {}, got {}",
             MOUNT_V3,
@@ -92,16 +92,79 @@ pub async fn handle_mount_call(
             export::handle(call, registry)
         }
         procedures::DUMP => {
-            warn!("MOUNT DUMP not yet implemented");
+            debug!("MOUNT DUMP not yet implemented");
             Err(anyhow!("MOUNT DUMP procedure not implemented"))
         }
         procedures::UMNTALL => {
-            warn!("MOUNT UMNTALL not yet implemented");
+            debug!("MOUNT UMNTALL not yet implemented");
             Err(anyhow!("MOUNT UMNTALL procedure not implemented"))
         }
         _ => {
-            warn!("Unknown MOUNT procedure: {}", call.proc_);
+            debug!("Unknown MOUNT procedure: {}", call.proc_);
             Err(anyhow!("Unknown MOUNT procedure: {}", call.proc_))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsal::BackendConfig;
+    use crate::protocol::v3::rpc::RpcMessage;
+
+    fn call(prog: u32, vers: u32, proc_: u32) -> rpc_call_msg {
+        let mut bytes = Vec::new();
+        for word in [5u32, 0, 2, prog, vers, proc_, 0, 0, 0, 0] {
+            bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        RpcMessage::deserialize_call(&bytes).unwrap()
+    }
+
+    /// What the dispatcher answers a call it does not serve: an error,
+    /// which the server answers as a call it cannot decode; logged at
+    /// debug only, so a flood of them is no flood of log lines.
+    #[tokio::test]
+    async fn calls_it_does_not_serve_are_errors_and_null_is_answered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = BackendConfig::Local {
+            path: tmp.path().to_path_buf(),
+        }
+        .create_filesystem(1)
+        .unwrap();
+        let error = |prog, vers, proc_| {
+            let fs = &fs;
+            async move {
+                let result = handle_mount_call(&call(prog, vers, proc_), &[], fs.as_ref()).await;
+                result.unwrap_err().to_string()
+            }
+        };
+        assert!(error(100003, 3, 0).await.contains("Wrong program"));
+        assert!(
+            error(MOUNT_PROGRAM, 1, 0)
+                .await
+                .contains("Unsupported MOUNT version")
+        );
+        let dump = error(MOUNT_PROGRAM, 3, procedures::DUMP).await;
+        assert!(dump.contains("DUMP procedure not implemented"), "{dump}");
+        let umntall = error(MOUNT_PROGRAM, 3, procedures::UMNTALL).await;
+        assert!(
+            umntall.contains("UMNTALL procedure not implemented"),
+            "{umntall}"
+        );
+        assert!(
+            error(MOUNT_PROGRAM, 3, 9)
+                .await
+                .contains("Unknown MOUNT procedure")
+        );
+
+        let null = handle_mount_call(&call(MOUNT_PROGRAM, 3, 0), &[], fs.as_ref()).await;
+        assert_eq!(&null.unwrap()[..8], &[0, 0, 0, 5, 0, 0, 0, 1]);
+        // UMNT is answered even when its path does not decode (a debug
+        // line, not an info line, for it).
+        let umnt = call(MOUNT_PROGRAM, 3, procedures::UMNT);
+        for args in [&[0u8, 0, 0, 1][..], &[0, 0, 0, 1, b'/', 0, 0, 0][..]] {
+            let reply = handle_mount_call(&umnt, args, fs.as_ref()).await.unwrap();
+            assert_eq!(&reply[..8], &[0, 0, 0, 5, 0, 0, 0, 1], "{args:?}");
         }
     }
 }
