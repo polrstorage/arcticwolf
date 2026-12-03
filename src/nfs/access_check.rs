@@ -29,8 +29,8 @@
 // whatever the export allows.
 
 use crate::fsal::{
-    Caller, Durable, EntryName, ExportRegistry, FileAttributes, FileHandle, LookupName, NfsBackend,
-    Requires, SetAttributes,
+    Caller, Durable, EntryName, ExportRegistry, FileAttributes, FileHandle, FileType, LookupName,
+    NfsBackend, Requires, SetAttributes,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 use crate::rpc::auth::Credentials;
@@ -378,22 +378,149 @@ pub async fn check_sticky(
     name: &EntryName,
     cred: &Credentials,
 ) -> Result<(), nfsstat3> {
-    if dir_attrs.mode & 0o1000 == 0 {
-        return Ok(());
-    }
     let who = identity_for(backend, dir_handle, cred);
-    if who.is_superuser() || dir_attrs.uid == who.uid {
+    if !sticky_needs_entry(dir_attrs, &who) {
         return Ok(());
     }
+    let entry = entry_attrs(backend, dir_handle, name).await;
+    sticky_rule(dir_attrs, entry.as_ref(), &who)
+}
+
+/// Whether [`sticky_rule`] has to see the entry: in a sticky directory,
+/// for a caller who is neither the superuser nor the directory's owner.
+pub fn sticky_needs_entry(dir_attrs: &FileAttributes, who: &Identity) -> bool {
+    dir_attrs.mode & 0o1000 != 0 && !who.is_superuser() && dir_attrs.uid != who.uid
+}
+
+/// [`check_sticky`]'s rule, given the entry's attributes: `None` for one
+/// that was not looked up (the rule does not need it) or could not be.
+pub fn sticky_rule(
+    dir_attrs: &FileAttributes,
+    entry: Option<&FileAttributes>,
+    who: &Identity,
+) -> Result<(), nfsstat3> {
+    match entry {
+        Some(attrs) if sticky_needs_entry(dir_attrs, who) && attrs.uid != who.uid => {
+            Err(nfsstat3::NFS3ERR_PERM)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The attributes of the entry `name` of `dir`, or `None` where it cannot
+/// be looked up (the backend's own call then answers for it).
+pub async fn entry_attrs(
+    backend: &dyn NfsBackend,
+    dir: &FileHandle,
+    name: &EntryName,
+) -> Option<FileAttributes> {
     let entry = LookupName::Entry(name.clone());
-    let Ok(child) = backend.lookup(dir_handle, &entry).await else {
+    let handle = backend.lookup(dir, &entry).await.ok()?;
+    backend.getattr(&handle).await.ok()
+}
+
+/// One end of a RENAME: the directory's handle, its attributes (as
+/// [`require`] fetched them) and the entry's name.
+pub struct RenameEnd<'a> {
+    pub dir: &'a FileHandle,
+    pub attrs: &'a FileAttributes,
+    pub name: &'a EntryName,
+}
+
+/// RENAME of a directory to another parent needs write permission on the
+/// directory moved, whose `..` changes: `NFS3ERR_ACCES` otherwise. This is
+/// Linux's rule (fs/namei.c, `vfs_rename`: "If we are going to change the
+/// parent - check write permissions, we'll need to flip '..'", an
+/// `inode_permission(source, MAY_WRITE)` when `new_dir != old_dir` and the
+/// source is a directory), which nfsd reaches by running `vfs_rename`
+/// with the caller's credentials (fs/nfsd/vfs.c, `nfsd_rename`), EACCES
+/// becoming `nfserr_acces`. RFC 1813 3.3.14 does not say it.
+///
+/// When the kernel asks it: only when the parents differ (compared here
+/// as objects, by filesystem and file id, as the kernel compares inodes),
+/// only for a directory, and never for the target, which only an exchange
+/// (`RENAME_EXCHANGE`, which NFSv3 has not) checks. What nfsd answers
+/// first, in its order, and how this check stands with each:
+///
+/// - both parents' write and search permission (`fh_verify`), then
+///   NFS3ERR_XDEV for two exports (`nfsd_rename`): the handler's gates,
+///   before this check;
+/// - the source moved into its own subtree, EINVAL, and the target an
+///   ancestor of the source, ENOTEMPTY (`lock_rename`'s trap, before
+///   `vfs_rename`): telling either needs a walk up the tree, which this
+///   check does not make. The one corner it tells without a walk, a
+///   target that is the source's own parent, is left to the backend's
+///   rename(2); a deeper ancestor, and the subtree, are answered
+///   NFS3ERR_ACCES where nfsd answers NFS3ERR_NOTEMPTY and NFS3ERR_INVAL;
+/// - `may_delete` of the source and of an existing target: the sticky
+///   rule (the handler's [`check_sticky`], before this check), then
+///   EPERM for an append-only parent or an append-only or immutable
+///   source or target, which this check does not read (it answers
+///   NFS3ERR_ACCES there for a source the caller may not write), then
+///   ENOTDIR for a target that is no directory, which it leaves to the
+///   backend's rename(2).
+///
+/// The caller is the identity the export leaves it ([`identity_for`]): an
+/// unsquashed root passes, as the kernel's `CAP_DAC_OVERRIDE` does; a
+/// squashed one is the anonymous id, which needs the bit like anyone.
+///
+/// What it is, and is not: a check the server makes before a rename the
+/// daemon then makes by name (only the creating procedures act as the
+/// caller, [`caller_for_new`]). So a caller who may write both parents
+/// can put another directory under the name between the check and the
+/// rename; before this check there was none at all. It reads the mode
+/// bits alone: an ACL that grants write is refused, and one that denies
+/// it is let through. A source that cannot be looked up passes, and the
+/// rename then fails. The structural answer is to make the rename as the
+/// caller (`src/fsal/local/handles/as_caller.rs`), where the kernel
+/// judges the sticky rule, write permission and ACLs at once, in its own
+/// order: planned with the other procedures that still run as the daemon.
+///
+/// Its cost: within one directory, or for an unsquashed root, nothing.
+/// Across directories, the source's lookup and getattr, which the handler
+/// makes once for this check and the sticky rule (`moved`); and the
+/// target's, only for a directory the caller may not write.
+pub async fn check_moved_directory(
+    backend: &dyn NfsBackend,
+    from: RenameEnd<'_>,
+    to: RenameEnd<'_>,
+    moved: Option<&FileAttributes>,
+    who: &Identity,
+) -> Result<(), nfsstat3> {
+    if !moved_needs_entry(from.attrs, to.attrs, who) {
+        return Ok(());
+    }
+    let Some(moved) = moved else {
         return Ok(());
     };
-    match backend.getattr(&child).await {
-        Ok(attrs) if attrs.uid == who.uid => Ok(()),
-        Ok(_) => Err(nfsstat3::NFS3ERR_PERM),
-        Err(_) => Ok(()),
+    if moved.ftype != FileType::Directory {
+        return Ok(());
     }
+    if perm::permit(moved, who, Requires::Directory, perm::WRITE).is_ok() {
+        return Ok(());
+    }
+    // Refused: unless the kernel would answer for the target first.
+    if let Some(target) = entry_attrs(backend, to.dir, to.name).await
+        && (target.ftype != FileType::Directory || same_object(&target, from.attrs))
+    {
+        return Ok(());
+    }
+    Err(nfsstat3::NFS3ERR_ACCES)
+}
+
+/// Whether [`check_moved_directory`] has to see the entry moved: for a
+/// rename to another parent by a caller who is not the superuser (who
+/// may write any directory, as the kernel's `CAP_DAC_OVERRIDE` lets it).
+/// The RENAME handler looks the entry up once, for this and for
+/// [`sticky_rule`].
+pub fn moved_needs_entry(from: &FileAttributes, to: &FileAttributes, who: &Identity) -> bool {
+    !same_object(from, to) && !who.is_superuser()
+}
+
+/// Whether two attributes are of one object: the same filesystem and file
+/// id, as the kernel compares inodes.
+fn same_object(a: &FileAttributes, b: &FileAttributes) -> bool {
+    (a.fsid, a.fileid) == (b.fsid, b.fileid)
 }
 
 #[cfg(test)]

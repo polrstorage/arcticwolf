@@ -1171,6 +1171,18 @@ impl LocalFilesystem {
         *self.pinned_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
+    /// From now on, count each object [`pin`](Self::pin) takes hold of:
+    /// how many a handler makes the backend take, for a test of what a
+    /// handler looks up.
+    pub(crate) fn count_pins(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&count);
+        self.when_pinned(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        count
+    }
+
     fn just_pinned(&self, object: ObjectId) {
         if let Some(hook) = self.pinned_hook.lock().unwrap().as_mut() {
             hook(object);

@@ -361,6 +361,18 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
       exit 1
       ;;
   esac
+
+  # A directory the user may not write cannot be moved to another parent
+  # (its `..` would change), only renamed where it is. The client leaves
+  # write permission on a directory to the server (fs/nfs/dir.c,
+  # `nfs_permission`), so the refusal is the server's.
+  sudo mkdir -m 0777 "${d}/from" "${d}/to"
+  sudo mkdir -m 0755 "${d}/from/theirs"
+  # rename(2) itself: mv could fall back to copying.
+  local rename='import os, sys; os.rename(sys.argv[1], sys.argv[2])'
+  must_fail as_user python3 -c "${rename}" "${d}/from/theirs" "${d}/to/theirs"
+  test -d "${d}/from/theirs" && test ! -e "${d}/to/theirs"
+  as_user python3 -c "${rename}" "${d}/from/theirs" "${d}/from/renamed"
   echo "permission checks behave as expected on /data"
 
   # What SETATTR sets, and the attributes the client is sent back, as a
