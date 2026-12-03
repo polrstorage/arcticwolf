@@ -135,6 +135,23 @@ cmd_verify() {
   sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/backup" /mnt/nfs_backup
   ls -la /mnt/nfs_backup/
 
+  # A mount that names no rsize or wsize reads and writes FSINFO's rtpref
+  # and wtpref at a time (fs/nfs/client.c, `nfs_server_set_fsinfo`), which
+  # are the maxima, 1 MiB: the most a Linux client asks for as well
+  # (NFS_MAX_FILE_IO_SIZE).
+  log "Verify a mount without rsize/wsize transfers 1 MiB at a time"
+  local mount_opts
+  mount_opts=$(awk '$2 == "/mnt/nfs_data" { print $4 }' /proc/mounts)
+  echo "${mount_opts}"
+  case ",${mount_opts}," in
+    *,rsize=1048576,*) ;;
+    *) echo "FAILURE: /mnt/nfs_data does not have rsize=1048576" >&2; exit 1 ;;
+  esac
+  case ",${mount_opts}," in
+    *,wsize=1048576,*) ;;
+    *) echo "FAILURE: /mnt/nfs_data does not have wsize=1048576" >&2; exit 1 ;;
+  esac
+
   # Files written through /data must not show up in /backup — the
   # multi-export router dispatches by the uid prefix in each file
   # handle, so /data and /backup own disjoint trees even though they
