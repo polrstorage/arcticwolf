@@ -235,6 +235,18 @@ impl Volume {
         self.mounted = false;
     }
 
+    /// Mount it again with the mount options `options` (`-o`): it has to
+    /// be unmounted ([`unmount`](Self::unmount)).
+    pub(crate) fn mount_with(&mut self, options: &str) {
+        Self::run(
+            Command::new("mount")
+                .args(["-t", self.kind, "-o", options])
+                .arg(&self.device.node)
+                .arg(&self.at),
+        );
+        self.mounted = true;
+    }
+
     /// The UUID `blkid` reads from the image.
     pub(crate) fn blkid(&self) -> String {
         Self::run(

@@ -70,6 +70,11 @@ pub(crate) enum Setup {
     /// (`setpriv --inh-caps -fowner --bounding-set -fowner`): a daemon
     /// that may not change the mode of an object it does not own.
     WithoutFowner,
+    /// It runs as root without `CAP_DAC_OVERRIDE`, which it cannot get
+    /// back (`setpriv --inh-caps -dac_override --bounding-set
+    /// -dac_override`): a daemon whose capabilities were trimmed, for
+    /// which root is refused what a file's mode refuses.
+    WithoutDacOverride,
     /// It runs as root and keeps its capabilities whatever uid it takes
     /// (`setpriv --securebits +no_setuid_fixup`): a daemon the kernel
     /// would check nothing for while it acts as a client.
@@ -255,6 +260,18 @@ fn spawn(test: &str, setup: Setup, env: &[(&str, &OsStr)]) -> Output {
             ["--inh-caps", "-fowner", "--bounding-set", "-fowner", "--"]
                 .map(OsStr::new)
                 .to_vec(),
+        ),
+        Setup::WithoutDacOverride => (
+            OsStr::new("setpriv"),
+            [
+                "--inh-caps",
+                "-dac_override",
+                "--bounding-set",
+                "-dac_override",
+                "--",
+            ]
+            .map(OsStr::new)
+            .to_vec(),
         ),
         Setup::KeepsCapabilities => (
             OsStr::new("setpriv"),
