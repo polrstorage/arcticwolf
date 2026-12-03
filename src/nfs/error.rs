@@ -53,6 +53,62 @@ pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
     }
 }
 
+/// The status of a creating procedure (CREATE, MKDIR, SYMLINK, MKNOD)
+/// whose backend call failed with one of the errors the filesystem
+/// answers the caller that makes an object, by the error itself and never
+/// by the words around it; `None` for any other failure, which each
+/// handler answers as it did. The statuses are nfsd's (`nfserrno`,
+/// fs/nfsd/vfs.c), which are RFC 1813's where it lists them for these
+/// procedures:
+///
+/// - a change made and not synced: the status of the sync's error
+///   ([`not_synced_status`]);
+/// - `ENAMETOOLONG`: NFS3ERR_NAMETOOLONG ([`too_long`]);
+/// - `EPERM`: NFS3ERR_PERM (a device node asked by anyone but the
+///   superuser; an immutable directory). Rust gives it the kind of
+///   `EACCES`, so it is told by its number
+///   ([`crate::fsal::not_permitted`]);
+/// - `EACCES`: NFS3ERR_ACCES (the caller may not add an entry to the
+///   directory: its mode, or an ACL the handler's gate does not read);
+/// - `EDQUOT`: NFS3ERR_DQUOT (the caller's quota, which the object is
+///   charged to);
+/// - `ENOSPC`: NFS3ERR_NOSPC; `EROFS`: NFS3ERR_ROFS;
+/// - `EMLINK`: NFS3ERR_MLINK (a directory that can take no more
+///   subdirectories; RFC 1813 does not list it for MKDIR, nfsd answers it);
+/// - `ENOMEM`: NFS3ERR_JUKEBOX, "the client should wait and then try the
+///   request with a new RPC transaction ID" (RFC 1813 2.6): the kernel had
+///   no memory for the call, or for the caller's credentials it is made
+///   with, which is how nfsd answers its own `nfsd_setuser` failing so
+///   (fs/nfsd/auth.c; `nfserrno`).
+///
+/// These are the errors a creating call can answer once it is made as the
+/// caller. The mapping is not complete: any other failure falls to each
+/// handler's own, and CREATE's, MKDIR's and MKNOD's still choose by the
+/// words of the error, so that a name the client chose (a file called
+/// "Read-only") can pick the status of an error outside this list. Making
+/// every handler answer by the error is issue #28.
+pub(crate) fn creating_error_status(e: &anyhow::Error) -> Option<nfsstat3> {
+    if let Some(status) = not_synced_status(e).or_else(|| too_long(e)) {
+        return Some(status);
+    }
+    if crate::fsal::not_permitted(e) {
+        return Some(nfsstat3::NFS3ERR_PERM);
+    }
+    let kind = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind)?;
+    match kind {
+        ErrorKind::PermissionDenied
+        | ErrorKind::QuotaExceeded
+        | ErrorKind::StorageFull
+        | ErrorKind::ReadOnlyFilesystem
+        | ErrorKind::TooManyLinks => Some(status_for_kind(kind)),
+        ErrorKind::OutOfMemory => Some(nfsstat3::NFS3ERR_JUKEBOX),
+        _ => None,
+    }
+}
+
 /// The NFSv3 status that stands for an OS error of `kind`.
 pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
     match kind {
@@ -475,6 +531,51 @@ mod tests {
         assert_eq!(
             setattr_error_status(&anyhow::anyhow!("no OS error")),
             nfsstat3::NFS3ERR_IO
+        );
+    }
+
+    /// The errors a creating call answers its caller are answered by the
+    /// error, whatever is said around it; any other failure is left to
+    /// the handler.
+    #[test]
+    fn a_creating_calls_refusal_is_answered_by_its_error() {
+        let failed = |errno: i32| {
+            anyhow::Error::from(std::io::Error::from_raw_os_error(errno))
+                .context("No space left, Read-only, Permission denied: \"a name\"")
+        };
+        for (errno, status) in [
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::EDQUOT, nfsstat3::NFS3ERR_DQUOT),
+            (libc::ENOSPC, nfsstat3::NFS3ERR_NOSPC),
+            (libc::EROFS, nfsstat3::NFS3ERR_ROFS),
+            (libc::EMLINK, nfsstat3::NFS3ERR_MLINK),
+            (libc::ENAMETOOLONG, nfsstat3::NFS3ERR_NAMETOOLONG),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+        ] {
+            assert_eq!(
+                creating_error_status(&failed(errno)),
+                Some(status),
+                "{errno}"
+            );
+        }
+        for errno in [
+            libc::EIO,
+            libc::EEXIST,
+            libc::ENOENT,
+            libc::ENOTDIR,
+            libc::EINVAL,
+        ] {
+            assert_eq!(creating_error_status(&failed(errno)), None, "{errno}");
+        }
+        let no_os_error = anyhow::anyhow!("Permission denied, they say");
+        assert_eq!(creating_error_status(&no_os_error), None);
+        // A change made and not synced is answered by the sync's error.
+        let not_synced = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EIO))
+            .context(crate::fsal::NotSynced("CREATE".to_string()));
+        assert_eq!(
+            creating_error_status(&not_synced),
+            Some(nfsstat3::NFS3ERR_IO)
         );
     }
 }

@@ -78,6 +78,8 @@ type After = (Op, Box<dyn FnOnce() + Send>);
 enum Fault {
     /// With an OS error of this kind.
     Os(ErrorKind),
+    /// With the OS error of this number, as a system call fails.
+    Errno(i32),
     /// With an OS error of this kind, having set these attributes first
     /// (a SETATTR that failed part of the way: [`super::Applied`]).
     Partly(ErrorKind, SetAttributes),
@@ -124,6 +126,13 @@ impl<B> FaultyBackend<B> {
         self.faults.lock().unwrap().insert(op, Fault::Os(kind));
     }
 
+    /// From now on `op` fails with the OS error `errno` (`libc::EPERM`
+    /// and the like), as the system call it makes would: for what is told
+    /// by the number and not by the kind (EPERM from EACCES).
+    pub fn fail_with(&self, op: Op, errno: i32) {
+        self.faults.lock().unwrap().insert(op, Fault::Errno(errno));
+    }
+
     /// From now on `op` fails with an OS error of `kind`, saying it had
     /// set `set` before it failed ([`super::applied`]), as a SETATTR that
     /// fails part of the way does.
@@ -157,6 +166,10 @@ impl<B> FaultyBackend<B> {
         match self.faults.lock().unwrap().get(&op) {
             Some(Fault::Os(kind)) => Err(anyhow::Error::from(std::io::Error::from(*kind))
                 .context(format!("injected failure of {op:?}"))),
+            Some(Fault::Errno(errno)) => Err(anyhow::Error::from(
+                std::io::Error::from_raw_os_error(*errno),
+            )
+            .context(format!("injected failure of {op:?}"))),
             Some(Fault::Partly(kind, set)) => Err(anyhow::Error::from(std::io::Error::from(*kind))
                 .context(super::Applied(*set))
                 .context(format!("injected failure of {op:?}"))),

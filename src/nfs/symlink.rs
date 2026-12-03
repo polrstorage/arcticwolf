@@ -182,7 +182,7 @@ pub async fn handle_symlink(
             // the message holds the name and the link text, which are the
             // client's to choose. A name that is taken is NFS3ERR_EXIST
             // whatever the link was to hold.
-            let status = super::error::too_long(&e)
+            let status = super::error::creating_error_status(&e)
                 .unwrap_or_else(|| super::error::backend_error_status(&e));
 
             // Get parent directory attributes for failure case
@@ -403,6 +403,47 @@ mod tests {
         assert_eq!(status_of(&reply.unwrap()), nfsstat3::NFS3_OK as i32);
         let stored = std::fs::read_link(root.path().join("link")).unwrap();
         assert_eq!(stored.as_os_str().len(), 4095);
+    }
+
+    /// What the filesystem refuses the caller that makes the object with
+    /// is answered by its error: each errno the creating call can answer,
+    /// from a backend made to fail with it, gets the status nfsd gives it
+    /// (`nfserrno`, fs/nfsd/vfs.c), whatever the error's words; and a
+    /// handle that names no directory is NFS3ERR_NOTDIR before the
+    /// backend is asked.
+    #[tokio::test]
+    async fn what_the_filesystem_refuses_a_symlink_with_is_answered_by_its_error() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("file"), b"x").unwrap();
+        let fs = LocalFilesystem::new(temp.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let root = fs.root_file_handle();
+        let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
+        let fs = FaultyBackend::new(fs);
+        // What the filesystem answers the caller that makes the object,
+        // and one it has no status of its own for.
+        let refusals = [
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::EDQUOT, nfsstat3::NFS3ERR_DQUOT),
+            (libc::ENOSPC, nfsstat3::NFS3ERR_NOSPC),
+            (libc::EROFS, nfsstat3::NFS3ERR_ROFS),
+            (libc::ENAMETOOLONG, nfsstat3::NFS3ERR_NAMETOOLONG),
+            (libc::EMLINK, nfsstat3::NFS3ERR_MLINK),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
+        ];
+        for (errno, status) in refusals {
+            fs.fail_with(Op::Symlink, errno);
+            let args = symlink_args(&root, "new", "anywhere");
+            let reply = handle_symlink(1, &args, &fs, &Credentials::root()).await;
+            assert_eq!(status_of(&reply.unwrap()), status as i32, "{errno}");
+        }
+        let args = symlink_args(&file, "new", "anywhere");
+        let reply = handle_symlink(1, &args, &fs, &Credentials::root()).await;
+        assert_eq!(status_of(&reply.unwrap()), nfsstat3::NFS3ERR_NOTDIR as i32);
+        assert!(std::fs::symlink_metadata(temp.path().join("new")).is_err());
     }
 
     /// A new link gets the times it was sent, its own and not its
