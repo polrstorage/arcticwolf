@@ -23,9 +23,11 @@ use crate::protocol::v3::nfs::nfsstat3;
 /// The status of a change the backend made and could not sync
 /// (`fsal::NotSynced`): the status of its sync's OS error, as nfsd answers
 /// `nfserrno` of its commit's error (fs/nfsd/vfs.c): NFS3ERR_NOSPC,
-/// NFS3ERR_ROFS, NFS3ERR_DQUOT, or NFS3ERR_IO for EIO and what has no
-/// status of its own. By the error's type, never its words: every handler
-/// of a modifying procedure asks this first of a backend error.
+/// NFS3ERR_ROFS, NFS3ERR_DQUOT, NFS3ERR_JUKEBOX for ENOMEM
+/// ([`status_for_kind`] says what that means for a change already made),
+/// or NFS3ERR_IO for EIO and what has no status of its own. By the
+/// error's type, never its words: every handler of a modifying procedure
+/// asks this first of a backend error.
 pub(crate) fn not_synced_status(e: &anyhow::Error) -> Option<nfsstat3> {
     crate::fsal::not_synced(e).map(status_for_kind)
 }
@@ -36,6 +38,62 @@ pub(crate) fn backend_error_status(e: &anyhow::Error) -> nfsstat3 {
         .map_or(nfsstat3::NFS3ERR_IO, |io_err| {
             status_for_kind(io_err.kind())
         })
+}
+
+/// The status of the OS error a backend call failed with, the first in
+/// the error's chain: the one mapping from an OS error to a status, which
+/// the procedures that answer by the error share, each saying where it
+/// calls this what it answers otherwise ([`io_error_status`],
+/// [`creating_error_status`]). `None` for a failure that carries no OS
+/// error. The statuses are nfsd's (`nfserrno`, fs/nfsd/vfs.c):
+///
+/// - `EPERM`: NFS3ERR_PERM. Rust gives it the kind of `EACCES`, so it is
+///   told by its number ([`crate::fsal::not_permitted`]);
+/// - `EOPNOTSUPP`: NFS3ERR_NOTSUPP, which MKNOD answers for a filesystem
+///   that does not make such a node. Here and not in [`status_for_kind`],
+///   which REMOVE, RMDIR, LINK, SYMLINK and SETATTR also answer by, and
+///   answer NFS3ERR_IO for it;
+/// - any other: the status of its kind ([`status_for_kind`]).
+pub(crate) fn os_error_status(e: &anyhow::Error) -> Option<nfsstat3> {
+    if crate::fsal::not_permitted(e) {
+        return Some(nfsstat3::NFS3ERR_PERM);
+    }
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .map(|io_err| match io_err.kind() {
+            ErrorKind::Unsupported => nfsstat3::NFS3ERR_NOTSUPP,
+            kind => status_for_kind(kind),
+        })
+}
+
+/// The status of a READ, a WRITE or a COMMIT the backend failed: by the
+/// type of its error and the OS error in it, never its words.
+///
+/// - A handle that reaches no object: [`handle_status`].
+/// - Any other: the status of the OS error the call failed with
+///   ([`os_error_status`]), as nfsd answers `nfserrno` of what
+///   `vfs_iter_write` or `vfs_iter_read` gave it (`nfsd_vfs_write`,
+///   fs/nfsd/vfs.c): a `pwrite` refused ENOSPC is NFS3ERR_NOSPC, EDQUOT
+///   NFS3ERR_DQUOT, EFBIG NFS3ERR_FBIG, EROFS NFS3ERR_ROFS, EACCES
+///   NFS3ERR_ACCES, EPERM (a file made immutable) NFS3ERR_PERM, ENOMEM
+///   NFS3ERR_JUKEBOX; EIO, and what has no status of its own, NFS3ERR_IO.
+///   A change made and not synced (a WRITE asked to be stable, a COMMIT)
+///   carries its sync's error, and is answered by that.
+///
+/// What these three answer otherwise than the one mapping: they take no
+/// name, so what is not found is what the handle names, NFS3ERR_STALE and
+/// not NFS3ERR_NOENT; RFC 1813 lists NFS3ERR_NOTSUPP for none of them, so
+/// an EOPNOTSUPP is NFS3ERR_IO; and so is a failure with no OS error in
+/// it.
+pub(crate) fn io_error_status(e: &anyhow::Error) -> nfsstat3 {
+    if let Some(status) = handle_status(e) {
+        return status;
+    }
+    match os_error_status(e) {
+        Some(nfsstat3::NFS3ERR_NOENT) => nfsstat3::NFS3ERR_STALE,
+        Some(nfsstat3::NFS3ERR_NOTSUPP) | None => nfsstat3::NFS3ERR_IO,
+        Some(status) => status,
+    }
 }
 
 /// The status for a change of attributes the backend could not make
@@ -91,22 +149,20 @@ pub(crate) fn creating_error_status(e: &anyhow::Error) -> Option<nfsstat3> {
     if let Some(status) = not_synced_status(e).or_else(|| too_long(e)) {
         return Some(status);
     }
-    if crate::fsal::not_permitted(e) {
-        return Some(nfsstat3::NFS3ERR_PERM);
-    }
-    let kind = e
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .map(std::io::Error::kind)?;
-    match kind {
-        ErrorKind::PermissionDenied
-        | ErrorKind::QuotaExceeded
-        | ErrorKind::StorageFull
-        | ErrorKind::ReadOnlyFilesystem
-        | ErrorKind::TooManyLinks => Some(status_for_kind(kind)),
-        ErrorKind::OutOfMemory => Some(nfsstat3::NFS3ERR_JUKEBOX),
-        _ => None,
-    }
+    // Of the one mapping ([`os_error_status`]), the statuses listed
+    // above; an error that has another is the handler's to answer.
+    os_error_status(e).filter(|status| {
+        matches!(
+            status,
+            nfsstat3::NFS3ERR_PERM
+                | nfsstat3::NFS3ERR_ACCES
+                | nfsstat3::NFS3ERR_DQUOT
+                | nfsstat3::NFS3ERR_NOSPC
+                | nfsstat3::NFS3ERR_ROFS
+                | nfsstat3::NFS3ERR_MLINK
+                | nfsstat3::NFS3ERR_JUKEBOX
+        )
+    })
 }
 
 /// The NFSv3 status that stands for an OS error of `kind`.
@@ -127,6 +183,15 @@ pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
         ErrorKind::DirectoryNotEmpty => nfsstat3::NFS3ERR_NOTEMPTY,
         ErrorKind::QuotaExceeded => nfsstat3::NFS3ERR_DQUOT,
         ErrorKind::StaleNetworkFileHandle => nfsstat3::NFS3ERR_STALE,
+        // "The client should wait and then try the request with a new
+        // RPC transaction ID" (RFC 1813 2.6): the kernel had no memory
+        // for the call. RFC 1813 lists NFS3ERR_JUKEBOX for no procedure;
+        // this is nfsd's reading (`nfserrno` gives ENOMEM
+        // `nfserr_jukebox`, fs/nfsd/vfs.c), and it holds wherever this
+        // mapping reaches: also for a change that was made and whose
+        // sync failed for want of memory, which the client then asks for
+        // again though it is made, as it does of nfsd.
+        ErrorKind::OutOfMemory => nfsstat3::NFS3ERR_JUKEBOX,
         _ => nfsstat3::NFS3ERR_IO,
     }
 }
@@ -330,6 +395,46 @@ mod tests {
     use super::*;
     use crate::protocol::v3::nfs::nfsstat3;
 
+    /// READ, WRITE and COMMIT answer a backend's failure by what it is: a
+    /// change made and not synced by its sync's error, whatever the words
+    /// around it; a handle that reaches nothing as one; an OS error by its
+    /// kind, a missing object being the handle's, and so stale.
+    #[test]
+    fn an_io_failure_is_answered_by_what_it_is_and_never_by_its_words() {
+        use crate::fsal::{HandleError, NotSynced};
+        let os = |kind: ErrorKind| anyhow::Error::from(std::io::Error::from(kind));
+        let words = "not found, Permission denied, No space, Read-only";
+        for (error, status) in [
+            (os(ErrorKind::StorageFull), nfsstat3::NFS3ERR_NOSPC),
+            (os(ErrorKind::QuotaExceeded), nfsstat3::NFS3ERR_DQUOT),
+            (os(ErrorKind::FileTooLarge), nfsstat3::NFS3ERR_FBIG),
+            (os(ErrorKind::NotFound), nfsstat3::NFS3ERR_STALE),
+            (os(ErrorKind::OutOfMemory), nfsstat3::NFS3ERR_JUKEBOX),
+            (
+                anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EPERM)),
+                nfsstat3::NFS3ERR_PERM,
+            ),
+            (
+                anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EACCES)),
+                nfsstat3::NFS3ERR_ACCES,
+            ),
+            (os(ErrorKind::Other), nfsstat3::NFS3ERR_IO),
+            (os(ErrorKind::Unsupported), nfsstat3::NFS3ERR_IO),
+            (anyhow::anyhow!("no OS error at all"), nfsstat3::NFS3ERR_IO),
+            (
+                os(ErrorKind::StorageFull).context(NotSynced("a write".into())),
+                nfsstat3::NFS3ERR_NOSPC,
+            ),
+            (
+                anyhow::Error::new(HandleError::malformed("too short")),
+                nfsstat3::NFS3ERR_BADHANDLE,
+            ),
+        ] {
+            let error = error.context(words);
+            assert_eq!(io_error_status(&error), status, "{error:#}");
+        }
+    }
+
     #[test]
     fn every_os_error_kind_has_its_status() {
         let expected = [
@@ -348,6 +453,7 @@ mod tests {
             (ErrorKind::DirectoryNotEmpty, nfsstat3::NFS3ERR_NOTEMPTY),
             (ErrorKind::QuotaExceeded, nfsstat3::NFS3ERR_DQUOT),
             (ErrorKind::StaleNetworkFileHandle, nfsstat3::NFS3ERR_STALE),
+            (ErrorKind::OutOfMemory, nfsstat3::NFS3ERR_JUKEBOX),
             // No status of their own: a failing disk, an interrupted call.
             (ErrorKind::Other, nfsstat3::NFS3ERR_IO),
             (ErrorKind::Interrupted, nfsstat3::NFS3ERR_IO),

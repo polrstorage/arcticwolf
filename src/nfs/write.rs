@@ -86,23 +86,10 @@ pub async fn handle_write(
         Ok(written) => written,
         Err(e) => {
             debug!("WRITE failed: {}", e);
-            // Return appropriate NFS error
-            let error_status = if e.to_string().contains("not found")
-                || e.to_string().contains("Invalid handle")
-            {
-                nfsstat3::NFS3ERR_STALE
-            } else if e.to_string().contains("Not a file") {
-                nfsstat3::NFS3ERR_ISDIR
-            } else if e.to_string().contains("Permission denied") {
-                nfsstat3::NFS3ERR_ACCES
-            } else if e.to_string().contains("No space") {
-                nfsstat3::NFS3ERR_NOSPC
-            } else if e.to_string().contains("Read-only") {
-                nfsstat3::NFS3ERR_ROFS
-            } else {
-                nfsstat3::NFS3ERR_IO
-            };
-            let error_status = super::error::not_synced_status(&e).unwrap_or(error_status);
+            // By the kind of the error the write, or its sync, failed
+            // with: a full filesystem is NFS3ERR_NOSPC, a quota
+            // NFS3ERR_DQUOT, the filesystem's own limit NFS3ERR_FBIG.
+            let error_status = super::error::io_error_status(&e);
 
             let res_data = NfsMessage::create_write_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
@@ -447,6 +434,36 @@ mod tests {
         assert_eq!(status_and_count(&reply), (nfsstat3::NFS3_OK as i32, max));
         let written = fs::metadata(temp_dir.path().join("file")).unwrap().len();
         assert_eq!(written, u64::from(max));
+    }
+
+    /// A WRITE the backend fails is answered by the kind of the OS error
+    /// it failed with, as nfsd answers `nfserrno` of its write's error:
+    /// the `pwrite` of a full filesystem, of a user over quota, past the
+    /// largest file the filesystem holds, on a device that fails; a
+    /// filesystem gone read-only, a file the daemon may not open; and a
+    /// file that is gone, which is the handle's to answer for.
+    #[tokio::test]
+    async fn a_write_the_backend_fails_is_answered_by_the_kind_of_its_error() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use std::io::ErrorKind;
+        let (_temp_dir, fs, file) = export_with_file(b"abc").await;
+        let backend = FaultyBackend::new(*fs);
+        for (kind, status) in [
+            (ErrorKind::StorageFull, nfsstat3::NFS3ERR_NOSPC),
+            (ErrorKind::QuotaExceeded, nfsstat3::NFS3ERR_DQUOT),
+            (ErrorKind::FileTooLarge, nfsstat3::NFS3ERR_FBIG),
+            (ErrorKind::Other, nfsstat3::NFS3ERR_IO),
+            (ErrorKind::ReadOnlyFilesystem, nfsstat3::NFS3ERR_ROFS),
+            (ErrorKind::PermissionDenied, nfsstat3::NFS3ERR_ACCES),
+            (ErrorKind::NotFound, nfsstat3::NFS3ERR_STALE),
+        ] {
+            backend.fail(Op::Write, kind);
+            let args = write_args(file.clone(), 0, 4, b"WXYZ".to_vec());
+            let reply = handle_write(1, &args, &backend, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_and_count(&reply).0, status as i32, "{kind:?}");
+        }
     }
 
     /// A write that would end past maxfilesize (FSINFO,

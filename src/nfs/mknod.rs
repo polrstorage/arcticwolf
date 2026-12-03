@@ -325,12 +325,9 @@ fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
         return status;
     }
     // A filesystem that does not make such a node (EOPNOTSUPP), as nfsd's
-    // `nfserrno` answers it: by the error's kind, not its words.
-    let kind = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .map(std::io::Error::kind);
-    if kind == Some(std::io::ErrorKind::Unsupported) {
+    // `nfserrno` answers it: by the error, not its words, through the one
+    // mapping from an OS error to a status.
+    if super::error::os_error_status(error) == Some(nfsstat3::NFS3ERR_NOTSUPP) {
         return nfsstat3::NFS3ERR_NOTSUPP;
     }
     let error_msg = error.to_string().to_lowercase();
