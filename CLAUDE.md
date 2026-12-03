@@ -26,6 +26,7 @@ make lint     # Run clippy + rustfmt (Earthly)
 make verify   # lint + test + ci/nfstest.sh on a Linux host: one verdict per stage
 make guards   # what the current change does to the checks themselves
 make mutants  # changes to the code that no unit test would notice
+make measure  # what READ, WRITE and COMMIT cost (a measurement, not a check)
 make nfstest  # DEPRECATED: NFS integration test on Apple `container`
 ```
 
@@ -265,9 +266,13 @@ What clients' handles survive:
 
 - `max_connections` — how many connections all listeners hold together.
   Default: worked out at startup and printed:
-  min((descriptor limit − descriptors open − 8) / 5 − 8,
+  min((descriptor limit − descriptors open − files kept open − 8) / 5 − 8,
   memory / 2 / `CONNECTION_MEMORY`), the soft limit raised to the hard one
-  first (warned of when it cannot be). An export added at run time lowers
+  first (warned of when it cannot be). The files kept open are a quarter
+  of the descriptor limit, at most 4096 (see "WRITE's `stable`" below):
+  counted as taken from the start, so a full table never takes a
+  descriptor a connection was counted on. At 1024 descriptors that is 256
+  files and 140 connections. An export added at run time lowers
   it, and is refused only when the result would be below the connections
   open. A value above what memory allows is warned of.
 
@@ -343,11 +348,14 @@ goes out, as RFC 1813 has every modifying procedure ("when a data
 modifying procedure returns to the client, the client can assume that the
 operation has completed and any modified data associated with the request
 is now on stable storage", 1.6; 4.7). The server syncs the objects Linux
-nfsd commits (`commit_metadata`, fs/nfsd/vfs.c), and each WRITE is synced
-as it is written (answered FILE_SYNC). There is no `async`: nfsd's export
-option of that name (exports(5): it "allows the NFS server to violate the
-NFS protocol and reply to requests before any changes made by that request
-have been committed to stable storage") is deliberately not offered.
+nfsd commits (`commit_metadata`, fs/nfsd/vfs.c). The one answer made
+before a sync is the one the protocol has for it: a WRITE the client sent
+UNSTABLE, answered UNSTABLE (next section). There is no `async`: nfsd's
+export option of that name (exports(5): it "allows the NFS server to
+violate the NFS protocol and reply to requests before any changes made by
+that request have been committed to stable storage") is deliberately not
+offered, and no answer can say more than was done (`Durable`, `Written`,
+`src/fsal/durable.rs`).
 
 Syncs made before the reply:
 
@@ -361,7 +369,8 @@ Syncs made before the reply:
 | RENAME | 2 fsyncs, both directories (1 within one directory) |
 | LINK | 2 fsyncs, the directory then the file; of a link, FIFO or device: 1 `syncfs` |
 | SETATTR | 1 fsync of the object; of a link, FIFO or device: 1 `syncfs` |
-| WRITE, COMMIT | 1 fsync of the file |
+| WRITE sent FILE_SYNC or DATA_SYNC, COMMIT | 1 fsync of the file |
+| WRITE sent UNSTABLE | none |
 
 After its syncs, every change takes two size changes of an unnamed file
 the export holds in its root (`src/fsal/durable.rs`, `Canary`), which fail
@@ -402,12 +411,13 @@ the superuser sends with one) is another matter: nothing narrower than a
 `syncfs` reached it on XFS and btrfs (`src/fsal/local/handles/calls.rs`
 says what was tried). A `syncfs` writes out everything dirty on the
 filesystem, whoever wrote it. Any client that may change such an object
-can ask for that once per request, and nothing bounds how often. So
-**put each export on a filesystem of its own**: there, every WRITE is
-already synced and a `syncfs` finds little else to write. On a
+can ask for that once per request, and nothing bounds how often. What a
+`syncfs` writes out includes what the export's own clients wrote UNSTABLE
+and have not committed. So **put each export on a filesystem of its
+own**: there a `syncfs` finds only its own clients' data to write. On a
 filesystem shared with other writers, every such request makes their
-dirty data be written out, at the rate the clients choose, and waits for
-it.
+dirty data be written out too, at the rate the clients choose, and waits
+for it.
 
 Measured through the handlers (in review; Linux 7.0 and 6.8 Lima VMs,
 320 MiB images on loop devices, a debug build, medians of 25): with
@@ -528,6 +538,141 @@ same caller; a front end maps what it is sent (a principal, `owner` as
 `name@domain`) to the numbers first. The other procedures still act as
 the server and check the caller themselves (`src/nfs/perm.rs`); they can
 follow, one system call at a time.
+
+### WRITE's `stable`, the write verifier, and the files kept open
+
+WRITE honours `stable` (RFC 1813 3.3.7). Sent UNSTABLE, the data goes into
+the file's cache and the reply says UNSTABLE: no sync, and no lock another
+writer waits for. Sent FILE_SYNC or DATA_SYNC, the file is fsynced before
+the reply, which says FILE_SYNC for both (the RFC lets a server implement
+DATA_SYNC as FILE_SYNC and answer more than was asked; NFS-Ganesha does
+the same; nfsd syncs the range written and answers what was asked; the
+Linux client never sends DATA_SYNC). COMMIT fsyncs the whole file,
+whatever range it names.
+
+**The write verifier.** One for each filesystem exported (not for the
+server, as nfsd has one for a network namespace: a dead or read-only
+filesystem, where every sync fails, would otherwise change everybody's
+verifier with every request). Two exports of one filesystem share it, by
+the filesystem's identity (two btrfs subvolumes are one filesystem). It is
+drawn from `getrandom` when the first export on that filesystem is built,
+so it differs from every earlier run's, and changes whenever any sync of
+anything on that filesystem fails: an fsync of a file or directory, a
+`syncfs`, the canary or the witness. A client that wrote UNSTABLE before
+the failure then sees another verifier at its COMMIT and writes again. An
+UNSTABLE WRITE answers the verifier read before its data went in; a COMMIT
+the one read after its sync.
+
+**The files kept open.** READ, WRITE and COMMIT go through a descriptor
+kept for the file (`src/fsal/local/handles/open_files.rs`): one an object,
+opened as the server, by the object's identity, at most a quarter of the
+descriptor limit and at most 4096. The rule it keeps: a descriptor that
+data went through unsynced is fsynced before it is ever closed, and if
+that fsync fails the verifier changes (the kernel reports a failed
+writeback to the descriptors that were open when it happened, once each;
+one opened later may never hear of it). And it is synced where it is, as
+the file's descriptor in the table, which it leaves only with nothing
+unsynced and in no request's hands: a COMMIT that comes meanwhile finds
+that descriptor and waits for its sync, where one that had to open the
+file anew would be told nothing and could answer the verifier of before.
+nfsd closes its cached files a few seconds after their last use, unsynced
+data or not (v6.12: `nfsd_file_free`, fs/nfsd/filecache.c, which looks
+once for an error as it closes).
+
+**A stable WRITE and somebody else's sync.** A descriptor that is kept is
+synced by more than one request, and is told of a failed writeback once.
+So a WRITE sent FILE_SYNC could have its data lost in a sync that is not
+its own (a COMMIT, another stable WRITE, the sweep, a file giving its
+place), which is told in its place, and then get 0 from its own fsync. The
+server counts the failed syncs of each descriptor, reads the count before
+a stable WRITE's data goes in and again after the WRITE's own sync, and
+answers NFS3ERR_IO when it moved (`fsal::durable::SyncsFailed`; nfsd's
+`since` in `nfsd_vfs_write`). The type a FILE_SYNC answer is made from
+cannot be had without that comparison. The Linux client does not send
+such a write again by itself: its application is told at its next `fsync`
+or `close`. An UNSTABLE WRITE needs no such guard: the failure changed
+the verifier, which its client compares.
+
+**Statuses.** A READ, WRITE or COMMIT the filesystem refuses is answered
+by the kind of the error: a full filesystem NFS3ERR_NOSPC, a quota
+NFS3ERR_DQUOT, the filesystem's largest file NFS3ERR_FBIG, a filesystem
+gone read-only NFS3ERR_ROFS, a failing device NFS3ERR_IO.
+
+What follows for an operator:
+
+- A file a client wrote and never committed is synced by the server
+  30 to 35 seconds after its last use (a sweep every 5 seconds), and a
+  file open for writing is closed then. Until it is closed nobody can
+  `execve` it on the server (ETXTBSY).
+- A file removed through the server is let go at once, its unsynced data
+  dropped unwritten. One removed behind the server's back keeps its
+  blocks until the next sweep.
+- `exports remove` syncs and closes the export's files, one after another
+  on one thread; its filesystem can be unmounted once those syncs and its
+  requests are done. A file that a request was using at that moment is
+  closed by the next sweep.
+- At shutdown what is unsynced is synced within the drain timeout. Nothing
+  depends on it: a server that starts again answers another verifier, and
+  its clients write again what they had not committed.
+- A WRITE of a file that cannot be kept (every place in a request's hands)
+  is synced and answered FILE_SYNC whatever was asked.
+- A WRITE still runs as the server, through a descriptor the server
+  opened: the set-user-ID and set-group-ID bits of a file stay when
+  someone who is not its owner writes to it, where the kernel clears them
+  for such a writer of its own. Not changed here: it is tracked as
+  polrstorage/arcticwolf#55, the next change to the write path.
+
+Measured through the handlers (`make measure`; Linux 6.8 Lima VM, 4
+processors, nothing else running in it or in the host's other VM; no
+socket; ext4, XFS and btrfs on loop devices on the VM's virtio disk,
+through the build container's overlay). What is measured is the tests'
+build, optimized as a release is, with the tests' record of changes and
+syncs switched off: no request makes a system call the server would not
+(`src/measure.rs` says what is left). Three runs of this tree and three
+of the one before this change, when every WRITE was synced whatever it
+asked, taken in turn in one session; the least and the most of all runs
+and filesystems:
+
+- a READ of 4 KiB: 0.08 to 0.11 ms, against 0.10 to 0.14 ms before. In
+  each pair of runs it took about three quarters of what it took before;
+- a WRITE of 4 KiB sent UNSTABLE: 0.09 to 0.11 ms, against 0.26 to
+  1.57 ms before, when it was synced;
+- a WRITE of 4 KiB sent FILE_SYNC: 0.20 to 0.76 ms, against 0.26 to
+  0.75 ms before: the disk's time, and alike;
+- 256 MiB written in order, 1 MiB a WRITE: 0.15 to 0.44 s sent UNSTABLE
+  with one COMMIT at the end, against 0.28 to 0.87 s before; sent
+  FILE_SYNC 0.24 to 0.92 s, against 0.29 to 1.33 s before: alike.
+
+The VM's own speed moves by a quarter from one session to the next, also
+for requests that wait for no disk (the READ before this change took 0.11
+to 0.13 ms in an earlier session, this tree's 0.08 to 0.09), so what
+holds from one day to another is the ratio taken within a session, not
+the times.
+
+In system calls a request (strace of the same, ext4; before this change in
+brackets where it differs):
+
+| request | `open_by_handle_at` | `openat` | `statx` | data | sync | `close` |
+|---------|----|----|----|----|----|----|
+| READ | 2 (3) | 0 (1) | 3 | `pread64` | | 2 (4) |
+| WRITE sent UNSTABLE | 2 (4) | 0 (1) | 3 (4) | `pwrite64` | none (`fsync`, 2 `ftruncate`) | 2 (5) |
+| WRITE sent FILE_SYNC | 2 (4) | 0 (1) | 3 (4) | `pwrite64` | `fsync`, 2 `ftruncate` | 2 (5) |
+| REMOVE | 3 | 2 | 5 (4) | `unlinkat` | `fsync`, 2 `ftruncate` | 5 |
+| RENAME | 5 | 3 | 6 | `renameat` | `fsync`, 2 `ftruncate` | 7 |
+| RENAME onto a name that is taken | 5 | 3 | 8 (7) | `renameat` | `fsync`, 2 `ftruncate` | 8 |
+
+The two `ftruncate` are the canary's. REMOVE, and RENAME onto a name that
+is taken, ask the entry that lost its name once more whether that was its
+last (the one `statx` more), to let go of the descriptor kept for it.
+
+**For NFSv4.** The verifier and its rules carry over as they are (WRITE4
+and COMMIT4 answer a `verifier4`), and the guard of a stable WRITE has to
+hold for WRITE4 the same. An entry of the table is where an open's state
+would hang, which changes two things: an entry held by a stateid cannot
+give its place, so NFSv4's opens need a count of their own against the
+bound; and a file whose last name goes while a client has it open cannot
+be let go unsynced, where the server keeps such a file readable until the
+last CLOSE, as a Unix server does.
 
 ### The umask the daemon is started under is ignored
 
