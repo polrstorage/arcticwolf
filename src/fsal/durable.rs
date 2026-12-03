@@ -953,7 +953,22 @@ pub(crate) mod record {
     static EVENTS: Mutex<Vec<Done>> = Mutex::new(Vec::new());
     static FAILING: Mutex<Vec<(Identity, i32)>> = Mutex::new(Vec::new());
 
+    /// Whether the record is switched off ([`quiet`]).
+    static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// From now on, in this process, nothing is recorded and no sync is
+    /// made to fail: no object is asked for its identity, which is a
+    /// `statx(2)` for each change and two for each sync. For what
+    /// measures the cost of a request (`crate::measure`), which runs in a
+    /// process of its own.
+    pub(crate) fn quiet() {
+        QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn identity(file: &fs::File) -> Option<Identity> {
+        if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
     }
 

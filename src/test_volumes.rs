@@ -161,12 +161,29 @@ impl Volume {
 
     /// A fresh `kind` filesystem in `dir`, named `name`, mounted.
     pub(crate) fn make(kind: &'static str, dir: &Path, name: &str) -> Self {
-        Self::make_with(kind, dir, name, &[])
+        Self::make_sized(kind, dir, name, 320, &[])
     }
 
     /// [`make`](Self::make), with `mkfs` given to the filesystem's `mkfs`
     /// besides.
     pub(crate) fn make_with(kind: &'static str, dir: &Path, name: &str, mkfs: &[&str]) -> Self {
+        Self::make_sized(kind, dir, name, 320, mkfs)
+    }
+
+    /// [`make`](Self::make), on an image of `megabytes`.
+    pub(crate) fn make_of(kind: &'static str, dir: &Path, name: &str, megabytes: u64) -> Self {
+        Self::make_sized(kind, dir, name, megabytes, &[])
+    }
+
+    /// A fresh `kind` filesystem on an image of `megabytes` in `dir`, made
+    /// with `mkfs` given to its `mkfs` besides, named `name`, mounted.
+    fn make_sized(
+        kind: &'static str,
+        dir: &Path,
+        name: &str,
+        megabytes: u64,
+        mkfs: &[&str],
+    ) -> Self {
         assert_eq!(
             crate::test_children::alone_as(),
             Some(crate::test_children::Setup::MountNamespace),
@@ -176,7 +193,7 @@ impl Volume {
         // Sparse: what mkfs writes is all it takes. XFS wants 300 MiB.
         fs::File::create(&image)
             .unwrap()
-            .set_len(320 << 20)
+            .set_len(megabytes << 20)
             .unwrap();
         let quiet: &[&str] = match kind {
             "ext4" => &["-q", "-F"],
