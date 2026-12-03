@@ -11,6 +11,17 @@
 // (`commit_metadata` in fs/nfsd/vfs.c), unless an export is `async`, which
 // this server does not offer.
 //
+// One procedure may answer before its change is on stable storage, when
+// the client asks for that: a WRITE sent `stable` UNSTABLE, which the
+// client keeps a copy of until a COMMIT, or a WRITE asked to be stable,
+// has put it there (RFC 1813 3.3.7, 3.3.21; "The write verifier" below).
+// Its answer is a [`Written`], which says how far the data got and is made
+// in two ways only: from a [`Synced`], like a `Durable`, or from the write
+// verifier as it was before the data went in, by the one function that
+// writes without syncing (`local::handles::open_files`). nfsd's `async`
+// export option, which answers a change as stable when it is not, has no
+// counterpart: a `Written` cannot say more than was done.
+//
 // So every modifying method of [`Filesystem`](super::Filesystem) answers
 // with a [`Durable`]: its result, which a backend can only make from a
 // [`Synced`], and a [`Synced`] only comes from a sync that worked, on a
@@ -175,6 +186,30 @@ impl WriteVerifier {
     fn change(&self) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// The write verifier as it was before data went into a file unsynced:
+/// what the answer of that write is made from ([`Written::unsynced`]). It
+/// is asked for with the write, so the verifier is read before the data
+/// goes in; one read long before is as good (an older verifier only makes
+/// a client write again).
+#[derive(Debug)]
+#[must_use = "the verifier read before a write is what its answer carries"]
+pub struct Before(Verifier);
+
+/// How far a write is asked to get before it is answered, and how far one
+/// got: NFSv3's `stable_how` (RFC 1813 3.3.7) and NFSv4's `stable_how4`
+/// (RFC 8881 18.32), weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stability {
+    /// In the server's cache: on stable storage once a COMMIT, or a
+    /// stable write of the file, has answered the same write verifier.
+    Unstable,
+    /// The data on stable storage, and what of the file's metadata it
+    /// takes to read the data back.
+    DataSync,
+    /// The data and all the file's metadata on stable storage.
+    FileSync,
 }
 
 /// The write verifier as it was at one moment: what a WRITE or a COMMIT
@@ -403,10 +438,13 @@ impl Durable<Verifier> {
     }
 }
 
-/// What a WRITE answers: how many bytes went in, and the write verifier.
-/// Made only from the sync that put them on stable storage
-/// ([`synced`](Self::synced)), so that, like a [`Durable`], it cannot
-/// answer what no sync has reached.
+/// What a WRITE answers: how many bytes went in, how far they got, and the
+/// write verifier. Made from the sync that put them on stable storage
+/// ([`synced`](Self::synced)), like a [`Durable`], or, for bytes that are
+/// in the server's cache and no further, from the verifier as it was
+/// before they went in ([`unsynced`](Self::unsynced)): it cannot say that
+/// a sync was made which was not, nor answer unsynced data with a verifier
+/// read after it was written.
 #[derive(Debug)]
 #[cfg_attr(
     not(test),
@@ -414,6 +452,7 @@ impl Durable<Verifier> {
 )]
 pub struct Written {
     count: u32,
+    committed: Stability,
     verifier: Verifier,
 }
 
@@ -427,8 +466,27 @@ impl Written {
     pub(super) fn synced(count: u32, synced: WriteSynced) -> Self {
         Self {
             count,
+            committed: Stability::FileSync,
             verifier: synced.0,
         }
+    }
+
+    /// `count` bytes written into the server's cache and not synced
+    /// ([`Stability::Unstable`]), answered with the verifier as it was
+    /// `before` they went in. Named in one place, the function that writes
+    /// them (`local::handles::open_files`; `tests/test_architecture.rs`
+    /// holds it there).
+    pub(super) fn unsynced(count: u32, before: Before) -> Self {
+        Self {
+            count,
+            committed: Stability::Unstable,
+            verifier: before.0,
+        }
+    }
+
+    /// How far the bytes got: never less than was done, and never more.
+    pub fn committed(&self) -> Stability {
+        self.committed
     }
 
     /// How many bytes were written.
@@ -481,8 +539,46 @@ pub fn not_synced(error: &anyhow::Error) -> Option<io::ErrorKind> {
 #[must_use = "a sync that answered is confirmed before a change is answered from it"]
 pub struct Answered(());
 
+thread_local! {
+    /// Whether this thread is one that may wait for a disk ([`waiting`]).
+    static MAY_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `work`, done on this thread as one that may wait for a disk: a thread
+/// of the blocking pool (the local backend runs every call there), or one
+/// started to sync. A sync can take as long as the device does, and a
+/// thread that runs the server's tasks must never make one: whoever has
+/// something to sync and is not on such a thread ([`may_wait`]) hands it
+/// to one.
+pub(super) fn waiting<T>(work: impl FnOnce() -> T) -> T {
+    let was = MAY_WAIT.replace(true);
+    let done = work();
+    MAY_WAIT.set(was);
+    done
+}
+
+/// Whether this thread may wait for a disk: whether it is inside
+/// [`waiting`].
+pub(super) fn may_wait() -> bool {
+    MAY_WAIT.get()
+}
+
+/// For tests: fail the test when a sync is made on a thread that runs a
+/// runtime's tasks. Such a thread is in a runtime and not inside
+/// [`waiting`]; a thread that is in no runtime (a test's own, one started
+/// to sync) may wait as it likes.
+#[cfg(test)]
+fn never_on_a_worker() {
+    assert!(
+        may_wait() || tokio::runtime::Handle::try_current().is_err(),
+        "a sync on a thread that runs the runtime's tasks"
+    );
+}
+
 /// `fsync(2)` of `file` ([`Canary::fsync`]).
 fn fsync(file: &fs::File) -> io::Result<Answered> {
+    #[cfg(test)]
+    never_on_a_worker();
     #[cfg(test)]
     record::refuse(file)?;
     file.sync_all()?;
@@ -493,6 +589,8 @@ fn fsync(file: &fs::File) -> io::Result<Answered> {
 
 /// `syncfs(2)` of the filesystem `file` is on ([`Canary::syncfs`]).
 fn syncfs(file: &fs::File) -> io::Result<Answered> {
+    #[cfg(test)]
+    never_on_a_worker();
     #[cfg(test)]
     record::refuse(file)?;
     rustix::fs::syncfs(file)?;
@@ -604,6 +702,10 @@ pub struct Canary {
     file: std::sync::Mutex<Option<fs::File>>,
     /// The write verifier of the filesystem the export is on.
     verifier: Arc<WriteVerifier>,
+    /// For tests: what to do, once, between a failure and the change of
+    /// the verifier it makes.
+    #[cfg(test)]
+    before_change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// The extended attribute the witness asks to remove, which nobody is
@@ -618,7 +720,16 @@ impl Canary {
             dir,
             file: std::sync::Mutex::new(None),
             verifier,
+            #[cfg(test)]
+            before_change: Mutex::new(None),
         }
+    }
+
+    /// For tests: the next failure does `hook` before it changes the
+    /// write verifier, on the thread that was told of it.
+    #[cfg(test)]
+    pub(crate) fn before_the_next_change(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_change.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// `fsync(2)` of `file`: its data and its metadata, and for a
@@ -638,10 +749,29 @@ impl Canary {
         self.seen(syncfs(file))
     }
 
+    /// The write verifier as it is now, for a write that is about to put
+    /// data into a file without syncing it.
+    pub(super) fn before_write(&self) -> Before {
+        Before(self.verifier.now())
+    }
+
+    /// For tests: the write verifier as it is now.
+    #[cfg(test)]
+    pub(crate) fn verifier_now(&self) -> Verifier {
+        self.verifier.now()
+    }
+
     /// `done`, what a sync or its confirmation came to: a failure changes
     /// the write verifier before anyone is told of it.
     fn seen<T>(&self, done: io::Result<T>) -> io::Result<T> {
         if done.is_err() {
+            #[cfg(test)]
+            {
+                let hook = self.before_change.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             self.verifier.change();
         }
         done
@@ -806,7 +936,10 @@ pub(crate) mod record {
     /// The identity of an object: `(st_dev, st_ino)`.
     pub(crate) type Identity = (u64, u64);
 
-    static EVENTS: Mutex<Vec<(Identity, Event)>> = Mutex::new(Vec::new());
+    /// What was done, to what, and on which thread.
+    type Done = (Identity, Event, std::thread::ThreadId);
+
+    static EVENTS: Mutex<Vec<Done>> = Mutex::new(Vec::new());
     static FAILING: Mutex<Vec<(Identity, i32)>> = Mutex::new(Vec::new());
 
     fn identity(file: &fs::File) -> Option<Identity> {
@@ -814,10 +947,11 @@ pub(crate) mod record {
     }
 
     fn push(id: Identity, event: Event) {
-        EVENTS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((id, event));
+        EVENTS.lock().unwrap_or_else(PoisonError::into_inner).push((
+            id,
+            event,
+            std::thread::current().id(),
+        ));
     }
 
     /// Note a sync of `file` that worked.
@@ -896,8 +1030,21 @@ pub(crate) mod record {
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .skip(mark)
-            .filter(|(id, _)| among.contains(id))
-            .copied()
+            .filter(|(id, _, _)| among.contains(id))
+            .map(|(id, event, _)| (*id, *event))
+            .collect()
+    }
+
+    /// The threads that synced the objects `among` since `mark`, one for
+    /// each sync that worked, in order.
+    pub(crate) fn synced_on(mark: usize, among: &[Identity]) -> Vec<std::thread::ThreadId> {
+        EVENTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .skip(mark)
+            .filter(|(id, event, _)| among.contains(id) && matches!(event, Event::Synced(_)))
+            .map(|(_, _, thread)| *thread)
             .collect()
     }
 
@@ -981,6 +1128,37 @@ mod tests {
             seen.iter().map(|v| v.bytes()).collect::<Vec<_>>(),
             [7u64, 8, 9].map(u64::to_be_bytes)
         );
+    }
+
+    /// A sync made on a thread that runs a runtime's tasks fails the test
+    /// that made it, whichever test that is: every sync goes through
+    /// here. This is the check itself, seen to fire.
+    #[tokio::test]
+    #[should_panic(expected = "a sync on a thread that runs the runtime's tasks")]
+    async fn a_sync_on_a_thread_that_runs_tasks_fails_the_test() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::File::open(dir.path()).unwrap();
+        let canary = Canary::in_dir(held(root.as_fd()), verifier());
+        let _ = canary.fsync(&root);
+    }
+
+    /// The same sync where it belongs: on a thread that may wait for a
+    /// disk, as the blocking pool's are made (`waiting`), and on a thread
+    /// that is in no runtime.
+    #[tokio::test]
+    async fn a_sync_may_be_made_where_a_thread_may_wait() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = Arc::new(fs::File::open(dir.path()).unwrap());
+        let canary = Arc::new(Canary::in_dir(held(root.as_fd()), verifier()));
+        assert!(!super::may_wait());
+        let (file, on_pool) = (Arc::clone(&root), Arc::clone(&canary));
+        let synced = tokio::task::spawn_blocking(move || {
+            super::waiting(|| (super::may_wait(), on_pool.fsync(&file).is_ok()))
+        });
+        assert_eq!(synced.await.unwrap(), (true, true));
+        let synced = std::thread::spawn(move || (super::may_wait(), canary.fsync(&root).is_ok()));
+        assert_eq!(synced.join().unwrap(), (false, true));
+        assert!(!super::may_wait());
     }
 
     /// A filesystem has one verifier, whoever asks, and two filesystems

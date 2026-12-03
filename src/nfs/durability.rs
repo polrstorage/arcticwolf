@@ -20,7 +20,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use crate::fsal::durable::record;
+    use crate::fsal::durable::{Event, record};
     use crate::fsal::name::checked_lookup;
     use crate::fsal::{FileHandle, Filesystem, HandleKey, LocalFilesystem, NfsBackend};
     use crate::metrics::Metrics;
@@ -249,6 +249,61 @@ mod tests {
         let again = LocalFilesystem::new(&stage.root, 1, HandleKey::for_test()).unwrap();
         let restarted = commit_verifier(&reply(&again, 21, &commit).await);
         assert!(restarted != written && restarted != after);
+    }
+
+    /// A WRITE sent UNSTABLE is answered without a sync of its file: with
+    /// every sync left to work, the one thing on record is the change.
+    #[tokio::test]
+    async fn an_unstable_write_is_answered_without_a_sync() {
+        let stage = Stage::new();
+        let file = opaque(&stage.handle("file").await);
+        // offset 0, count 1, UNSTABLE, "W".
+        let write = [&file[..], &words(&[0, 0, 1, 0]), &opaque(b"W")].concat();
+        let id = record::at(&stage.path("file"));
+        let mark = record::mark();
+
+        let answered = reply(&stage.fs, 7, &write).await;
+
+        let committed = u32::from_be_bytes(answered[124..128].try_into().unwrap());
+        assert_eq!(committed, 0, "UNSTABLE");
+        let done: Vec<Event> = record::since(mark, &[id])
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
+        assert_eq!(done, [Event::Changed], "the change, and no sync");
+        assert_eq!(std::fs::read(stage.path("file")).unwrap(), b"Wontent");
+    }
+
+    /// The COMMIT after a WRITE sent UNSTABLE makes the sync: one that
+    /// fails is answered by its error, and from then on a COMMIT answers
+    /// another verifier than the WRITE did, though its own sync works.
+    /// The client, which kept its data, writes it again.
+    #[tokio::test]
+    async fn a_failed_commit_changes_the_verifier_an_unstable_write_answered() {
+        let stage = Stage::new();
+        let file = opaque(&stage.handle("file").await);
+        // offset 0, count 1, UNSTABLE, "W"; offset 0, count 0.
+        let write = [&file[..], &words(&[0, 0, 1, 0]), &opaque(b"W")].concat();
+        let commit = [&file[..], &words(&[0, 0, 0])].concat();
+        let committed = |reply: &[u8]| u32::from_be_bytes(reply[124..128].try_into().unwrap());
+
+        let id = record::at(&stage.path("file"));
+        let written = write_verifier(&reply(&stage.fs, 7, &write).await);
+        {
+            let _failing = record::fail_syncs_of(id);
+            let failed = reply(&stage.fs, 21, &commit).await;
+            assert_eq!(status_of(&failed), nfsstat3::NFS3ERR_IO as i32);
+        }
+        let after = commit_verifier(&reply(&stage.fs, 21, &commit).await);
+        assert_ne!(
+            after, written,
+            "the COMMIT answers the verifier of the WRITE"
+        );
+
+        // Written again, and committed: one verifier.
+        let again = reply(&stage.fs, 7, &write).await;
+        assert_eq!((committed(&again), write_verifier(&again)), (0, after));
+        assert_eq!(commit_verifier(&reply(&stage.fs, 21, &commit).await), after);
     }
 
     crate::test_volumes::volume_test! {

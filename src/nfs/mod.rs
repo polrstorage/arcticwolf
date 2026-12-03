@@ -47,8 +47,28 @@ fn durable_ok<T>(_done: &crate::fsal::Durable<T>) -> crate::protocol::v3::nfs::n
 /// [`Written`](crate::fsal::Written) the backend answered the write with,
 /// which says how far the data got and carries the write verifier. WRITE
 /// names NFS3_OK nowhere else (`tests/test_architecture.rs`).
-fn written_ok(_done: &crate::fsal::Written) -> crate::protocol::v3::nfs::nfsstat3 {
-    crate::protocol::v3::nfs::nfsstat3::NFS3_OK
+///
+/// `asked` is how far the client asked the data to get. A server may
+/// answer that it got further, never less far ("If stable was FILE_SYNC,
+/// then committed must also be FILE_SYNC: anything else constitutes a
+/// protocol violation", RFC 1813 3.3.7). The backend's types leave it no
+/// way to say more than it did; that it did as much as was asked is its
+/// tests' to hold, and this is the edge it cannot get past: less than
+/// asked is answered NFS3ERR_SERVERFAULT, the data written as it is, and
+/// said at the error level.
+fn written_ok(
+    done: &crate::fsal::Written,
+    asked: crate::fsal::Stability,
+) -> Result<crate::protocol::v3::nfs::nfsstat3, crate::protocol::v3::nfs::nfsstat3> {
+    use crate::protocol::v3::nfs::nfsstat3;
+    if done.committed() < asked {
+        tracing::error!(
+            "A WRITE asked to be {asked:?} was answered {:?} by the backend",
+            done.committed()
+        );
+        return Err(nfsstat3::NFS3ERR_SERVERFAULT);
+    }
+    Ok(nfsstat3::NFS3_OK)
 }
 
 // Last, so that nothing after it is taken for test code by

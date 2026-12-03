@@ -26,7 +26,7 @@ use serde::Serialize;
 
 use crate::config::{AnonId, DEFAULT_ANON_ID, Squash};
 
-pub use durable::{Durable, NotSynced, Synced, Verifier, Written, not_synced};
+pub use durable::{Durable, NotSynced, Stability, Synced, Verifier, Written, not_synced};
 pub use handle::{FileHandle, FileHandleExt, Format, HandleError, Unusable};
 pub use local::{HandleKey, LocalFilesystem};
 pub use multi_export::MultiExportFilesystem;
@@ -513,9 +513,13 @@ pub trait Filesystem: Send + Sync {
     /// * `at` - Where, and what: never more than `crate::limits::MAX_DATA`
     ///   bytes, never past `crate::limits::MAX_FILE_SIZE`
     ///
+    /// * `at` also says how far the write is asked to get before it is
+    ///   answered ([`WriteAt::how`]): unsynced, in the server's cache
+    ///   (NFSv3's UNSTABLE), or on stable storage
+    ///
     /// # Returns
-    /// Number of bytes actually written, which are on stable storage with
-    /// the file's attributes (NFSv3's FILE_SYNC), and the write verifier
+    /// Number of bytes actually written, how far they got, which is never
+    /// less far than was asked and may be further, and the write verifier
     /// of the filesystem ([`durable`])
     async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written>;
 
@@ -679,6 +683,8 @@ pub trait Filesystem: Send + Sync {
     ///
     /// Ensures that all data for the specified file that was written with WRITE
     /// procedure calls with stable=UNSTABLE are committed to stable storage.
+    /// A backend may commit more than the range asked for (the local one
+    /// syncs the whole file).
     ///
     /// # Arguments
     /// * `handle` - File handle

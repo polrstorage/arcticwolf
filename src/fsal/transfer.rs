@@ -3,6 +3,7 @@
 //! read, to write more than that, or to address past [`MAX_FILE_SIZE`].
 //! The bounds and their basis are in `crate::limits`.
 
+use super::durable::Stability;
 use crate::limits::{MAX_DATA, MAX_FILE_SIZE};
 
 /// A read of at most [`MAX_DATA`] bytes that ends no further than
@@ -37,11 +38,15 @@ impl ReadRange {
 }
 
 /// A write of at most [`MAX_DATA`] bytes that ends no further than
-/// [`MAX_FILE_SIZE`].
+/// [`MAX_FILE_SIZE`], and how far it is asked to get before it is
+/// answered: to stable storage with the file's metadata
+/// ([`Stability::FileSync`]) unless it says otherwise
+/// ([`asking`](Self::asking)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WriteAt<'a> {
     offset: u64,
     data: &'a [u8],
+    how: Stability,
 }
 
 /// A write that would end past [`MAX_FILE_SIZE`]: NFS3ERR_FBIG, "the
@@ -59,9 +64,25 @@ impl<'a> WriteAt<'a> {
     pub fn new(offset: u64, data: &'a [u8]) -> Result<Self, PastMaxFileSize> {
         let data = data.get(..MAX_DATA as usize).unwrap_or(data);
         match offset.checked_add(data.len() as u64) {
-            Some(end) if end <= MAX_FILE_SIZE => Ok(Self { offset, data }),
+            Some(end) if end <= MAX_FILE_SIZE => Ok(Self {
+                offset,
+                data,
+                how: Stability::FileSync,
+            }),
             _ => Err(PastMaxFileSize),
         }
+    }
+
+    /// This write, asked to get as far as `how` before it is answered: a
+    /// backend may answer it having got further, never less far (RFC 1813
+    /// 3.3.7).
+    pub fn asking(self, how: Stability) -> Self {
+        Self { how, ..self }
+    }
+
+    /// How far the write is asked to get before it is answered.
+    pub fn how(&self) -> Stability {
+        self.how
     }
 
     pub fn offset(&self) -> u64 {
@@ -90,6 +111,12 @@ mod tests {
                 count: 100
             }
         );
+        // A write is asked to be on stable storage unless it says less.
+        let write = WriteAt::new(0, b"w").unwrap();
+        assert_eq!(write.how(), Stability::FileSync);
+        assert_eq!(write.asking(Stability::Unstable).how(), Stability::Unstable);
+        assert!(Stability::Unstable < Stability::DataSync);
+        assert!(Stability::DataSync < Stability::FileSync);
         assert_eq!(ReadRange::clamped(7, 0).count(), 0);
     }
 

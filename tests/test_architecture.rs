@@ -922,6 +922,35 @@ fn methods_of_reads_a_trait() {
     assert_eq!(camel("create_exclusive"), "CreateExclusive");
 }
 
+/// A write answered before it is synced is made in one place, the
+/// function that writes without syncing (`Written::unsynced`, which takes
+/// the verifier read before the data went in): no other code can answer
+/// data as written that no sync has reached. And the NFSv3 handlers of
+/// WRITE and COMMIT name no `stable_how` themselves: what `committed`
+/// says is the backend's answer, turned into the protocol's word in
+/// `src/protocol/v3/nfs.rs`.
+#[test]
+fn an_unsynced_write_is_answered_in_one_place() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        let code = code_of(&fs::read_to_string(&file).unwrap());
+        for (number, line) in production_lines(&code) {
+            let unsynced = line.contains("Written::unsynced(")
+                && shown != "src/fsal/local/handles/open_files.rs";
+            let level = line.contains("stable_how::")
+                && ["src/nfs/write.rs", "src/nfs/commit.rs"].contains(&shown.as_str());
+            if unsynced || level {
+                found.push(format!("{shown}:{number}: {}", line.trim()));
+            }
+        }
+    }
+    assert!(found.is_empty(), "\n{}\n", found.join("\n"));
+}
+
 /// `Durable::unchanged` (an answer that no sync made, for a request that
 /// changed nothing) is named in one place: CREATE UNCHECKED of a name taken
 /// by what is no regular file, which nfsd does not sync either.
