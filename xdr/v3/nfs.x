@@ -25,9 +25,13 @@ const WRITEVERFSIZE = 8;
  * same number; src/limits.rs fails the build if they differ). No field
  * of a request can be longer than the record that carries it, so the
  * fields RFC 1813 gives no maximum of their own are bounded by it.
+ * NFS3_MAXPATHLEN: the longest text of a symbolic link (nfsd:
+ * NFS3_MAXPATHLEN, PATH_MAX). A SYMLINK that claims more is answered
+ * NFS3ERR_NAMETOOLONG before this decoder is asked (src/nfs/symlink.rs).
  */
 const NFS3_MAXDATA = 1048576;
 const RPC_MAXRECORD = 1052672;
+const NFS3_MAXPATHLEN = 4096;
 
 /* ===== Common Types ===== */
 
@@ -37,7 +41,7 @@ typedef hyper int64;
 typedef unsigned int uint32;
 typedef int int32;
 typedef string filename3<RPC_MAXRECORD>;
-typedef string nfspath3<RPC_MAXRECORD>;
+typedef string nfspath3<NFS3_MAXPATHLEN>;
 typedef unsigned hyper fileid3;
 typedef unsigned hyper cookie3;
 typedef opaque cookieverf3[COOKIEVERFSIZE];

@@ -30,6 +30,25 @@ pub async fn handle_symlink(
 ) -> Result<BytesMut> {
     debug!("NFS SYMLINK: xid={}", xid);
 
+    // The target's length first, as the arguments claim it and before
+    // anything is decoded or looked at, the handle included: one of no
+    // length is NFS3ERR_INVAL and one longer than a link's text can be
+    // NFS3ERR_NAMETOOLONG, as nfsd answers them before it copies the
+    // target (`nfsd3_proc_symlink`, fs/nfsd/nfs3proc.c). So a target of a
+    // whole record is never copied. Arguments the length cannot be read
+    // from are the decoder's to answer.
+    match NfsMessage::symlink3_target_length(args_data) {
+        Some(0) => {
+            debug!("SYMLINK refused a target of no length");
+            return create_symlink_response(xid, nfsstat3::NFS3ERR_INVAL, None, None, None);
+        }
+        Some(length) if length > crate::limits::MAX_PATH => {
+            debug!("SYMLINK refused a target of {length} bytes");
+            return create_symlink_response(xid, nfsstat3::NFS3ERR_NAMETOOLONG, None, None, None);
+        }
+        _ => {}
+    }
+
     // Parse arguments
     let args = NfsMessage::deserialize_symlink3args(args_data)?;
 
@@ -329,6 +348,61 @@ mod tests {
         assert_eq!(std::fs::read(root.path().join("taken")).unwrap(), b"x");
         let dangling = std::fs::read_link(root.path().join("dangling")).unwrap();
         assert_eq!(dangling.to_str(), Some("nothing"));
+    }
+
+    /// The target's length decides before anything else does: none is
+    /// NFS3ERR_INVAL and more than a link's text can be (4096 bytes)
+    /// NFS3ERR_NAMETOOLONG, as nfsd answers them, from the handler, which
+    /// never asks the backend (a call that reached it would fail as told
+    /// here, NFS3ERR_IO) and never looks at the handle (which may be none
+    /// the server issued). A target of exactly 4096 bytes is the
+    /// backend's to answer: the kernel refuses it, NFS3ERR_NAMETOOLONG
+    /// too, one byte past what it stores; 4095 bytes are stored.
+    #[tokio::test]
+    async fn a_target_of_no_length_or_too_long_is_refused_before_anything_is_made_of_it() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+
+        let root = TempDir::new().unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let top = fs.root_file_handle();
+        let fs = FaultyBackend::new(fs);
+        let no_handle = [0u8; 8];
+
+        fs.fail(Op::Symlink, std::io::ErrorKind::Other);
+        fs.fail(Op::Getattr, std::io::ErrorKind::Other);
+        for dir in [&top[..], &no_handle[..]] {
+            for (length, status) in [
+                (0, nfsstat3::NFS3ERR_INVAL),
+                (4097, nfsstat3::NFS3ERR_NAMETOOLONG),
+                (65536, nfsstat3::NFS3ERR_NAMETOOLONG),
+                (
+                    crate::limits::MAX_DATA as usize,
+                    nfsstat3::NFS3ERR_NAMETOOLONG,
+                ),
+            ] {
+                let args = symlink_args(dir, "link", &"t".repeat(length));
+                let reply = handle_symlink(1, &args, &fs, &Credentials::root()).await;
+                assert_eq!(status_of(&reply.unwrap()), status as i32, "{length}");
+            }
+        }
+        // 4096 bytes get past the handler: the backend is asked.
+        let fs = FaultyBackend::new(fs.into_inner());
+        fs.fail(Op::Symlink, std::io::ErrorKind::Other);
+        let args = symlink_args(&top, "link", &"t".repeat(4096));
+        let reply = handle_symlink(1, &args, &fs, &Credentials::root()).await;
+        assert_eq!(status_of(&reply.unwrap()), nfsstat3::NFS3ERR_IO as i32);
+
+        // And the kernel refuses them; 4095 it stores.
+        let fs = fs.into_inner();
+        let reply = handle_symlink(1, &args, &fs, &Credentials::root()).await;
+        let status = status_of(&reply.unwrap());
+        assert_eq!(status, nfsstat3::NFS3ERR_NAMETOOLONG as i32);
+        assert!(std::fs::symlink_metadata(root.path().join("link")).is_err());
+        let args = symlink_args(&top, "link", &"t".repeat(4095));
+        let reply = handle_symlink(1, &args, &fs, &Credentials::root()).await;
+        assert_eq!(status_of(&reply.unwrap()), nfsstat3::NFS3_OK as i32);
+        let stored = std::fs::read_link(root.path().join("link")).unwrap();
+        assert_eq!(stored.as_os_str().len(), 4095);
     }
 
     /// A new link gets the times it was sent, its own and not its

@@ -12,7 +12,8 @@
 //! | Kind | Value | When a request exceeds it |
 //! |------|-------|---------------------------|
 //! | record | [`MAX_RECORD`] | the connection is closed |
-//! | a name, a path, WRITE's data | [`MAX_RECORD`] | decode failure |
+//! | a name, WRITE's data | [`MAX_RECORD`] | decode failure |
+//! | a SYMLINK's target | [`MAX_PATH`] | NFS3ERR_NAMETOOLONG |
 //! | READ count | [`MAX_DATA`] | a short read |
 //! | WRITE data | [`MAX_DATA`] | a short write |
 //! | WRITE `count` other than the data's length | - | decode failure |
@@ -33,8 +34,8 @@
 //! about [`MAX_DATA`], is held, once, until the peer takes it. While a
 //! request executes, the copies made of its data count too: at most one
 //! connection makes the server hold `rpc::connections::CONNECTION_MEMORY`
-//! (four records of the longest and 256 KiB; a SYMLINK or a READ of the
-//! most), measured by `rpc::server`'s tests
+//! (four records of the longest and 256 KiB; a READ of the most),
+//! measured by `rpc::server`'s tests
 //! `what_one_executing_request_holds_at_most` and
 //! `what_one_connection_holds_at_most`. A connection told to close ends
 //! at once, but one executing a request, which finishes it first; the
@@ -106,8 +107,9 @@ use crate::protocol::v3::{nfs, rpc};
 /// the record would have to be read to find the next one.
 ///
 /// It is also the maximum of every variable-length request field RFC 1813
-/// gives none of its own (`filename3`, `nfspath3`, WRITE's data): no field
-/// is longer than the record that carries it. nfsd checks each claimed
+/// gives none of its own but a link's text, which has [`MAX_PATH`]
+/// (`filename3`, WRITE's data): no field is longer than the record that
+/// carries it. nfsd checks each claimed
 /// length against the bytes of the record it holds (`xdr_inline_decode`);
 /// the generated decoder here reserves a claimed length before reading
 /// it, so it is the claim that is bounded. A name or path within it that
@@ -131,6 +133,21 @@ pub const MAX_RECORD: usize = rpc::RPC_MAXRECORD as usize;
 /// (fs/nfsd/nfs3xdr.c, `nfs3svc_decode_writeargs`).
 pub const MAX_DATA: u32 = nfs::NFS3_MAXDATA as u32;
 
+/// The longest text of a symbolic link a SYMLINK may ask for, in bytes:
+/// 4096, nfsd's `NFS3_MAXPATHLEN` (`PATH_MAX`, include/uapi/linux/nfs3.h).
+///
+/// RFC 1813 gives `nfspath3` no maximum and SYMLINK the status
+/// NFS3ERR_NAMETOOLONG (section 3.3.10). nfsd answers that status to a
+/// target longer than this before it copies it, and NFS3ERR_INVAL to one
+/// of no length (fs/nfsd/nfs3proc.c, `nfsd3_proc_symlink`: `tlen`); so does
+/// the SYMLINK handler, from the length the arguments claim
+/// (`NfsMessage::symlink3_target_length`), before anything is decoded. It
+/// is also `nfspath3`'s maximum in xdr/v3/nfs.x, so the generated decoder
+/// reserves no more for one, whoever asks it. A target of exactly this
+/// length is one byte more than Linux stores (`PATH_MAX` counts the
+/// terminating NUL): the filesystem answers it, NFS3ERR_NAMETOOLONG too.
+pub const MAX_PATH: u32 = nfs::NFS3_MAXPATHLEN as u32;
+
 /// The largest offset the server reads or writes to, and FSINFO's
 /// `maxfilesize`: `i64::MAX`, the largest file offset (`off_t`) the
 /// kernel takes.
@@ -148,6 +165,7 @@ pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 const _: () = assert!(nfs::RPC_MAXRECORD == rpc::RPC_MAXRECORD);
 const _: () = assert!(MAX_RECORD as i64 == rpc::RPC_MAXRECORD);
 const _: () = assert!(MAX_DATA as i64 == nfs::NFS3_MAXDATA);
+const _: () = assert!(MAX_PATH as i64 == nfs::NFS3_MAXPATHLEN);
 
 /// The longest a WRITE call can be before its data: the RPC call header
 /// (six words), a credential and a verifier of the largest body
@@ -253,6 +271,8 @@ mod tests {
         // nfsd: sv_max_mesg = roundup(1 MiB + PAGE_SIZE, PAGE_SIZE).
         assert_eq!(MAX_RECORD, 1024 * 1024 + 4096);
         assert_eq!(MAX_DATA, 1024 * 1024);
+        // PATH_MAX.
+        assert_eq!(MAX_PATH, 4096);
         assert_eq!(MAX_FILE_SIZE, 0x7fff_ffff_ffff_ffff);
         assert_eq!(LONGEST_WRITE_HEADER, 928);
     }

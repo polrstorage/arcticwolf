@@ -49,6 +49,33 @@ pub enum CreateHow {
     Exclusive([u8; 8]),
 }
 
+/// Raw XDR, read a word at a time and skipped over: what
+/// [`NfsMessage::symlink3_target_length`] walks arguments with. It copies
+/// nothing and allocates nothing.
+struct Words<'a>(&'a [u8]);
+
+impl Words<'_> {
+    /// The next word, big-endian; `None` when fewer than four bytes are
+    /// left.
+    fn word(&mut self) -> Option<u32> {
+        let (word, rest) = self.0.split_first_chunk::<4>()?;
+        self.0 = rest;
+        Some(u32::from_be_bytes(*word))
+    }
+
+    /// Past the next `bytes` bytes; `None` when fewer are left.
+    fn skip(&mut self, bytes: usize) -> Option<()> {
+        self.0 = self.0.get(bytes..)?;
+        Some(())
+    }
+
+    /// Past a field of `length` bytes and its padding to a whole word.
+    fn skip_padded(&mut self, length: u32) -> Option<()> {
+        let padded = usize::try_from(length).ok()?.checked_next_multiple_of(4)?;
+        self.skip(padded)
+    }
+}
+
 #[cfg(test)]
 impl Default for sattr3 {
     /// A `sattr3` that sets nothing, for tests to set what they send.
@@ -694,6 +721,58 @@ impl NfsMessage {
         Ok(args)
     }
 
+    /// The length the target of a SYMLINK claims, read from the raw
+    /// SYMLINK3args `data` without decoding them: nothing is allocated,
+    /// whatever the request claims. The SYMLINK handler asks this before
+    /// it decodes, to refuse a target of no length or longer than
+    /// `crate::limits::MAX_PATH` before anything is made of it, as nfsd
+    /// does (`nfsd3_proc_symlink`, fs/nfsd/nfs3proc.c: `tlen` is looked at
+    /// before the target is copied).
+    ///
+    /// It walks what comes before the target (xdr/v3/nfs.x, `SYMLINK3args`):
+    /// the directory's handle, the name, and the six unions of `sattr3`,
+    /// each a discriminant and, in its one arm that carries a value, that
+    /// value. `None` for arguments it cannot walk (a handle longer than a
+    /// handle is, a discriminant no arm has, arguments that end early),
+    /// and for a target the arguments do not carry whole (nfsd refuses
+    /// those as it decodes: `xdr_inline_decode` in
+    /// `nfs3svc_decode_symlinkargs`, fs/nfsd/nfs3xdr.c): the generated
+    /// decoder then answers them as it answers any other arguments.
+    ///
+    /// Written by hand, beside the generated decoder: this module's tests
+    /// hold the two to the same length for every shape of `sattr3`.
+    pub fn symlink3_target_length(data: &[u8]) -> Option<u32> {
+        let mut words = Words(data);
+        // where_dir, then name.
+        let handle = words.word()?;
+        if i64::from(handle) > FHSIZE3 {
+            return None;
+        }
+        words.skip_padded(handle)?;
+        let name = words.word()?;
+        words.skip_padded(name)?;
+        // mode, uid and gid carry a word when set; size, two.
+        for value in [4, 4, 4, 8] {
+            match words.word()? {
+                0 => {}
+                1 => words.skip(value)?,
+                _ => return None,
+            }
+        }
+        // atime and mtime carry an nfstime3 when set to the client's.
+        for _ in 0..2 {
+            match words.word()? {
+                0 | 1 => {}
+                2 => words.skip(8)?,
+                _ => return None,
+            }
+        }
+        let target = words.word()?;
+        // Carried whole, padding included.
+        words.skip_padded(target)?;
+        Some(target)
+    }
+
     /// Deserialize LINK3args from XDR bytes
     pub fn deserialize_link3args(data: &[u8]) -> Result<LINK3args> {
         let mut cursor = Cursor::new(data);
@@ -713,5 +792,158 @@ impl NfsMessage {
         let mut cursor = Cursor::new(data);
         let (args, _bytes_read) = MKNOD3args::unpack(&mut cursor)?;
         Ok(args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every shape a `sattr3` has: each of mode, uid, gid and size set or
+    /// not, each time left, the server's or the client's (2^4 * 3^2).
+    fn every_sattr3() -> Vec<sattr3> {
+        let time = nfstime3 {
+            seconds: 7,
+            nseconds: 9,
+        };
+        let mut shapes = Vec::new();
+        for bits in 0..16u32 {
+            for atime in 0..3 {
+                for mtime in 0..3 {
+                    shapes.push(sattr3 {
+                        mode: match bits & 1 {
+                            0 => set_mode3::DONT_SET_MODE,
+                            _ => set_mode3::SET_MODE(0o644),
+                        },
+                        uid: match bits & 2 {
+                            0 => set_uid3::DONT_SET_UID,
+                            _ => set_uid3::SET_UID(1000),
+                        },
+                        gid: match bits & 4 {
+                            0 => set_gid3::DONT_SET_GID,
+                            _ => set_gid3::SET_GID(100),
+                        },
+                        size: match bits & 8 {
+                            0 => set_size3::DONT_SET_SIZE,
+                            _ => set_size3::SET_SIZE(5),
+                        },
+                        atime: match atime {
+                            0 => set_atime::DONT_CHANGE,
+                            1 => set_atime::SET_TO_SERVER_TIME,
+                            _ => set_atime::SET_TO_CLIENT_TIME(time),
+                        },
+                        mtime: match mtime {
+                            0 => set_mtime::DONT_CHANGE,
+                            1 => set_mtime::SET_TO_SERVER_TIME,
+                            _ => set_mtime::SET_TO_CLIENT_TIME(time),
+                        },
+                    });
+                }
+            }
+        }
+        assert_eq!(shapes.len(), 144);
+        shapes
+    }
+
+    /// SYMLINK3args of `attributes`, packed: the handle, the name and the
+    /// target by hand, the `sattr3` by the generated encoder.
+    fn packed(handle: &[u8], name: &str, attributes: &sattr3, target: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        xdr_codec::pack_opaque_flex(handle, None, &mut buf).unwrap();
+        xdr_codec::pack_opaque_flex(name.as_bytes(), None, &mut buf).unwrap();
+        attributes.pack(&mut buf).unwrap();
+        xdr_codec::pack_opaque_flex(target.as_bytes(), None, &mut buf).unwrap();
+        buf
+    }
+
+    /// The length read by hand is the length of the target the generated
+    /// decoder decodes, for every shape of `sattr3`, handles and names of
+    /// every padding, and targets up to the longest it takes; and where
+    /// the arguments end before the target, anywhere, neither gives one.
+    /// Arguments that end within the target the walk gives no length for,
+    /// as nfsd refuses them; the generated decoder takes them, the target
+    /// as much shorter (xdr-codec reads a field short where its bytes run
+    /// out), which is how the server answers them today.
+    #[test]
+    fn the_target_length_read_by_hand_is_the_generated_decoders() {
+        let handles: [&[u8]; 3] = [&[], &[1; 33], &[2; 64]];
+        let mut checked = 0;
+        for (shape, attributes) in every_sattr3().iter().enumerate() {
+            let handle = handles[shape % 3];
+            let name = "name".repeat(shape % 7 + 1);
+            let name = &name[..name.len() - shape % 4];
+            let target = "t".repeat([1, 2, 3, 4, 255, 4095, 4096][shape % 7]);
+            let args = packed(handle, name, attributes, &target);
+            let decoded = NfsMessage::deserialize_symlink3args(&args).unwrap();
+            assert_eq!(decoded.symlink.symlink_data.0, target);
+            assert_eq!(
+                NfsMessage::symlink3_target_length(&args),
+                Some(target.len() as u32),
+                "{attributes:?}"
+            );
+            // Cut anywhere: a byte at a time up to the target, then in
+            // strides through it.
+            let head = args.len() - target.len().next_multiple_of(4);
+            for cut in (0..head).chain((head..args.len()).step_by(61)) {
+                if cut < head {
+                    assert!(
+                        NfsMessage::deserialize_symlink3args(&args[..cut]).is_err(),
+                        "{attributes:?} cut at {cut}"
+                    );
+                }
+                assert_eq!(
+                    NfsMessage::symlink3_target_length(&args[..cut]),
+                    None,
+                    "{attributes:?} cut at {cut}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+    }
+
+    /// What the generated decoder refuses, the hand-written walk gives no
+    /// length for: a handle longer than a handle is, and a discriminant no
+    /// arm of a `sattr3` union has. A target of no length, or longer than
+    /// the decoder takes, it does read: the handler answers those.
+    #[test]
+    fn the_walk_gives_no_length_for_arguments_the_decoder_refuses() {
+        let args = |handle: &[u8], discriminants: [u32; 6], target: u32, carried: usize| {
+            let mut buf = Vec::new();
+            xdr_codec::pack_opaque_flex(handle, None, &mut buf).unwrap();
+            xdr_codec::pack_opaque_flex(b"name", None, &mut buf).unwrap();
+            for discriminant in discriminants {
+                buf.extend_from_slice(&discriminant.to_be_bytes());
+            }
+            buf.extend_from_slice(&target.to_be_bytes());
+            buf.resize(buf.len() + carried, b't');
+            buf
+        };
+        let unset = [0u32; 6];
+        let length = NfsMessage::symlink3_target_length;
+        let refused = |args: &[u8]| NfsMessage::deserialize_symlink3args(args).is_err();
+
+        assert_eq!(length(&args(&[1; 8], unset, 8, 8)), Some(8));
+        assert!(!refused(&args(&[1; 8], unset, 8, 8)));
+        // A handle of 65 bytes.
+        assert_eq!(length(&args(&[1; 65], unset, 8, 8)), None);
+        assert!(refused(&args(&[1; 65], unset, 8, 8)));
+        // A discriminant of 2 where only 0 and 1 are, of 3 where 0 to 2.
+        for at in 0..6 {
+            let mut discriminants = unset;
+            discriminants[at] = if at < 4 { 2 } else { 3 };
+            assert_eq!(length(&args(&[1; 8], discriminants, 8, 8)), None, "{at}");
+            assert!(refused(&args(&[1; 8], discriminants, 8, 8)), "{at}");
+        }
+        // No length, and more than the decoder takes: read, for the
+        // handler; the decoder refuses the second.
+        assert_eq!(length(&args(&[1; 8], unset, 0, 0)), Some(0));
+        assert_eq!(length(&args(&[1; 8], unset, 4097, 4100)), Some(4097));
+        assert!(refused(&args(&[1; 8], unset, 4097, 4100)));
+        assert!(!refused(&args(&[1; 8], unset, 4096, 4096)));
+        // A target the arguments do not carry whole, its padding included.
+        assert_eq!(length(&args(&[1; 8], unset, 4097, 4099)), None);
+        assert_eq!(length(&args(&[1; 8], unset, u32::MAX, 16)), None);
+        assert_eq!(length(&args(&[1; 8], unset, 5, 7)), None);
     }
 }

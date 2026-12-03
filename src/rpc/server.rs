@@ -1164,8 +1164,10 @@ mod tests {
         /// The most one connection makes the server hold while a request
         /// of the longest is executed, measured as the process's peak:
         /// WRITE of the most (three copies of the data), READ of the most
-        /// and SYMLINK with a target of the most (four each; the copies
-        /// are named at `CONNECTION_MEMORY`). The client streams what it
+        /// (four; the copies are named at `CONNECTION_MEMORY`), and
+        /// SYMLINK with a target of the most, which is refused by its
+        /// claimed length before anything is made of it: the record and
+        /// no copy (1,184,284 bytes, measured). The client streams what it
         /// sends and reads, so that what is measured is the server's. None
         /// is more than `CONNECTION_MEMORY`, which the memory budget
         /// divides by, and the worst is within 512 KiB of it: a copy
@@ -1278,6 +1280,10 @@ mod tests {
             assert!(worst > most - 512 * 1024, "{held:?}");
             let write = held.iter().find(|(name, _)| *name == "WRITE").unwrap().1;
             assert!(write > 3 * crate::limits::MAX_DATA as usize, "{held:?}");
+            // The record, and no copy of the target in it.
+            let symlink = held.iter().find(|(name, _)| *name == "SYMLINK").unwrap().1;
+            let record = crate::limits::MAX_RECORD;
+            assert!(symlink < record + 256 * 1024, "{held:?}");
         }
 
         /// A LOOKUP of `name` in `dir` on a duplex client: the handle.
