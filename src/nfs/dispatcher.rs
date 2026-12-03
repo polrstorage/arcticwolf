@@ -445,17 +445,11 @@ mod tests {
     /// 1813 2.4) a handle is decoded and answered as a handle: one of 0 or
     /// 64 bytes that is no handle of the server's is NFS3ERR_BADHANDLE.
     /// Longer than that is not an `nfs_fh3` at all: the arguments do not
-    /// decode, and no procedure's result is sent for it.
-    ///
-    /// A known gap, fixed separately: today dispatch fails, and the server
-    /// answers that failure PROG_UNAVAIL (`rpc::server`, the
-    /// `create_prog_unavail_reply` of `handle_connection`). RFC 5531 has
-    /// arguments that do not decode answered GARBAGE_ARGS, and so does
-    /// nfsd (`nfsd_dispatch`, nfssvc.c:1047 and 1084, for a handle of
-    /// length 0 or over 64 refused by `svcxdr_decode_nfs_fh3`, nfs3xdr.c:88;
-    /// here 0 decodes, and is a handle too short to carry an export uid).
-    /// So this asserts only what that fix keeps: the request gets no
-    /// accepted, successful reply carrying a procedure's result.
+    /// decode: dispatch fails with `GarbageArgs`, which the server answers
+    /// GARBAGE_ARGS (RFC 5531), as nfsd does (`nfsd_dispatch`,
+    /// nfssvc.c:1047 and 1084, for a handle of length 0 or over 64 refused
+    /// by `svcxdr_decode_nfs_fh3`, nfs3xdr.c:88; here 0 decodes, and is a
+    /// handle too short to carry an export uid).
     #[tokio::test]
     async fn a_handle_of_0_or_64_bytes_is_answered_and_one_of_65_is_not_decoded() {
         let (backend, _dir) = test_backend();
@@ -491,10 +485,7 @@ mod tests {
             &Credentials::root(),
         )
         .await;
-        // The accept_stat of an accepted reply (the sixth word) is
-        // SUCCESS (0) only when a procedure's result follows.
-        if let Ok(reply) = result {
-            assert_ne!(reply.get(20..24), Some(&[0u8; 4][..]), "{reply:02x?}");
-        }
+        let garbage = result.is_err_and(|e| e.is::<crate::protocol::v3::rpc::GarbageArgs>());
+        assert!(garbage, "a handle of 65 bytes");
     }
 }

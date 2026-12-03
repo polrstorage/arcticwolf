@@ -4,8 +4,9 @@
 
 use anyhow::Result;
 use bytes::BytesMut;
-use std::io::Cursor;
-use xdr_codec::{Pack, Unpack};
+use xdr_codec::Pack;
+
+use super::rpc::decode_args;
 
 // Include xdrgen-generated Portmapper types
 #[allow(
@@ -30,9 +31,7 @@ pub struct PortmapMessage;
 impl PortmapMessage {
     /// Deserialize mapping argument
     pub fn deserialize_mapping(data: &[u8]) -> Result<mapping> {
-        let mut cursor = Cursor::new(data);
-        let (map, _bytes_read) = mapping::unpack(&mut cursor)?;
-        Ok(map)
+        decode_args(data)
     }
 
     /// Serialize boolean result

@@ -14,7 +14,7 @@ use tracing::{debug, error, info, warn};
 use crate::fsal::{ExportRegistry, NfsBackend};
 use crate::metrics::Metrics;
 use crate::portmap::Registry;
-use crate::protocol::v3::rpc::{RpcMessage, rpc_call_msg};
+use crate::protocol::v3::rpc::{GarbageArgs, RpcMessage, rpc_call_msg};
 use crate::rpc::auth;
 use crate::rpc::connections::{
     self, Connection, ConnectionBudget, ConnectionLimits, Listener, Listening,
@@ -382,7 +382,15 @@ async fn handle_rpc_message(
     if result.is_err() {
         metrics.server.rpc_errors_total.fetch_add(1, Relaxed);
     }
-    result
+    match result {
+        // Arguments that do not decode are answered GARBAGE_ARGS (RFC
+        // 5531 section 9); any other failure is answered by the caller.
+        Err(e) if e.is::<GarbageArgs>() => {
+            debug!("Answering xid={} GARBAGE_ARGS: {e}", call.xid);
+            RpcMessage::create_garbage_args_reply(call.xid)
+        }
+        other => other,
+    }
 }
 
 /// Route an already-decoded RPC call to its program handler.
@@ -676,6 +684,111 @@ mod tests {
         // xid, REPLY, MSG_ACCEPTED, verf (flavor, length), SUCCESS; then
         // NFS3_OK and the attributes of a directory (NF3DIR, 2).
         assert_eq!(words, vec![11, 1, 0, 0, 0, 0, 0, 2]);
+    }
+
+    /// What `handle_rpc_message` answers `frame`, and the requests and
+    /// errors it counted, on a thread of its own: the test fails, saying
+    /// why, when no answer comes within five seconds, as when a decoder
+    /// waits for bytes that will never come, instead of holding the test
+    /// binary (libtest says nothing of a failed test until every test has
+    /// ended).
+    fn answered_within_a_deadline(
+        filesystem: &Arc<dyn NfsBackend>,
+        frame: Vec<u8>,
+    ) -> (Result<BytesMut>, u64, u64) {
+        let (sender, answer) = std::sync::mpsc::channel();
+        let filesystem = Arc::clone(filesystem);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let metrics = Metrics::new();
+            let registry = Registry::new();
+            let programs = [100000, 100005, 100003];
+            let frame = Bytes::from(frame);
+            let reply = runtime.block_on(handle_rpc_message(
+                &frame,
+                &registry,
+                filesystem.as_ref(),
+                &programs,
+                &metrics,
+            ));
+            let requests = metrics.server.rpc_requests_total.load(Relaxed);
+            let errors = metrics.server.rpc_errors_total.load(Relaxed);
+            let _ = sender.send((reply, requests, errors));
+        });
+        let deadline = std::time::Duration::from_secs(5);
+        match answer.recv_timeout(deadline) {
+            Ok(answered) => answered,
+            Err(e) => panic!("no answer within {deadline:?} ({e}): a decoder waits for bytes"),
+        }
+    }
+
+    /// Arguments that do not decode, here cut short, are answered
+    /// GARBAGE_ARGS (RFC 5531), for a procedure of each program and both
+    /// of MOUNT's that take a path, and counted a decoded call that
+    /// failed. A call that fails for another reason is still an error,
+    /// for the caller to answer.
+    #[test]
+    fn arguments_that_do_not_decode_are_answered_garbage_args() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exports = vec![ExportConfig {
+            name: "/data".to_string(),
+            uid: 1,
+            read_only: false,
+            squash: Default::default(),
+            anonuid: crate::config::DEFAULT_ANON_ID,
+            anongid: crate::config::DEFAULT_ANON_ID,
+            backend: BackendConfig::Local {
+                path: tmp.path().to_path_buf(),
+                handles: crate::config::Handles::Kernel,
+            },
+        }];
+        let filesystem: Arc<dyn NfsBackend> = Arc::new(
+            MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
+                .expect("build_from_config"),
+        );
+        let bytes =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_be_bytes()).collect() };
+        // xid, CALL, RPC version 2, program, version, procedure, then an
+        // AUTH_NONE credential and verifier.
+        let call = |xid: u32, prog: u32, vers: u32, proc_: u32, args: &[u8]| {
+            let mut frame = bytes(&[xid, 0, 2, prog, vers, proc_, 0, 0, 0, 0]);
+            frame.extend_from_slice(args);
+            frame
+        };
+        // READDIR: a handle of 8 bytes, a cookie, and 4 of the cookie
+        // verifier's 8 bytes.
+        let mut readdir = bytes(&[8, 1, 2, 0, 3]);
+        readdir.extend_from_slice(&[1, 2, 3, 4]);
+        // MNT and UMNT: 3 bytes of a path of 5.
+        let mut path = bytes(&[5]);
+        path.extend_from_slice(b"/da");
+        // GETPORT: 3 words of a mapping's 4.
+        let mapping = bytes(&[100003, 3, 6]);
+        for (xid, prog, vers, proc_, args) in [
+            (1, 100003, 3, 16, &readdir),
+            (2, 100005, 3, 1, &path),
+            (3, 100005, 3, 3, &path),
+            (4, 100000, 2, 3, &mapping),
+        ] {
+            let frame = call(xid, prog, vers, proc_, args);
+            let (reply, requests, errors) = answered_within_a_deadline(&filesystem, frame);
+            let reply = reply.expect("answered");
+            // xid, REPLY, MSG_ACCEPTED, verf AUTH_NONE (flavor, len),
+            // GARBAGE_ARGS, and nothing after.
+            assert_eq!(
+                reply[..],
+                bytes(&[xid, 1, 0, 0, 0, 4])[..],
+                "{prog} {proc_}"
+            );
+            assert_eq!((requests, errors), (1, 1), "{prog} {proc_}");
+        }
+        // PORTMAP DUMP, which the server does not serve: an error.
+        let frame = call(5, 100000, 2, 4, &[]);
+        let (dump, _, _) = answered_within_a_deadline(&filesystem, frame);
+        assert!(dump.is_err());
     }
 
     /// The connection tests, end to end through `serve`: what a client is

@@ -113,6 +113,68 @@ fn layers_only_reach_what_they_are_allowed_to() {
     assert!(violations.is_empty(), "\n{}\n", violations.join("\n"));
 }
 
+/// Where shipped code decodes XDR from a peer: the protocol middleware
+/// (src/protocol), and the `AUTH_SYS` credential (src/rpc/auth.rs). Each
+/// argument decoder there is a `deserialize_*` that
+/// src/protocol/test_truncated.rs holds to refusing arguments cut short,
+/// and to refusing them as `GarbageArgs`, which is answered GARBAGE_ARGS.
+const DECODES_XDR: [&str; 2] = ["src/protocol/", "src/rpc/auth.rs"];
+
+/// What decodes XDR: a type's `unpack`, the trait's, or one of
+/// xdr-codec's readers.
+fn decodes_xdr(line: &str) -> Option<&'static str> {
+    ["::unpack(", "Unpack::unpack", "xdr_codec::unpack_"]
+        .into_iter()
+        .find(|needle| line.contains(needle))
+}
+
+/// A handler that decoded its arguments itself, as PATHCONF did with
+/// `fhandle3::unpack`, would read them strictly but answer a failure
+/// PROG_UNAVAIL, and no truncation test would hold it: arguments are
+/// decoded by a `NfsMessage`, `MountMessage` or `PortmapMessage`
+/// `deserialize_*`.
+#[test]
+fn xdr_is_decoded_only_in_the_protocol_middleware() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let mut wrong = Vec::new();
+    for file in files {
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        if DECODES_XDR.iter().any(|allowed| shown.starts_with(allowed)) {
+            continue;
+        }
+        let source = fs::read_to_string(&file).unwrap();
+        for (number, line) in production_lines(&source) {
+            if let Some(needle) = decodes_xdr(line) {
+                wrong.push(format!("{shown}:{number}: `{needle}`"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "\n{}\n\nDecode arguments with a `deserialize_*` of src/protocol/v3, \
+         which src/protocol/test_truncated.rs then needs a case for.\n",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn decodes_xdr_sees_each_form() {
+    for line in [
+        "let (object, _) = fhandle3::unpack(&mut cursor)?;",
+        "let (v, _) = xdr_codec::Unpack::unpack(input)?;",
+        "xdr_codec::unpack_opaque_flex(input, Some(4))",
+    ] {
+        assert!(decodes_xdr(line).is_some(), "{line}");
+    }
+    assert_eq!(decodes_xdr("value.pack(&mut buf)?;"), None);
+    assert_eq!(
+        decodes_xdr("NfsMessage::deserialize_getattr3args(data)?"),
+        None
+    );
+}
+
 #[test]
 fn production_lines_drops_comments_and_test_code() {
     let source = "\

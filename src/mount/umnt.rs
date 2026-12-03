@@ -23,16 +23,11 @@ pub fn handle(call: &rpc_call_msg, args_data: &[u8]) -> Result<BytesMut> {
         call.xid, call.prog, call.vers, call.proc_
     );
 
-    // Deserialize the directory path from the arguments
-    let dirpath = match MountMessage::deserialize_dirpath(args_data) {
-        Ok(path) => path,
-        Err(e) => {
-            debug!("Failed to deserialize dirpath: {}", e);
-            // Even on error, return success (UMNT is idempotent)
-            let reply = RpcMessage::create_null_reply(call.xid);
-            return RpcMessage::serialize_reply(&reply);
-        }
-    };
+    // A path that does not decode is `GarbageArgs`, answered GARBAGE_ARGS
+    // as mountd answers it (nfs-utils support/nfs/rpcdispatch.c,
+    // `rpc_dispatch`: `svcerr_decode` when `svc_getargs` fails, for every
+    // procedure); any path that does is acknowledged.
+    let dirpath = MountMessage::deserialize_dirpath(args_data)?;
 
     info!("MOUNT UMNT request for path: '{}'", dirpath);
 
