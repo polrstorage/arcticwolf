@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use arcticwolf::admin::{DEFAULT_ADMIN_SOCKET_PATH, client};
-use arcticwolf::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Squash};
+use arcticwolf::config::{AnonId, BackendConfig, DEFAULT_ANON_ID, ExportConfig, Squash};
 use arcticwolf::fsal::multi_export::ExportSelector;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
@@ -124,10 +124,10 @@ struct ExportsAddArgs {
     squash: SquashKind,
     /// uid that squashed and anonymous callers act as.
     #[arg(long, default_value_t = DEFAULT_ANON_ID)]
-    anonuid: u32,
+    anonuid: AnonId,
     /// gid that squashed and anonymous callers act as.
     #[arg(long, default_value_t = DEFAULT_ANON_ID)]
-    anongid: u32,
+    anongid: AnonId,
     /// Validate inputs against the live snapshot without mutating it.
     #[arg(long, default_value_t = false)]
     dry_run: bool,

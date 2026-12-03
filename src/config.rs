@@ -98,19 +98,99 @@ pub struct ExportConfig {
     pub squash: Squash,
     /// uid that squashed callers (and `AUTH_NONE` callers) act as.
     #[serde(default = "default_anon_id")]
-    pub anonuid: u32,
+    pub anonuid: AnonId,
     /// gid that squashed callers (and `AUTH_NONE` callers) act as.
     #[serde(default = "default_anon_id")]
-    pub anongid: u32,
+    pub anongid: AnonId,
     /// Backend-specific configuration. Discriminated by the `backend` field.
     #[serde(flatten)]
     pub backend: BackendConfig,
 }
 
-/// Default anonymous uid/gid: `nobody`/`nogroup` on Linux.
-pub const DEFAULT_ANON_ID: u32 = 65534;
+/// A uid or gid that squashed and anonymous callers act as: any but
+/// `4294967295`, which is `-1`, no id. Linux takes that value for "leave it
+/// as it is" wherever an id is set (`setresuid(2)`, `chown(2)`), so a
+/// caller could not act as it, and it is what a caller that sends no id is
+/// mapped from (`crate::nfs::access_check::identity_for`).
+///
+/// The one type an export's `anonuid` and `anongid` are held in, wherever
+/// they come from: the configuration file and the admin command both
+/// decode an [`ExportConfig`], whose fields are of this type, and
+/// `arcticwolfctl` parses its `--anonuid` and `--anongid` into it. None of
+/// them can make one of the value that is none, so no export has it, and
+/// no caller made from an export's anonymous ids has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct AnonId(u32);
 
-fn default_anon_id() -> u32 {
+/// Why a number is no [`AnonId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoId;
+
+impl std::fmt::Display for NoId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is no id (it is -1): an anonymous uid or gid is any number below it",
+            u32::MAX
+        )
+    }
+}
+
+impl std::error::Error for NoId {}
+
+impl AnonId {
+    /// The anonymous id `id`; `None` for the value that is none.
+    pub const fn new(id: u32) -> Option<Self> {
+        if id == u32::MAX { None } else { Some(Self(id)) }
+    }
+
+    /// The id, as a number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for AnonId {
+    type Error = NoId;
+
+    fn try_from(id: u32) -> Result<Self, NoId> {
+        Self::new(id).ok_or(NoId)
+    }
+}
+
+impl From<AnonId> for u32 {
+    fn from(id: AnonId) -> u32 {
+        id.0
+    }
+}
+
+impl std::str::FromStr for AnonId {
+    type Err = String;
+
+    /// As a command line gives it: a number, and not the one that is none.
+    fn from_str(text: &str) -> Result<Self, String> {
+        let id: u32 = text.parse().map_err(|error| format!("{error}"))?;
+        Self::try_from(id).map_err(|error| error.to_string())
+    }
+}
+
+impl std::fmt::Display for AnonId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PartialEq<u32> for AnonId {
+    fn eq(&self, other: &u32) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Default anonymous uid/gid: `nobody`/`nogroup` on Linux.
+pub const DEFAULT_ANON_ID: AnonId = AnonId(65534);
+
+fn default_anon_id() -> AnonId {
     DEFAULT_ANON_ID
 }
 
@@ -809,6 +889,55 @@ path = "/srv/data"
         let err = config.validate().expect_err("uid 0 must fail");
         let msg = err.to_string();
         assert!(msg.contains("uid 0"), "unexpected error: {msg}");
+    }
+
+    /// An anonymous id of 4294967295 is no id: no `AnonId` holds it, so
+    /// neither the configuration file (TOML) nor the admin command (JSON)
+    /// decodes an export that has it, each saying why, and a command line
+    /// does not parse it. The one below it is an id like any other.
+    #[test]
+    fn an_anonymous_id_that_is_none_is_decoded_from_nowhere() {
+        let last = u32::MAX - 1;
+        assert_eq!(AnonId::new(u32::MAX), None);
+        assert_eq!(AnonId::try_from(u32::MAX), Err(NoId));
+        assert_eq!(AnonId::new(last).map(AnonId::get), Some(last));
+        assert_eq!(AnonId::try_from(0).map(u32::from), Ok(0));
+        assert_eq!("65534".parse::<AnonId>(), Ok(DEFAULT_ANON_ID));
+        assert_eq!(DEFAULT_ANON_ID, 65534u32);
+        assert_ne!(DEFAULT_ANON_ID, 65533u32);
+        assert_eq!(DEFAULT_ANON_ID.to_string(), "65534");
+        for refused in ["4294967295", "-1", "nobody", "4294967296"] {
+            assert!(refused.parse::<AnonId>().is_err(), "{refused}");
+        }
+        let said = "4294967295".parse::<AnonId>().unwrap_err();
+        assert!(said.contains("is no id"), "{said}");
+
+        let toml = |key: &str, id: u32| {
+            let text = format!(
+                "[[exports]]\nname = \"/data\"\nuid = 1\n{key} = {id}\n\
+                 backend = \"local\"\npath = \"/srv/data\"\n"
+            );
+            toml::from_str::<Config>(&text)
+        };
+        let json = |key: &str, id: u32| {
+            let mut export = serde_json::to_value(local_export("/data", 1, "/srv/a")).unwrap();
+            export[key] = id.into();
+            serde_json::from_value::<ExportConfig>(export)
+        };
+        for key in ["anonuid", "anongid"] {
+            let said = toml(key, u32::MAX).expect_err(key).to_string();
+            assert!(said.contains("4294967295 is no id"), "{said}");
+            let said = json(key, u32::MAX).expect_err(key).to_string();
+            assert!(said.contains("4294967295 is no id"), "{said}");
+            let config = toml(key, last).expect(key);
+            let export = &config.exports[0];
+            assert!(export.anonuid == last || export.anongid == last);
+            assert!(config.validate().is_ok());
+            assert!(json(key, last).is_ok());
+        }
+        // What is written out is the number.
+        let written = serde_json::to_value(local_export("/data", 1, "/srv/a")).unwrap();
+        assert_eq!(written["anonuid"], 65534);
     }
 
     #[test]

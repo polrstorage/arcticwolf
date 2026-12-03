@@ -301,7 +301,11 @@ Optional fields:
   check, not the server's. Give the directory to `anonuid` or drop the
   sticky bit.
 - `anonuid`, `anongid` — the ids that squashed and anonymous callers act as.
-  Default `65534` (`nobody`/`nogroup`).
+  Default `65534` (`nobody`/`nogroup`). A caller whose uid or gid is
+  `4294967295` (`-1`, which is no id) acts as these too, under every
+  `squash`, as with Linux nfsd; such a supplementary group is ignored.
+  Neither can be `4294967295` itself: an export with one is not decoded,
+  from the configuration file or from `arcticwolfctl exports add`.
 
 ### Startup validation (fail-fast)
 

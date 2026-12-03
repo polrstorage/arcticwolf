@@ -207,6 +207,46 @@ mod tests {
         );
     }
 
+    /// `exports-add` with an `anonuid` or `anongid` of 4294967295, which is
+    /// no id, is refused as the request is decoded, saying why: the admin
+    /// command takes the same `ExportConfig` the configuration file does,
+    /// whose anonymous ids cannot hold the value. With the id below it,
+    /// the request decodes.
+    #[test]
+    fn decode_request_refuses_an_export_whose_anonymous_id_is_none() {
+        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Handles};
+        let request = AdminRequest::ExportsAdd {
+            config: ExportConfig {
+                name: "/data".to_string(),
+                uid: 1,
+                read_only: false,
+                squash: Default::default(),
+                anonuid: DEFAULT_ANON_ID,
+                anongid: DEFAULT_ANON_ID,
+                backend: BackendConfig::Local {
+                    path: std::path::PathBuf::from("/srv/data"),
+                    handles: Handles::Kernel,
+                },
+            },
+            dry_run: false,
+        };
+        let sent = |key: &str, id: u32| {
+            let mut frame = serde_json::to_value(&request).unwrap();
+            frame["config"][key] = id.into();
+            decode_request(frame.to_string().as_bytes())
+        };
+        for key in ["anonuid", "anongid"] {
+            let refused = sent(key, u32::MAX).expect_err(key);
+            assert!(refused.contains("4294967295 is no id"), "{refused}");
+            match sent(key, u32::MAX - 1).expect(key) {
+                AdminRequest::ExportsAdd { config, .. } => {
+                    assert!(config.anonuid == u32::MAX - 1 || config.anongid == u32::MAX - 1);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
     /// `encode_response` produces bytes that `serde_json::from_slice`
     /// decodes back into an equal value. Guards the discriminator key
     /// (`status`) and the snake_case naming against accidental changes.
