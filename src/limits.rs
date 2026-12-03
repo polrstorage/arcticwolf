@@ -32,12 +32,15 @@
 //! A connection holds at most one record being read ([`MAX_RECORD`]);
 //! once a record is read whole it is let go, and the reply, for a READ
 //! about [`MAX_DATA`], is held, once, until the peer takes it. While a
-//! request executes, the copies made of its data count too: at most one
-//! connection makes the server hold `rpc::connections::CONNECTION_MEMORY`
-//! (four records of the longest and 256 KiB; a READ of the most),
-//! measured by `rpc::server`'s tests
+//! READ, a WRITE or a SYMLINK executes, its data is held once and not
+//! copied (`rpc::server`'s tests
 //! `what_one_executing_request_holds_at_most` and
-//! `what_one_connection_holds_at_most`. A connection told to close ends
+//! `what_one_connection_holds_at_most` measure it: one record and less
+//! than 256 KiB). The memory budget counts more for a connection,
+//! `rpc::connections::CONNECTION_MEMORY`, four records and 256 KiB, for
+//! what those tests do not measure, and that is still no bound on all a
+//! connection can make the server hold: the constant says what is not
+//! covered. A connection told to close ends
 //! at once, but one executing a request, which finishes it first; the
 //! reply of one that succeeded is still written, abandoned only when the
 //! peer does not take it within five seconds of the close
@@ -53,8 +56,9 @@
 //!   `fsal::local::DESCRIPTORS_PER_REQUEST`) and what half the memory the
 //!   process may use allows at `CONNECTION_MEMORY` each, or
 //!   `[server] max_connections`. At 1024 descriptors and plenty of memory
-//!   that is 191; in the deployment's pod (512 MiB, 1,048,576
-//!   descriptors), 60. An export added at run time lowers it by what its
+//!   that is 140 (a quarter of the descriptors being the files kept open,
+//!   `fsal::local::open_files_for`); in the deployment's pod (512 MiB,
+//!   1,048,576 descriptors), 60. An export added at run time lowers it by what its
 //!   descriptor takes (`crate::startup::ConnectionPlan`). At the budget a
 //!   newcomer takes the place of the oldest unproven connection of any
 //!   listener, which closes at once; it is refused, counted and logged

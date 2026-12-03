@@ -151,7 +151,12 @@
 // (share reservations, byte-range locks, a delegation), and a stateid
 // would hold its entry in place of looking it up. Entries held by such
 // state cannot give their place, so NFSv4's opens need a count of their
-// own against the bound.
+// own against the bound. A file whose last name goes while a client has
+// it open cannot be discarded: NFSv4 keeps it readable and writable until
+// the last CLOSE, so its descriptor stays, and what was written to it
+// unsynced is still somebody's to read. And the guard of a write
+// answered as synced ([`OpenFile::write_synced`]) has to hold for WRITE4
+// as it does here.
 
 use std::collections::HashMap;
 use std::fs;

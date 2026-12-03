@@ -22,15 +22,17 @@ mount_port = 0
 # All listeners together hold at most max_connections connections. Without
 # it the server works the number out at startup and prints it with its
 # arithmetic: the smaller of
-#   (descriptor limit - descriptors open at startup - 8 kept aside) / 5
-#   descriptors a connection - 8 spare,
+#   (descriptor limit - descriptors open at startup - files kept open -
+#   8 kept aside) / 5 descriptors a connection - 8 spare, the files kept
+#   open (what READ, WRITE and COMMIT go through) being a quarter of the
+#   descriptor limit, at most 4096,
 # the descriptor limit raised to its hard value first (warned of, and the
 # soft one used, when it cannot be), and
 #   the memory the process may use (its own cgroup's limit, else the
 #   machine's; a lower limit on a cgroup above it is not seen) / 2 /
 #   4472832 bytes a connection (what one request of the most can make the
 #   server hold: four copies of 1 MiB + 4 KiB, and 256 KiB).
-# At 1024 descriptors with plenty of memory that is 191; in a pod limited
+# At 1024 descriptors with plenty of memory that is 140; in a pod limited
 # to 512 MiB, 60. An export added at run time (the admin "exports add")
 # holds a descriptor and lowers the number to what the descriptors then
 # allow; it is refused only when that would leave fewer than the
