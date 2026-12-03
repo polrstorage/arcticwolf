@@ -231,10 +231,10 @@ impl NfsMessage {
     /// Undecodable is answered as any request the server cannot decode,
     /// today PROG_UNAVAIL; the next change to `src/rpc/server.rs` makes it
     /// GARBAGE_ARGS, nfsd's answer. The data is taken from the request
-    /// directly, not through the generated decoder, which would read a
-    /// claimed length past the bytes present as short data. Nothing is
-    /// allocated or copied for it: what is kept, at most `MAX_DATA`, is a
-    /// share of `data`, the record the request came in.
+    /// directly, not through the generated decoder: nfsd takes no more of
+    /// it than the count it has cut, and does not ask for its padding.
+    /// Nothing is allocated or copied for it: what is kept, at most
+    /// `MAX_DATA`, is a share of `data`, the record the request came in.
     pub fn deserialize_write3args(data: &Bytes) -> Result<WriteArgs> {
         let mut cursor = Cursor::new(&data[..]);
         let (file, _) = fhandle3::unpack(&mut cursor)?;
@@ -415,6 +415,13 @@ impl NfsMessage {
         (status as i32).pack(&mut buf)?;
         false.pack(&mut buf)?; // obj_attributes: post_op_attr = FALSE (no attributes)
         Ok(BytesMut::from(&buf[..]))
+    }
+
+    /// Deserialize PATHCONF request
+    pub fn deserialize_pathconf3args(data: &[u8]) -> Result<PATHCONF3args> {
+        let mut cursor = Cursor::new(data);
+        let (args, _bytes_read) = PATHCONF3args::unpack(&mut cursor)?;
+        Ok(args)
     }
 
     // ===== FSINFO Helpers =====
@@ -881,11 +888,9 @@ mod tests {
     /// The length read by hand is the length of the target the generated
     /// decoder decodes, for every shape of `sattr3`, handles and names of
     /// every padding, and targets up to the longest it takes; and where
-    /// the arguments end before the target, anywhere, neither gives one.
-    /// Arguments that end within the target the walk gives no length for,
-    /// as nfsd refuses them; the generated decoder takes them, the target
-    /// as much shorter (xdr-codec reads a field short where its bytes run
-    /// out), which is how the server answers them today.
+    /// the arguments end, anywhere, neither gives one: the walk gives no
+    /// length for arguments that end within the target, and the decoder
+    /// refuses them, as nfsd does (`src/protocol/xdr.rs`).
     #[test]
     fn the_target_length_read_by_hand_is_the_generated_decoders() {
         let handles: [&[u8]; 3] = [&[], &[1; 33], &[2; 64]];
@@ -907,12 +912,10 @@ mod tests {
             // strides through it.
             let head = args.len() - target.len().next_multiple_of(4);
             for cut in (0..head).chain((head..args.len()).step_by(61)) {
-                if cut < head {
-                    assert!(
-                        NfsMessage::deserialize_symlink3args(&args[..cut]).is_err(),
-                        "{attributes:?} cut at {cut}"
-                    );
-                }
+                assert!(
+                    NfsMessage::deserialize_symlink3args(&args[..cut]).is_err(),
+                    "{attributes:?} cut at {cut}"
+                );
                 assert_eq!(
                     NfsMessage::symlink3_target_length(&args[..cut]),
                     None,

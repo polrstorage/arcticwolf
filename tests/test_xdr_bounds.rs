@@ -2,11 +2,14 @@
 //! no larger than the longest record the server reads, and the generated
 //! decoder checks it.
 //!
-//! The decoder xdrgen generates (with xdr-codec) reserves the length a
-//! field claims before it reads a byte of it, after checking the claim
-//! against the field's maximum when the field has one: a field without
-//! one lets a request of forty bytes reserve 4 GiB, and a failed
-//! allocation aborts the daemon. So a field declared `<>` fails this
+//! A variable-length array (xdr-codec's `unpack_flex`) is reserved for
+//! the count it claims before an element is read, after the count is
+//! checked against the field's maximum when the field has one: one
+//! without lets a request of forty bytes reserve 4 GiB, and a failed
+//! allocation aborts the daemon. A variable-length opaque or string is
+//! read by `src/protocol/xdr.rs`, which reserves no more than has
+//! arrived, but its maximum is still what refuses a claim before it is
+//! read, as nfsd refuses it. So a field declared `<>` fails this
 //! test, as does a maximum above `RPC_MAXRECORD` (src/limits.rs says why
 //! that one), and generated code that decodes without a maximum.
 
@@ -150,14 +153,16 @@ fn the_generated_decoder_checks_a_maximum_for_every_field() {
     for file in files {
         let code = fs::read_to_string(generated.join(&file)).unwrap();
         let compact: String = code.split_whitespace().collect();
+        // xdr-codec's, or for the two build.rs replaces, ours
+        // (`src/protocol/xdr.rs`), which checks the maximum as it does.
         for decoder in ["unpack_flex", "unpack_opaque_flex", "unpack_string"] {
-            let unbounded = format!("xdr_codec::{decoder}(input,None)");
+            let unbounded = format!("::{decoder}(input,None)");
             let count = compact.matches(&unbounded).count();
             if count > 0 {
                 wrong.push(format!("{file}: {count} x {decoder} without a maximum"));
             }
             assert!(
-                compact.contains(&format!("xdr_codec::{decoder}(input,Some("))
+                compact.contains(&format!("::{decoder}(input,Some("))
                     || count > 0
                     || !code.contains(decoder),
                 "{file}: {decoder} is called in a form this test does not know"
