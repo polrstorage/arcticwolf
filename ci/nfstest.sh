@@ -310,6 +310,44 @@ cmd_verify() {
   expect_owner "${d}/dangle" "1000:${ugid}"
   must_fail as_user chown -h 0 "${d}/dangle"
   expect_owner "${d}/dangle" "1000:${ugid}"
+
+  # Whatever a user makes is the user's from the start: the server makes
+  # each object as its caller, a FIFO as much as a file, a directory or a
+  # link. In a set-gid directory each takes the directory's group, which
+  # the user is not in, and a directory made there is set-gid as well: the
+  # filesystem decides both, for the caller.
+  as_user mkfifo "${d}/pipe"
+  expect_owner "${d}/pipe" "1000:${ugid}"
+  sudo mkdir "${d}/shared"
+  sudo chgrp 4242 "${d}/shared"
+  sudo chmod 2777 "${d}/shared"
+  as_user touch "${d}/shared/file"
+  as_user mkdir "${d}/shared/dir"
+  as_user ln -s /nowhere "${d}/shared/link"
+  as_user mkfifo "${d}/shared/pipe"
+  local each
+  for each in file dir link pipe; do
+    expect_owner "${d}/shared/${each}" "1000:4242"
+  done
+  case "$(stat -c %a "${d}/shared/dir")" in
+    2???) ;;
+    *)
+      echo "FAILURE: a directory made in a set-gid directory is not set-gid" >&2
+      exit 1
+      ;;
+  esac
+  # And a directory the user may not write stays shut to each kind of
+  # object. Through a Linux client the refusal may be the client's own:
+  # it asks the server what the user may do there (ACCESS) and need not
+  # send the creating call at all. So this shows that what the client is
+  # told of the directory keeps the user out; that the server's own check
+  # and the filesystem each refuse the call is for the unit tests to show
+  # (src/nfs/made_as.rs).
+  sudo mkdir -m 0755 "${d}/shut"
+  must_fail as_user touch "${d}/shut/file"
+  must_fail as_user mkdir "${d}/shut/dir"
+  must_fail as_user ln -s /nowhere "${d}/shut/link"
+  must_fail as_user mkfifo "${d}/shut/pipe"
   echo "permission checks behave as expected on /data"
 
   # What SETATTR sets, and the attributes the client is sent back, as a
