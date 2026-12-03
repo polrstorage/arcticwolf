@@ -621,6 +621,19 @@ impl RegularFile {
 // filesystem for a request; Ganesha (V15.13) makes the object as the
 // caller and fsyncs the directory.
 //
+// What it saves, measured through the handlers (Linux 7.0 and 6.8 VMs,
+// loop devices): with 64 MiB that another process had written to a new
+// file of the same filesystem and not synced, a SYMLINK that synced the
+// filesystem took 16 to 35 ms and wrote that data out; synced through its
+// directory it takes under a millisecond and leaves the data dirty, as a
+// CREATE does. To repeat it, have the other writer make plain write(2)
+// calls (`head -c`, a few lines of any language) and read `Dirty` in
+// /proc/meminfo before and after the request: the `dd` of Ubuntu 26.04
+// (uutils) has the kernel write behind it, so the 64 MiB are at the
+// device before the request is made, and every request that ends in a
+// flush then waits for them, a CREATE as long as a SYMLINK (12 to 23 ms
+// each, measured).
+//
 // Not done yet, and measured (in review, same power cut):
 //
 // - For SETATTR and LINK of a link, a FIFO or a device, an fsync of an

@@ -86,8 +86,10 @@
 // sync, so nothing a client was told is lost with the process. That is
 // the one place a request's path may end the daemon, on purpose.
 // The alternative that needs no taking back: a thread of its own for
-// each creating call, which ends instead (measured: see the pull
-// request). It would replace [`acting`] alone.
+// each creating call, which ends instead of taking its identity back. It
+// costs the thread: 50 to 150 microseconds to start one and wait for it
+// (measured, Linux 7.0 and 6.8), against about 6 for the six calls. It
+// would replace [`acting`] alone.
 //
 // What it does to the process: the first change of identity makes it
 // non-dumpable, for good (kernel/cred.c, `commit_creds`: `suid_dumpable`),

@@ -32,7 +32,8 @@ make nfstest  # DEPRECATED: NFS integration test on Apple `container`
 The tests (`make test`, `make verify`, `make mutants`) run in a privileged
 Earthly `RUN` (`earthly -P`), and each test binary gets a `TMPDIR` on a tmpfs.
 Opening a file by its kernel handle (`open_by_handle_at(2)`) needs
-`CAP_DAC_READ_SEARCH`, and the container's overlayfs cannot decode handles.
+`CAP_DAC_READ_SEARCH`, making an object as its caller `CAP_SETUID` and
+`CAP_SETGID`, and the container's overlayfs cannot decode handles.
 The server's startup check refuses an export elsewhere, and says why.
 
 ### Integration test (Apple `container`)
@@ -121,7 +122,10 @@ Using structs for optional fields causes "failed to fill whole buffer" errors wi
    give it its `fsal::faulty::Op` (`tests/test_architecture.rs` fails
    until it is).
 5. Implement in `src/fsal/local/mod.rs`; a change syncs what it changed
-   (`handles::calls::sync`). The operation tables of `sync_tests.rs` and
+   (`handles::calls::sync`). A method that makes an object takes the
+   `Caller` it is made as, and makes it through a function of
+   `handles::as_caller`, which makes exactly one system call as that
+   caller. The operation tables of `sync_tests.rs` and
    `crash_tests.rs` (by `fsal::faulty::Op`) do not compile until they say
    what it syncs and how a power cut tests it.
 6. Add tests in the handler's own `#[cfg(test)]` module (run by `make test`);
@@ -395,6 +399,19 @@ filesystem shared with other writers, every such request makes their
 dirty data be written out, at the rate the clients choose, and waits for
 it.
 
+Measured through the handlers (in review; Linux 7.0 and 6.8 Lima VMs,
+320 MiB images on loop devices, a debug build, medians of 25): with
+64 MiB that another process had written to a new file of the same
+filesystem and not synced, a SYMLINK that synced its filesystem, as it
+did before new objects were made as their caller, took 16 to 35 ms (ext4
+30 and 16, XFS 18 and 24, btrfs 23 and 35) and wrote that data out;
+synced through its directory it takes 0.6 to 0.9 ms and leaves the data
+alone, as a CREATE does. That is what a SETATTR of a link still costs
+there. On a quiet filesystem a CREATE and a SYMLINK take what they took
+(0.2 to 0.7 ms in either build, within what the VMs' disks vary by
+between runs); changing the thread's identity and back is six system
+calls, about 6 µs together.
+
 When a sync fails the change stays made, and the reply is the status of
 the sync's error, as nfsd answers `nfserrno` of its commit: NFS3ERR_NOSPC,
 NFS3ERR_ROFS, NFS3ERR_DQUOT, or NFS3ERR_IO (EIO and anything else), for
@@ -442,6 +459,62 @@ and with the device failing every write, and check everything a client
 was told: they need `dmsetup` (Earthfile `test-env`) and the host
 kernel's `dm-flakey` module, which CI loads (`ci/dm-flakey.sh`).
 
+### A new object is made as the caller that asked for it
+
+CREATE, MKDIR, SYMLINK and MKNOD make their object with the caller's uid,
+gid and supplementary groups (after the export's `squash`) on the thread
+that makes it, for the one system call that makes it
+(`src/fsal/local/handles/as_caller.rs`), as Linux nfsd does for every
+request and NFS-Ganesha's VFS backend for these. So the object is the
+caller's from the moment it exists, nobody is given it after, and the
+filesystem decides for the caller what it decides for any process:
+
+- who may add an entry to the directory, POSIX ACLs included: an ACL that
+  denies the caller is obeyed. (The handlers' own check reads the mode
+  only, and comes first, so an ACL that grants more than the mode does is
+  still refused.) A mode changed between that check and the call is seen;
+- the group: the caller's, or the directory's where the directory is
+  set-gid or the filesystem is mounted `grpid`; the set-gid bit of a
+  directory made in a set-gid directory;
+- quota and ext4's reserved blocks, for the creating call and nothing
+  else: the new object is the client's from the start, so its inode (and
+  the first block of a directory or of a long link) is charged to the
+  client, a hard limit of the client's refuses it (NFS3ERR_DQUOT), and the
+  blocks ext4 keeps for the superuser are not given to it (NFS3ERR_NOSPC).
+  WRITE and SETATTR still run as the server, which is root: ext4 gives it
+  the reserve (the default `resuid` is 0), and `CAP_SYS_RESOURCE` passes a
+  block quota's hard limit. So the data a client writes can still fill
+  the reserve and go past a block quota. Tested: an inode quota on XFS,
+  and one MKDIR in ext4's reserve;
+- a device node is the superuser's to make (an export with `squash =
+  "none"`); the owner a superuser sends with a create is set after, the one
+  change of owner a creating procedure makes.
+
+What the server needs for it: to run as root with `CAP_SETUID` and
+`CAP_SETGID`, besides `CAP_DAC_READ_SEARCH`. Both are in Docker's and
+containerd's default set; a deployment that drops all capabilities has to
+add them. An export is refused, saying so, where the server cannot put a
+client's identity on a thread, or would keep its own privileges under it
+(a server that is not root). A server whose other capabilities were
+trimmed (`CAP_DAC_OVERRIDE`) serves, and refuses even an unsquashed root
+what a file's mode refuses.
+
+Two things an operator should know. The process stops being dumpable the
+first time it acts as a client (when its first export is built): no core
+dump is written unless `fs.suid_dumpable` allows one, as for any server
+that changes identity. And a thread that cannot take the server's own
+identity back after a call (the kernel out of memory for a second, in
+eleven tries) ends the process, with a message on standard error: a
+thread that is a client must not serve another request. Nothing a client
+was told is lost, since every reply follows its sync. It is the one place
+a request's path may end the server.
+
+NFSv4: OPEN with CREATE and CREATE make their objects the same way, as the
+same caller; a front end maps what it is sent (a principal, `owner` as
+`name@domain`) to the numbers first. The other procedures still act as
+the server and check the caller themselves (`src/nfs/perm.rs`); they can
+follow, one system call at a time.
+
 ### The umask the daemon is started under is ignored
 
 The first thing the daemon does is clear its umask (`startup::clear_umask`),
@@ -485,13 +558,19 @@ See `arcticwolf.example.toml` for a fuller annotated example.
 `make lint` denies, in everything that ships (library and binaries; test code
 is exempt): `unwrap`/`expect`, `panic!`/`unreachable!`/`todo!`, indexing and
 slicing that can panic, `unsafe` blocks without a `// SAFETY:` comment, and
-`#[allow]`/`#[expect]` without a `reason`. Return the error instead: a request
+`#[allow]`/`#[expect]` without a `reason`; and, by name (`clippy.toml`), the
+calls that set the umask, that give a thread or the process another
+identity, raw system calls and `abort`, each allowed in the one place that
+expects it. Return the error instead: a request
 must not be able to take the daemon down. Prefer
 `#[expect(lint, reason = "...")]` over `#[allow]`, so the exemption fails the
 build once it is no longer needed.
 
 `tests/test_architecture.rs` fails when a protocol layer names the OS directly
-or the FSAL imports a protocol layer.
+or the FSAL imports a protocol layer, and when anything but
+`src/fsal/local/handles/as_caller.rs` names a call that changes an
+identity (test code too: a test that needs another identity gets a child
+with one, `src/test_children.rs`).
 
 `tests/test_rfc1813_coverage.rs` holds every status code RFC 1813 lists for a
 procedure (`tests/rfc1813/errors.txt`) against that handler's own tests. A
