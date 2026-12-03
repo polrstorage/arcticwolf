@@ -35,12 +35,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Each suite at a fixed commit, so a run means the same thing until its
 # line changes. fetch.sh clones over https, tries again over a short
-# outage, and checks out the full commit id, which is what verifies the
-# content.
+# outage, then over the second URL given (git://, the same repository),
+# and checks out the full commit id, which is what verifies the content
+# whatever the transport. pjdfstest has no second URL: GitHub is its only
+# official home.
 COPY fetch.sh /usr/local/bin/fetch.sh
 
 ARG NFSTEST_COMMIT=94089545caa18bbe4be1b055125d0721fe8dee80
-RUN fetch.sh https://git.linux-nfs.org/cgit/mora/nfstest.git "${NFSTEST_COMMIT}" /opt/nfstest
+RUN fetch.sh https://git.linux-nfs.org/cgit/mora/nfstest.git "${NFSTEST_COMMIT}" /opt/nfstest \
+        git://git.linux-nfs.org/projects/mora/nfstest.git
 
 ENV PYTHONPATH=/opt/nfstest
 ENV PATH=/opt/nfstest/test:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -50,6 +53,7 @@ ENV PATH=/opt/nfstest/test:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 # (groff-base) under time(1).
 ARG CTHON04_COMMIT=86a4501a6e1e415844dc632894a85a5253cc1505
 RUN fetch.sh https://git.linux-nfs.org/cgit/steved/cthon04.git "${CTHON04_COMMIT}" /opt/cthon04 \
+        git://git.linux-nfs.org/projects/steved/cthon04.git \
     && make -C /opt/cthon04 all
 COPY cthon04-run.sh /usr/local/bin/cthon04-run.sh
 
