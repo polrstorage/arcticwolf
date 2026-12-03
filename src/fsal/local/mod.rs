@@ -916,10 +916,13 @@ impl Filesystem for LocalFilesystem {
                     rustix::fs::makedev(rdev.0, rdev.1),
                     "Failed to create device",
                 ),
-                FileType::Socket => {
-                    // Unix domain sockets are typically created by bind(), not mknod
-                    return Err(anyhow!("Socket creation via MKNOD not fully supported"));
-                }
+                // A name and nothing behind it, as nfsd's `vfs_mknod` of
+                // an `S_IFSOCK` makes one (`nfsd_create_locked`): nothing
+                // listens on it. What a client's bind(2) of a UNIX socket
+                // on the export asks the server for is this name; the
+                // socket itself lives in the client's kernel. Made like a
+                // FIFO, as the caller, with no device number.
+                FileType::Socket => (rustix::fs::FileType::Socket, 0, "Failed to create socket"),
                 _ => {
                     return Err(anyhow!("Invalid file type for MKNOD: {:?}", file_type));
                 }
@@ -1166,6 +1169,18 @@ impl LocalFilesystem {
     /// asked goes on.
     fn when_pinned(&self, hook: impl FnMut(ObjectId) + Send + 'static) {
         *self.pinned_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// From now on, count each object [`pin`](Self::pin) takes hold of:
+    /// how many a handler makes the backend take, for a test of what a
+    /// handler looks up.
+    pub(crate) fn count_pins(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&count);
+        self.when_pinned(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        count
     }
 
     fn just_pinned(&self, object: ObjectId) {
@@ -1685,13 +1700,13 @@ mod tests {
         assert!(!base.path().join("planted").exists());
     }
 
-    /// Each kind of node MKNOD makes is made as that kind, and a socket
-    /// is refused with the words the MKNOD handler answers NOTSUPP by.
+    /// Each kind of node MKNOD makes is made as that kind, a socket
+    /// included, and a kind that is no node is refused.
     #[tokio::test]
     async fn mknod_makes_each_kind_it_is_asked_for() {
         let (fs, _temp_dir) = create_test_fs();
         let root = fs.root_file_handle();
-        let mut kinds = vec![FileType::NamedPipe];
+        let mut kinds = vec![FileType::NamedPipe, FileType::Socket];
         if running_as_root() {
             kinds.extend([FileType::CharDevice, FileType::BlockDevice]);
         }
@@ -1709,23 +1724,8 @@ mod tests {
                 .await;
             let attributes = fs.getattr(&node.unwrap()).await.unwrap();
             assert_eq!(attributes.ftype, kind, "{name}");
+            assert_eq!(attributes.mode & 0o7777, 0o600, "{name}");
         }
-        let socket = FileType::Socket;
-        let error = fs
-            .mknod(
-                &root,
-                &checked_entry("socket"),
-                socket,
-                0o600,
-                (0, 0),
-                &crate::fsal::Caller::DAEMON,
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("not fully supported"),
-            "{error:#}"
-        );
         let error = fs
             .mknod(
                 &root,

@@ -307,6 +307,17 @@ async fn every_change_is_synced_before_it_is_answered() {
                     &crate::fsal::Caller::DAEMON,
                 );
                 holds(s, "MKNOD", &[("", Fsync)], made).await;
+                // A socket is made as a FIFO is, and synced the same way.
+                let (socket, new_socket) = (FileType::Socket, checked_entry("new-socket"));
+                let made = fs.mknod(
+                    root,
+                    &new_socket,
+                    socket,
+                    0o600,
+                    (0, 0),
+                    &crate::fsal::Caller::DAEMON,
+                );
+                holds(s, "MKNOD of a socket", &[("", Fsync)], made).await;
             }
             Op::Remove => holds(s, "REMOVE", &[("", Fsync)], fs.remove(root, &gone)).await,
             Op::Rmdir => {
@@ -450,6 +461,17 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
                 );
                 eio(made.await.unwrap_err());
                 assert!(there("new-fifo"));
+                let (socket, new_socket) = (FileType::Socket, checked_entry("new-socket"));
+                let made = fs.mknod(
+                    root,
+                    &new_socket,
+                    socket,
+                    0o600,
+                    (0, 0),
+                    &crate::fsal::Caller::DAEMON,
+                );
+                eio(made.await.unwrap_err());
+                assert!(there("new-socket"));
             }
             Op::Remove => {
                 let _failing = failing("");

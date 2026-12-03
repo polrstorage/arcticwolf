@@ -64,8 +64,8 @@ pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
 /// - a change made and not synced: the status of the sync's error
 ///   ([`not_synced_status`]);
 /// - `ENAMETOOLONG`: NFS3ERR_NAMETOOLONG ([`too_long`]);
-/// - `EPERM`: NFS3ERR_PERM (a device node asked by anyone but the
-///   superuser; an immutable directory). Rust gives it the kind of
+/// - `EPERM`: NFS3ERR_PERM (a device node, other than the whiteout,
+///   asked by anyone but the superuser; an immutable directory). Rust gives it the kind of
 ///   `EACCES`, so it is told by its number
 ///   ([`crate::fsal::not_permitted`]);
 /// - `EACCES`: NFS3ERR_ACCES (the caller may not add an entry to the

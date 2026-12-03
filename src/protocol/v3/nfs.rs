@@ -559,17 +559,6 @@ impl NfsMessage {
         })
     }
 
-    /// The attributes MKNOD asks its new node to have: every type it makes
-    /// carries them ([`Self::sattr3_to_fsal`]).
-    pub fn mknod3_attributes(args: &MKNOD3args) -> Requested {
-        match &args.what {
-            mknoddata3::NF3CHR(device) | mknoddata3::NF3BLK(device) => {
-                Self::sattr3_to_fsal(&device.dev_attributes)
-            }
-            mknoddata3::NF3SOCK(attrs) | mknoddata3::NF3FIFO(attrs) => Self::sattr3_to_fsal(attrs),
-        }
-    }
-
     /// The `wcc_attr` of an object (RFC 1813 2.6): its size, mtime and
     /// ctime, from the same attributes [`fsal_to_fattr3`](Self::fsal_to_fattr3)
     /// converts.

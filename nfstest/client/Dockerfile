@@ -2,7 +2,9 @@
 # (ci/nfstest.sh); the local run builds it with Apple `container`
 # (make nfstest).
 #
-# Runs upstream nfstest's `nfstest_posix` against the Arctic Wolf server.
+# Runs upstream nfstest's `nfstest_posix`, Connectathon cthon04 (basic,
+# general, special; cthon04-run.sh) and pjdfstest against the Arctic Wolf
+# server.
 # Built for the host architecture, so it needs no emulation. On Apple
 # `container` the in-kernel NFS client is provided at run time via
 # `container run --kernel` (Apple's default kernel has CONFIG_NFS_FS
@@ -26,17 +28,36 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         procps \
         tcpdump \
         sudo \
+        gcc libc6-dev make pkg-config libtirpc-dev \
+        groff-base time \
+        autoconf automake perl \
     && rm -rf /var/lib/apt/lists/*
 
-# nfstest at a fixed commit, so a run means the same thing until this line
-# changes. The host only serves git://; checking out by hash is what pins
-# the content.
+# Each suite at a fixed commit, so a run means the same thing until its
+# line changes. fetch.sh clones over https, tries again over a short
+# outage, and checks out the full commit id, which is what verifies the
+# content.
+COPY fetch.sh /usr/local/bin/fetch.sh
+
 ARG NFSTEST_COMMIT=94089545caa18bbe4be1b055125d0721fe8dee80
-RUN git clone git://git.linux-nfs.org/projects/mora/nfstest.git /opt/nfstest \
-    && git -C /opt/nfstest checkout --detach "${NFSTEST_COMMIT}"
+RUN fetch.sh https://git.linux-nfs.org/cgit/mora/nfstest.git "${NFSTEST_COMMIT}" /opt/nfstest
 
 ENV PYTHONPATH=/opt/nfstest
 ENV PATH=/opt/nfstest/test:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# cthon04 at a fixed commit, built in place. gcc, libtirpc and make build
+# it; general's steps compile on the mount and run tbl and nroff
+# (groff-base) under time(1).
+ARG CTHON04_COMMIT=86a4501a6e1e415844dc632894a85a5253cc1505
+RUN fetch.sh https://git.linux-nfs.org/cgit/steved/cthon04.git "${CTHON04_COMMIT}" /opt/cthon04 \
+    && make -C /opt/cthon04 all
+COPY cthon04-run.sh /usr/local/bin/cthon04-run.sh
+
+# pjdfstest at a fixed commit, in its classic form: sh tests run by prove
+# (perl) around the pjdfstest helper, built with autotools.
+ARG PJDFSTEST_COMMIT=85a8aea9e685999ef0540392fd80535f873d7ff7
+RUN fetch.sh https://github.com/pjd/pjdfstest.git "${PJDFSTEST_COMMIT}" /opt/pjdfstest \
+    && cd /opt/pjdfstest && autoreconf -ifs && ./configure && make pjdfstest
 
 RUN mkdir -p /mnt/nfstest
 

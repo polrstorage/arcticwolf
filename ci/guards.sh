@@ -7,7 +7,8 @@
 # edit to what decides whether a change passes: lint levels, new
 # #[allow]/#[expect], tests that were removed or ignored, the lists of
 # tolerated failures, untested cells and excluded mutants, and the tests,
-# scripts and workflows that do the checking. Such an edit can be right. It must not
+# scripts, client image (nfstest/client) and workflows that do the checking.
+# Such an edit can be right. It must not
 # go unseen: put this output in the pull request.
 #
 # Prints one line when the checks are untouched. Always exits 0.
@@ -81,6 +82,7 @@ report "Tests ignored" \
 report "Entries added to the lists of tolerated failures and gaps" \
   "$(changed_lines + '^.[^#]' \
     ci/nfstest-posix.known-failures \
+    ci/cthon04.known-failures ci/pjdfstest.known-failures \
     tests/rfc1813/known-gaps.txt tests/rfc1813/exempt.txt \
     tests/handle-object-types/known-failures.txt \
     tests/entry-names/known-failures.txt)"
@@ -96,7 +98,7 @@ report "Checks, runners and workflows changed" \
   "$(tree_diff --stat "${base}" -- \
     tests/test_architecture.rs tests/test_rfc1813_coverage.rs \
     src/nfs/handle_object_types.rs src/nfs/entry_names.rs \
-    ci .github/workflows Makefile Earthfile)"
+    ci nfstest/client .github/workflows Makefile Earthfile)"
 
 if [ "${found}" -eq 0 ]; then
   echo "guards: the checks themselves are untouched (compared with ${base_ref})"

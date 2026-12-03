@@ -44,6 +44,17 @@ stage_nfstest() {
   return "${rc}"
 }
 
+# What each client suite the nfstest stage ran took, and its verdict, from
+# the stage's log: the lines ci/known-failures-check.py prints (each
+# REGRESSION, FIXED, NOT RUN and BROKEN, and the summary), and those of its
+# own tests. On a failure they would otherwise be lost above the tail of
+# the log, which is the server's.
+suites() {
+  sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$1" |
+    grep -E '^((nfstest_posix|cthon04|pjdfstest): [0-9]+ results|TIME |(REGRESSION|FIXED) x[0-9]+: |NOT RUN: |BROKEN: |BAD  |known-failures-tests: )' |
+    sed 's/^/      /' || true
+}
+
 if [ "$#" -eq 0 ]; then
   set -- lint test nfstest
 fi
@@ -73,8 +84,10 @@ for stage in "$@"; do
   # the descriptor, so nothing they leave behind can keep it held.
   if "stage_${stage}" >"${log}" 2>&1 9<&-; then
     printf 'PASS  %-8s %4ss\n' "${stage}" "$((SECONDS - start))"
+    suites "${log}"
   else
     printf 'FAIL  %-8s %4ss  log: %s\n' "${stage}" "$((SECONDS - start))" "${log}"
+    suites "${log}"
     echo "----- last ${TAIL_LINES} lines -----"
     # Earthly colours its output; strip the escapes so the tail is readable.
     sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "${log}" | tail -n "${TAIL_LINES}"

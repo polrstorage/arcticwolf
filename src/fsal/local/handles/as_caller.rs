@@ -9,7 +9,9 @@
 // group a set-gid directory or a `grpid` mount gives, the set-gid bit a
 // caller outside that group may not give (fs/inode.c, `mode_strip_sgid`),
 // quota and its hard limits, ext4's reserved blocks, a device node only
-// from the superuser. Linux nfsd does the same for every request
+// from the superuser (but for the whiteout, a character device 0:0,
+// which anyone may make: fs/namei.c, `vfs_mknod`). Linux nfsd does the
+// same for every request
 // (fs/nfsd/auth.c, `nfsd_setuser`, from `fh_verify`), and NFS-Ganesha's
 // VFS backend around the same four calls (`fsal_set_credentials`,
 // src/FSAL/access_check.c; FSAL_VFS/handle.c).

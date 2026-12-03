@@ -36,6 +36,16 @@ Opening a file by its kernel handle (`open_by_handle_at(2)`) needs
 `CAP_SETGID`, and the container's overlayfs cannot decode handles.
 The server's startup check refuses an export elsewhere, and says why.
 
+The nfstest stage of `make verify` (`ci/nfstest.sh all`, as CI runs it)
+mounts the server's exports from the host's own Linux client and checks
+what a client sees (`verify`), then runs three suites through it against
+`/data`: `nfstest_posix`, Connectathon cthon04 (basic, general, special)
+and pjdfstest. Each suite is held to its list of known failures in `ci/`
+(`ci/known-failures-check.py`): a failure not on the list fails the
+stage, and so does a listed one that passes, whose line goes in the
+change that fixes it, and a run of more or less than the floor the list
+states. The checker's own tests (`ci/known-failures-tests/`) run first.
+
 ### Integration test (Apple `container`)
 
 **Deprecated.** This flow has not been run since the server's file handles
@@ -487,8 +497,12 @@ filesystem decides for the caller what it decides for any process:
   the reserve and go past a block quota. Tested: an inode quota on XFS,
   and one MKDIR in ext4's reserve;
 - a device node is the superuser's to make (an export with `squash =
-  "none"`); the owner a superuser sends with a create is set after, the one
-  change of owner a creating procedure makes.
+  "none"`), but for the whiteout, a character device 0:0, which the
+  kernel lets any caller make (fs/namei.c, `vfs_mknod`) and nfsd with it:
+  it has no driver, and means something only to overlayfs, were the
+  exported tree one of its layers. That is decided, as nfsd has it
+  (`src/nfs/mknod.rs` says where it would be refused). The owner a superuser sends with a create is set after,
+  the one change of owner a creating procedure makes.
 
 What the server needs for it: to run as root with `CAP_SETUID` and
 `CAP_SETGID`, besides `CAP_DAC_READ_SEARCH`. Both are in Docker's and
@@ -596,11 +610,13 @@ CI runs it in four shards, each mutant in one; `make mutants SHARD=k/n`
 (k from 0) runs one shard locally.
 
 A change may also edit the checks themselves: a lint level, a new `#[allow]`,
-a line added to `ci/nfstest-posix.known-failures`, `tests/rfc1813/`,
+a line added to `ci/nfstest-posix.known-failures`,
+`ci/cthon04.known-failures`, `ci/pjdfstest.known-failures`, `tests/rfc1813/`,
 `tests/handle-object-types/known-failures.txt`,
 `tests/entry-names/known-failures.txt` or `.cargo/mutants.toml`, a removed
-test, a CI script. That can be right, but it must not go unseen: run
-`make guards` and put what it prints in the pull request description.
+test, a CI script or the client suites' image (`nfstest/client`). That can
+be right, but it must not go unseen: run `make guards` and put what it
+prints in the pull request description.
 
 ### Logging Initialization Order
 Do not use `tracing::info!` or other tracing macros before `tracing_subscriber::init()` - messages will be silently dropped. Use `println!` or `eprintln!` for output before tracing is initialized.

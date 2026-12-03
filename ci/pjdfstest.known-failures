@@ -1,0 +1,44 @@
+# pjdfstest assertions known to fail against /data, one per line:
+#
+#   <dir>/<file.t> <number>    [kernel=<release> ...]
+#
+# A comment line above a group says the cause and where it is tracked.
+# ci/known-failures-check.py (pjdfstest) fails the run on a failure that is
+# not listed here, on a listed one that passes (delete its line in the
+# change that fixes it), on a run of more or fewer files or assertions
+# than the floor below, and on a run that is not whole: a bail-out, a
+# file that ran another number of tests than it planned, no summary, a
+# time-out. Its docstring has the format.
+
+# What a whole run runs at the pinned pjdfstest (nfstest/client/Dockerfile):
+# fewer or more fails the run, until this line changes with the reason.
+ran files=238 results=8798
+
+# A WRITE by a caller other than root keeps the file's set-uid and set-gid
+# bits: WRITE runs as the daemon, which has CAP_FSETID; nfsd writes as the
+# caller, without it, and the kernel clears them (fs/attr.c,
+# setattr_should_drop_suidgid) (issue #55).
+chmod/12.t 3
+chmod/12.t 4
+chmod/12.t 7
+chmod/12.t 8
+chmod/12.t 11
+chmod/12.t 12
+
+# RENAME onto a non-empty directory answers NFS3ERR_IO, not NOTEMPTY or
+# EXIST: rename(2)'s errors are mapped by their words (issue #28).
+rename/20.t 4
+rename/20.t 7
+rename/20.t 10
+rename/20.t 13
+rename/20.t 16
+rename/20.t 19
+rename/20.t 22
+
+# The client's silly rename: a file removed while open stays as .nfsXXXX
+# until closed, so its link count is still 1. The client's, as with nfsd.
+unlink/14.t 4
+
+# nfstime3 seconds are 32 bits (RFC 1813 2.5): a time of 2^32 cannot be
+# sent. The protocol's.
+utimensat/09.t 5

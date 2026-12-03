@@ -6,7 +6,7 @@
 # already be in the local docker image store (`make image` +
 # `docker tag`).
 #
-# Usage: ci/nfstest.sh <setup|deploy|verify|posix|logs|cleanup|all>
+# Usage: ci/nfstest.sh <selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all>
 
 set -euo pipefail
 
@@ -348,6 +348,31 @@ cmd_verify() {
   must_fail as_user mkdir "${d}/shut/dir"
   must_fail as_user ln -s /nowhere "${d}/shut/link"
   must_fail as_user mkfifo "${d}/shut/pipe"
+
+  # A user binds a UNIX socket on the export: the client asks the server
+  # for the name (MKNOD of a socket), which is the user's, and a socket.
+  as_user python3 -c 'import socket, sys
+socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
+  expect_owner "${d}/sock" "1000:${ugid}"
+  case "$(ls -ld "${d}/sock")" in
+    s*) ;;
+    *)
+      echo "FAILURE: ${d}/sock is not a socket: $(ls -ld "${d}/sock")" >&2
+      exit 1
+      ;;
+  esac
+
+  # A directory the user may not write cannot be moved to another parent
+  # (its `..` would change), only renamed where it is. The client leaves
+  # write permission on a directory to the server (fs/nfs/dir.c,
+  # `nfs_permission`), so the refusal is the server's.
+  sudo mkdir -m 0777 "${d}/from" "${d}/to"
+  sudo mkdir -m 0755 "${d}/from/theirs"
+  # rename(2) itself: mv could fall back to copying.
+  local rename='import os, sys; os.rename(sys.argv[1], sys.argv[2])'
+  must_fail as_user python3 -c "${rename}" "${d}/from/theirs" "${d}/to/theirs"
+  test -d "${d}/from/theirs" && test ! -e "${d}/to/theirs"
+  as_user python3 -c "${rename}" "${d}/from/theirs" "${d}/from/renamed"
   echo "permission checks behave as expected on /data"
 
   # What SETATTR sets, and the attributes the client is sent back, as a
@@ -519,26 +544,109 @@ cmd_verify() {
 }
 
 # The client image is built here instead of pulled: its recipe is in this
-# repository, so it cannot go missing or change underneath CI.
-cmd_posix() {
+# repository, so it cannot go missing or change underneath CI. Each suite
+# asks for it; after the first, docker's cache answers.
+build_client() {
   log "Build the nfstest client image"
-  docker build -t "${NFSTEST_CLIENT_IMAGE}" "${REPO_ROOT}/nfstest/client"
+  local start="${SECONDS}"
+  docker build -t "${NFSTEST_CLIENT_IMAGE}" "${REPO_ROOT}/nfstest/client" || return
+  echo "TIME client image: $((SECONDS - start))s"
+}
 
-  log "Run NFS POSIX tests (${NFSTEST_CASES}) against /data"
-  local out rc=0
+# How long each suite may take, in minutes, before it is stopped and its
+# run is BROKEN. Measured in the Linux 6.8 and 7.0 VMs (4 CPUs) at most:
+# nfstest_posix 51 s, cthon04 15 s, pjdfstest 179 s. A suite mounts hard,
+# so one that the server stops answering would wait for ever; these give a
+# runner several times slower room, and add up (55) to well under the CI
+# job's own limit (.github/workflows/nfstest-factory.yml), so that a
+# suite's timeout is reported as its own.
+POSIX_MINUTES="${NFSTEST_POSIX_MINUTES:-15}"
+CTHON04_MINUTES="${NFSTEST_CTHON04_MINUTES:-10}"
+PJDFSTEST_MINUTES="${NFSTEST_PJDFSTEST_MINUTES:-30}"
+
+# Run <command> in the client image, stopped after <minutes>, and hold its
+# log to <known>, the suite's known-failures list
+# (ci/known-failures-check.py, given the rest of the arguments). The
+# suite's own exit status says nothing: it is non-zero on any failure.
+# What decides is the comparison with the failures already known, which
+# also fails a log that does not show a whole run; a suite stopped by its
+# time limit says so in its log (`SUITE TIMED OUT`), which the checker
+# reads as BROKEN. The image's entrypoint is `sh -c`: the command is one
+# argument.
+run_suite() {
+  local suite="$1" known="$2" minutes="$3" command="$4" out rc=0 status
+  local start="${SECONDS}" name="arcticwolf-suite-${suite//_/-}-$$"
+  shift 4
   out="$(mktemp)"
-  # nfstest_posix exits non-zero on any failed assertion. What decides this
-  # step is the comparison with the failures already known. The image's
-  # entrypoint is `sh -c`: the whole command is one argument.
-  docker run --network host --privileged --rm "${NFSTEST_CLIENT_IMAGE}" \
-    "nfstest_posix -s localhost --export=/data --nfsversion=3 \
-      -o nolock,noresvport --runtest=${NFSTEST_CASES}" 2>&1 | tee "${out}" || true
+  # --sig-proxy=false: timeout(1)'s SIGTERM ends the docker client, which
+  # would otherwise pass it on to the container's shell, which ignores it,
+  # and wait for the suite to end; the container is then killed by name.
+  { timeout --kill-after=30s "${minutes}m" docker run --sig-proxy=false \
+      --name "${name}" --network host --privileged --rm \
+      "${NFSTEST_CLIENT_IMAGE}" "${command}"
+    echo "$?" >"${out}.status"
+  } 2>&1 | tee "${out}" || true
+  status="$(cat "${out}.status")"
+  rm -f "${out}.status"
+  if [ "${status}" = 124 ] || [ "${status}" = 137 ]; then
+    docker kill "${name}" >/dev/null 2>&1 || true
+    echo "SUITE TIMED OUT after ${minutes} min (ci/nfstest.sh)" | tee -a "${out}"
+  fi
+  echo "TIME ${suite}: $((SECONDS - start))s"
 
-  log "Compare with ci/nfstest-posix.known-failures"
-  "${REPO_ROOT}/ci/nfstest-posix-check.py" "${out}" \
-    "${REPO_ROOT}/ci/nfstest-posix.known-failures" || rc=$?
+  log "Compare with ${known#"${REPO_ROOT}/"}"
+  "${REPO_ROOT}/ci/known-failures-check.py" "${suite}" "${out}" "${known}" "$@" || rc=$?
   rm -f "${out}"
   return "${rc}"
+}
+
+# The command, for the client container, that mounts /data as the other
+# clients here do, runs <command> in a directory <dir> of its own there,
+# then takes the directory and the mount away. Its output is the log.
+on_data() {
+  local dir="$1" command="$2"
+  printf '%s' "mkdir -p /mnt/suite \
+    && mount -t nfs -o nfsvers=3,tcp,nolock localhost:/data /mnt/suite \
+    && mkdir -p /mnt/suite/${dir} && cd /mnt/suite/${dir} \
+    && { ${command}; cd /; rm -rf /mnt/suite/${dir}; umount /mnt/suite; }"
+}
+
+cmd_posix() {
+  build_client || return 1
+  log "Run NFS POSIX tests (${NFSTEST_CASES}) against /data"
+  # A run of some test cases only is not held to the list's floor.
+  local subset=()
+  [ "${NFSTEST_CASES}" = all ] || subset=(--subset)
+  run_suite nfstest_posix "${REPO_ROOT}/ci/nfstest-posix.known-failures" "${POSIX_MINUTES}" \
+    "nfstest_posix -s localhost --export=/data --nfsversion=3 \
+      -o nolock,noresvport --runtest=${NFSTEST_CASES}" "${subset[@]}"
+}
+
+# The checker that judges the suites' runs, held to its own tests first
+# (ci/known-failures-tests/run.py), by the same python.
+cmd_selftest() {
+  log "Test the known-failures checker"
+  "${REPO_ROOT}/ci/known-failures-tests/run.py"
+}
+
+# Connectathon basic, general and special (not lock: the server has no
+# NLM, and clients mount nolock), one result per program
+# (nfstest/client/cthon04-run.sh).
+cmd_cthon04() {
+  build_client || return 1
+  log "Run cthon04 basic, general and special against /data"
+  run_suite cthon04 "${REPO_ROOT}/ci/cthon04.known-failures" "${CTHON04_MINUTES}" \
+    "$(on_data cthon04.run "cthon04-run.sh /mnt/suite/cthon04.run")"
+}
+
+# pjdfstest, as root on the client, every test file: one result per
+# assertion. /data does not squash root, and the tests act as 65534, 65533
+# and 65532 too.
+cmd_pjdfstest() {
+  build_client || return 1
+  log "Run pjdfstest against /data"
+  run_suite pjdfstest "${REPO_ROOT}/ci/pjdfstest.known-failures" "${PJDFSTEST_MINUTES}" \
+    "$(on_data pjdfstest.run "prove -rv /opt/pjdfstest/tests")"
 }
 
 cmd_logs() {
@@ -561,6 +669,7 @@ cmd_cleanup() {
 }
 
 cmd_all() {
+  cmd_selftest
   cmd_setup
   # Start from a clean slate so reruns in a long-lived VM don't reuse
   # the previous run's PVC contents or pod.
@@ -568,13 +677,19 @@ cmd_all() {
   trap 'cmd_logs; cmd_cleanup' EXIT
   cmd_deploy
   cmd_verify
-  cmd_posix
+  # Every suite runs, whichever failed before it, so that one run gives
+  # every verdict; the run fails if any did.
+  local rc=0 suite
+  for suite in posix cthon04 pjdfstest; do
+    "cmd_${suite}" || rc=1
+  done
+  return "${rc}"
 }
 
 case "${1:-}" in
-  setup|deploy|verify|posix|logs|cleanup|all) "cmd_$1" ;;
+  selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all) "cmd_$1" ;;
   *)
-    echo "usage: $0 <setup|deploy|verify|posix|logs|cleanup|all>" >&2
+    echo "usage: $0 <selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all>" >&2
     exit 2
     ;;
 esac

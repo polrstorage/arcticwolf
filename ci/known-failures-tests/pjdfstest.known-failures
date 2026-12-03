@@ -1,0 +1,18 @@
+# The fixture logs' list: what pjdfstest.log fails, and how much it runs.
+chmod/12.t 3
+chmod/12.t 4
+chmod/12.t 7
+chmod/12.t 8
+chmod/12.t 11
+chmod/12.t 12
+rename/20.t 4
+rename/20.t 7
+rename/20.t 10
+rename/20.t 13
+rename/20.t 16
+rename/20.t 19
+rename/20.t 22
+unlink/14.t 4
+utimensat/09.t 5
+
+ran files=238 results=8798

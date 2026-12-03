@@ -7,9 +7,16 @@ jobs:
   nfstest:
     name: Run NFS Integration Tests
     runs-on: ubuntu-latest
+    # Each suite has its own limit in ci/nfstest.sh (55 minutes together);
+    # this one is for the rest, and for a step that hangs outside them.
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # The checker that judges the suites below, against its own tests.
+      - name: Test the known-failures checker
+        run: ./ci/nfstest.sh selftest
 
       - name: Setup Earthly
         uses: earthly/actions-setup@v1
@@ -27,15 +34,27 @@ jobs:
         run: ./ci/nfstest.sh setup
 
       - name: Deploy arcticwolf
+        id: deploy
         run: ./ci/nfstest.sh deploy
 
       - name: Verify exports, isolation, read-only, fsstat and permissions
         run: ./ci/nfstest.sh verify
 
-      # Every nfstest_posix case runs; the assertions allowed to fail until
-      # they are fixed are listed in ci/nfstest-posix.known-failures.
+      # Each suite is held to its list in ci/: the failures allowed until
+      # they are fixed, and the floor of what a whole run runs (for
+      # nfstest_posix its 33 test cases and 461 assertions, for cthon04 its
+      # 30 programs by name, for pjdfstest its 238 files and 8798
+      # assertions), so that a run of fewer, or more, fails the step.
       - name: Run NFS POSIX tests against /data
         run: ./ci/nfstest.sh posix
+
+      - name: Run Connectathon cthon04 against /data
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        run: ./ci/nfstest.sh cthon04
+
+      - name: Run pjdfstest against /data
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        run: ./ci/nfstest.sh pjdfstest
 
       - name: Get pod logs
         if: always()
