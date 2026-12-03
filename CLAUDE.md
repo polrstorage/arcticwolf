@@ -36,6 +36,16 @@ Opening a file by its kernel handle (`open_by_handle_at(2)`) needs
 `CAP_SETGID`, and the container's overlayfs cannot decode handles.
 The server's startup check refuses an export elsewhere, and says why.
 
+The nfstest stage of `make verify` (`ci/nfstest.sh all`, as CI runs it)
+mounts the server's exports from the host's own Linux client and checks
+what a client sees (`verify`), then runs three suites through it against
+`/data`: `nfstest_posix`, Connectathon cthon04 (basic, general, special)
+and pjdfstest. Each suite is held to its list of known failures in `ci/`
+(`ci/known-failures-check.py`): a failure not on the list fails the
+stage, and so does a listed one that passes, whose line goes in the
+change that fixes it, and a run of more or less than the floor the list
+states. The checker's own tests (`ci/known-failures-tests/`) run first.
+
 ### Integration test (Apple `container`)
 
 **Deprecated.** This flow has not been run since the server's file handles

@@ -6,7 +6,7 @@
 # already be in the local docker image store (`make image` +
 # `docker tag`).
 #
-# Usage: ci/nfstest.sh <selftest|setup|deploy|verify|posix|logs|cleanup|all>
+# Usage: ci/nfstest.sh <selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all>
 
 set -euo pipefail
 
@@ -544,29 +544,82 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
 }
 
 # The client image is built here instead of pulled: its recipe is in this
-# repository, so it cannot go missing or change underneath CI.
-cmd_posix() {
+# repository, so it cannot go missing or change underneath CI. Each suite
+# asks for it; after the first, docker's cache answers.
+build_client() {
   log "Build the nfstest client image"
-  docker build -t "${NFSTEST_CLIENT_IMAGE}" "${REPO_ROOT}/nfstest/client"
+  local start="${SECONDS}"
+  docker build -t "${NFSTEST_CLIENT_IMAGE}" "${REPO_ROOT}/nfstest/client" || return
+  echo "TIME client image: $((SECONDS - start))s"
+}
 
-  log "Run NFS POSIX tests (${NFSTEST_CASES}) against /data"
-  local out rc=0
+# How long each suite may take, in minutes, before it is stopped and its
+# run is BROKEN. Measured in the Linux 6.8 and 7.0 VMs (4 CPUs) at most:
+# nfstest_posix 51 s, cthon04 15 s, pjdfstest 179 s. A suite mounts hard,
+# so one that the server stops answering would wait for ever; these give a
+# runner several times slower room, and add up (55) to well under the CI
+# job's own limit (.github/workflows/nfstest-factory.yml), so that a
+# suite's timeout is reported as its own.
+POSIX_MINUTES="${NFSTEST_POSIX_MINUTES:-15}"
+CTHON04_MINUTES="${NFSTEST_CTHON04_MINUTES:-10}"
+PJDFSTEST_MINUTES="${NFSTEST_PJDFSTEST_MINUTES:-30}"
+
+# Run <command> in the client image, stopped after <minutes>, and hold its
+# log to <known>, the suite's known-failures list
+# (ci/known-failures-check.py, given the rest of the arguments). The
+# suite's own exit status says nothing: it is non-zero on any failure.
+# What decides is the comparison with the failures already known, which
+# also fails a log that does not show a whole run; a suite stopped by its
+# time limit says so in its log (`SUITE TIMED OUT`), which the checker
+# reads as BROKEN. The image's entrypoint is `sh -c`: the command is one
+# argument.
+run_suite() {
+  local suite="$1" known="$2" minutes="$3" command="$4" out rc=0 status
+  local start="${SECONDS}" name="arcticwolf-suite-${suite//_/-}-$$"
+  shift 4
   out="$(mktemp)"
-  # nfstest_posix exits non-zero on any failed assertion. What decides this
-  # step is the comparison with the failures already known. The image's
-  # entrypoint is `sh -c`: the whole command is one argument.
-  docker run --network host --privileged --rm "${NFSTEST_CLIENT_IMAGE}" \
-    "nfstest_posix -s localhost --export=/data --nfsversion=3 \
-      -o nolock,noresvport --runtest=${NFSTEST_CASES}" 2>&1 | tee "${out}" || true
+  # --sig-proxy=false: timeout(1)'s SIGTERM ends the docker client, which
+  # would otherwise pass it on to the container's shell, which ignores it,
+  # and wait for the suite to end; the container is then killed by name.
+  { timeout --kill-after=30s "${minutes}m" docker run --sig-proxy=false \
+      --name "${name}" --network host --privileged --rm \
+      "${NFSTEST_CLIENT_IMAGE}" "${command}"
+    echo "$?" >"${out}.status"
+  } 2>&1 | tee "${out}" || true
+  status="$(cat "${out}.status")"
+  rm -f "${out}.status"
+  if [ "${status}" = 124 ] || [ "${status}" = 137 ]; then
+    docker kill "${name}" >/dev/null 2>&1 || true
+    echo "SUITE TIMED OUT after ${minutes} min (ci/nfstest.sh)" | tee -a "${out}"
+  fi
+  echo "TIME ${suite}: $((SECONDS - start))s"
 
-  log "Compare with ci/nfstest-posix.known-failures"
+  log "Compare with ${known#"${REPO_ROOT}/"}"
+  "${REPO_ROOT}/ci/known-failures-check.py" "${suite}" "${out}" "${known}" "$@" || rc=$?
+  rm -f "${out}"
+  return "${rc}"
+}
+
+# The command, for the client container, that mounts /data as the other
+# clients here do, runs <command> in a directory <dir> of its own there,
+# then takes the directory and the mount away. Its output is the log.
+on_data() {
+  local dir="$1" command="$2"
+  printf '%s' "mkdir -p /mnt/suite \
+    && mount -t nfs -o nfsvers=3,tcp,nolock localhost:/data /mnt/suite \
+    && mkdir -p /mnt/suite/${dir} && cd /mnt/suite/${dir} \
+    && { ${command}; cd /; rm -rf /mnt/suite/${dir}; umount /mnt/suite; }"
+}
+
+cmd_posix() {
+  build_client || return 1
+  log "Run NFS POSIX tests (${NFSTEST_CASES}) against /data"
   # A run of some test cases only is not held to the list's floor.
   local subset=()
   [ "${NFSTEST_CASES}" = all ] || subset=(--subset)
-  "${REPO_ROOT}/ci/known-failures-check.py" nfstest_posix "${out}" \
-    "${REPO_ROOT}/ci/nfstest-posix.known-failures" "${subset[@]}" || rc=$?
-  rm -f "${out}"
-  return "${rc}"
+  run_suite nfstest_posix "${REPO_ROOT}/ci/nfstest-posix.known-failures" "${POSIX_MINUTES}" \
+    "nfstest_posix -s localhost --export=/data --nfsversion=3 \
+      -o nolock,noresvport --runtest=${NFSTEST_CASES}" "${subset[@]}"
 }
 
 # The checker that judges the suites' runs, held to its own tests first
@@ -574,6 +627,26 @@ cmd_posix() {
 cmd_selftest() {
   log "Test the known-failures checker"
   "${REPO_ROOT}/ci/known-failures-tests/run.py"
+}
+
+# Connectathon basic, general and special (not lock: the server has no
+# NLM, and clients mount nolock), one result per program
+# (nfstest/client/cthon04-run.sh).
+cmd_cthon04() {
+  build_client || return 1
+  log "Run cthon04 basic, general and special against /data"
+  run_suite cthon04 "${REPO_ROOT}/ci/cthon04.known-failures" "${CTHON04_MINUTES}" \
+    "$(on_data cthon04.run "cthon04-run.sh /mnt/suite/cthon04.run")"
+}
+
+# pjdfstest, as root on the client, every test file: one result per
+# assertion. /data does not squash root, and the tests act as 65534, 65533
+# and 65532 too.
+cmd_pjdfstest() {
+  build_client || return 1
+  log "Run pjdfstest against /data"
+  run_suite pjdfstest "${REPO_ROOT}/ci/pjdfstest.known-failures" "${PJDFSTEST_MINUTES}" \
+    "$(on_data pjdfstest.run "prove -rv /opt/pjdfstest/tests")"
 }
 
 cmd_logs() {
@@ -604,13 +677,19 @@ cmd_all() {
   trap 'cmd_logs; cmd_cleanup' EXIT
   cmd_deploy
   cmd_verify
-  cmd_posix
+  # Every suite runs, whichever failed before it, so that one run gives
+  # every verdict; the run fails if any did.
+  local rc=0 suite
+  for suite in posix cthon04 pjdfstest; do
+    "cmd_${suite}" || rc=1
+  done
+  return "${rc}"
 }
 
 case "${1:-}" in
-  selftest|setup|deploy|verify|posix|logs|cleanup|all) "cmd_$1" ;;
+  selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all) "cmd_$1" ;;
   *)
-    echo "usage: $0 <selftest|setup|deploy|verify|posix|logs|cleanup|all>" >&2
+    echo "usage: $0 <selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all>" >&2
     exit 2
     ;;
 esac

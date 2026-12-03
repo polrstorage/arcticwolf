@@ -1,0 +1,46 @@
+# Connectathon cthon04 programs known to fail against /data, one per line:
+#
+#   <dir>/<program>    [kernel=<release> ...]
+#
+# A comment line above a group says the cause and where it is tracked.
+# ci/known-failures-check.py (cthon04) fails the run on a failure that is
+# not listed here, on a listed one that passes (delete its line in the
+# change that fixes it), on a run of other programs than the floor below,
+# and on a run that did not finish or timed out. Its docstring has the
+# format.
+
+# READDIR does not return `.` and `..`, which nfsd does (issue #56).
+basic/test6
+
+# What a whole run runs (nfstest/client/cthon04-run.sh): each of these
+# programs once, and no other, until these lines change with the reason.
+ran basic/test1
+ran basic/test2
+ran basic/test3
+ran basic/test4
+ran basic/test5
+ran basic/test6
+ran basic/test7
+ran basic/test8
+ran basic/test9
+ran general/smcomp
+ran general/tbl
+ran general/nroff
+ran general/lrgcomp
+ran general/4lrg
+ran general/makefile
+ran special/op_unlk
+ran special/op_ren
+ran special/op_chmod
+ran special/dupreq
+ran special/excltest
+ran special/negseek
+ran special/rename
+ran special/truncate
+ran special/holey
+ran special/nfsidem
+ran special/rewind
+ran special/telldir
+ran special/freesp
+ran special/bigfile
+ran special/bigfile2
