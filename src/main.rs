@@ -117,6 +117,12 @@ async fn main() -> Result<()> {
     // see `startup::clear_umask`.
     arcticwolf::startup::clear_umask();
 
+    // The allocator told its arenas now, rather than ask for them with a
+    // file while requests are served: see `startup::settle_arenas`.
+    if let Some(warning) = arcticwolf::startup::settle_arenas() {
+        eprintln!("Warning: {warning}");
+    }
+
     // Capture the process start instant up front so the admin `status`
     // command can report an accurate uptime.
     let process_start_instant = std::time::Instant::now();

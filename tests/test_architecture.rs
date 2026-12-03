@@ -226,6 +226,20 @@ fn clear_umask_runs_only_in_main_or_in_a_child() {
     assert!(violations.is_empty(), "\n{}\n", violations.join("\n"));
 }
 
+/// `main` tells the allocator its arenas (`startup::settle_arenas`), as
+/// a test's own child does in its place (`test_children::alone`): without
+/// the call, a thread that starts while requests are served may open a
+/// file that no budget counts, and no test of the library would say so.
+#[test]
+fn main_tells_the_allocator_its_arenas() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(root.join("src/main.rs")).unwrap();
+    assert!(
+        code_of(&source).contains("startup::settle_arenas()"),
+        "src/main.rs no longer calls startup::settle_arenas()"
+    );
+}
+
 /// The names through which a thread or a process is given another
 /// identity, a raw system call is made, or the process is ended at once:
 /// what only `src/fsal/local/handles/as_caller.rs` may name.
