@@ -558,6 +558,39 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   test "$(sudo cat /mnt/nfs_data/restart/moved/kept)" = "$(printf 'before\nheldafter')"
   sudo rm -r /mnt/nfs_data/restart
   echo "handles outlive a server restart and a rename"
+
+  # The server serves no NLM, so clients mount with nolock (README.md,
+  # "Mounting from a Linux client"). This pins what README.md says a
+  # client sees without nolock: a client with its own rpcbind and
+  # rpc.statd mounts, but a lock request, even a non-blocking one, never
+  # returns. Its lockd asks the server's portmapper for NLM (100021), gets
+  # port 0, and asks again: lockd's calls to a server are hard RPCs
+  # (fs/lockd/host.c, `nlm_bind_host`), and an unregistered program is
+  # retried after 3 seconds (net/sunrpc/clnt.c, `call_bind_status`).
+  # Measured: still waiting after 300 s on Linux 7.0 and 60 s on 6.8,
+  # with nothing in the kernel log.
+  # The client runs in a container of its own, so it has its own network
+  # namespace and its own port 111; the server's portmapper holds port 111
+  # on this host. If this fails, locking changed: update README.md.
+  log "Verify a lock through a mount without nolock never returns"
+  build_client
+  local lock_result
+  lock_result=$(docker run --rm --privileged "${NFSTEST_CLIENT_IMAGE}" \
+    "rpcbind -w && rpc.statd && mkdir -p /mnt/lock \
+      && mount -t nfs -o nfsvers=3,tcp ${ip}:/data /mnt/lock \
+      && grep ' /mnt/lock ' /proc/mounts \
+      && : > /mnt/lock/nolock-check \
+      && { timeout 10 flock -n -x /mnt/lock/nolock-check true; echo \"flock rc=\$?\"; \
+           rm -f /mnt/lock/nolock-check; umount /mnt/lock; }" 2>&1) || true
+  echo "${lock_result}"
+  case "${lock_result}" in
+    *local_lock=none*"flock rc=124"*) ;;
+    *)
+      echo "FAILURE: a lock without nolock did not wait as README.md says; if locking changed, update README.md" >&2
+      exit 1
+      ;;
+  esac
+  echo "a lock without nolock waits, as README.md says"
 }
 
 # The client image is built here instead of pulled: its recipe is in this
