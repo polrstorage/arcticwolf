@@ -158,8 +158,9 @@ impl Filesystem for Watched<'_> {
         &self,
         handle: &FileHandle,
         range: ReadRange,
+        into: Vec<u8>,
     ) -> Result<(Vec<u8>, FileAttributes)> {
-        self.note(self.backend.read(handle, range).await, &[handle])
+        self.note(self.backend.read(handle, range, into).await, &[handle])
     }
 
     async fn readdir(
@@ -174,7 +175,7 @@ impl Filesystem for Watched<'_> {
         )
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written> {
         self.note(self.backend.write(handle, at).await, &[handle])
     }
 

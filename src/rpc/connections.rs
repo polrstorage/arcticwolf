@@ -184,28 +184,51 @@ struct Member {
 /// Connections beyond the budget while those told to close for it end.
 pub const SPARE_CONNECTIONS: usize = 8;
 
-/// The most one connection can make the server hold at once, in bytes:
-/// four records of the longest and 256 KiB, measured (4,272,957 bytes at
-/// most, a READ). Executing a request of the most is the worst, and
-/// the copies made of its data are what count:
-/// - SYMLINK with a target of the most, none: the record alone (1,184,284
-///   bytes, measured). The handler refuses a target past NFS3_MAXPATHLEN
-///   by the length it claims, NAMETOOLONG, before anything is decoded, as
-///   nfsd refuses it before copying anything (`limits::MAX_PATH`);
-/// - READ of the most, four: the data read, the reply body packed around
-///   it (`nfs::read`), the `BytesMut` made of that, and the reply with its
-///   RPC header (`RpcMessage::create_success_reply_with_data`);
-/// - WRITE of the most, three: the record, the data decoded from it
-///   (`NfsMessage::deserialize_write3args`), and the backend's copy for
-///   the blocking write and its sync (`fsal::local`, `write`);
-/// - a record waiting, or a reply waiting on its peer, one.
+/// What the memory budget counts for one connection, in bytes: four
+/// records of the longest and 256 KiB. That was what a READ of the most
+/// held on the heap while its data was copied on the way to its reply
+/// (4,272,957 bytes, measured). No request's data is held more than once
+/// now. Executing a request of the most, measured:
+/// - WRITE of the most: the record, which the data is written from
+///   (`nfs::write`), sent whole or in fragments (`rpc::record` gives a
+///   record of several fragments its room once): 1,185,941 and 1,190,439
+///   bytes;
+/// - READ of the most: the reply, which the data is read into where it is
+///   sent from (`nfs::read`), with room for its padding: 1,249,984 bytes,
+///   and 1,250,368 at most for a count that is no multiple of four;
+/// - SYMLINK with a target of the most: the record alone, 1,184,452
+///   bytes. The handler refuses a target past NFS3_MAXPATHLEN by the
+///   length it claims, NAMETOOLONG, before anything is decoded, as nfsd
+///   refuses it before copying anything (`limits::MAX_PATH`);
+/// - a record waiting (1,057,384 bytes), or a reply waiting on its peer
+///   (1,053,791), one.
 ///
 /// `rpc::server`'s tests `what_one_executing_request_holds_at_most` and
-/// `what_one_connection_holds_at_most` measure each, and fail when one is
-/// more than this or the worst far below it. The copies are what make it
-/// four records: the read and write paths are to be rewritten (unstable
-/// writes, an open-file cache), and each copy removed lowers this and
-/// raises the memory budget with it.
+/// `what_one_connection_holds_at_most` measure each, hold the first three
+/// to one record and 256 KiB, whatever the length is modulo four, and
+/// fail when anything is more than this.
+///
+/// It stays four records because it also has to stand for what those
+/// tests do not measure, some of which it does not cover (measured in
+/// review, Linux 6.8):
+/// - the kernel's socket buffers, which are charged to the process's
+///   cgroup and which nothing here sets or counts: about 4 MB a busy
+///   connection in one direction with the default `tcp_rmem` and
+///   `tcp_wmem` (16 connections put 128 MB in the cgroup's `sock`). The
+///   three records beyond the one a request takes are what has covered
+///   them;
+/// - a name of the longest: `filename3` is bounded by the record alone
+///   (xdr/v3/nfs.x), and a request with a name of 1,000,000 bytes peaks
+///   about 5 MB beside its record (LOOKUP, CREATE, MKDIR, SYMLINK,
+///   REMOVE, RMDIR, RENAME) and holds 2 to 4 MB while the backend has
+///   the handle;
+/// - READDIR and READDIRPLUS, which take `count` as a number of entries
+///   (polrstorage/arcticwolf#56): READDIRPLUS of a directory of 20,000
+///   entries peaks at 5.5 to 13.1 MB.
+///
+/// To lower it: bound `filename3` as nfsd does, bound READDIR, set and
+/// count the socket buffers, then measure `memory.current` of a limited
+/// cgroup with real sockets at the full budget.
 pub const CONNECTION_MEMORY: usize = 4 * crate::limits::MAX_RECORD + 256 * 1024;
 
 /// What became of a connection that asked for a place.

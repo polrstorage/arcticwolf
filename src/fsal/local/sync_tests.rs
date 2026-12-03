@@ -237,7 +237,15 @@ async fn every_change_is_synced_before_it_is_answered() {
         match op {
             Op::Lookup => holds(s, "LOOKUP", &[], fs.lookup(root, &checked_lookup("file"))).await,
             Op::Getattr => holds(s, "GETATTR", &[], fs.getattr(file)).await,
-            Op::Read => holds(s, "READ", &[], fs.read(file, ReadRange::clamped(0, 10))).await,
+            Op::Read => {
+                holds(
+                    s,
+                    "READ",
+                    &[],
+                    fs.read(file, ReadRange::clamped(0, 10), Vec::new()),
+                )
+                .await
+            }
             Op::Readdir => holds(s, "READDIR", &[], fs.readdir(root, 0, 10)).await,
             Op::Readlink => holds(s, "READLINK", &[], fs.readlink(&s.handle("link").await)).await,
             Op::FsStats => holds(s, "FSSTAT", &[], fs.fs_stats(root)).await,

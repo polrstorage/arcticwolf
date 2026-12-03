@@ -80,7 +80,7 @@ async fn metrics_counts_admin_commands_and_per_export_io() {
         .expect("write");
     assert_eq!(written.count(), 11, "write must report the byte count");
     let read_back = fs
-        .read(&file, ReadRange::clamped(0, 11))
+        .read(&file, ReadRange::clamped(0, 11), Vec::new())
         .await
         .map(|read| read.0)
         .expect("read");
