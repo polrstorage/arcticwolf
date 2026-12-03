@@ -428,6 +428,7 @@ async fn main() -> Result<()> {
     let (budget, warnings) = arcticwolf::startup::connection_budget(
         config.server.max_connections,
         multi_export.descriptors_to_come(),
+        multi_export.open_files(),
     )?;
     for warning in warnings {
         eprintln!("Warning: {warning}");

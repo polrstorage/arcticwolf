@@ -292,11 +292,17 @@ pub struct MultiExportFilesystem {
     /// one key, for the exports added later too.
     key: HandleKey,
     /// What the exports share, those added later too: the write verifiers
-    /// of their filesystems.
+    /// of their filesystems, and the files they keep open.
     shared: Shared,
 }
 
 impl MultiExportFilesystem {
+    /// The most files the exports keep open, all together: descriptors
+    /// the connection budget counts as taken (`crate::startup`).
+    pub fn open_files(&self) -> usize {
+        self.shared.open_files()
+    }
+
     /// Build the router from a validated list of exports.
     ///
     /// Assumes `Config::validate()` has already enforced uniqueness of
@@ -322,6 +328,9 @@ impl MultiExportFilesystem {
 
     /// The descriptors the exports will hold that they do not hold yet
     /// (see [`LocalFilesystem::descriptors_to_come`]).
+    ///
+    /// The files kept open are not among them: the connection budget
+    /// counts those by themselves ([`open_files`](Self::open_files)).
     pub fn descriptors_to_come(&self) -> usize {
         let snapshot = self.state.load();
         snapshot
@@ -332,6 +341,12 @@ impl MultiExportFilesystem {
     }
 
     pub fn build_from_config(exports: &[ExportConfig], key: HandleKey) -> Result<Self> {
+        Self::build_sharing(exports, key, Shared::default())
+    }
+
+    /// [`build_from_config`](Self::build_from_config), its exports sharing
+    /// `shared`.
+    pub fn build_sharing(exports: &[ExportConfig], key: HandleKey, shared: Shared) -> Result<Self> {
         if exports.is_empty() {
             return Err(anyhow!(
                 "MultiExportFilesystem requires at least one export"
@@ -340,7 +355,6 @@ impl MultiExportFilesystem {
 
         let mut by_uid: HashMap<u32, ExportEntry> = HashMap::with_capacity(exports.len());
         let mut by_name: HashMap<String, u32> = HashMap::with_capacity(exports.len());
-        let shared = Shared::default();
 
         for export in exports {
             if export.uid == 0 {
@@ -581,6 +595,7 @@ impl MultiExportFilesystem {
         let current = self.state.load();
         let (uid, entry) = Self::resolve_selector(&current, selector)?;
         let name = entry.name.clone();
+        let removed = Arc::clone(&entry.fs);
 
         let mut by_uid = current.by_uid.clone();
         let mut by_name = current.by_name.clone();
@@ -596,6 +611,10 @@ impl MultiExportFilesystem {
         };
         drop(current);
         self.state.store(Arc::new(new_snapshot));
+        // None of its files is kept open from here on: once the requests
+        // it is still serving are done, nothing of the server holds its
+        // filesystem, which can then be unmounted.
+        removed.retire();
         Ok(RemovedExport { uid, name })
     }
 
@@ -1559,6 +1578,36 @@ mod tests {
             .expect_err("retired uid reuse must fail")
             .to_string();
         assert!(err.contains("retired"), "got: {err}");
+    }
+
+    /// An export removed keeps none of its files open, so that its
+    /// filesystem can be unmounted once its requests are done; the files
+    /// of the exports still served stay open.
+    #[tokio::test]
+    async fn remove_export_closes_the_files_it_kept_open() {
+        let (data, backup) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let exports = [
+            export("/data", 1, data.path().to_path_buf(), false),
+            export("/backup", 2, backup.path().to_path_buf(), false),
+        ];
+        let shared = Shared::keeping(8);
+        let fs =
+            MultiExportFilesystem::build_sharing(&exports, HandleKey::for_test(), shared.clone())
+                .unwrap();
+        for (name, dir) in [("/data", &data), ("/backup", &backup)] {
+            std::fs::write(dir.path().join("file"), b"content").unwrap();
+            let root = fs.root_handle_for(name).unwrap();
+            let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
+            fs.read(&file, ReadRange::clamped(0, 4)).await.unwrap();
+        }
+        assert_eq!(shared.kept_open(), 2);
+        fs.remove_export(&ExportSelector::Name("/data".to_string()))
+            .unwrap();
+        assert_eq!(shared.kept_open(), 1);
+        let root = fs.root_handle_for("/backup").unwrap();
+        let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
+        fs.read(&file, ReadRange::clamped(0, 4)).await.unwrap();
+        assert_eq!(shared.kept_open(), 1, "the one kept is /backup's");
     }
 
     #[test]

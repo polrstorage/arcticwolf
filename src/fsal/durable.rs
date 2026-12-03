@@ -96,6 +96,9 @@
 // of two descriptors open at the failure answered EIO and then 0, one
 // opened after answered 0 twice, and the data was not on the device.
 //
+// A write answered as synced has a third line of its own, since no
+// client compares its verifier: [`SyncsFailed`].
+//
 // Why one for a filesystem and not one for the server, as Linux nfsd has
 // one for a network namespace (`nfsd_reset_write_verifier`,
 // fs/nfsd/nfssvc.c): a filesystem that fails every sync (a dead device, a
@@ -220,6 +223,113 @@ impl WriteVerifiers {
 #[must_use = "a sync made is what a change is answered from"]
 pub struct Synced(Verifier);
 
+/// How many syncs of one descriptor have failed: what a write that is to
+/// be answered as on stable storage holds its own sync against.
+///
+/// The kernel tells a descriptor of a failed writeback once
+/// (`file_check_and_advance_wb_err`, mm/filemap.c), and a descriptor kept
+/// open is synced by more than one request. So a write W whose data went
+/// in through it can have that data written out and lost in a sync that
+/// is not its own, which is told of the failure in its place: another
+/// request's (a COMMIT, a second write asked to be stable), or one the
+/// server makes of a descriptor it keeps (`local::handles::open_files`
+/// says when). W's own `fsync` then answers 0, for pages that are clean
+/// and not on the device. The write verifier has changed by then, which
+/// is what a client compares for what it wrote UNSTABLE; a write
+/// answered FILE_SYNC is compared with nothing.
+///
+/// The rule: the count is read before the data goes in
+/// ([`before_write`](Self::before_write)) and again once the write's own
+/// sync has worked, with the descriptor's syncs still held apart
+/// ([`none_since`](Self::none_since)); if a sync of the descriptor failed
+/// between the two, the write is not answered as synced. Only that
+/// comparison makes a [`WriteSynced`], which is what
+/// [`Written::synced`] takes: a write cannot be answered FILE_SYNC from
+/// its sync's 0 alone. It is nfsd's `since` in user space (`nfsd_vfs_write`
+/// reads `f_wb_err` before the write and asks `filemap_check_wb_err` after
+/// it, fs/nfsd/vfs.c v6.12), which reads the kernel's own cursor; a
+/// process has no way to that, so it counts what its syncs were told.
+///
+/// What such a write is answered: its data went in and its sync could not
+/// be trusted, which is a change made and not synced ([`NotSynced`]), an
+/// I/O error to the client (NFS3ERR_IO), as nfsd answers what
+/// `filemap_check_wb_err` gave it. The data is in the server's cache and
+/// may or may not be on the device. The Linux client does not send such a
+/// write again by itself: it notes the error on the file, which its
+/// application is told at the next `fsync` or `close`, as it is of a
+/// local disk that failed (`nfs_write_completion`,
+/// `nfs_mapping_set_error`, fs/nfs/write.c v6.12).
+///
+/// One count for a descriptor, not one for a file: each descriptor has a
+/// cursor of its own in the kernel, and is told by itself of every
+/// failure since it was opened, or since it was last told. Two
+/// descriptors of one file at once (the one kept for reading while its
+/// replacement for writing takes its place; a request's own, when the
+/// table has no place for it or keeps none for an export that is removed)
+/// each fail their own sync for a failure both were
+/// open at, and a write is only ever synced through the descriptor it
+/// went in through. There is no third: a file is not taken out of the
+/// table to be synced, so no descriptor is being synced for the last time
+/// while another of the same file is opened.
+///
+/// COMMIT needs none of this: its answer is the write verifier read after
+/// its sync, and whichever sync was told of the failure changed the
+/// verifier before it let the next sync of the descriptor start.
+///
+/// Not compared as well: the filesystem's write verifier before and after
+/// the write. It changes for a failed sync of any file of the filesystem,
+/// none of which says anything of this write's data that this
+/// descriptor's own syncs do not; it would only answer an error for data
+/// that is on the device.
+#[derive(Debug, Default)]
+pub struct SyncsFailed(AtomicU64);
+
+impl SyncsFailed {
+    /// The count as it is now, for a write about to go in through the
+    /// descriptor.
+    pub(super) fn before_write(&self) -> FailedBefore {
+        FailedBefore(self.0.load(Ordering::SeqCst))
+    }
+
+    /// A sync of the descriptor has failed. Said before the next sync of
+    /// the descriptor can start.
+    pub(super) fn one_more(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// `synced`, the sync a write made of the descriptor once its data
+    /// was in, as what the write is answered from: refused when a sync of
+    /// the descriptor has failed since `before`, which was read before
+    /// the data went in. Asked while no other sync of the descriptor can
+    /// run.
+    pub(super) fn none_since(
+        &self,
+        before: FailedBefore,
+        synced: Synced,
+    ) -> io::Result<WriteSynced> {
+        if self.0.load(Ordering::SeqCst) != before.0 {
+            return Err(io::Error::other(
+                "another sync of the descriptor failed after the data went in, \
+                 and may have been told of its loss",
+            ));
+        }
+        Ok(WriteSynced(synced.0))
+    }
+}
+
+/// How many syncs of a descriptor had failed before a write went in
+/// through it ([`SyncsFailed::before_write`]).
+#[derive(Debug)]
+#[must_use = "read before a write, for its sync to be held against"]
+pub struct FailedBefore(u64);
+
+/// The sync of a write, which no failed sync of its descriptor came
+/// before: what a write is answered as on stable storage from. Only
+/// [`SyncsFailed::none_since`] makes one.
+#[derive(Debug)]
+#[must_use = "what a write asked to be stable is answered from"]
+pub struct WriteSynced(Verifier);
+
 /// `T`, the answer of a change that is on stable storage: made from the
 /// [`Synced`] of the sync that put it there ([`new`](Self::new)), and read
 /// through (`Deref`). The one other way to one is
@@ -309,9 +419,12 @@ pub struct Written {
 
 impl Written {
     /// `count` bytes written, which `synced` put on stable storage with
-    /// the file's attributes: the verifier is the one read after that
-    /// sync.
-    pub(super) fn synced(count: u32, synced: Synced) -> Self {
+    /// the file's attributes ([`Stability::FileSync`]: every sync is an
+    /// `fsync(2)` of the whole file): the verifier is the one read after
+    /// that sync. Not from a sync alone: from one that no failed sync of
+    /// the same descriptor came before, since the data went in
+    /// ([`SyncsFailed`]).
+    pub(super) fn synced(count: u32, synced: WriteSynced) -> Self {
         Self {
             count,
             verifier: synced.0,
