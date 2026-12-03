@@ -78,9 +78,6 @@ pub async fn handle_write(
         return RpcMessage::create_success_reply_with_data(xid, res_data);
     }
 
-    // Get file attributes before write (for wcc_data)
-    let _before_attrs = filesystem.getattr(&args.file.0).await.ok();
-
     // Write data to the file
     let bytes_written = match filesystem.write(&args.file.0, at).await {
         Ok(written) => written,
@@ -109,26 +106,16 @@ pub async fn handle_write(
         }
     };
 
-    // Get file attributes after write (for wcc_data)
-    let after_attrs = match filesystem.getattr(&args.file.0).await {
-        Ok(attrs) => attrs,
-        Err(e) => {
-            debug!("WRITE: failed to get file attributes after write: {}", e);
-            // Still return error even if write succeeded but can't get attrs
-            let error_status = nfsstat3::NFS3ERR_IO;
-            let res_data = NfsMessage::create_write_error_response(error_status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    };
-
     debug!(
         "WRITE success: wrote {} bytes (requested {})",
         bytes_written.count(),
         args.count
     );
 
-    // Convert FSAL attributes to NFS fattr3
-    let nfs_after_attrs = NfsMessage::fsal_to_fattr3(&after_attrs);
+    // The attributes after the write (`wcc_data`): the backend's answer
+    // with the write, read from the descriptor the data went in through.
+    // None from before it: the reply has always sent none.
+    let nfs_after_attrs = NfsMessage::fsal_to_fattr3(bytes_written.after());
 
     // Create WRITE response manually with post_op_attr format
     use xdr_codec::Pack;

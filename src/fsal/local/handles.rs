@@ -1401,8 +1401,16 @@ mod tests {
             ),
             Op::Read => (
                 nothing,
-                t.worked(fs.read(file, ReadRange::clamped(0, 100)).await)?,
-                t.failed(fs.read(dir, ReadRange::clamped(0, 100)).await)?,
+                t.worked(
+                    fs.read(file, ReadRange::clamped(0, 100))
+                        .await
+                        .map(|read| read.0),
+                )?,
+                t.failed(
+                    fs.read(dir, ReadRange::clamped(0, 100))
+                        .await
+                        .map(|read| read.0),
+                )?,
             ),
             Op::Readdir => (
                 nothing,

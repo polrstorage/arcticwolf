@@ -53,8 +53,12 @@ pub async fn handle_read(
     // 3.3.6 says of a count above rtmax, and as nfsd answers
     // (`nfsd3_proc_read` clamps count and offset).
     let range = ReadRange::clamped(args.offset, args.count);
-    let data = match filesystem.read(&args.file.0, range).await {
-        Ok(data) => data,
+    //
+    // The attributes the reply carries, and that say whether the read
+    // reached the end of the file, are the backend's answer with the data:
+    // the file's, read from the descriptor the data came from.
+    let (data, file_attrs) = match filesystem.read(&args.file.0, range).await {
+        Ok(read) => read,
         Err(e) => {
             debug!("READ failed: {}", e);
             // Return appropriate NFS error
@@ -70,18 +74,6 @@ pub async fn handle_read(
                 nfsstat3::NFS3ERR_IO
             };
 
-            let res_data = NfsMessage::create_read_error_response(error_status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    };
-
-    // Get file attributes (for the response)
-    let file_attrs = match filesystem.getattr(&args.file.0).await {
-        Ok(attrs) => attrs,
-        Err(e) => {
-            debug!("READ: failed to get file attributes: {}", e);
-            // Still return error even if we read successfully but can't get attrs
-            let error_status = nfsstat3::NFS3ERR_IO;
             let res_data = NfsMessage::create_read_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
         }

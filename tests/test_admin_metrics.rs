@@ -82,6 +82,7 @@ async fn metrics_counts_admin_commands_and_per_export_io() {
     let read_back = fs
         .read(&file, ReadRange::clamped(0, 11))
         .await
+        .map(|read| read.0)
         .expect("read");
     assert_eq!(read_back, b"hello world");
 

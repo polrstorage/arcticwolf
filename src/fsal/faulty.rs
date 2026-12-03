@@ -204,7 +204,11 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         answer
     }
 
-    async fn read(&self, handle: &FileHandle, range: ReadRange) -> Result<Vec<u8>> {
+    async fn read(
+        &self,
+        handle: &FileHandle,
+        range: ReadRange,
+    ) -> Result<(Vec<u8>, FileAttributes)> {
         self.check(Op::Read)?;
         self.inner.read(handle, range).await
     }
