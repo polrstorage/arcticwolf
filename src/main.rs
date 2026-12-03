@@ -63,6 +63,10 @@ fn register_services(
     registry.set(&nfs_tcp);
     println!("  NFS v3 (TCP) on port {}", nfs_port);
 
+    // No NLM or NSM (programs 100021 and 100024): locks between clients
+    // are not offered (upstream issue #3, README.md).
+    println!("  NLM (file locking between clients): not served; clients mount with nolock");
+
     println!();
 }
 
