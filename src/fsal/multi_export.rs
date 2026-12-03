@@ -853,13 +853,17 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn read(&self, handle: &FileHandle, range: ReadRange) -> Result<Vec<u8>> {
+    async fn read(
+        &self,
+        handle: &FileHandle,
+        range: ReadRange,
+    ) -> Result<(Vec<u8>, FileAttributes)> {
         use std::sync::atomic::Ordering::Relaxed;
         let (inner, metrics) = self.inner_for_handle(handle)?;
         match inner.read(handle, range).await {
-            Ok(data) => {
+            Ok((data, after)) => {
                 metrics.bytes_read.fetch_add(data.len() as u64, Relaxed);
-                Ok(data)
+                Ok((data, after))
             }
             Err(err) => {
                 metrics.errors.fetch_add(1, Relaxed);
@@ -1277,6 +1281,7 @@ mod tests {
             router
                 .read(&from_data, ReadRange::clamped(0, 64))
                 .await
+                .map(|read| read.0)
                 .unwrap(),
             b"data"
         );
@@ -1284,6 +1289,7 @@ mod tests {
             router
                 .read(&from_backup, ReadRange::clamped(0, 64))
                 .await
+                .map(|read| read.0)
                 .unwrap(),
             b"backup"
         );
@@ -1611,7 +1617,10 @@ mod tests {
             std::fs::write(dir.path().join("file"), b"content").unwrap();
             let root = fs.root_handle_for(name).unwrap();
             let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
-            fs.read(&file, ReadRange::clamped(0, 4)).await.unwrap();
+            fs.read(&file, ReadRange::clamped(0, 4))
+                .await
+                .map(|read| read.0)
+                .unwrap();
         }
         assert_eq!(shared.kept_open(), 2);
         fs.remove_export(&ExportSelector::Name("/data".to_string()))
@@ -1619,7 +1628,10 @@ mod tests {
         assert_eq!(shared.kept_open(), 1);
         let root = fs.root_handle_for("/backup").unwrap();
         let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
-        fs.read(&file, ReadRange::clamped(0, 4)).await.unwrap();
+        fs.read(&file, ReadRange::clamped(0, 4))
+            .await
+            .map(|read| read.0)
+            .unwrap();
         assert_eq!(shared.kept_open(), 1, "the one kept is /backup's");
     }
 

@@ -454,6 +454,7 @@ pub struct Written {
     count: u32,
     committed: Stability,
     verifier: Verifier,
+    after: super::FileAttributes,
 }
 
 impl Written {
@@ -462,12 +463,13 @@ impl Written {
     /// `fsync(2)` of the whole file): the verifier is the one read after
     /// that sync. Not from a sync alone: from one that no failed sync of
     /// the same descriptor came before, since the data went in
-    /// ([`SyncsFailed`]).
-    pub(super) fn synced(count: u32, synced: WriteSynced) -> Self {
+    /// ([`SyncsFailed`]). `after`: the file's attributes once written.
+    pub(super) fn synced(count: u32, after: super::FileAttributes, synced: WriteSynced) -> Self {
         Self {
             count,
             committed: Stability::FileSync,
             verifier: synced.0,
+            after,
         }
     }
 
@@ -475,13 +477,22 @@ impl Written {
     /// ([`Stability::Unstable`]), answered with the verifier as it was
     /// `before` they went in. Named in one place, the function that writes
     /// them (`local::handles::open_files`; `tests/test_architecture.rs`
-    /// holds it there).
-    pub(super) fn unsynced(count: u32, before: Before) -> Self {
+    /// holds it there). `after`: the file's attributes once written.
+    pub(super) fn unsynced(count: u32, after: super::FileAttributes, before: Before) -> Self {
         Self {
             count,
             committed: Stability::Unstable,
             verifier: before.0,
+            after,
         }
+    }
+
+    /// The file's attributes after the write, read from the descriptor
+    /// the data went in through: what the reply's `wcc_data` carries. No
+    /// other request's change of another object can be taken for them, and
+    /// they cost no second look at the handle.
+    pub fn after(&self) -> &super::FileAttributes {
+        &self.after
     }
 
     /// How far the bytes got: never less than was done, and never more.

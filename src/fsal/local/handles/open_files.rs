@@ -167,7 +167,7 @@ use tracing::error;
 use super::proc_fd::{self, Access};
 use super::{ObjectId, Pinned, ftype_of};
 use crate::fsal::durable::{self, Canary, Synced, SyncsFailed, WriteSynced};
-use crate::fsal::{Requires, Written};
+use crate::fsal::{FileAttributes, Requires, Written};
 
 /// How often the files kept open are swept ([`OpenFiles::sweep`]): the
 /// kernel's own interval between two rounds of writing out what is old
@@ -372,7 +372,19 @@ impl OpenFile {
     ) -> io::Result<Written> {
         let before = self.export.canary.before_write();
         let written = self.put(data, offset)?;
-        Ok(Written::unsynced(written as u32, before))
+        Ok(Written::unsynced(
+            written as u32,
+            self.attributes()?,
+            before,
+        ))
+    }
+
+    /// The file's attributes as they are now, asked of this descriptor
+    /// (`fstat(2)`): what READ and WRITE answer with their data, about the
+    /// very file the data came from or went to.
+    pub(in crate::fsal::local) fn attributes(&self) -> io::Result<FileAttributes> {
+        let meta = self.file()?.metadata()?;
+        Ok(crate::fsal::local::LocalFilesystem::metadata_to_attr(&meta))
     }
 
     /// Its data and attributes to stable storage: `fsync(2)` of this
@@ -1149,7 +1161,9 @@ mod tests {
 
         let mark = record::mark();
         let (count, synced) = file.write_synced(b"stable", 0).unwrap();
-        let written = Written::synced(count as u32, synced.unwrap());
+        let after = file.attributes().unwrap();
+        assert_eq!((after.size, written.after().size), (8, 8));
+        let written = Written::synced(count as u32, after, synced.unwrap());
         assert_eq!(
             (written.count(), written.committed()),
             (6, Stability::FileSync)

@@ -154,7 +154,11 @@ impl Filesystem for Watched<'_> {
         self.note(self.backend.getattr(handle).await, &[handle])
     }
 
-    async fn read(&self, handle: &FileHandle, range: ReadRange) -> Result<Vec<u8>> {
+    async fn read(
+        &self,
+        handle: &FileHandle,
+        range: ReadRange,
+    ) -> Result<(Vec<u8>, FileAttributes)> {
         self.note(self.backend.read(handle, range).await, &[handle])
     }
 

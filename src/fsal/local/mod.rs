@@ -488,7 +488,7 @@ impl LocalFilesystem {
     }
 
     /// Convert std::fs::Metadata to FileAttributes
-    fn metadata_to_attr(&self, metadata: &fs::Metadata) -> FileAttributes {
+    fn metadata_to_attr(metadata: &fs::Metadata) -> FileAttributes {
         let ftype = ftype_of(metadata.file_type());
 
         // `st_rdev` is one `dev_t`, which glibc and the kernel pack in
@@ -574,10 +574,14 @@ impl Filesystem for LocalFilesystem {
         // check SETATTR against.
         let object = self.pin(handle, Requires::Any).await?;
 
-        Ok(self.metadata_to_attr(object.meta()))
+        Ok(Self::metadata_to_attr(object.meta()))
     }
 
-    async fn read(&self, handle: &FileHandle, range: ReadRange) -> Result<Vec<u8>> {
+    async fn read(
+        &self,
+        handle: &FileHandle,
+        range: ReadRange,
+    ) -> Result<(Vec<u8>, FileAttributes)> {
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
         let (offset, count) = (range.offset(), range.count());
@@ -586,7 +590,11 @@ impl Filesystem for LocalFilesystem {
         // for the file. The buffer is never larger than
         // `limits::MAX_DATA`: `ReadRange` holds no more.
         let (files, export) = self.files();
-        let (mut buffer, bytes_read) = blocking(move || {
+        //
+        // The attributes are asked of the same descriptor, after the
+        // read: they are the file's the data came from, whatever its
+        // handle would open by now, and take no second look at the handle.
+        let (mut buffer, bytes_read, after) = blocking(move || {
             let file = files
                 .open(&object, Access::Read, &export)
                 .context(format!("Failed to open file: {id}"))?;
@@ -594,7 +602,10 @@ impl Filesystem for LocalFilesystem {
             let bytes_read = file
                 .read_at(&mut buffer, offset)
                 .context("Failed to read file")?;
-            Ok::<_, anyhow::Error>((buffer, bytes_read))
+            let after = file
+                .attributes()
+                .context("Failed to read the attributes of the file read")?;
+            Ok::<_, anyhow::Error>((buffer, bytes_read, after))
         })
         .await??;
 
@@ -606,7 +617,7 @@ impl Filesystem for LocalFilesystem {
             id, offset, count, bytes_read
         );
 
-        Ok(buffer)
+        Ok((buffer, after))
     }
 
     async fn readdir(
@@ -676,11 +687,13 @@ impl Filesystem for LocalFilesystem {
             let (bytes_written, synced) = file
                 .write_synced(&data, offset)
                 .context("Failed to write file")?;
+            let after = file.attributes();
             answered(
                 synced,
                 || format!("WRITE to {id}"),
-                |synced| Written::synced(bytes_written as u32, synced),
-            )
+                |synced| after.map(|after| Written::synced(bytes_written as u32, after, synced)),
+            )?
+            .context("Failed to read the attributes of the file written")
         })
         .await??;
 
@@ -1736,6 +1749,89 @@ mod tests {
         );
     }
 
+    /// What a READ and a WRITE answer about their file comes with the
+    /// data, from the descriptor it went through: the attributes after
+    /// (a READ's say where the file ends, a WRITE's that it grew), with no
+    /// second look at the handle for them. So a READ or a WRITE takes hold
+    /// of its handle twice, once for the checks made of the caller before
+    /// it and once for the I/O (three times and four, before).
+    #[tokio::test]
+    async fn a_read_and_a_write_answer_the_attributes_of_the_descriptor() {
+        use crate::metrics::Metrics;
+        use crate::protocol::v3::rpc::RpcMessage;
+        use crate::rpc::auth::Credentials;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (fs, temp_dir) = create_test_fs();
+        std::fs::write(temp_dir.path().join("file"), b"content").unwrap();
+        let root = fs.root_file_handle();
+        let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
+        let (read, after) = fs.read(&file, ReadRange::clamped(2, 100)).await.unwrap();
+        assert_eq!(
+            (&read[..], after.size, after.ftype),
+            (&b"ntent"[..], 7, FileType::RegularFile)
+        );
+        let grown = fs
+            .write(&file, WriteAt::new(7, b"s").unwrap())
+            .await
+            .unwrap();
+        assert_eq!((grown.count(), grown.after().size), (1, 8));
+        assert_eq!(grown.after().fileid, after.fileid);
+
+        let pins = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&pins);
+        fs.when_pinned(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let words = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_be_bytes()).collect()
+        };
+        let opaque = |bytes: &[u8]| {
+            let mut wire = words(&[bytes.len() as u32]);
+            wire.extend_from_slice(bytes);
+            wire.resize(wire.len().next_multiple_of(4), 0);
+            wire
+        };
+        let word =
+            |reply: &[u8], at: usize| u32::from_be_bytes(reply[at..at + 4].try_into().unwrap());
+        let metrics = Metrics::new();
+        let mut asked = Vec::new();
+        for (procedure, arguments) in [
+            // READ: offset 0, count 100.
+            (6, [&opaque(&file)[..], &words(&[0, 0, 100])].concat()),
+            // WRITE: offset 8, count 4, UNSTABLE, "more".
+            (
+                7,
+                [&opaque(&file)[..], &words(&[0, 8, 4, 0]), &opaque(b"more")].concat(),
+            ),
+        ] {
+            let header = words(&[1, 0, 2, 100_003, 3, procedure, 0, 0, 0, 0]);
+            let call = RpcMessage::deserialize_call(&header).unwrap();
+            pins.store(0, Ordering::SeqCst);
+            let reply =
+                crate::nfs::dispatch(&call, &arguments, &fs, &metrics, &Credentials::root())
+                    .await
+                    .unwrap();
+            assert_eq!(word(&reply, 24), 0, "procedure {procedure}");
+            asked.push((procedure, pins.load(Ordering::SeqCst), reply));
+        }
+        let [(_, read_pins, read), (_, write_pins, write)] = &asked[..] else {
+            unreachable!()
+        };
+        assert_eq!((*read_pins, *write_pins), (2, 2));
+        // READ3resok: the attributes (size at 20 of their 84 bytes), the
+        // count, whether the end was reached.
+        assert_eq!((word(read, 52), word(read, 56)), (0, 8), "the file's size");
+        assert_eq!((word(read, 116), word(read, 120)), (8, 1));
+        // WRITE3resok: no attributes before, the attributes after.
+        assert_eq!(
+            (word(write, 56), word(write, 60)),
+            (0, 12),
+            "grown by the write"
+        );
+        assert_eq!(word(write, 120), 4);
+    }
+
     /// As the server shuts down, every file kept open with unsynced data
     /// is synced, whichever export it is of: how many could not be is
     /// what the server is told.
@@ -1945,12 +2041,20 @@ mod tests {
 
         fs.remove(&root, &checked_entry("last")).await.unwrap();
         assert_eq!(fs.open_files.kept_now(), 2);
-        let stale = fs.read(last, ReadRange::clamped(0, 8)).await.unwrap_err();
+        let stale = fs
+            .read(last, ReadRange::clamped(0, 8))
+            .await
+            .map(|read| read.0)
+            .unwrap_err();
         assert_eq!(HandleError::of(&stale), Some(Unusable::Gone));
 
         fs.remove(&root, &checked_entry("linked")).await.unwrap();
         assert_eq!(fs.open_files.kept_now(), 2, "it has another name");
-        let read = fs.read(linked, ReadRange::clamped(0, 8)).await.unwrap();
+        let read = fs
+            .read(linked, ReadRange::clamped(0, 8))
+            .await
+            .map(|read| read.0)
+            .unwrap();
         assert_eq!(read, b"Wontent");
 
         fs.rename(
@@ -1969,9 +2073,17 @@ mod tests {
         // link left, lets go of what is kept, and is still answered, as a
         // file someone holds open is.
         std::fs::remove_file(path.join("second")).unwrap();
-        let read = fs.read(linked, ReadRange::clamped(0, 1)).await.unwrap();
+        let read = fs
+            .read(linked, ReadRange::clamped(0, 1))
+            .await
+            .map(|read| read.0)
+            .unwrap();
         assert_eq!((fs.open_files.kept_now(), &read[..]), (0, &b"W"[..]));
-        let stale = fs.read(linked, ReadRange::clamped(0, 1)).await.unwrap_err();
+        let stale = fs
+            .read(linked, ReadRange::clamped(0, 1))
+            .await
+            .map(|read| read.0)
+            .unwrap_err();
         assert_eq!(HandleError::of(&stale), Some(Unusable::Gone));
     }
 
@@ -2066,6 +2178,7 @@ mod tests {
         let read_data = fs
             .read(&file_handle, ReadRange::clamped(0, data.len() as u32))
             .await
+            .map(|read| read.0)
             .expect("Failed to read");
         assert_eq!(read_data, data, "Read data should match written data");
 
@@ -2073,6 +2186,7 @@ mod tests {
         let partial = fs
             .read(&file_handle, ReadRange::clamped(7, 3))
             .await
+            .map(|read| read.0)
             .expect("Failed to read partial");
         assert_eq!(partial, b"NFS", "Partial read should work");
     }
@@ -2154,6 +2268,7 @@ mod tests {
         let content = fs
             .read(&file, ReadRange::clamped(0, 100))
             .await
+            .map(|read| read.0)
             .expect("Failed to read");
         assert_eq!(content, b"nested content");
     }
@@ -2872,7 +2987,10 @@ mod tests {
             let refused = [
                 (
                     "read",
-                    fs.read(handle, ReadRange::clamped(0, 16)).await.err(),
+                    fs.read(handle, ReadRange::clamped(0, 16))
+                        .await
+                        .map(|read| read.0)
+                        .err(),
                 ),
                 (
                     "write",
@@ -3885,6 +4003,7 @@ mod tests {
                 Op::Read => said(
                     fs.read(file, ReadRange::clamped(0, 4096))
                         .await
+                        .map(|read| read.0)
                         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
                 ),
                 Op::Readdir => said(fs.readdir(dir, 0, 100).await.map(|(entries, eof)| {
@@ -4397,7 +4516,9 @@ mod descriptors_per_request {
                     fs.getattr(file).await?;
                 }
                 Op::Read => {
-                    fs.read(file, ReadRange::clamped(0, 4)).await?;
+                    fs.read(file, ReadRange::clamped(0, 4))
+                        .await
+                        .map(|read| read.0)?;
                 }
                 Op::Readdir => {
                     fs.readdir(dir, 0, 100).await?;
@@ -4439,7 +4560,9 @@ mod descriptors_per_request {
                     // by a file kept open: the entry replaced is held
                     // across the call, beside the two directories.
                     let taken = fs.lookup(&self.root, &checked_lookup("taken")).await?;
-                    fs.read(&taken, ReadRange::clamped(0, 4)).await?;
+                    fs.read(&taken, ReadRange::clamped(0, 4))
+                        .await
+                        .map(|read| read.0)?;
                     fs.rename(dir, &entry("f"), &self.root, &entry("taken"))
                         .await?;
                     fs.rename(&self.root, &entry("taken"), dir, &entry("f"))
@@ -4536,7 +4659,7 @@ mod descriptors_per_request {
             let before = count();
             for (number, file) in files.iter().enumerate() {
                 if number % 2 == 0 {
-                    fs.read(file, ReadRange::clamped(0, 4)).await.unwrap();
+                    fs.read(file, ReadRange::clamped(0, 4)).await.map(|read| read.0).unwrap();
                 } else {
                     fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await.unwrap();
                 }
@@ -4549,7 +4672,7 @@ mod descriptors_per_request {
             for (number, file) in files.iter().enumerate() {
                 let was = leave_free(DESCRIPTORS_PER_REQUEST);
                 let outcome = match number % 3 {
-                    0 => fs.read(file, ReadRange::clamped(0, 4)).await.map(|_| ()),
+                    0 => fs.read(file, ReadRange::clamped(0, 4)).await.map(|read| read.0).map(|_| ()),
                     1 => fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await.map(|_| ()),
                     _ => fs.commit(file, 0, 0).await.map(|_| ()),
                 };
