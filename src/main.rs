@@ -419,6 +419,17 @@ async fn main() -> Result<()> {
         in_flight.clone(),
     )?;
 
+    // What clients write and never commit, and files nobody uses any
+    // more, are seen to by a sweep of the files kept open, until shutdown.
+    {
+        let (exports, shutdown) = (multi_export.clone(), shutdown_token.clone());
+        tokio::spawn(async move {
+            exports
+                .keep_open_files_swept(async move { shutdown.cancelled().await })
+                .await;
+        });
+    }
+
     // How many connections the three listeners may hold together: the
     // smaller of what the descriptor limit (raised to its hard value)
     // leaves beside what the backend needs and what the memory the process
@@ -510,6 +521,20 @@ async fn main() -> Result<()> {
         }
     };
     let _ = shutdown::drain_with_timeout(drain, drain_timeout, &in_flight).await;
+
+    // What clients wrote UNSTABLE and have not committed is synced, in
+    // what is left of the drain's time. Nothing a client was told depends
+    // on it: the server answers another write verifier when it starts
+    // again, and its clients write again what they had not committed.
+    let left = drain_timeout.saturating_sub(drain_start_instant.elapsed());
+    match tokio::time::timeout(left, multi_export.sync_open_files()).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(failed)) => tracing::warn!("{failed} files with unsynced data could not be synced"),
+        Ok(Err(error)) => tracing::warn!("files with unsynced data were not synced: {error:#}"),
+        Err(_) => {
+            tracing::warn!("files with unsynced data were not all synced within the drain timeout")
+        }
+    }
 
     // Flush the audit writer: closes its channel and joins the writer task so
     // every queued event reaches disk. A no-op for the `NoopAuditWriter`.

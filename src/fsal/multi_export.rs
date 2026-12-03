@@ -303,6 +303,19 @@ impl MultiExportFilesystem {
         self.shared.open_files()
     }
 
+    /// Sweep the files the exports keep open, until `until` is done
+    /// ([`Shared::keep_swept`]): the server runs it as a task.
+    pub async fn keep_open_files_swept(&self, until: impl Future<Output = ()>) {
+        self.shared.keep_swept(until).await;
+    }
+
+    /// Sync every file the exports keep open that has unsynced data (what
+    /// clients wrote UNSTABLE and have not committed), as the server shuts
+    /// down: how many could not be synced.
+    pub async fn sync_open_files(&self) -> Result<usize> {
+        self.shared.sync_open_files().await
+    }
+
     /// Build the router from a validated list of exports.
     ///
     /// Assumes `Config::validate()` has already enforced uniqueness of
@@ -1608,6 +1621,54 @@ mod tests {
         let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
         fs.read(&file, ReadRange::clamped(0, 4)).await.unwrap();
         assert_eq!(shared.kept_open(), 1, "the one kept is /backup's");
+    }
+
+    /// What the server asks of the files its exports keep open goes
+    /// through the router: how many there may be, the sync of what is
+    /// unsynced as it shuts down, and the sweep, which runs until it is
+    /// told to stop and no longer.
+    #[tokio::test(start_paused = true)]
+    async fn the_router_syncs_and_sweeps_the_files_its_exports_keep_open() {
+        use crate::fsal::Stability;
+        use crate::fsal::durable::{Event, How, record};
+
+        let data = TempDir::new().unwrap();
+        std::fs::write(data.path().join("file"), b"").unwrap();
+        let shared = Shared::keeping(8);
+        let exports = [export("/data", 1, data.path().to_path_buf(), false)];
+        let fs =
+            MultiExportFilesystem::build_sharing(&exports, HandleKey::for_test(), shared.clone())
+                .unwrap();
+        assert_eq!(fs.open_files(), 8);
+
+        let root = fs.root_handle_for("/data").unwrap();
+        let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
+        let id = record::at(&data.path().join("file"));
+        let unsynced = || {
+            WriteAt::new(0, b"unsynced")
+                .unwrap()
+                .asking(Stability::Unstable)
+        };
+        fs.write(&file, unsynced()).await.unwrap();
+        {
+            let _failing = record::fail_syncs_of(id);
+            assert_eq!(fs.sync_open_files().await.unwrap(), 1);
+        }
+        fs.write(&file, unsynced()).await.unwrap();
+        let mark = record::mark();
+        assert_eq!(fs.sync_open_files().await.unwrap(), 0);
+        let events = record::since(mark, &[id]);
+        assert_eq!(events, [(id, Event::Synced(How::Fsync))]);
+
+        // The sweep: its first round lets go of a file whose last name
+        // went behind the server's back, and it goes on until told.
+        std::fs::remove_file(data.path().join("file")).unwrap();
+        assert_eq!(shared.kept_open(), 1);
+        let started = tokio::time::Instant::now();
+        let a_minute = std::time::Duration::from_secs(60);
+        fs.keep_open_files_swept(tokio::time::sleep(a_minute)).await;
+        assert!(started.elapsed() >= a_minute, "{:?}", started.elapsed());
+        assert_eq!(shared.kept_open(), 0);
     }
 
     #[test]

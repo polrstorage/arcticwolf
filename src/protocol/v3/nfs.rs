@@ -262,6 +262,28 @@ impl NfsMessage {
         Ok(BytesMut::from(&buf[..]))
     }
 
+    /// How far a WRITE sent `stable` asks its data to get before it is
+    /// answered (RFC 1813 3.3.7), in the FSAL's words.
+    pub fn stability(stable: stable_how) -> fsal::Stability {
+        match stable {
+            stable_how::UNSTABLE => fsal::Stability::Unstable,
+            stable_how::DATA_SYNC => fsal::Stability::DataSync,
+            stable_how::FILE_SYNC => fsal::Stability::FileSync,
+        }
+    }
+
+    /// The `committed` a WRITE answers for how far its data got. The one
+    /// place a `stable_how` is made for a reply: the WRITE handler has it
+    /// from the backend's answer (`fsal::Written::committed`), and names
+    /// no level itself (`tests/test_architecture.rs`).
+    pub fn committed(got: fsal::Stability) -> stable_how {
+        match got {
+            fsal::Stability::Unstable => stable_how::UNSTABLE,
+            fsal::Stability::DataSync => stable_how::DATA_SYNC,
+            fsal::Stability::FileSync => stable_how::FILE_SYNC,
+        }
+    }
+
     // ===== SETATTR Helpers =====
 
     /// Deserialize SETATTR request

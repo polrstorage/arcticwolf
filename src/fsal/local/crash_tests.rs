@@ -52,7 +52,7 @@ use crate::fsal::faulty::{Op, operation_after};
 use crate::fsal::name::{checked_entry, checked_lookup};
 use crate::fsal::{
     Caller, FileAttributes, FileHandle, FileTime, FileType, Filesystem, HandleKey, LocalFilesystem,
-    SetAttributes, SetTime, WriteAt,
+    SetAttributes, SetTime, Stability, WriteAt,
 };
 use crate::test_volumes::{Flakey, volume_test};
 
@@ -288,11 +288,17 @@ impl Step {
                     .await?;
             }
             Step::Commit => {
-                // A COMMIT after a write: WRITE syncs already, so this is
-                // what a client does that wrote UNSTABLE.
+                // What a client does that writes UNSTABLE: the write is
+                // answered unsynced, and the COMMIT is what puts it on
+                // stable storage.
                 let c = &handle(fs, "c").await;
-                fs.write(c, WriteAt::new(0, b"committed").unwrap()).await?;
-                fs.commit(c, 0, 0).await?;
+                let unsynced = WriteAt::new(0, b"committed")
+                    .unwrap()
+                    .asking(Stability::Unstable);
+                let written = fs.write(c, unsynced).await?;
+                anyhow::ensure!(written.committed() == Stability::Unstable);
+                let committed = fs.commit(c, 0, 0).await?;
+                anyhow::ensure!(*committed == written.verifier(), "another verifier");
             }
             Step::Mkdir => {
                 fs.mkdir(root, &entry("made-dir"), 0o750, owner).await?;
@@ -845,6 +851,178 @@ fn made_before_the_device_died(kind: &'static str) -> Vec<String> {
     wrong
 }
 
+/// What another client asks for once the device has died, which meets
+/// the failure before the writer's COMMIT does.
+#[derive(Clone, Copy, Debug)]
+enum Other {
+    /// A SETATTR of a symbolic link, which is synced with its whole
+    /// filesystem (`syncfs`): that writes out everybody's unsynced data.
+    SyncOfTheFilesystem,
+    /// A CREATE in another directory, which syncs the new file and its
+    /// directory.
+    CreateElsewhere,
+}
+
+/// A client writes UNSTABLE; the device starts failing every write;
+/// another client's request, `other`, meets the failure. The other
+/// request fails, the write verifier is from then on another than the
+/// WRITE answered, and the writer's COMMIT answers an error or that other
+/// verifier: it is never told its data is committed. What is not so.
+///
+/// The handles are taken, and what the export wrote as it was made is
+/// written out, while the device works: a filesystem whose device fails
+/// may give up by itself at any moment (XFS answers EIO to everything
+/// once a write of its log has failed; a LOOKUP made here after the
+/// device failed was answered EIO once, in some ten runs in the Linux 6.8
+/// VM). Then the other request fails before it changes anything, no sync
+/// is made that could fail, and the verifier stays: what holds there is
+/// that the COMMIT fails.
+fn a_failure_another_meets_reaches_the_writer(kind: &'static str, other: Other) -> Vec<String> {
+    let base = tempfile::TempDir::with_prefix("crash-").unwrap();
+    let mut volume = Flakey::make(kind, base.path(), kind);
+    let export = volume.at.join("export");
+    fs::create_dir(&export).unwrap();
+    fs::write(export.join("a"), b"there before").unwrap();
+    fs::create_dir(export.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("a", export.join("sl")).unwrap();
+    volume.settle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut wrong = Vec::new();
+    let fs = runtime.block_on(async {
+        let fs = LocalFilesystem::new(&export, 1, HandleKey::for_test()).unwrap();
+        let a = handle(&fs, "a").await;
+        let (sl, elsewhere) = (handle(&fs, "sl").await, handle(&fs, "elsewhere").await);
+        volume.settle();
+        let data = vec![b'u'; 1 << 20];
+        let unsynced = WriteAt::new(0, &data).unwrap().asking(Stability::Unstable);
+        let written = fs.write(&a, unsynced).await.unwrap();
+        if written.committed() != Stability::Unstable {
+            wrong.push(format!("the WRITE was answered {:?}", written.committed()));
+        }
+        volume.fail_writes();
+        let failed = match other {
+            Other::SyncOfTheFilesystem => {
+                let owner = SetAttributes {
+                    uid: Some(OWNER.0),
+                    gid: Some(OWNER.1),
+                    ..Default::default()
+                };
+                fs.setattr(&sl, &owner).await.err()
+            }
+            Other::CreateElsewhere => fs
+                .create(&elsewhere, &checked_entry("new"), 0o644, &Caller::DAEMON)
+                .await
+                .err(),
+        };
+        // Whether the other request made its change, and its sync failed.
+        let sync_failed = match &failed {
+            Some(error) => crate::fsal::not_synced(error).is_some(),
+            None => {
+                wrong.push("the other request was answered a success".to_string());
+                false
+            }
+        };
+        if sync_failed && fs.canary.verifier_now() == written.verifier() {
+            wrong.push("the verifier is still the one the WRITE answered".to_string());
+        }
+        match fs.commit(&a, 0, 0).await {
+            Ok(committed) if *committed == written.verifier() => {
+                wrong.push("the COMMIT answered the verifier of the WRITE".to_string());
+            }
+            Ok(_) if !sync_failed => {
+                wrong.push("no sync failed, and the COMMIT worked".to_string());
+            }
+            Ok(_) | Err(_) => {}
+        }
+        fs
+    });
+    // The export gone, where it may wait for the device, before the
+    // filesystem is unmounted.
+    crate::fsal::durable::waiting(|| drop(fs));
+    volume.crash();
+    wrong
+}
+
+volume_test! {
+/// [`a_failure_another_meets_reaches_the_writer`], both ways, on ext4, XFS
+/// and btrfs.
+fn a_sync_failure_another_request_meets_changes_what_the_writer_is_answered() {
+    let mut wrong = Vec::new();
+    for kind in ["ext4", "xfs", "btrfs"] {
+        for other in [Other::SyncOfTheFilesystem, Other::CreateElsewhere] {
+            for what in a_failure_another_meets_reaches_the_writer(kind, other) {
+                wrong.push(format!("{kind}, {other:?}: {what}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+}
+
+/// A client writes UNSTABLE and does not commit; the power is cut; the
+/// server starts again. The verifier a COMMIT answers then is another
+/// than the WRITE answered, so the client writes its data again, whether
+/// or not the data was lost. What is not so.
+fn unsynced_data_meets_another_verifier_after_a_restart(kind: &'static str) -> Vec<String> {
+    let base = tempfile::TempDir::with_prefix("crash-").unwrap();
+    let mut volume = Flakey::make(kind, base.path(), kind);
+    let export = volume.at.join("export");
+    fs::create_dir(&export).unwrap();
+    fs::write(export.join("u"), b"there before").unwrap();
+    volume.settle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut wrong = Vec::new();
+    let (fs, written) = runtime.block_on(async {
+        let fs = LocalFilesystem::new(&export, 1, HandleKey::for_test()).unwrap();
+        let unsynced = WriteAt::new(0, b"unsynced")
+            .unwrap()
+            .asking(Stability::Unstable);
+        let written = fs.write(&handle(&fs, "u").await, unsynced).await.unwrap();
+        (fs, written)
+    });
+    if written.committed() != Stability::Unstable {
+        wrong.push(format!("the WRITE was answered {:?}", written.committed()));
+    }
+    // The cut: nothing reaches the device any more, and the server is
+    // gone.
+    volume.fail_writes();
+    crate::fsal::durable::waiting(|| drop(fs));
+    volume.crash();
+    let committed = runtime.block_on(async {
+        let fs = LocalFilesystem::new(&export, 1, HandleKey::for_test()).unwrap();
+        let committed = fs.commit(&handle(&fs, "u").await, 0, 0).await;
+        committed.map(|verifier| *verifier)
+    });
+    match committed {
+        Ok(verifier) if verifier == written.verifier() => {
+            wrong.push("the verifier is the one from before the restart".to_string());
+        }
+        Ok(_) => {}
+        Err(error) => wrong.push(format!("the COMMIT after the restart failed: {error:#}")),
+    }
+    wrong
+}
+
+volume_test! {
+/// [`unsynced_data_meets_another_verifier_after_a_restart`], on ext4, XFS
+/// and btrfs.
+fn a_restart_answers_another_verifier_than_an_uncommitted_write_was() {
+    let mut wrong = Vec::new();
+    for kind in ["ext4", "xfs", "btrfs"] {
+        for what in unsynced_data_meets_another_verifier_after_a_restart(kind) {
+            wrong.push(format!("{kind}: {what}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+}
+
 /// Have the kernel write out the data of the file at `path` now, and wait
 /// for it: `sync_file_range(2)`, which writes the file's pages and nothing
 /// else (no commit of a journal), and answers what became of them. What
@@ -1022,7 +1200,7 @@ fn a_stable_write_another_sync_was_told_of(kind: &'static str) -> Vec<String> {
         }
         fs
     });
-    drop(fs);
+    crate::fsal::durable::waiting(|| drop(fs));
     let mut volume = Arc::try_unwrap(volume).ok().unwrap().into_inner().unwrap();
     volume.crash();
     let there = bytes_of(&export.join("a"), b's');
@@ -1039,6 +1217,126 @@ fn a_stable_write_is_not_answered_from_a_sync_another_was_told_the_failure_of() 
     for kind in ["ext4", "xfs", "btrfs"] {
         for what in a_stable_write_another_sync_was_told_of(kind) {
             wrong.push(format!("{kind}: {what}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+}
+
+/// How the file whose writeback failed is next synced.
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    /// Another file wants its place in the table: it is synced where it
+    /// is, and gives its place.
+    GivesItsPlace,
+    /// A COMMIT of it, through the descriptor kept.
+    Commit,
+}
+
+/// A client writes UNSTABLE; the device fails the writeback of the data,
+/// and works again, its filesystem still able to commit; a descriptor
+/// opened from outside the server after that is told nothing by its
+/// `fsync`. The descriptor the data went in through is kept, and is told:
+/// when the file gives its place the write verifier changes, and the
+/// COMMIT that follows, through a new descriptor, answers another
+/// verifier than the WRITE did; a COMMIT through the descriptor kept
+/// fails. The client is never told its data is committed. What is not so.
+fn a_passing_failure_reaches_the_writer(kind: &'static str, next: Next) -> Vec<String> {
+    let base = tempfile::TempDir::with_prefix("crash-").unwrap();
+    let mut volume = Flakey::make(kind, base.path(), kind);
+    let export = volume.at.join("export");
+    fs::create_dir(&export).unwrap();
+    fs::write(export.join("a"), vec![b'o'; MEGABYTE]).unwrap();
+    fs::write(export.join("b"), b"there before").unwrap();
+    volume.settle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut wrong = Vec::new();
+    let shared = super::Shared::keeping(1);
+    let fs = runtime.block_on(async {
+        let fs = LocalFilesystem::sharing(&export, 1, HandleKey::for_test(), &shared).unwrap();
+        let (a, b) = (handle(&fs, "a").await, handle(&fs, "b").await);
+        let data = vec![b'u'; MEGABYTE];
+        let unsynced = WriteAt::new(0, &data).unwrap().asking(Stability::Unstable);
+        volume.settle();
+        volume.fail_writes();
+        let written = fs.write(&a, unsynced).await.unwrap();
+        if written.committed() != Stability::Unstable {
+            wrong.push(format!("the WRITE was answered {:?}", written.committed()));
+        }
+        let written_out = write_out(&export.join("a"));
+        volume.heal();
+        if written_out.is_ok() {
+            wrong.push("the writeback did not fail".to_string());
+        }
+        // What a descriptor of a request's own would be told, were the
+        // file opened anew for each: nothing.
+        let late = fs::File::open(export.join("a")).unwrap();
+        let told = (late.sync_all().is_err(), late.sync_all().is_err());
+        if told != (false, false) {
+            wrong.push(format!("a descriptor opened after the failure: {told:?}"));
+        }
+        let root = fs.root_file_handle();
+        if let Err(error) = fs
+            .create(&root, &checked_entry("after"), 0o644, &Caller::DAEMON)
+            .await
+        {
+            wrong.push(format!("a CREATE after: {error:#}"));
+        }
+        if fs.canary.verifier_now() != written.verifier() {
+            wrong.push("the verifier changed before the file was synced".to_string());
+        }
+        if let Next::GivesItsPlace = next {
+            let one = WriteAt::new(0, b"x").unwrap().asking(Stability::Unstable);
+            if let Err(error) = fs.write(&b, one).await {
+                wrong.push(format!("the WRITE of the other file: {error:#}"));
+            }
+            if fs.canary.verifier_now() == written.verifier() {
+                wrong.push("the file gave its place, and the verifier is the same".to_string());
+            }
+        }
+        let committed = fs.commit(&a, 0, 0).await;
+        match (next, committed) {
+            (_, Ok(committed)) if *committed == written.verifier() => {
+                wrong.push("the COMMIT answered the verifier of the WRITE".to_string());
+            }
+            (Next::Commit, Ok(_)) => {
+                wrong.push("the COMMIT through the descriptor kept worked".to_string());
+            }
+            (Next::Commit, Err(error)) if crate::fsal::not_synced(&error).is_none() => {
+                wrong.push(format!("the COMMIT failed otherwise: {error:#}"));
+            }
+            (Next::GivesItsPlace, Err(error)) => {
+                wrong.push(format!("the COMMIT through a new descriptor: {error:#}"));
+            }
+            _ => {}
+        }
+        if fs.canary.verifier_now() == written.verifier() {
+            wrong.push("the verifier is still the one the WRITE answered".to_string());
+        }
+        fs
+    });
+    crate::fsal::durable::waiting(|| drop((fs, shared)));
+    volume.crash();
+    let there = bytes_of(&export.join("a"), b'u');
+    if there == MEGABYTE {
+        wrong.push("the data whose writeback failed is on the device".to_string());
+    }
+    wrong
+}
+
+volume_test! {
+/// [`a_passing_failure_reaches_the_writer`], both ways, on ext4, XFS and
+/// btrfs.
+fn a_failed_writeback_that_passed_changes_what_the_writer_is_answered() {
+    let mut wrong = Vec::new();
+    for kind in ["ext4", "xfs", "btrfs"] {
+        for next in [Next::GivesItsPlace, Next::Commit] {
+            for what in a_passing_failure_reaches_the_writer(kind, next) {
+                wrong.push(format!("{kind}, {next:?}: {what}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

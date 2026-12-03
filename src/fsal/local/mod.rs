@@ -50,8 +50,8 @@ use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
     Applied, Caller, DirEntry, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats,
-    ReadRange, Requires, SetAttributes, Synced, Verifier, WriteAt, Written,
-    durable::{Canary, NotSynced, WriteVerifier, WriteVerifiers},
+    ReadRange, Requires, SetAttributes, Stability, Synced, Verifier, WriteAt, Written,
+    durable::{self, Canary, NotSynced, WriteVerifier, WriteVerifiers},
 };
 
 /// The most descriptors one request holds open at once; the basis is at
@@ -162,6 +162,36 @@ impl Shared {
     /// as taken from the start, whether or not they are open yet.
     pub fn open_files(&self) -> usize {
         self.open_files.bound()
+    }
+
+    /// Sweep the files kept open every `open_files::SWEEP_EVERY`, until
+    /// `until` is done: what nobody uses any more is synced and closed
+    /// (`handles::open_files`). For the server to run as a task of its
+    /// own; each sweep is made on the blocking pool.
+    pub async fn keep_swept(&self, until: impl Future<Output = ()>) {
+        let mut every = tokio::time::interval(handles::open_files::SWEEP_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tokio::pin!(until);
+        loop {
+            tokio::select! {
+                () = &mut until => return,
+                _ = every.tick() => {}
+            }
+            let files = Arc::clone(&self.open_files);
+            if let Err(error) = blocking(move || files.sweep()).await {
+                warn!("The files kept open are no longer swept: {error:#}");
+                return;
+            }
+        }
+    }
+
+    /// Sync every file kept open that has unsynced data, as the server
+    /// shuts down: how many could not be synced. Not what keeps a client's
+    /// data: a server that starts again answers another write verifier,
+    /// and its clients write again what they had not committed.
+    pub async fn sync_open_files(&self) -> Result<usize> {
+        let files = Arc::clone(&self.open_files);
+        blocking(move || files.sync_all()).await
     }
 
     /// For tests: how many files are kept open now.
@@ -443,9 +473,11 @@ impl LocalFilesystem {
     }
 
     /// The export is removed: none of its files is kept open from now on,
-    /// those open are closed, and the requests it is still serving use
-    /// descriptors of their own. Once they are done nothing of the server
-    /// holds its filesystem.
+    /// those open are closed, synced first where they have unsynced data,
+    /// and the requests it is still serving use descriptors of their own.
+    /// Once they are done, and the syncs, nothing of the server holds its
+    /// filesystem; a file that was in a request's hands at this moment is
+    /// closed by the next sweep of the files kept open.
     pub fn retire(&self) {
         self.open_files.retire(&self.export);
     }
@@ -606,7 +638,7 @@ impl Filesystem for LocalFilesystem {
         let (files, export) = self.files();
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
-        let (offset, data) = (at.offset(), at.data());
+        let (offset, data, how) = (at.offset(), at.data(), at.how());
 
         // No O_CREAT: the handle names a file that exists, and a file that
         // vanished must fail rather than reappear owned by the daemon.
@@ -614,29 +646,55 @@ impl Filesystem for LocalFilesystem {
         // to root on another user's file in a world-writable sticky dir.
         let length = data.len();
         let data = data.to_vec();
-        // The data and the file's attributes are synced before the
-        // answer, which is FILE_SYNC whatever the client asked.
-        let (bytes_written, synced) = blocking(move || {
+        let written = blocking(move || {
             let file = files
                 .open(&object, Access::Write, &export)
                 .context(format!("Failed to open file for writing: {id}"))?;
-            // The data at offset, then the sync, which has to be the
-            // write's own to be answered from (`OpenFile::write_synced`).
-            file.write_synced(&data, offset)
-                .context("Failed to write file")
+            // Asked unsynced (NFSv3's UNSTABLE), the data goes into the
+            // file's cache and no further: no sync, and no lock that
+            // another writer waits for. The descriptor it went through is
+            // kept, and is synced before it is ever closed
+            // (`handles::open_files`). One that is not kept is closed
+            // with this request, so the write is synced now and says so.
+            if how == Stability::Unstable && file.kept() {
+                return file
+                    .write_unsynced(&data, offset)
+                    .context("Failed to write file");
+            }
+            // Asked to be on stable storage, with the file's metadata or
+            // with what it takes to read the data back (FILE_SYNC,
+            // DATA_SYNC): an fsync of the file either way, answered as
+            // the stronger of the two. RFC 1813 3.3.7: "The server
+            // implementor is free to implement DATA_SYNC in the same
+            // fashion as FILE_SYNC", and a server may answer more than
+            // was asked. NFS-Ganesha does the same (`vfs_write2` and
+            // `nfs3_complete_write`, V15.13); nfsd syncs the range written
+            // with its metadata for both and answers what was asked
+            // (`nfsd_vfs_write`, `nfsd3_proc_write`). The Linux client
+            // never asks for DATA_SYNC: it sends UNSTABLE or FILE_SYNC
+            // (`nfs_pgio_rpcsetup`, fs/nfs/pagelist.c, v6.12).
+            let (bytes_written, synced) = file
+                .write_synced(&data, offset)
+                .context("Failed to write file")?;
+            answered(
+                synced,
+                || format!("WRITE to {id}"),
+                |synced| Written::synced(bytes_written as u32, synced),
+            )
         })
         .await??;
 
         debug!(
-            "WRITE: {} offset={} count={} -> {} bytes",
-            id, offset, length, bytes_written
+            "WRITE: {} offset={} count={} asked {:?} -> {} bytes, {:?}",
+            id,
+            offset,
+            length,
+            how,
+            written.count(),
+            written.committed()
         );
 
-        answered(
-            synced,
-            || format!("WRITE to {id}"),
-            |synced| Written::synced(bytes_written as u32, synced),
-        )
+        Ok(written)
     }
 
     async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>> {
@@ -1021,10 +1079,11 @@ impl Filesystem for LocalFilesystem {
         // The whole file, data and attributes, whatever range was asked
         // for (Linux has no call that puts a range of a file on stable
         // storage with its metadata; NFS-Ganesha's `vfs_commit2` syncs the
-        // whole file too), through the descriptor kept for it: the one its
-        // WRITEs went through, when it is still kept. Every WRITE has
-        // already synced what it wrote (it answers FILE_SYNC), so this
-        // finds nothing to write of the server's own.
+        // whole file too), through the descriptor kept for it: the one the
+        // WRITEs answered unsynced went through, which is kept until it is
+        // synced. When none is kept, everything written through the server
+        // has been synced, or the write verifier has changed since; the
+        // file is synced all the same, as nfsd syncs it.
         let synced = blocking(move || {
             let file = files
                 .open(&object, Access::Read, &export)
@@ -1121,8 +1180,12 @@ impl Filesystem for LocalFilesystem {
 /// Run `work` on the blocking pool, where every call on a descriptor and
 /// every call of the handle scheme but `root` is made. Whatever `work`
 /// holds stays open for every call it makes.
+///
+/// It is a thread that may wait for a disk (`durable::waiting`): where
+/// the syncs of a change are made, and where a file kept open is let go,
+/// synced first when it has to be.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(work)
+    tokio::task::spawn_blocking(move || durable::waiting(work))
         .await
         .context("spawn_blocking failed")
 }
@@ -1604,6 +1667,254 @@ mod tests {
             Some(std::io::ErrorKind::StaleNetworkFileHandle)
         );
         assert!(!temp_dir.path().join("gone").exists());
+    }
+
+    /// What is synced before a write is answered, and how far the answer
+    /// says the data got, for each level a client can ask for: asked
+    /// unsynced (UNSTABLE), nothing is synced and the answer says so; asked
+    /// for the data, or the data and the metadata, on stable storage
+    /// (DATA_SYNC, FILE_SYNC), the file is synced after the data is in,
+    /// and the answer is the stronger of the two. A COMMIT syncs what the
+    /// unsynced writes left, and answers the verifier they were answered.
+    #[tokio::test]
+    async fn a_write_is_synced_as_far_as_it_is_asked_and_says_how_far() {
+        use crate::fsal::durable::{Event, How, record};
+        let (fs, temp_dir) = create_test_fs();
+        let root = fs.root_file_handle();
+        std::fs::write(temp_dir.path().join("file"), b"").unwrap();
+        let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
+        let id = record::at(&temp_dir.path().join("file"));
+        let synced = Event::Synced(How::Fsync);
+
+        for (asked, answered, events) in [
+            (
+                Stability::Unstable,
+                Stability::Unstable,
+                vec![Event::Changed],
+            ),
+            (
+                Stability::DataSync,
+                Stability::FileSync,
+                vec![Event::Changed, synced],
+            ),
+            (
+                Stability::FileSync,
+                Stability::FileSync,
+                vec![Event::Changed, synced],
+            ),
+        ] {
+            let mark = record::mark();
+            let write = WriteAt::new(0, b"data").unwrap().asking(asked);
+            let written = fs.write(&file, write).await.unwrap();
+            assert_eq!(
+                (written.count(), written.committed()),
+                (4, answered),
+                "{asked:?}"
+            );
+            let done: Vec<Event> = record::since(mark, &[id])
+                .into_iter()
+                .map(|e| e.1)
+                .collect();
+            assert_eq!(done, events, "{asked:?}");
+        }
+
+        let unsynced = WriteAt::new(4, b"more")
+            .unwrap()
+            .asking(Stability::Unstable);
+        let written = fs.write(&file, unsynced).await.unwrap();
+        let mark = record::mark();
+        let committed = fs.commit(&file, 0, 0).await.unwrap();
+        assert_eq!(*committed, written.verifier());
+        let done: Vec<Event> = record::since(mark, &[id])
+            .into_iter()
+            .map(|e| e.1)
+            .collect();
+        assert_eq!(done, [synced]);
+        assert_eq!(
+            std::fs::read(temp_dir.path().join("file")).unwrap(),
+            b"datamore"
+        );
+    }
+
+    /// As the server shuts down, every file kept open with unsynced data
+    /// is synced, whichever export it is of: how many could not be is
+    /// what the server is told.
+    #[tokio::test]
+    async fn what_is_unsynced_is_synced_as_the_server_shuts_down() {
+        use crate::fsal::durable::{Event, How, record};
+        let export = TempDir::new().unwrap();
+        let shared = Shared::keeping(8);
+        let fs =
+            LocalFilesystem::sharing(export.path(), 1, HandleKey::for_test(), &shared).unwrap();
+        let root = fs.root_file_handle();
+        let mut ids = Vec::new();
+        for name in ["synced", "fails", "clean"] {
+            std::fs::write(export.path().join(name), b"").unwrap();
+            ids.push(record::at(&export.path().join(name)));
+            let file = fs.lookup(&root, &checked_lookup(name)).await.unwrap();
+            let how = if name == "clean" {
+                Stability::FileSync
+            } else {
+                Stability::Unstable
+            };
+            let write = WriteAt::new(0, b"data").unwrap().asking(how);
+            fs.write(&file, write).await.unwrap();
+        }
+        let mark = record::mark();
+        let synced = |id| {
+            let events = record::since(mark, &[id]);
+            events
+                .iter()
+                .any(|(_, event)| *event == Event::Synced(How::Fsync))
+        };
+        {
+            let _failing = record::fail_syncs_of(ids[1]);
+            assert_eq!(shared.sync_open_files().await.unwrap(), 1);
+        }
+        assert!(synced(ids[0]) && !synced(ids[1]) && !synced(ids[2]));
+        assert_eq!(
+            shared.sync_open_files().await.unwrap(),
+            0,
+            "nothing is left"
+        );
+    }
+
+    /// The sweep runs as a task for as long as the server does, each
+    /// sweep on the blocking pool: what a client wrote unsynced and never
+    /// committed is synced, and its file closed, once it has gone unused
+    /// for `UNUSED_SWEEPS` sweeps; and the task ends when it is told to.
+    #[tokio::test(start_paused = true)]
+    async fn the_files_kept_open_are_swept_while_the_server_runs() {
+        use crate::fsal::durable::{Event, How, record};
+        use handles::open_files::{SWEEP_EVERY, UNUSED_SWEEPS};
+        let export = TempDir::new().unwrap();
+        std::fs::write(export.path().join("file"), b"").unwrap();
+        let shared = Shared::keeping(8);
+        let fs =
+            LocalFilesystem::sharing(export.path(), 1, HandleKey::for_test(), &shared).unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        let id = record::at(&export.path().join("file"));
+        let mark = record::mark();
+        let unsynced = WriteAt::new(0, b"unsynced")
+            .unwrap()
+            .asking(Stability::Unstable);
+        let written = fs.write(&file, unsynced).await.unwrap();
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let sweeper = {
+            let (shared, stop) = (shared.clone(), stop.clone());
+            tokio::spawn(async move { shared.keep_swept(stop.cancelled()).await })
+        };
+        // Time is the test's: each sweep is waited for, as it runs on the
+        // blocking pool, whose work the paused clock does not wait for.
+        let synced = || {
+            let events = record::since(mark, &[id]);
+            events
+                .iter()
+                .any(|(_, event)| *event == Event::Synced(How::Fsync))
+        };
+        // (How many sweeps it takes, and no fewer, is the table's own
+        // test to say: `the_sweep_syncs_and_closes_what_nobody_uses_any_more`.)
+        assert!(!synced(), "nothing is synced by the write");
+        for _ in 0..=UNUSED_SWEEPS + 1 {
+            tokio::time::sleep(SWEEP_EVERY).await;
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                if shared.kept_open() == 0 {
+                    break;
+                }
+            }
+        }
+        assert!(synced(), "what nobody committed is synced");
+        assert_eq!(shared.kept_open(), 0, "and its file closed");
+        let committed = fs.commit(&file, 0, 0).await.unwrap();
+        assert_eq!(*committed, written.verifier(), "the verifier is as it was");
+
+        stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(60), sweeper)
+            .await
+            .expect("the sweep ends when it is told to")
+            .unwrap();
+    }
+
+    crate::test_volumes::volume_test! {
+    /// REMOVE of the last name of a file with unsynced data does not write
+    /// the data out: the descriptor kept for it is let go unsynced, and
+    /// what the file took is free again when REMOVE answers, with nothing
+    /// waiting for a place in the table to be given up. A file that has a
+    /// second name keeps its unsynced data, and a COMMIT then syncs it.
+    /// On a filesystem of the test's own (ext4), whose free space nobody
+    /// else changes.
+    fn remove_of_the_last_name_drops_unsynced_data_without_writing_it() {
+        let base = TempDir::with_prefix("loop-volume-").unwrap();
+        let volume = crate::test_volumes::Volume::make("ext4", base.path(), "blocks");
+        let fs = LocalFilesystem::new(&volume.at, 1, HandleKey::for_test()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(unsynced_data_removed(&fs, &volume.at));
+        // The export gone before its filesystem is unmounted, where it
+        // may wait for the disk.
+        crate::fsal::durable::waiting(|| drop(fs));
+    }
+    }
+
+    async fn unsynced_data_removed(fs: &LocalFilesystem, path: &Path) {
+        use crate::fsal::durable::{Event, How, record};
+        const SIZE: usize = 64 << 20;
+        let root = fs.root_file_handle();
+        let free = || {
+            let filesystem = rustix::fs::statvfs(path).unwrap();
+            filesystem.f_bfree * filesystem.f_frsize
+        };
+        let megabyte = vec![b'u'; 1 << 20];
+        let mut ids = Vec::new();
+        let mut handles = Vec::new();
+        let before = free();
+        for name in ["last", "linked"] {
+            std::fs::write(path.join(name), b"").unwrap();
+            ids.push(record::at(&path.join(name)));
+            let file = fs.lookup(&root, &checked_lookup(name)).await.unwrap();
+            for at in (0..SIZE as u64).step_by(megabyte.len()) {
+                let unsynced = WriteAt::new(at, &megabyte)
+                    .unwrap()
+                    .asking(Stability::Unstable);
+                let written = fs.write(&file, unsynced).await.unwrap();
+                assert_eq!(written.committed(), Stability::Unstable);
+            }
+            handles.push(file);
+        }
+        std::fs::hard_link(path.join("linked"), path.join("second")).unwrap();
+        assert!(before - free() >= 2 * SIZE as u64, "both files take room");
+
+        let mark = record::mark();
+        fs.remove(&root, &checked_entry("last")).await.unwrap();
+        fs.remove(&root, &checked_entry("linked")).await.unwrap();
+        let synced = |id| {
+            let events = record::since(mark, &[id]);
+            events
+                .iter()
+                .any(|(_, event)| *event == Event::Synced(How::Fsync))
+        };
+        assert!(!synced(ids[0]) && !synced(ids[1]), "nothing is written out");
+        let taken = before - free();
+        assert!(
+            (SIZE as u64..SIZE as u64 + (8 << 20)).contains(&taken),
+            "{taken} bytes still taken: the removed file's are not free"
+        );
+        assert_eq!(fs.open_files.kept_now(), 1);
+
+        let committed = fs.commit(&handles[1], 0, 0).await;
+        assert!(committed.is_ok() && synced(ids[1]), "{committed:?}");
+        assert_eq!(
+            std::fs::metadata(path.join("second")).unwrap().len(),
+            SIZE as u64
+        );
     }
 
     /// The descriptor kept open for a file is let go when REMOVE, or a

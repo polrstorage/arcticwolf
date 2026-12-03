@@ -47,8 +47,12 @@ pub async fn handle_write(
     // more (RFC 1813 section 3.3.7); and none past `limits::MAX_FILE_SIZE`
     // (FSINFO's maxfilesize), NFS3ERR_FBIG. Asked first, as nfsd does
     // (`nfsd3_proc_write` answers FBIG before it looks at the handle).
+    //
+    // `stable` is honoured (RFC 1813 3.3.7): the backend answers how far
+    // the data got, which is what `committed` says below.
+    let asked = NfsMessage::stability(args.stable);
     let at = match WriteAt::new(args.offset, &args.data) {
-        Ok(at) => at,
+        Ok(at) => at.asking(asked),
         Err(past) => {
             debug!("WRITE refused: {}", past);
             let res_data = NfsMessage::create_write_error_response(nfsstat3::NFS3ERR_FBIG)?;
@@ -130,8 +134,16 @@ pub async fn handle_write(
     use xdr_codec::Pack;
     let mut buf = Vec::new();
 
-    // 1. nfsstat3 status = NFS3_OK (0), the data being on stable storage
-    (super::written_ok(&bytes_written) as i32).pack(&mut buf)?;
+    // 1. nfsstat3 status = NFS3_OK (0), the data having got as far as
+    // was asked, or further.
+    let ok = match super::written_ok(&bytes_written, asked) {
+        Ok(ok) => ok,
+        Err(status) => {
+            let res_data = NfsMessage::create_write_error_response(status)?;
+            return RpcMessage::create_success_reply_with_data(xid, res_data);
+        }
+    };
+    (ok as i32).pack(&mut buf)?;
 
     // 2. file_wcc: wcc_data (weak cache consistency data)
     // For simplicity, we only provide post_op_attr (after)
@@ -145,10 +157,8 @@ pub async fn handle_write(
     // 3. count (bytes written)
     bytes_written.count().pack(&mut buf)?;
 
-    // 4. committed (stable_how) - return same as requested
-    // For simplicity, always return FILE_SYNC (2) to indicate data is committed
-    let committed = 2i32; // FILE_SYNC
-    committed.pack(&mut buf)?;
+    // 4. committed: how far the data got, as the backend answered it.
+    (NfsMessage::committed(bytes_written.committed()) as i32).pack(&mut buf)?;
 
     // 5. writeverf3: the write verifier of the file's filesystem, as the
     // backend answered it with the write (`crate::fsal::durable`).
@@ -466,6 +476,76 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(status_and_count(&reply).0, nfsstat3::NFS3ERR_FBIG as i32);
+    }
+
+    /// `stable` is honoured, and `committed` says how far the data got
+    /// (RFC 1813 3.3.7): UNSTABLE is answered UNSTABLE, and DATA_SYNC and
+    /// FILE_SYNC both FILE_SYNC, the file having been synced. And the
+    /// handler's own edge: a backend that answered less than was asked is
+    /// not answered a success.
+    #[tokio::test]
+    async fn committed_says_how_far_the_data_got() {
+        use crate::fsal::Stability;
+        use crate::protocol::v3::nfs::{WRITE3args, fhandle3, stable_how};
+        use xdr_codec::Pack;
+
+        let (_temp_dir, fs, file) = export_with_file(b"").await;
+        for (stable, committed) in [
+            (stable_how::UNSTABLE, stable_how::UNSTABLE),
+            (stable_how::DATA_SYNC, stable_how::FILE_SYNC),
+            (stable_how::FILE_SYNC, stable_how::FILE_SYNC),
+        ] {
+            let mut args = Vec::new();
+            WRITE3args {
+                file: fhandle3(file.clone()),
+                offset: 0,
+                count: 4,
+                stable,
+                data: b"data".to_vec(),
+            }
+            .pack(&mut args)
+            .unwrap();
+            let reply = handle_write(1, &args, fs.as_ref(), &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_and_count(&reply), (nfsstat3::NFS3_OK as i32, 4));
+            // After the count: `committed`, then the verifier's 8 bytes.
+            let answered = u32::from_be_bytes(reply[124..128].try_into().unwrap());
+            assert_eq!(answered, committed as u32, "{stable:?}");
+            assert_eq!(reply.len(), 136);
+        }
+
+        // Every level, both ways, in the protocol's words and the FSAL's.
+        for (level, stable) in [
+            (Stability::Unstable, stable_how::UNSTABLE),
+            (Stability::DataSync, stable_how::DATA_SYNC),
+            (Stability::FileSync, stable_how::FILE_SYNC),
+        ] {
+            assert_eq!(NfsMessage::stability(stable), level);
+            assert_eq!(NfsMessage::committed(level), stable);
+        }
+
+        let unsynced = WriteAt::new(0, b"data")
+            .unwrap()
+            .asking(Stability::Unstable);
+        let unsynced = fs.write(&file, unsynced).await.unwrap();
+        let synced = fs
+            .write(&file, WriteAt::new(0, b"data").unwrap())
+            .await
+            .unwrap();
+        let ok = Ok(nfsstat3::NFS3_OK);
+        let fault = Err(nfsstat3::NFS3ERR_SERVERFAULT);
+        let written_ok = crate::nfs::written_ok;
+        assert_eq!(written_ok(&unsynced, Stability::Unstable), ok);
+        assert_eq!(written_ok(&unsynced, Stability::DataSync), fault);
+        assert_eq!(written_ok(&unsynced, Stability::FileSync), fault);
+        for asked in [
+            Stability::Unstable,
+            Stability::DataSync,
+            Stability::FileSync,
+        ] {
+            assert_eq!(written_ok(&synced, asked), ok, "{asked:?}");
+        }
     }
 
     /// What is neither a regular file, nor a directory, nor a link: a
