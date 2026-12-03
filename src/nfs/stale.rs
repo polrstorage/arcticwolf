@@ -366,8 +366,8 @@ mod tests {
             uid,
             read_only: uid == 2,
             squash: Default::default(),
-            anonuid: 7,
-            anongid: 8,
+            anonuid: crate::config::AnonId::new(7).unwrap(),
+            anongid: crate::config::AnonId::new(8).unwrap(),
             backend: BackendConfig::Local {
                 path: dir.path().to_path_buf(),
                 handles: Handles::Kernel,

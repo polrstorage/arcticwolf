@@ -73,6 +73,16 @@ fn check_writable(registry: &dyn ExportRegistry, handle: &FileHandle) -> Result<
 /// `squash = "all"` maps everyone, `"root"` maps uid 0 / gid 0 (including
 /// a 0 in the supplementary groups) to `anonuid` / `anongid`, and `"none"`
 /// trusts the credential as sent.
+///
+/// Whatever the policy, a uid or gid of `0xFFFFFFFF` is no id ([`NO_ID`])
+/// and acts as the anonymous one, and such a supplementary group is no
+/// group: so no identity this gives has one, an export's `anonuid` and
+/// `anongid` being of a type that cannot hold it
+/// (`crate::config::AnonId`). That is nfsd's rule: "-1 uid or
+/// gid is later mapped to the (export-specific) anonymous id by
+/// nfsd_setuser. Supplementary gid's will be left alone"
+/// (net/sunrpc/svcauth_unix.c, `svcauth_unix_accept`; fs/nfsd/auth.c,
+/// `nfsd_setuser`), where a group left alone is one no object has.
 pub fn identity_for(
     registry: &dyn ExportRegistry,
     handle: &FileHandle,
@@ -81,23 +91,24 @@ pub fn identity_for(
     use crate::config::Squash;
 
     let policy = registry.squash_policy(handle);
+    let (anonuid, anongid) = (policy.anonuid.get(), policy.anongid.get());
     let anonymous = || Identity {
-        uid: policy.anonuid,
-        gid: policy.anongid,
+        uid: anonuid,
+        gid: anongid,
         gids: Vec::new(),
     };
-    match cred {
-        Credentials::Anonymous => anonymous(),
+    let sent = match cred {
+        Credentials::Anonymous => return anonymous(),
         Credentials::Sys { uid, gid, gids } => match policy.squash {
-            Squash::All => anonymous(),
+            Squash::All => return anonymous(),
             Squash::None => Identity {
                 uid: *uid,
                 gid: *gid,
                 gids: gids.clone(),
             },
             Squash::Root => {
-                let map_uid = |id: u32| if id == 0 { policy.anonuid } else { id };
-                let map_gid = |id: u32| if id == 0 { policy.anongid } else { id };
+                let map_uid = |id: u32| if id == 0 { anonuid } else { id };
+                let map_gid = |id: u32| if id == 0 { anongid } else { id };
                 Identity {
                     uid: map_uid(*uid),
                     gid: map_gid(*gid),
@@ -105,8 +116,20 @@ pub fn identity_for(
                 }
             }
         },
+    };
+    let or_anonymous = |id: u32, anonymous: u32| if id == NO_ID { anonymous } else { id };
+    Identity {
+        uid: or_anonymous(sent.uid, anonuid),
+        gid: or_anonymous(sent.gid, anongid),
+        gids: sent.gids.into_iter().filter(|gid| *gid != NO_ID).collect(),
     }
 }
+
+/// The id that is none: `-1` as a `uid_t` or `gid_t`, which Linux takes
+/// for "leave it as it is" wherever an id is set (`chown(2)`,
+/// `setresuid(2)`) and gives no object. A caller that sends it acts as
+/// the anonymous id ([`identity_for`]).
+pub const NO_ID: u32 = u32::MAX;
 
 /// Fetch the attributes of the object `handle` names, which has to be of
 /// the kind `kind`, in an export that takes the request.
@@ -424,8 +447,8 @@ mod tests {
     ) -> ExportConfig {
         ExportConfig {
             squash,
-            anonuid: 4000,
-            anongid: 4001,
+            anonuid: crate::config::AnonId::new(4000).unwrap(),
+            anongid: crate::config::AnonId::new(4001).unwrap(),
             ..export(name, uid, path, false)
         }
     }
@@ -549,6 +572,112 @@ mod tests {
         }
     }
 
+    /// A uid or gid of 0xFFFFFFFF is no id: under every policy that
+    /// trusts what was sent it acts as the export's anonymous one, and
+    /// such a supplementary group is dropped. No identity has one.
+    #[test]
+    fn an_id_that_is_none_acts_as_the_anonymous_one() {
+        let r = TempDir::new().unwrap();
+        let n = TempDir::new().unwrap();
+        let router = MultiExportFilesystem::build_from_config(
+            &[
+                export_with_squash("/root", 1, r.path().to_path_buf(), Squash::Root),
+                export_with_squash("/none", 3, n.path().to_path_buf(), Squash::None),
+            ],
+            crate::fsal::HandleKey::for_test(),
+        )
+        .unwrap();
+        for export in ["/root", "/none"] {
+            let handle = router.root_handle_for(export).unwrap();
+            let sent = |uid, gid, gids: &[u32]| {
+                let cred = Credentials::Sys {
+                    uid,
+                    gid,
+                    gids: gids.to_vec(),
+                };
+                let who = identity_for(&router, &handle, &cred);
+                (who.uid, who.gid, who.gids)
+            };
+            assert_eq!(sent(NO_ID, NO_ID, &[]), (4000, 4001, vec![]), "{export}");
+            assert_eq!(sent(NO_ID, 100, &[]), (4000, 100, vec![]), "{export}");
+            assert_eq!(sent(1000, NO_ID, &[]), (1000, 4001, vec![]), "{export}");
+            assert_eq!(
+                sent(1000, 100, &[24, NO_ID, 25, NO_ID]),
+                (1000, 100, vec![24, 25]),
+                "{export}"
+            );
+            // One below is an id like any other.
+            let last = NO_ID - 1;
+            assert_eq!(sent(last, last, &[last]), (last, last, vec![last]));
+        }
+    }
+
+    /// The procedures that create nothing see the same identity: a caller
+    /// whose uid is none passes READ's gate and LOOKUP's as the anonymous
+    /// user, on what is that user's and on nothing else.
+    #[tokio::test]
+    async fn a_caller_whose_id_is_none_reads_and_looks_up_as_the_anonymous_user() {
+        if !nix::unistd::geteuid().is_root() {
+            eprintln!("skipping: needs root to give files to another user");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let data = TempDir::new().unwrap();
+        let give = |name: &str, uid: u32, mode: u32, dir: bool| {
+            let path = data.path().join(name);
+            if dir {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"x").unwrap();
+            }
+            std::os::unix::fs::chown(&path, Some(uid), Some(uid)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // The export's anonymous user is 4000 (`export_with_squash`).
+        give("anon-file", 4000, 0o600, false);
+        give("other-file", 5000, 0o600, false);
+        give("anon-dir", 4000, 0o700, true);
+        give("other-dir", 5000, 0o700, true);
+        let router = MultiExportFilesystem::build_from_config(
+            &[export_with_squash(
+                "/data",
+                1,
+                data.path().to_path_buf(),
+                Squash::None,
+            )],
+            crate::fsal::HandleKey::for_test(),
+        )
+        .unwrap();
+        let root = router.root_handle_for("/data").unwrap();
+        let handle = async |name: &str| {
+            crate::fsal::Filesystem::lookup(&router, &root, &checked_lookup(name))
+                .await
+                .unwrap()
+        };
+        let nobody = Credentials::sys(NO_ID, NO_ID);
+        let read = async |name: &str| {
+            let file = handle(name).await;
+            require_read(&router, &file, &nobody).await.map(drop)
+        };
+        let search = async |name: &str| {
+            let (dir, serves) = (handle(name).await, ReadOnly::Serves);
+            require(
+                &router,
+                &dir,
+                &nobody,
+                Requires::Directory,
+                serves,
+                perm::EXEC,
+            )
+            .await
+            .map(drop)
+        };
+        assert_eq!(read("anon-file").await, Ok(()));
+        assert_eq!(read("other-file").await, Err(nfsstat3::NFS3ERR_ACCES));
+        assert_eq!(search("anon-dir").await, Ok(()));
+        assert_eq!(search("other-dir").await, Err(nfsstat3::NFS3ERR_ACCES));
+    }
+
     #[test]
     fn identity_for_unknown_handle_is_root_squashed_nobody() {
         let data = TempDir::new().unwrap();
@@ -559,8 +688,8 @@ mod tests {
         .unwrap();
         let bogus: FileHandle = vec![0xff; 32];
         let who = identity_for(&router, &bogus, &Credentials::root());
-        assert_eq!(who.uid, DEFAULT_ANON_ID);
-        assert_eq!(who.gid, DEFAULT_ANON_ID);
+        assert_eq!(who.uid, DEFAULT_ANON_ID.get());
+        assert_eq!(who.gid, DEFAULT_ANON_ID.get());
     }
 
     #[tokio::test]

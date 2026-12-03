@@ -24,7 +24,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::Serialize;
 
-use crate::config::{DEFAULT_ANON_ID, Squash};
+use crate::config::{AnonId, DEFAULT_ANON_ID, Squash};
 
 pub use durable::{Durable, NotSynced, Synced, not_synced};
 pub use handle::{FileHandle, FileHandleExt, Format, HandleError, Unusable};
@@ -690,9 +690,9 @@ pub struct ExportInfo {
     /// Identity squashing mode (`root` / `all` / `none`).
     pub squash: Squash,
     /// uid used for squashed and anonymous callers.
-    pub anonuid: u32,
+    pub anonuid: AnonId,
     /// gid used for squashed and anonymous callers.
-    pub anongid: u32,
+    pub anongid: AnonId,
     /// Short FSAL discriminator (`"local"` today). Forward-compatible: when
     /// other backends land, this becomes their variant name.
     pub fsal: String,
@@ -705,8 +705,8 @@ pub struct ExportInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SquashPolicy {
     pub squash: Squash,
-    pub anonuid: u32,
-    pub anongid: u32,
+    pub anonuid: AnonId,
+    pub anongid: AnonId,
 }
 
 impl SquashPolicy {
