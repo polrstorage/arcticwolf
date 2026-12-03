@@ -28,6 +28,11 @@ pub struct Exports {
 /// key file is missing, unreadable or too short, or when an export cannot
 /// be served.
 pub fn exports(config: &Config) -> Result<Exports> {
+    // The files the exports keep open are a share of the descriptor
+    // limit (`fsal::local::open_files_for`), read when the exports are
+    // built: so it is raised first. A refusal is warned of where the
+    // budget is worked out ([`connection_budget`]), which asks again.
+    let _warned_of_later = raise_descriptor_limit();
     let key = config.server.handle_key()?;
     let path = config.server.handle_key_path();
     let mut said = vec![format!(
@@ -173,6 +178,10 @@ pub struct Budget {
     /// (one not made yet counted as open), the audit log, the runtime's
     /// own, standard streams.
     pub open: usize,
+    /// The files the exports keep open at most, all together
+    /// (`fsal::local::handles::open_files`): taken from the start, open
+    /// or not.
+    pub open_files: usize,
     /// The connections the descriptors allow.
     pub by_descriptors: usize,
     /// The memory the process may use, in bytes, when known.
@@ -202,9 +211,10 @@ impl std::fmt::Display for Budget {
         match self.limit {
             Some(limit) => write!(
                 f,
-                "; descriptors allow {}: (limit {limit} - {} open - {DESCRIPTOR_HEADROOM} kept \
-                 aside) / {per_connection} a connection - {spare} spare",
-                self.by_descriptors, self.open
+                "; descriptors allow {}: (limit {limit} - {} open - {} for files kept open - \
+                 {DESCRIPTOR_HEADROOM} kept aside) / {per_connection} a connection - {spare} \
+                 spare",
+                self.by_descriptors, self.open, self.open_files
             )?,
             None => write!(f, "; descriptors: unlimited")?,
         }
@@ -339,7 +349,10 @@ fn arenas_set_by_operator(
 ///
 /// `to_come`: descriptors the exports will hold that are not open yet
 /// (a canary not made yet: `MultiExportFilesystem::descriptors_to_come`),
-/// counted as open.
+/// counted as open. `open_files`: the files the exports keep open at most
+/// (`MultiExportFilesystem::open_files`), counted as taken whether or not
+/// they are open yet, so that a full table never takes a descriptor a
+/// connection or its request was counted on.
 ///
 /// Also the warnings to print where startup warnings go: the limit that
 /// could not be raised, and a `max_connections` above what the memory
@@ -347,6 +360,7 @@ fn arenas_set_by_operator(
 pub fn connection_budget(
     configured: Option<usize>,
     to_come: usize,
+    open_files: usize,
 ) -> Result<(Budget, Vec<String>)> {
     let mut warnings: Vec<String> = raise_descriptor_limit().into_iter().collect();
     let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
@@ -357,7 +371,7 @@ pub fn connection_budget(
         .saturating_sub(1)
         .saturating_add(to_come);
     let memory = memory_limit();
-    let budget = budget_from(limit, open, memory, configured)?;
+    let budget = budget_keeping(limit, open, open_files, memory, configured)?;
     warnings.extend(budget.memory_warning());
     Ok((budget, warnings))
 }
@@ -384,7 +398,7 @@ impl Budget {
     /// memory's or `max_connections` as at startup.
     pub fn with_more_open(&self, extra: isize) -> usize {
         let open = self.open.saturating_add_signed(extra);
-        let by_descriptors = by_descriptors(self.limit, open);
+        let by_descriptors = by_descriptors(self.limit, open.saturating_add(self.open_files));
         match self.configured {
             Some(configured) => configured.min(by_descriptors),
             None => by_descriptors.min(self.by_memory),
@@ -466,14 +480,25 @@ impl ConnectionPlan {
     }
 }
 
-/// [`connection_budget`] from its readings.
+/// [`budget_keeping`] for a server that keeps no file open.
 pub fn budget_from(
     limit: Option<u64>,
     open: usize,
     memory: Option<u64>,
     configured: Option<usize>,
 ) -> Result<Budget> {
-    let by_descriptors = by_descriptors(limit, open);
+    budget_keeping(limit, open, 0, memory, configured)
+}
+
+/// [`connection_budget`] from its readings.
+pub fn budget_keeping(
+    limit: Option<u64>,
+    open: usize,
+    open_files: usize,
+    memory: Option<u64>,
+    configured: Option<usize>,
+) -> Result<Budget> {
+    let by_descriptors = by_descriptors(limit, open.saturating_add(open_files));
     let by_memory = memory.map_or(usize::MAX, by_memory);
     let connections = match configured {
         Some(configured) if configured > by_descriptors => anyhow::bail!(
@@ -488,7 +513,8 @@ pub fn budget_from(
         anyhow::bail!(
             "the server can hold only {connections} connections, and needs at least \
              {FEWEST_CONNECTIONS}: descriptors allow {by_descriptors} (limit {limit:?}, \
-             {open} open at startup, {DESCRIPTOR_HEADROOM} kept aside), memory allows \
+             {open} open at startup, {open_files} for files kept open, \
+             {DESCRIPTOR_HEADROOM} kept aside), memory allows \
              {by_memory} ({memory:?} bytes); raise the descriptor limit (ulimit -n, \
              LimitNOFILE=) or the memory limit"
         );
@@ -496,6 +522,7 @@ pub fn budget_from(
     Ok(Budget {
         limit,
         open,
+        open_files,
         by_descriptors,
         memory,
         by_memory,
@@ -505,7 +532,8 @@ pub fn budget_from(
 }
 
 /// The connections a soft limit of `limit` descriptors (`None`:
-/// unlimited) allows with `open` open: C + k*C + open + headroom <= limit,
+/// unlimited) allows with `open` open or taken (the files kept open
+/// among them): C + k*C + open + headroom <= limit,
 /// each connection taking its socket and what its request can hold in the
 /// backend (`fsal::local::DESCRIPTORS_PER_REQUEST`, k), less the spare
 /// ones that may be open while connections closed for the budget end
@@ -581,6 +609,60 @@ mod tests {
     /// What 512 MiB, the deployment pod's limit, allows: half of it at
     /// `CONNECTION_MEMORY` a connection.
     const POD_MEMORY_ALLOWS: usize = 60;
+
+    /// The files kept open are a quarter of the descriptor limit, at most
+    /// 4096, and are counted out of what the connections may take: every
+    /// one of them is a descriptor a connection or its request does not
+    /// get. With them counted as taken, and the table full, the limit
+    /// still has a connection's five for each connection of the budget.
+    #[test]
+    fn the_files_kept_open_are_counted_out_of_the_descriptors() {
+        use crate::fsal::local::{DESCRIPTORS_PER_REQUEST, MOST_OPEN_FILES, open_files_for};
+        use crate::rpc::connections::SPARE_CONNECTIONS;
+        assert_eq!(MOST_OPEN_FILES, 4096);
+        for (limit, kept) in [
+            (Some(1024), 256),
+            (Some(100), 25),
+            (Some(3), 0),
+            (Some(16_384), 4096),
+            (Some(16_388), 4096),
+            (Some(1_048_576), 4096),
+            (Some(u64::MAX), 4096),
+            (None, 4096),
+        ] {
+            assert_eq!(open_files_for(limit), kept, "{limit:?}");
+        }
+
+        // (1024 - 20 open - 256 kept open - 8 kept aside) / 5 - 8.
+        let budget = budget_keeping(Some(1024), 20, 256, None, None).unwrap();
+        assert_eq!((budget.open_files, budget.connections), (256, 140));
+        assert_eq!(
+            budget_from(Some(1024), 20, None, None).unwrap().connections,
+            191
+        );
+        // An export added counts on top of them, as before.
+        assert_eq!(budget.with_more_open(0), 140);
+        assert_eq!(budget.with_more_open(7), 138);
+        assert!(budget.to_string().contains("- 256 for files kept open -"));
+        // More than the descriptors allow with the files counted is
+        // refused, though it would fit without them.
+        assert!(budget_keeping(Some(1024), 20, 256, None, Some(141)).is_err());
+        assert!(budget_keeping(Some(1024), 20, 256, None, Some(140)).is_ok());
+
+        for limit in [300u64, 1024, 4096, 65_536, 1_048_576] {
+            let kept = open_files_for(Some(limit));
+            let budget = budget_keeping(Some(limit), 20, kept, None, None).unwrap();
+            let taken = 20
+                + kept
+                + DESCRIPTOR_HEADROOM
+                + (budget.connections + SPARE_CONNECTIONS) * (1 + DESCRIPTORS_PER_REQUEST);
+            assert!(taken as u64 <= limit, "{limit}: {taken} taken");
+            assert!(
+                taken as u64 + 5 > limit,
+                "{limit}: {taken} taken, room left"
+            );
+        }
+    }
 
     /// An export added at run time lowers the budget by what its
     /// descriptor takes from the descriptors' number, and one removed
@@ -712,8 +794,9 @@ mod tests {
             plenty.to_string(),
             format!(
                 "at most 191 at once, all listeners together, the smaller of; descriptors \
-                 allow 191: (limit 1024 - 20 open - 8 kept aside) / 5 a connection - 8 \
-                 spare; memory allows {}: {} bytes / 2 / {per} a connection",
+                 allow 191: (limit 1024 - 20 open - 0 for files kept open - 8 kept aside) \
+                 / 5 a connection - 8 spare; memory allows {}: {} bytes / 2 / {per} a \
+                 connection",
                 by_memory(64 << 30),
                 64u64 << 30
             )
@@ -855,7 +938,7 @@ mod tests {
         setrlimit(Resource::Nofile, limit).unwrap();
         assert_eq!(raise_descriptor_limit(), None);
         assert_eq!(getrlimit(Resource::Nofile).current, hard);
-        let (budget, warnings) = connection_budget(None, 0).unwrap();
+        let (budget, warnings) = connection_budget(None, 0, 0).unwrap();
         assert_eq!(budget.limit, hard);
         assert!(warnings.is_empty(), "{warnings:?}");
     }

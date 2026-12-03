@@ -66,21 +66,24 @@ pub(super) fn check(held: &Pinned) -> io::Result<()> {
     Ok(())
 }
 
-/// What a regular file is opened for (`calls::open_regular`).
+/// What a regular file is opened for (`open_files::OpenFiles::open`,
+/// `calls::open_regular`): to be read, or to be read and written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::fsal::local) enum Access {
     Read,
     Write,
 }
 
-/// Open the regular file `held` holds for reading or for writing.
+/// Open the regular file `held` holds for reading, or for reading and
+/// writing (a descriptor kept open for a file serves its readers too).
 /// Nothing but a regular file, which the caller has made sure of, is
 /// opened this way: anything else could block (a FIFO) or act (a device).
 pub(super) fn reopen(held: &Pinned, access: Access) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
-    match access {
-        Access::Read => options.read(true),
-        Access::Write => options.write(true),
-    };
+    options.read(true);
+    if access == Access::Write {
+        options.write(true);
+    }
     options.open(path_of(held))
 }
 

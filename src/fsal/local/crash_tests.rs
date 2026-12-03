@@ -941,6 +941,110 @@ fn a_failed_writeback_is_told_once_to_each_descriptor_open_at_it() {
 }
 }
 
+/// A WRITE asked to be stable has put its data in the file; the device
+/// fails the writeback of that data, and works again; another request's
+/// sync of the file, through the descriptor kept for it, is told of the
+/// failure. The WRITE's own `fsync` then answers 0, and the filesystem
+/// can commit: the WRITE is still not answered as on stable storage, for
+/// data that is not there after a power cut. What is not so.
+fn a_stable_write_another_sync_was_told_of(kind: &'static str) -> Vec<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let base = tempfile::TempDir::with_prefix("crash-").unwrap();
+    let volume = Arc::new(Mutex::new(Flakey::make(kind, base.path(), kind)));
+    let export = volume.lock().unwrap().at.join("export");
+    fs::create_dir(&export).unwrap();
+    fs::write(export.join("a"), vec![b'o'; MEGABYTE]).unwrap();
+    volume.lock().unwrap().settle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut wrong = Vec::new();
+    let fs = runtime.block_on(async {
+        let fs = LocalFilesystem::new(&export, 1, HandleKey::for_test()).unwrap();
+        let a = handle(&fs, "a").await;
+        let (files, of, device, path) = (
+            Arc::clone(&fs.open_files),
+            Arc::clone(&fs.export),
+            Arc::clone(&volume),
+            export.join("a"),
+        );
+        let (once, told) = (AtomicBool::new(true), Arc::new(Mutex::new(None)));
+        let telling = Arc::clone(&told);
+        fs.export.after_each_write(move || {
+            if once.swap(false, Ordering::SeqCst) {
+                let device = device.lock().unwrap();
+                let written_out = write_out(&path);
+                device.heal();
+                // Another request's sync of the file, through the
+                // descriptor kept for it: a COMMIT, a second WRITE.
+                let regular = crate::fsal::Requires::RegularFile;
+                let held = super::handles::Pinned::open_for_test(&path, regular).unwrap();
+                let synced = files
+                    .open(&held, super::Access::Write, &of)
+                    .and_then(|file| file.sync());
+                *telling.lock().unwrap() = Some((written_out.is_err(), synced.is_err()));
+            }
+        });
+        let data = vec![b's'; MEGABYTE];
+        {
+            let device = volume.lock().unwrap();
+            device.settle();
+            device.fail_writes();
+        }
+        let written = fs.write(&a, WriteAt::new(0, &data).unwrap()).await;
+        fs.export.after_each_write(|| {});
+        let told = told.lock().unwrap().take();
+        if told != Some((true, true)) {
+            wrong.push(format!(
+                "the writeback failed, and the other request's sync failed: {told:?}"
+            ));
+        }
+        match written {
+            Ok(written) => wrong.push(format!(
+                "the WRITE was answered a success, {} bytes",
+                written.count()
+            )),
+            Err(error) if crate::fsal::not_synced(&error).is_none() => {
+                wrong.push(format!("the WRITE failed otherwise: {error:#}"));
+            }
+            Err(_) => {}
+        }
+        // The filesystem can still commit: it is not the canary that
+        // refused the WRITE.
+        let root = fs.root_file_handle();
+        if let Err(error) = fs
+            .create(&root, &checked_entry("after"), 0o644, &Caller::DAEMON)
+            .await
+        {
+            wrong.push(format!("a CREATE after: {error:#}"));
+        }
+        fs
+    });
+    drop(fs);
+    let mut volume = Arc::try_unwrap(volume).ok().unwrap().into_inner().unwrap();
+    volume.crash();
+    let there = bytes_of(&export.join("a"), b's');
+    if there == MEGABYTE {
+        wrong.push("the data of the WRITE is on the device".to_string());
+    }
+    wrong
+}
+
+volume_test! {
+/// [`a_stable_write_another_sync_was_told_of`], on ext4, XFS and btrfs.
+fn a_stable_write_is_not_answered_from_a_sync_another_was_told_the_failure_of() {
+    let mut wrong = Vec::new();
+    for kind in ["ext4", "xfs", "btrfs"] {
+        for what in a_stable_write_another_sync_was_told_of(kind) {
+            wrong.push(format!("{kind}: {what}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+}
+
 volume_test! {
 /// [`made_before_the_device_died`], on ext4, XFS and btrfs.
 fn a_canary_made_before_the_device_died_refuses_after() {

@@ -21,13 +21,13 @@ use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, SystemTime};
 
 use rustix::fs::{AtFlags, Dev, Dir, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
 
-use super::{HOLD, HandleScheme, Pinned, Reached, as_caller, ftype_of, proc_fd};
-use crate::fsal::durable::{Answered, Canary, Synced, WriteVerifier};
+use super::{HOLD, HandleScheme, ObjectId, Pinned, Reached, as_caller, ftype_of, proc_fd};
+use crate::fsal::durable::{Canary, Synced, WriteVerifier};
 use crate::fsal::name::EntryName;
 use crate::fsal::{Caller, DirEntry, FileType, FsStats, Requires, SetTime};
 
@@ -101,6 +101,30 @@ pub(in crate::fsal::local) fn itself(dir: &Pinned) -> io::Result<Reached> {
 /// What the entry `name` of `dir` is, itself, a link included.
 pub(in crate::fsal::local) fn meta(dir: &Pinned, name: &EntryName) -> io::Result<fs::Metadata> {
     open(dir, name, HOLD)?.metadata()
+}
+
+/// An object held, as it is now: which it is, how many names it has, and
+/// whether it is a regular file ([`links_of`]).
+pub(in crate::fsal::local) struct Links {
+    pub(in crate::fsal::local) object: ObjectId,
+    pub(in crate::fsal::local) count: u64,
+    pub(in crate::fsal::local) regular: bool,
+}
+
+/// What the object `reached` holds is now: asked of the descriptor it is
+/// held by, so that it is about the object itself whatever became of the
+/// name it was reached by. After its name is taken away, its link count
+/// says whether that was its last. One `statx(2)` of the descriptor, which
+/// is one the kernel answers that for though nothing can be read through
+/// it (`O_PATH`): no second descriptor is made to ask.
+pub(in crate::fsal::local) fn links_of(reached: &Reached) -> io::Result<Links> {
+    use rustix::fs::{FileType as Kind, StatxFlags, statx};
+    let stat = statx(&reached.0, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS)?;
+    Ok(Links {
+        object: ObjectId::of_statx(&stat),
+        count: u64::from(stat.stx_nlink),
+        regular: Kind::from_raw_mode(u32::from(stat.stx_mode)) == Kind::RegularFile,
+    })
 }
 
 // The mode and the owner of a new object
@@ -529,44 +553,21 @@ fn timespec(time: SetTime) -> Timespec {
     Timespec { tv_sec, tv_nsec }
 }
 
-/// A regular file held, opened to read or to write it: what READ, WRITE,
-/// SETATTR of the size and COMMIT do their I/O through. It can do that and
-/// nothing else. It hands out no descriptor, so no other call can be made
-/// on the object through it; and it is only ever opened on a regular file,
-/// which [`open_regular`] makes sure of before it opens anything.
+/// A regular file held, opened for a SETATTR of its size: it can do that
+/// and nothing else, and is closed with the request. (READ, WRITE and
+/// COMMIT go through a descriptor that is kept: `super::open_files`.) It
+/// hands out no descriptor, so no other call can be made on the object
+/// through it; and it is only ever opened on a regular file, which
+/// [`open_regular`] makes sure of before it opens anything.
 pub(in crate::fsal::local) struct RegularFile(fs::File);
 
 impl RegularFile {
-    /// Up to `buffer.len()` bytes from `offset`: one `pread(2)`.
-    pub(in crate::fsal::local) fn read_at(
-        &self,
-        buffer: &mut [u8],
-        offset: u64,
-    ) -> io::Result<usize> {
-        self.0.read_at(buffer, offset)
-    }
-
-    /// `data` at `offset`, as much of it as one `pwrite(2)` takes.
-    pub(in crate::fsal::local) fn write_at(&self, data: &[u8], offset: u64) -> io::Result<usize> {
-        let written = self.0.write_at(data, offset)?;
-        #[cfg(test)]
-        changed_file(&self.0);
-        Ok(written)
-    }
-
     /// Cut or extend the file to `size` bytes.
     pub(in crate::fsal::local) fn set_len(&self, size: u64) -> io::Result<()> {
         self.0.set_len(size)?;
         #[cfg(test)]
         changed_file(&self.0);
         Ok(())
-    }
-
-    /// Its data and attributes to stable storage (`fsync(2)`, made
-    /// through `canary`, which a failure changes the write verifier of):
-    /// what WRITE, which answers FILE_SYNC, and COMMIT answer from.
-    pub(in crate::fsal::local) fn sync_all(&self, canary: &Canary) -> io::Result<Answered> {
-        canary.fsync(&self.0)
     }
 }
 
@@ -905,6 +906,37 @@ mod tests {
         );
     }
 
+    /// An object held says what it is now by itself, whatever became of
+    /// its name: the identity its metadata gives, how many names it has
+    /// (none, once the last is taken away), and whether it is a regular
+    /// file. With no descriptor made to ask.
+    #[test]
+    fn an_object_held_says_which_it_is_and_how_many_names_it_has() {
+        let tree = tree();
+        let dir = root_held(&tree);
+        let before = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let held = hold(&dir, &name("file")).unwrap();
+        let expected = ObjectId::of(&std::fs::metadata(tree.path().join("file")).unwrap());
+        std::fs::hard_link(tree.path().join("file"), tree.path().join("second")).unwrap();
+        let now = links_of(&held).unwrap();
+        assert!(now.object == expected && now.regular);
+        assert_eq!(now.count, 2);
+        std::fs::remove_file(tree.path().join("file")).unwrap();
+        std::fs::remove_file(tree.path().join("second")).unwrap();
+        let now = links_of(&held).unwrap();
+        assert!(now.object == expected && now.regular);
+        assert_eq!(now.count, 0);
+        for other in ["dir", "to-file"] {
+            assert!(
+                !links_of(&hold(&dir, &name(other)).unwrap())
+                    .unwrap()
+                    .regular
+            );
+        }
+        drop(held);
+        assert_eq!(std::fs::read_dir("/proc/self/fd").unwrap().count(), before);
+    }
+
     /// A new file is new: a name that is taken, by a file or by a link to
     /// a file or to nothing, is `AlreadyExists`, and nothing is created
     /// where a link points (`O_EXCL` dropped would truncate the file, or
@@ -1104,18 +1136,10 @@ mod tests {
             }
         }
         let held = Pinned::open_for_test(&t.join("file"), crate::fsal::Requires::Any).unwrap();
-        let file = open_regular(&held, Access::Read).unwrap();
-        let mut read = [0u8; 16];
-        let length = file.read_at(&mut read, 3).unwrap();
-        assert_eq!(&read[..length], b"tent");
+        assert!(open_regular(&held, Access::Read).is_ok());
         let file = open_regular(&held, Access::Write).unwrap();
-        assert_eq!(file.write_at(b"XY", 1).unwrap(), 2);
         file.set_len(5).unwrap();
-        let dir = std::os::fd::OwnedFd::from(std::fs::File::open(t).unwrap());
-        let verifier = crate::fsal::durable::WriteVerifier::starting_at(1);
-        let canary = Canary::in_dir(std::sync::Arc::new(dir), std::sync::Arc::new(verifier));
-        let _synced = file.sync_all(&canary).unwrap();
-        assert_eq!(std::fs::read(t.join("file")).unwrap(), b"cXYte");
+        assert_eq!(std::fs::read(t.join("file")).unwrap(), b"conte");
     }
 
     /// An entry is described as itself; one that is gone by now is no

@@ -4,12 +4,24 @@
 // this backend at once, read from the code: an operation pins at most
 // two objects (RENAME's and LINK's two directories), each one descriptor
 // (`handles::Pinned`), and an operation on one pinned object opens at most
-// one more for its call (READ and WRITE the file, READDIR the directory,
-// CREATE the new file); LOOKUP of `..` holds the most: the directory, its
-// parent, and the two of the walk up to the export root that overlap
-// (`handles::kernel`, `parent`: `walking` and `above`). Four. The server
-// keeps this many per connection out of its connection budget
+// one more for its call (READDIR the directory, CREATE the new file, a
+// SETATTR of the size the file); LOOKUP of `..` holds the most: the
+// directory, its parent, and the two of the walk up to the export root
+// that overlap (`handles::kernel`, `parent`: `walking` and `above`). Four.
+// The server keeps this many per connection out of its connection budget
 // (`crate::startup::connection_budget`), so that a request finds them.
+//
+// The files READ, WRITE and COMMIT go through are kept open from one
+// request to the next (`handles::open_files`), a bounded number the budget
+// counts by itself ([`Shared::open_files`]). What a request holds beside
+// them: the file pinned, the descriptor it opens when the file is not
+// kept yet (the table's once it is in it, the request's own when the
+// table has no place to give), and the file that gave its place, until it
+// is closed. Three. REMOVE holds the directory and the entry it takes
+// away (to see whether that was its last name), let go before the
+// directory is opened to be synced: two. RENAME holds its two directories
+// and the entry it replaces, let go before the directories are opened to
+// be synced, one at a time: three.
 //
 // Implements the Filesystem trait for local filesystem access.
 //
@@ -55,6 +67,7 @@ pub const DESCRIPTORS_PER_EXPORT: usize = 2;
 mod handles;
 use handles::calls::{self, Access, Exclusive, Sync};
 use handles::kernel::KernelHandles;
+use handles::open_files::{Export, OpenFiles};
 pub use handles::wire::{HandleKey, MIN_KEY_LEN};
 use handles::{Change, HandleScheme, ObjectId, Pinned, Unopened, ftype_of};
 
@@ -103,14 +116,69 @@ use super::handle::FileHandleExt;
 #[cfg(test)]
 use super::{ExportInfo, ExportRegistry, SquashPolicy};
 
+/// The most files a server keeps open ([`open_files_for`]), whatever its
+/// descriptor limit: each pins an inode and its name in the kernel's
+/// memory (about a kilobyte and a half, charged to the server's cgroup),
+/// so 4096 of them cost some 6 MiB there, beside a descriptor each.
+pub const MOST_OPEN_FILES: usize = 4096;
+
+/// How many files a server whose descriptor limit is `limit` (`None`:
+/// unlimited) keeps open at most: a quarter of the limit, and no more
+/// than [`MOST_OPEN_FILES`]. The rest is the connections' and what each
+/// request holds (`crate::startup::connection_budget`, which counts these
+/// as taken). NFS-Ganesha gives its open files half to nine tenths of the
+/// limit (`FD_LWMark_Percent` 50, `FD_HWMark_Percent` 90,
+/// mdcache_read_conf.c, V15.13); its connections are not bounded by it.
+pub fn open_files_for(limit: Option<u64>) -> usize {
+    limit.map_or(MOST_OPEN_FILES, |limit| {
+        usize::try_from(limit / 4)
+            .unwrap_or(MOST_OPEN_FILES)
+            .min(MOST_OPEN_FILES)
+    })
+}
+
 /// What the exports of one server share: the write verifiers of the
 /// filesystems they are on, one a filesystem, so that two exports of one
-/// filesystem answer one verifier (`crate::fsal::durable`). The router
-/// makes one and builds every export with it
-/// ([`LocalFilesystem::sharing`]), those added at run time too.
-#[derive(Clone, Default)]
+/// filesystem answer one verifier (`crate::fsal::durable`), and the files
+/// they keep open, a bounded number for all of them together
+/// (`handles::open_files`). The router makes one and builds every export
+/// with it ([`LocalFilesystem::sharing`]), those added at run time too.
+#[derive(Clone)]
 pub struct Shared {
     verifiers: Arc<WriteVerifiers>,
+    open_files: Arc<OpenFiles>,
+}
+
+impl Shared {
+    /// For a server that keeps at most `open_files` files open.
+    pub fn keeping(open_files: usize) -> Self {
+        Self {
+            verifiers: Arc::default(),
+            open_files: Arc::new(OpenFiles::holding(open_files)),
+        }
+    }
+
+    /// The most files kept open: descriptors the connection budget counts
+    /// as taken from the start, whether or not they are open yet.
+    pub fn open_files(&self) -> usize {
+        self.open_files.bound()
+    }
+
+    /// For tests: how many files are kept open now.
+    #[cfg(test)]
+    pub(crate) fn kept_open(&self) -> usize {
+        self.open_files.kept_now()
+    }
+}
+
+impl Default for Shared {
+    /// For a server with this process's descriptor limit, as it is now
+    /// ([`open_files_for`]): startup raises it first
+    /// (`crate::startup::exports`).
+    fn default() -> Self {
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+        Self::keeping(open_files_for(limit))
+    }
 }
 
 /// Local filesystem implementation
@@ -122,6 +190,11 @@ pub struct LocalFilesystem {
     /// (`crate::fsal::durable::Canary`): every change is confirmed through
     /// it before it is answered.
     canary: Arc<Canary>,
+    /// The files kept open, of this export and of the others of the
+    /// server: what READ, WRITE and COMMIT go through.
+    open_files: Arc<OpenFiles>,
+    /// This export, as the open files know it.
+    export: Arc<Export>,
     /// For tests: what to do the moment [`pin`](Self::pin) has taken hold
     /// of an object. See [`when_pinned`](Self::when_pinned).
     #[cfg(test)]
@@ -281,9 +354,12 @@ impl LocalFilesystem {
 
         debug!("LocalFilesystem created with root: {:?}", root_path);
 
+        let canary = Arc::new(canary);
         Ok(Self {
             handles,
-            canary: Arc::new(canary),
+            export: Arc::new(Export::of(Arc::clone(&canary))),
+            canary,
+            open_files: Arc::clone(&shared.open_files),
             #[cfg(test)]
             pinned_hook: std::sync::Mutex::new(None),
         })
@@ -358,6 +434,20 @@ impl LocalFilesystem {
     /// The canary, for work on the blocking pool.
     fn canary(&self) -> Arc<Canary> {
         Arc::clone(&self.canary)
+    }
+
+    /// The open files and this export as they know it, for work on the
+    /// blocking pool.
+    fn files(&self) -> (Arc<OpenFiles>, Arc<Export>) {
+        (Arc::clone(&self.open_files), Arc::clone(&self.export))
+    }
+
+    /// The export is removed: none of its files is kept open from now on,
+    /// those open are closed, and the requests it is still serving use
+    /// descriptors of their own. Once they are done nothing of the server
+    /// holds its filesystem.
+    pub fn retire(&self) {
+        self.open_files.retire(&self.export);
     }
 
     /// The handle scheme, for work on the blocking pool.
@@ -460,11 +550,13 @@ impl Filesystem for LocalFilesystem {
         let id = object.id();
         let (offset, count) = (range.offset(), range.count());
 
-        // Up to count bytes from offset, through the file held, opened.
-        // The buffer is never larger than `limits::MAX_DATA`: `ReadRange`
-        // holds no more.
+        // Up to count bytes from offset, through the descriptor kept
+        // for the file. The buffer is never larger than
+        // `limits::MAX_DATA`: `ReadRange` holds no more.
+        let (files, export) = self.files();
         let (mut buffer, bytes_read) = blocking(move || {
-            let file = calls::open_regular(&object, Access::Read)
+            let file = files
+                .open(&object, Access::Read, &export)
                 .context(format!("Failed to open file: {id}"))?;
             let mut buffer = vec![0u8; count as usize];
             let bytes_read = file
@@ -511,7 +603,7 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written> {
-        let canary = self.canary();
+        let (files, export) = self.files();
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
         let (offset, data) = (at.offset(), at.data());
@@ -525,17 +617,13 @@ impl Filesystem for LocalFilesystem {
         // The data and the file's attributes are synced before the
         // answer, which is FILE_SYNC whatever the client asked.
         let (bytes_written, synced) = blocking(move || {
-            let file = calls::open_regular(&object, Access::Write)
+            let file = files
+                .open(&object, Access::Write, &export)
                 .context(format!("Failed to open file for writing: {id}"))?;
-            // Write data, at offset
-            let bytes_written = file
-                .write_at(&data, offset)
-                .context("Failed to write file")?;
-            let synced = file
-                .sync_all(&canary)
-                // With the daemon's own credentials (`calls::sync`).
-                .and_then(|answered| canary.confirm(answered));
-            Ok::<_, anyhow::Error>((bytes_written, synced))
+            // The data at offset, then the sync, which has to be the
+            // write's own to be answered from (`OpenFile::write_synced`).
+            file.write_synced(&data, offset)
+                .context("Failed to write file")
         })
         .await??;
 
@@ -672,13 +760,20 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
-        let canary = self.canary();
+        let (canary, files) = (self.canary(), Arc::clone(&self.open_files));
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
-        blocking(move || take_away(&*handles, &canary, &dir, &name, AtFlags::empty()))
-            .await?
-            .context(format!("Failed to remove file in {id}"))
+        blocking(move || {
+            let from = Removal {
+                handles: &*handles,
+                canary: &canary,
+                open_files: &files,
+            };
+            from.take_away(&dir, &name, AtFlags::empty())
+        })
+        .await?
+        .context(format!("Failed to remove file in {id}"))
     }
 
     async fn mkdir(
@@ -712,13 +807,20 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
-        let canary = self.canary();
+        let (canary, files) = (self.canary(), Arc::clone(&self.open_files));
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
-        blocking(move || take_away(&*handles, &canary, &dir, &name, AtFlags::REMOVEDIR))
-            .await?
-            .context(format!("Failed to remove directory in {id}"))
+        blocking(move || {
+            let from = Removal {
+                handles: &*handles,
+                canary: &canary,
+                open_files: &files,
+            };
+            from.take_away(&dir, &name, AtFlags::REMOVEDIR)
+        })
+        .await?
+        .context(format!("Failed to remove directory in {id}"))
     }
 
     async fn rename(
@@ -728,7 +830,7 @@ impl Filesystem for LocalFilesystem {
         to_dir_handle: &FileHandle,
         to_name: &EntryName,
     ) -> Result<Durable<()>> {
-        let canary = self.canary();
+        let (canary, files) = (self.canary(), Arc::clone(&self.open_files));
         let from_dir = self.pin(from_dir_handle, Requires::Directory).await?;
         let to_dir = self.pin(to_dir_handle, Requires::Directory).await?;
         let (from, to) = (from_name.clone(), to_name.clone());
@@ -740,11 +842,18 @@ impl Filesystem for LocalFilesystem {
         // what was there.
         blocking(move || {
             let object = calls::meta(&from_dir, &from).map(|meta| ObjectId::of(&meta));
-            let replaced = calls::meta(&to_dir, &to)
-                .ok()
-                .map(|meta| ObjectId::of(&meta));
+            // What is replaced is held across the call, to be asked after
+            // it whether that was its last name ([`forget_unnamed`]).
+            let replacing = calls::hold(&to_dir, &to).ok();
+            let replaced = replacing
+                .as_ref()
+                .and_then(|held| calls::links_of(held).ok())
+                .map(|held| held.object);
             calls::rename(&from_dir, &from, &to_dir, &to)
                 .with_context(|| format!("{:?} to {:?}", from.as_str(), to.as_str()))?;
+            if let Some(held) = replacing {
+                forget_unnamed(&files, &held);
+            }
             match object {
                 Ok(object) => tell(
                     &*handles,
@@ -905,21 +1014,22 @@ impl Filesystem for LocalFilesystem {
         offset: u64,
         count: u32,
     ) -> Result<Durable<Verifier>> {
-        let canary = self.canary();
+        let (files, export) = self.files();
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
 
-        // The whole file, data and attributes: every WRITE has already
-        // synced what it wrote (it answers FILE_SYNC), so this finds
-        // nothing to write of the server's own.
+        // The whole file, data and attributes, whatever range was asked
+        // for (Linux has no call that puts a range of a file on stable
+        // storage with its metadata; NFS-Ganesha's `vfs_commit2` syncs the
+        // whole file too), through the descriptor kept for it: the one its
+        // WRITEs went through, when it is still kept. Every WRITE has
+        // already synced what it wrote (it answers FILE_SYNC), so this
+        // finds nothing to write of the server's own.
         let synced = blocking(move || {
-            let file = calls::open_regular(&object, Access::Write)
+            let file = files
+                .open(&object, Access::Read, &export)
                 .context(format!("Failed to open file for commit: {id}"))?;
-            Ok::<_, anyhow::Error>(
-                // With the daemon's own credentials (`calls::sync`).
-                file.sync_all(&canary)
-                    .and_then(|answered| canary.confirm(answered)),
-            )
+            Ok::<_, anyhow::Error>(file.sync())
         })
         .await??;
 
@@ -1036,11 +1146,12 @@ fn durable<T>(
 }
 
 /// [`durable`], for any answer `answer` makes of the sync that worked: a
-/// `Durable`, a WRITE's `Written`.
-fn answered<A>(
-    synced: io::Result<Synced>,
+/// `Durable` of a `Synced`, a WRITE's `Written` of the sync that is the
+/// write's own (`durable::WriteSynced`).
+fn answered<S, A>(
+    synced: io::Result<S>,
     change: impl FnOnce() -> String,
-    answer: impl FnOnce(Synced) -> A,
+    answer: impl FnOnce(S) -> A,
 ) -> Result<A> {
     match synced {
         Ok(synced) => Ok(answer(synced)),
@@ -1084,44 +1195,83 @@ fn created(handles: &dyn HandleScheme, dir: &Pinned, name: &EntryName, made: &Pi
     );
 }
 
-/// Take the entry `name` of `dir` away with `unlinkat(2)` and `flags`, and
-/// tell the handle scheme what it was and how many names it had: read by
-/// the name just before, as nothing can be read of it after, so another
-/// request on the name in between can make that another object. When that
-/// could not be read the scheme is not told, and the removal still
-/// succeeds as it did.
-fn take_away(
-    handles: &dyn HandleScheme,
-    canary: &Canary,
-    dir: &Pinned,
-    name: &EntryName,
-    flags: AtFlags,
-) -> Result<Durable<()>> {
-    let object = calls::meta(dir, name).map(|meta| (ObjectId::of(&meta), meta.nlink()));
-    at(calls::unlink(dir, name, flags), name)?;
-    match object {
-        Ok((object, links_before)) => tell(
-            handles,
-            Change::Removed {
-                dir: dir.id(),
-                name: name.as_str().to_string(),
-                object,
-                links_before,
-            },
-        ),
-        Err(error) => warn!(
-            "{:?} was removed from {}, but not told to the handle scheme: {}",
-            name,
-            dir.id(),
-            error
-        ),
+/// The object `held` holds has just lost a name (a REMOVE of it, a RENAME
+/// onto it): if that was the last name of a regular file, the descriptor
+/// kept open for it is let go, so that its blocks are freed and its handle
+/// stops answering once the requests using it are done
+/// (`handles::open_files`). A file with another name keeps its entry.
+///
+/// How it is known: `st_nlink` of the object itself, asked of a descriptor
+/// taken before the call, after it. Zero is final: the kernel refuses to
+/// give a name to an inode that has none (`vfs_link`, fs/namei.c: ENOENT
+/// when `i_nlink == 0`; measured on ext4, XFS and btrfs). When two
+/// requests take the last two names at once, the one whose call came
+/// second reads zero.
+fn forget_unnamed(open_files: &OpenFiles, held: &handles::Reached) {
+    match calls::links_of(held) {
+        Ok(left) if left.regular && left.count == 0 => open_files.discard(left.object),
+        Ok(_) => {}
+        Err(error) => warn!("An object that lost a name could not be asked for its links: {error}"),
     }
-    debug!("REMOVE: {:?} in {}", name, dir.id());
-    // The directory the entry left, as nfsd commits it: the object's link
-    // count, or its removal, changed with the entry.
-    durable((), calls::sync(canary, &[Sync::Itself(dir)]), || {
-        format!("REMOVE in {}", dir.id())
-    })
+}
+
+/// What taking an entry away goes through ([`take_away`](Self::take_away)).
+#[derive(Clone, Copy)]
+struct Removal<'a> {
+    handles: &'a dyn HandleScheme,
+    canary: &'a Canary,
+    open_files: &'a OpenFiles,
+}
+
+impl Removal<'_> {
+    /// Take the entry `name` of `dir` away with `unlinkat(2)` and `flags`, and
+    /// tell the handle scheme what it was and how many names it had: read
+    /// just before, from the entry held by its name, as nothing can be read by
+    /// the name after, so another request on the name in between can make
+    /// that another object. When that could not be read the scheme is not
+    /// told, and the removal still succeeds as it did. The entry stays held
+    /// across the call, to be asked after it whether that was its last name
+    /// ([`forget_unnamed`]).
+    fn take_away(&self, dir: &Pinned, name: &EntryName, flags: AtFlags) -> Result<Durable<()>> {
+        let Removal {
+            handles,
+            canary,
+            open_files,
+        } = *self;
+        let held = calls::hold(dir, name);
+        let object = held
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
+            .and_then(calls::links_of)
+            .map(|held| (held.object, held.count));
+        at(calls::unlink(dir, name, flags), name)?;
+        if let Ok(held) = held {
+            forget_unnamed(open_files, &held);
+        }
+        match object {
+            Ok((object, links_before)) => tell(
+                handles,
+                Change::Removed {
+                    dir: dir.id(),
+                    name: name.as_str().to_string(),
+                    object,
+                    links_before,
+                },
+            ),
+            Err(error) => warn!(
+                "{:?} was removed from {}, but not told to the handle scheme: {}",
+                name,
+                dir.id(),
+                error
+            ),
+        }
+        debug!("REMOVE: {:?} in {}", name, dir.id());
+        // The directory the entry left, as nfsd commits it: the object's link
+        // count, or its removal, changed with the entry.
+        durable((), calls::sync(canary, &[Sync::Itself(dir)]), || {
+            format!("REMOVE in {}", dir.id())
+        })
+    }
 }
 
 /// Set `attrs` on `object`, through the descriptor that holds it and never
@@ -1454,6 +1604,64 @@ mod tests {
             Some(std::io::ErrorKind::StaleNetworkFileHandle)
         );
         assert!(!temp_dir.path().join("gone").exists());
+    }
+
+    /// The descriptor kept open for a file is let go when REMOVE, or a
+    /// RENAME onto it, takes its last name: its handle is stale from then
+    /// on, as it would be with no descriptor kept (a descriptor held keeps
+    /// an unlinked file's handle answering). A file that has another name
+    /// keeps its descriptor, and its handle goes on answering.
+    #[tokio::test]
+    async fn a_file_that_loses_its_last_name_is_kept_open_no_longer() {
+        let (fs, temp_dir) = create_test_fs();
+        let (root, path) = (fs.root_file_handle(), temp_dir.path());
+        for name in ["last", "linked", "replaced", "mover"] {
+            std::fs::write(path.join(name), b"content").unwrap();
+        }
+        std::fs::hard_link(path.join("linked"), path.join("second")).unwrap();
+        let mut handles = Vec::new();
+        for name in ["last", "linked", "replaced"] {
+            let handle = fs.lookup(&root, &checked_lookup(name)).await.unwrap();
+            fs.write(&handle, WriteAt::new(0, b"W").unwrap())
+                .await
+                .unwrap();
+            handles.push(handle);
+        }
+        let [last, linked, replaced] = &handles[..] else {
+            unreachable!()
+        };
+        assert_eq!(fs.open_files.kept_now(), 3);
+
+        fs.remove(&root, &checked_entry("last")).await.unwrap();
+        assert_eq!(fs.open_files.kept_now(), 2);
+        let stale = fs.read(last, ReadRange::clamped(0, 8)).await.unwrap_err();
+        assert_eq!(HandleError::of(&stale), Some(Unusable::Gone));
+
+        fs.remove(&root, &checked_entry("linked")).await.unwrap();
+        assert_eq!(fs.open_files.kept_now(), 2, "it has another name");
+        let read = fs.read(linked, ReadRange::clamped(0, 8)).await.unwrap();
+        assert_eq!(read, b"Wontent");
+
+        fs.rename(
+            &root,
+            &checked_entry("mover"),
+            &root,
+            &checked_entry("replaced"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs.open_files.kept_now(), 1);
+        let stale = fs.commit(replaced, 0, 0).await.unwrap_err();
+        assert_eq!(HandleError::of(&stale), Some(Unusable::Gone));
+
+        // A name taken outside the server: the next request finds no
+        // link left, lets go of what is kept, and is still answered, as a
+        // file someone holds open is.
+        std::fs::remove_file(path.join("second")).unwrap();
+        let read = fs.read(linked, ReadRange::clamped(0, 1)).await.unwrap();
+        assert_eq!((fs.open_files.kept_now(), &read[..]), (0, &b"W"[..]));
+        let stale = fs.read(linked, ReadRange::clamped(0, 1)).await.unwrap_err();
+        assert_eq!(HandleError::of(&stale), Some(Unusable::Gone));
     }
 
     #[tokio::test]
@@ -2722,10 +2930,13 @@ mod tests {
         std::fs::rename(export.join("file"), export.join("moved")).unwrap();
         std::fs::write(trees.outside("file"), b"the other file").unwrap();
         std::os::unix::fs::symlink(trees.outside("file"), export.join("file")).unwrap();
-        let mut read = [0u8; 64];
-        let file = calls::open_regular(&held, Access::Read).unwrap();
-        let length = file.read_at(&mut read, 0).unwrap();
-        assert_eq!(&read[..length], b"content");
+        let file = calls::open_regular(&held, Access::Write).unwrap();
+        file.set_len(3).unwrap();
+        assert_eq!(std::fs::read(export.join("moved")).unwrap(), b"con");
+        assert_eq!(
+            std::fs::read(trees.outside("file")).unwrap(),
+            b"the other file"
+        );
 
         // A directory gives way to a link to another directory.
         let held = Pinned::open_for_test(&export.join("dir"), Requires::Directory).unwrap();
@@ -3838,6 +4049,7 @@ mod descriptors_per_request {
             std::fs::create_dir(path.join("d/empty")).unwrap();
             std::fs::write(path.join("d/f"), b"data").unwrap();
             std::fs::write(path.join("d/gone"), b"").unwrap();
+            std::fs::write(path.join("taken"), b"replaced").unwrap();
             std::os::unix::fs::symlink("f", path.join("d/l")).unwrap();
             let fs = LocalFilesystem::new(path, 1, crate::fsal::HandleKey::for_test()).unwrap();
             let root = fs.root_file_handle();
@@ -3912,9 +4124,14 @@ mod descriptors_per_request {
                     fs.rmdir(dir, &entry("empty")).await?;
                 }
                 Op::Rename => {
-                    fs.rename(dir, &entry("f"), &self.root, &entry("moved"))
+                    // Between two directories, onto a name that is taken
+                    // by a file kept open: the entry replaced is held
+                    // across the call, beside the two directories.
+                    let taken = fs.lookup(&self.root, &checked_lookup("taken")).await?;
+                    fs.read(&taken, ReadRange::clamped(0, 4)).await?;
+                    fs.rename(dir, &entry("f"), &self.root, &entry("taken"))
                         .await?;
-                    fs.rename(&self.root, &entry("moved"), dir, &entry("f"))
+                    fs.rename(&self.root, &entry("taken"), dir, &entry("f"))
                         .await?;
                 }
                 Op::Symlink => {
@@ -3972,6 +4189,69 @@ mod descriptors_per_request {
         assert_eq!(count() - before, DESCRIPTORS_PER_EXPORT);
         drop(fs);
         assert_eq!(count(), before);
+    }
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// The files kept open are never more than their bound, which is what
+    /// the connection budget counts for them
+    /// (`crate::startup::connection_budget`): with more files read and
+    /// written than the bound, the process holds exactly the bound's
+    /// descriptors more. And with the table full, a request still needs no
+    /// more than [`DESCRIPTORS_PER_REQUEST`] beside it: every operation is
+    /// served with that many free, READ and WRITE of files not kept yet,
+    /// which take a place from another, among them.
+    fn the_files_kept_open_hold_their_bound_and_no_more(_alone) {
+        const BOUND: usize = 4;
+        let count = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let export = tempfile::TempDir::new().unwrap();
+            let shared = Shared::keeping(BOUND);
+            assert_eq!(shared.open_files(), BOUND);
+            let key = crate::fsal::HandleKey::for_test();
+            let fs = LocalFilesystem::sharing(export.path(), 1, key, &shared).unwrap();
+            let root = fs.root_file_handle();
+            let mut files = Vec::new();
+            for name in 0..3 * BOUND {
+                std::fs::write(export.path().join(name.to_string()), b"data").unwrap();
+                let name = name.to_string();
+                files.push(fs.lookup(&root, &checked_lookup(&name)).await.unwrap());
+            }
+            let before = count();
+            for (number, file) in files.iter().enumerate() {
+                if number % 2 == 0 {
+                    fs.read(file, ReadRange::clamped(0, 4)).await.unwrap();
+                } else {
+                    fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await.unwrap();
+                }
+                assert!(count() <= before + BOUND, "{} more", count() - before);
+            }
+            assert_eq!(count(), before + BOUND);
+            assert_eq!(fs.open_files.kept_now(), BOUND);
+
+            let mut failed = Vec::new();
+            for (number, file) in files.iter().enumerate() {
+                let was = leave_free(DESCRIPTORS_PER_REQUEST);
+                let outcome = match number % 3 {
+                    0 => fs.read(file, ReadRange::clamped(0, 4)).await.map(|_| ()),
+                    1 => fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await.map(|_| ()),
+                    _ => fs.commit(file, 0, 0).await.map(|_| ()),
+                };
+                restore(was);
+                if let Err(error) = outcome {
+                    failed.push(format!("file {number}: {error:#}"));
+                }
+            }
+            assert!(failed.is_empty(), "\n{}\n", failed.join("\n"));
+            assert_eq!(count(), before + BOUND);
+            fs.retire();
+            assert_eq!(count(), before, "an export removed keeps nothing open");
+        });
     }
     }
 

@@ -26,6 +26,7 @@ pub(super) mod calls;
 pub(super) mod fh;
 mod journal;
 pub(super) mod kernel;
+pub(super) mod open_files;
 mod proc_fd;
 pub(super) mod startup;
 mod volume;
@@ -120,11 +121,21 @@ pub(super) struct ObjectId {
 }
 
 impl ObjectId {
-    /// The identity `meta` gives: the one place an identity is made.
+    /// The identity `meta` gives: where an identity is made, with
+    /// [`of_statx`](Self::of_statx).
     pub(super) fn of(meta: &fs::Metadata) -> Self {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
+        }
+    }
+
+    /// The identity `statx(2)` gives: the same as [`of`](Self::of) makes
+    /// from the same object, whose `Metadata` is read from the same call.
+    pub(super) fn of_statx(stat: &rustix::fs::Statx) -> Self {
+        Self {
+            dev: rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+            ino: stat.stx_ino,
         }
     }
 }
