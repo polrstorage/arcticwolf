@@ -117,6 +117,11 @@ spec:
               name: nfs
               protocol: TCP
           securityContext:
+            # DAC_READ_SEARCH: to open files by their kernel handles. The
+            # server also makes each new object as the client that asked
+            # for it, which takes SETUID and SETGID: both are in the
+            # runtime's default set, and have to be added here as well by
+            # a deployment that drops all capabilities.
             capabilities:
               add: ["DAC_READ_SEARCH"]
           env:

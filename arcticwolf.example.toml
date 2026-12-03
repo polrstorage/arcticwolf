@@ -58,6 +58,11 @@ mount_port = 0
 # btrfs, tmpfs; not a container's overlayfs). The server refuses to start,
 # saying why, when either is missing.
 #
+# The server makes each new object as the client that asked for it (the
+# client's uid, gid and groups on the thread that makes it), which takes
+# root with CAP_SETUID and CAP_SETGID; a container runtime's default set
+# has both. An export is refused, saying why, where the server cannot.
+#
 # Every handle is signed: 16 bytes of HMAC-SHA256 under the key below,
 # over the handle, the identity of the export's filesystem (printed at
 # startup: the UUID blkid shows, or for ext4 the f_fsid the kernel folds
