@@ -9,6 +9,8 @@ pub mod admin;
 pub mod config;
 pub mod fsal;
 pub mod limits;
+#[cfg(test)]
+mod measure;
 pub mod metrics;
 pub mod mount;
 pub mod nfs;

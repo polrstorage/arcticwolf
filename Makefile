@@ -15,7 +15,7 @@ TESTCASE ?= read,write
 # Default target
 .DEFAULT_GOAL := help
 
-.PHONY: help build test lint verify guards mutants image lockfile \
+.PHONY: help build test lint verify guards mutants measure image lockfile \
         nfstest nfstest-notice nfstest-build nfstest-kernel nfstest-up nfstest-down clean
 
 # Show available targets and their descriptions
@@ -27,6 +27,7 @@ help:
 	@echo "  verify          - lint + test + NFS integration test, one verdict per stage"
 	@echo "  guards          - list what the current change does to the checks themselves"
 	@echo "  mutants         - list changes to the code that no unit test would notice"
+	@echo "  measure         - time READ, WRITE and COMMIT and count their system calls"
 	@echo "  lockfile        - Regenerate Cargo.lock from Cargo.toml"
 	@echo "  nfstest         - DEPRECATED: NFS integration test on Apple containers"
 	@echo "                    (unverified since kernel file handles; use make verify)"
@@ -72,6 +73,13 @@ guards:
 # --shard), e.g. `make mutants SHARD=1/4`. See ci/mutants.sh.
 mutants:
 	@MUTANTS_SHARD="$(SHARD)" ./ci/mutants.sh $(FILES) $(BASE)
+
+# What READ, WRITE and COMMIT cost through the handlers, on ext4, XFS and
+# btrfs, and the system calls a READ and a WRITE make: src/measure.rs, run
+# whole by ci/measure.sh. A measurement, not a check: `make test` runs the
+# same code small, so that it keeps working.
+measure:
+	$(EARTHLY) -P +measure
 
 # Regenerate Cargo.lock from Cargo.toml
 lockfile:

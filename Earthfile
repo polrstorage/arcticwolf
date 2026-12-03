@@ -116,6 +116,21 @@ mutants:
         --mount=type=secret,id=mutants_diff,target=/tmp/mutants.diff \
         cargo mutants $ARGS --no-shuffle -j 2 -- --lib --test test_server_binary || true
 
+# earthly -P +measure
+# What READ, WRITE and COMMIT cost (src/measure.rs), run whole: through
+# `make measure`. Privileged, with TMPDIR on a tmpfs, like +test; the
+# filesystems it measures are on the container's own disk (ci/measure.sh).
+# Built for release, and with strace, which counts the system calls of a
+# request: neither is in the tests' own image.
+measure:
+    FROM +test-env
+    RUN apt-get update \
+        && apt-get install -y --no-install-recommends strace \
+        && rm -rf /var/lib/apt/lists/*
+    RUN cargo test --release --lib --no-run
+    COPY ci/measure.sh ci/measure.sh
+    RUN --no-cache --privileged --mount=type=tmpfs,target=/run/test-tmp ci/measure.sh
+
 # earthly +lockfile
 # Reconcile Cargo.lock with Cargo.toml — preserves existing pins when
 # constraints still permit. If a top-level requirement in Cargo.toml
