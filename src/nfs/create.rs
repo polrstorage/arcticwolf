@@ -196,10 +196,10 @@ pub async fn handle_create(
             } else {
                 nfsstat3::NFS3ERR_IO
             };
-            // A name too long for the filesystem is NAMETOOLONG, whatever
-            // the message says.
-            let error_status = super::error::not_synced_status(&e).unwrap_or(error_status);
-            let error_status = super::error::too_long(&e).unwrap_or(error_status);
+            // What the filesystem answers the caller that makes an object
+            // (a name too long, no permission, no room, a quota) is
+            // answered by the error, whatever the message says.
+            let error_status = super::error::creating_error_status(&e).unwrap_or(error_status);
             let res_data = NfsMessage::create_create_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
         }
@@ -623,6 +623,60 @@ mod tests {
 
     /// CREATE3args for an UNCHECKED (`mode` 0) or GUARDED (1) create with
     /// `sattr`, packed by hand.
+    /// What the filesystem refuses the caller that makes the object with
+    /// is answered by its error: each errno the creating call can answer,
+    /// from a backend made to fail with it, gets the status nfsd gives it
+    /// (`nfserrno`, fs/nfsd/vfs.c), whatever the error's words; and a
+    /// handle that names no directory is NFS3ERR_NOTDIR before the
+    /// backend is asked.
+    #[tokio::test]
+    async fn what_the_filesystem_refuses_a_create_with_is_answered_by_its_error() {
+        use crate::fsal::Filesystem;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+
+        let (fs, temp_dir) = open_export();
+        fs::write(temp_dir.path().join("file"), b"x").unwrap();
+        let root = fs.root_file_handle();
+        let file = fs.lookup(&root, &LookupName::Entry(name("file"))).await;
+        let file = file.unwrap();
+        let fs = FaultyBackend::new(*fs);
+        // What the filesystem answers the caller that makes the object,
+        // and one it has no status of its own for.
+        let refusals = [
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::EDQUOT, nfsstat3::NFS3ERR_DQUOT),
+            (libc::ENOSPC, nfsstat3::NFS3ERR_NOSPC),
+            (libc::EROFS, nfsstat3::NFS3ERR_ROFS),
+            (libc::ENAMETOOLONG, nfsstat3::NFS3ERR_NAMETOOLONG),
+            (libc::EMLINK, nfsstat3::NFS3ERR_MLINK),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
+        ];
+        let exclusive = || createhow3::EXCLUSIVE(createverf3([5; 8]));
+        for (errno, status) in refusals {
+            fs.fail_with(Op::Create, errno);
+            fs.fail_with(Op::CreateExclusive, errno);
+            for (mode, how) in [
+                ("UNCHECKED", createhow3::UNCHECKED(sattr(0o644, 0))),
+                ("GUARDED", createhow3::GUARDED(sattr(0o644, 0))),
+                ("EXCLUSIVE", exclusive()),
+            ] {
+                let args = create_args(&root, "new", how);
+                let reply = handle_create(1, &args, &fs, &Credentials::root()).await;
+                assert_eq!(status_of(&reply.unwrap()), status as i32, "{mode} {errno}");
+            }
+        }
+        let args = create_args(&file, "new", exclusive());
+        let reply = handle_create(1, &args, &fs, &Credentials::root()).await;
+        assert_eq!(status_of(&reply.unwrap()), nfsstat3::NFS3ERR_NOTDIR as i32);
+        assert!(!temp_dir.path().join("new").exists());
+    }
+
+    fn name(text: &str) -> EntryName {
+        crate::fsal::name::checked_entry(text)
+    }
+
     fn create_with(dir: &FileHandle, name: &str, mode: u32, sattr: sattr3) -> Vec<u8> {
         let mut buf = Vec::new();
         fhandle3(dir.clone()).pack(&mut buf).unwrap();

@@ -171,10 +171,10 @@ pub async fn handle_mkdir(
                     nfsstat3::NFS3ERR_IO
                 }
             };
-            // A name too long for the filesystem is NAMETOOLONG, whatever
-            // the message says.
-            let status = super::error::not_synced_status(&e).unwrap_or(status);
-            let status = super::error::too_long(&e).unwrap_or(status);
+            // What the filesystem answers the caller that makes an object
+            // (a name too long, no permission, no room, a quota) is
+            // answered by the error, whatever the message says.
+            let status = super::error::creating_error_status(&e).unwrap_or(status);
 
             // Try to get current parent directory attributes for wcc_data
             let dir_after = filesystem
@@ -383,6 +383,57 @@ mod tests {
     }
 
     /// MKDIR3args for `name` in the directory `dir` names, with `sattr`.
+    /// What the filesystem refuses the caller that makes the object with
+    /// is answered by its error: each errno the creating call can answer,
+    /// from a backend made to fail with it, gets the status nfsd gives it
+    /// (`nfserrno`, fs/nfsd/vfs.c), whatever the error's words; and a
+    /// handle that names no directory is NFS3ERR_NOTDIR before the
+    /// backend is asked.
+    #[tokio::test]
+    async fn what_the_filesystem_refuses_a_mkdir_with_is_answered_by_its_error() {
+        use crate::fsal::Filesystem;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::sattr3;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        fs::write(temp.path().join("file"), b"x").unwrap();
+        let fs = LocalFilesystem::new(temp.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let root = fs.root_file_handle();
+        let file = crate::fsal::name::checked_lookup("file");
+        let file = fs.lookup(&root, &file).await.unwrap();
+        let fs = FaultyBackend::new(fs);
+        let status_of = |reply: &[u8]| i32::from_be_bytes(reply[24..28].try_into().unwrap());
+        // What the filesystem answers the caller that makes the object,
+        // and one it has no status of its own for.
+        let refusals = [
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::EDQUOT, nfsstat3::NFS3ERR_DQUOT),
+            (libc::ENOSPC, nfsstat3::NFS3ERR_NOSPC),
+            (libc::EROFS, nfsstat3::NFS3ERR_ROFS),
+            (libc::ENAMETOOLONG, nfsstat3::NFS3ERR_NAMETOOLONG),
+            (libc::EMLINK, nfsstat3::NFS3ERR_MLINK),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
+        ];
+        for (errno, status) in refusals {
+            fs.fail_with(Op::Mkdir, errno);
+            let args = mkdir_with(&root, "new", sattr3::default());
+            let reply = handle_mkdir(1, &args, &fs, &Credentials::root()).await;
+            assert_eq!(status_of(&reply.unwrap()), status as i32, "{errno}");
+        }
+        let args = mkdir_with(&file, "new", sattr3::default());
+        let reply = handle_mkdir(1, &args, &fs, &Credentials::root()).await;
+        assert_eq!(status_of(&reply.unwrap()), nfsstat3::NFS3ERR_NOTDIR as i32);
+        assert!(!temp.path().join("new").exists());
+
+        // A name that is taken, by the backend itself: NFS3ERR_EXIST.
+        let fs = fs.into_inner();
+        let args = mkdir_with(&root, "file", sattr3::default());
+        let reply = handle_mkdir(1, &args, &fs, &Credentials::root()).await;
+        assert_eq!(status_of(&reply.unwrap()), nfsstat3::NFS3ERR_EXIST as i32);
+    }
+
     fn mkdir_with(dir: &[u8], name: &str, sattr: crate::protocol::v3::nfs::sattr3) -> Vec<u8> {
         use xdr_codec::Pack;
         let mut buf = Vec::new();
