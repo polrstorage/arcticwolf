@@ -6,7 +6,8 @@
 //! valid arguments are encoded (by the generated encoder) and each
 //! prefix shorter than the whole is decoded: every one must fail, as
 //! nfsd fails arguments that end early (fs/nfsd/nfs3xdr.c, the
-//! `svcxdr_decode_*` helpers; RFC 5531 answers them GARBAGE_ARGS). A
+//! `svcxdr_decode_*` helpers), and a procedure's arguments must fail as
+//! [`GarbageArgs`], which the server answers GARBAGE_ARGS (RFC 5531). A
 //! decoder that does not answer within [`DEADLINE`] fails the test
 //! instead of hanging it: xdr-codec's `unpack_opaque_array` waited for
 //! ever for a fixed-length opaque the input did not hold, and its
@@ -25,15 +26,15 @@ use super::v3::mount::{MountMessage, dirpath};
 use super::v3::nfs::*;
 use super::v3::portmap::{PortmapMessage, mapping};
 use super::v3::rpc::{
-    RpcMessage, auth_flavor, auth_sys_params, msg_type, opaque_auth, rpc_call_msg,
+    GarbageArgs, RpcMessage, auth_flavor, auth_sys_params, msg_type, opaque_auth, rpc_call_msg,
 };
 
 /// How long one decode may take before it is taken to hang: far longer
 /// than any takes.
 const DEADLINE: Duration = Duration::from_secs(5);
 
-/// Whether a decoder takes these bytes.
-type Decodes = fn(&[u8]) -> bool;
+/// What a decoder makes of these bytes: `Ok` when it takes them.
+type Decodes = fn(&[u8]) -> anyhow::Result<()>;
 
 /// Encoded arguments, and the decoder a request's go through.
 struct Case {
@@ -45,6 +46,9 @@ struct Case {
     /// The arguments as `Debug` shows them: which arm of each union.
     shown: String,
     decodes: Decodes,
+    /// Whether what it refuses must be refused as [`GarbageArgs`]: a
+    /// procedure's arguments, not the call header or its credential.
+    garbage: bool,
 }
 
 fn xdr<T: Pack<Vec<u8>>>(value: &T) -> Vec<u8> {
@@ -65,6 +69,7 @@ fn case<T: Pack<Vec<u8>> + std::fmt::Debug>(
         wire: xdr(value),
         shown: format!("{value:?}"),
         decodes,
+        garbage: decoder.starts_with("deserialize_") && decoder != "deserialize_call",
     }
 }
 
@@ -158,7 +163,7 @@ fn nfs_cases() -> Vec<Case> {
             "deserialize_getattr3args",
             "GETATTR",
             &GETATTR3args { object: handle() },
-            |d| NfsMessage::deserialize_getattr3args(d).is_ok(),
+            |d| NfsMessage::deserialize_getattr3args(d).map(drop),
         ),
         case(
             "deserialize_getattr3args",
@@ -166,7 +171,7 @@ fn nfs_cases() -> Vec<Case> {
             &GETATTR3args {
                 object: padded_handle(),
             },
-            |d| NfsMessage::deserialize_getattr3args(d).is_ok(),
+            |d| NfsMessage::deserialize_getattr3args(d).map(drop),
         ),
         case(
             "deserialize_setattr3args",
@@ -176,7 +181,7 @@ fn nfs_cases() -> Vec<Case> {
                 new_attributes: every_attribute(),
                 guard: sattrguard3::CHECK(time()),
             },
-            |d| NfsMessage::deserialize_setattr3args(d).is_ok(),
+            |d| NfsMessage::deserialize_setattr3args(d).map(drop),
         ),
         case(
             "deserialize_setattr3args",
@@ -186,7 +191,7 @@ fn nfs_cases() -> Vec<Case> {
                 new_attributes: no_attribute(),
                 guard: sattrguard3::DONT_CHECK,
             },
-            |d| NfsMessage::deserialize_setattr3args(d).is_ok(),
+            |d| NfsMessage::deserialize_setattr3args(d).map(drop),
         ),
         case(
             "deserialize_lookup3args",
@@ -195,7 +200,7 @@ fn nfs_cases() -> Vec<Case> {
                 what_dir: handle(),
                 name: name(),
             },
-            |d| NfsMessage::deserialize_lookup3args(d).is_ok(),
+            |d| NfsMessage::deserialize_lookup3args(d).map(drop),
         ),
         case(
             "deserialize_lookup3args",
@@ -204,7 +209,7 @@ fn nfs_cases() -> Vec<Case> {
                 what_dir: handle(),
                 name: padded_name(),
             },
-            |d| NfsMessage::deserialize_lookup3args(d).is_ok(),
+            |d| NfsMessage::deserialize_lookup3args(d).map(drop),
         ),
         case(
             "deserialize_access3args",
@@ -213,13 +218,13 @@ fn nfs_cases() -> Vec<Case> {
                 object: handle(),
                 access: 0x3f,
             },
-            |d| NfsMessage::deserialize_access3args(d).is_ok(),
+            |d| NfsMessage::deserialize_access3args(d).map(drop),
         ),
         case(
             "deserialize_readlink3args",
             "READLINK",
             &READLINK3args { symlink: handle() },
-            |d| NfsMessage::deserialize_readlink3args(d).is_ok(),
+            |d| NfsMessage::deserialize_readlink3args(d).map(drop),
         ),
         case(
             "deserialize_read3args",
@@ -229,7 +234,7 @@ fn nfs_cases() -> Vec<Case> {
                 offset: 1 << 40,
                 count: 4096,
             },
-            |d| NfsMessage::deserialize_read3args(d).is_ok(),
+            |d| NfsMessage::deserialize_read3args(d).map(drop),
         ),
         // Of a whole number of words: as nfsd, the decoder does not ask
         // for the padding of WRITE's data (`deserialize_write3args`).
@@ -243,7 +248,7 @@ fn nfs_cases() -> Vec<Case> {
                 stable: stable_how::FILE_SYNC,
                 data: b"abcdefgh".to_vec(),
             },
-            |d| NfsMessage::deserialize_write3args(&bytes::Bytes::copy_from_slice(d)).is_ok(),
+            |d| NfsMessage::deserialize_write3args(&bytes::Bytes::copy_from_slice(d)).map(drop),
         ),
         case(
             "deserialize_write3args",
@@ -255,7 +260,7 @@ fn nfs_cases() -> Vec<Case> {
                 stable: stable_how::UNSTABLE,
                 data: b"abcd".to_vec(),
             },
-            |d| NfsMessage::deserialize_write3args(&bytes::Bytes::copy_from_slice(d)).is_ok(),
+            |d| NfsMessage::deserialize_write3args(&bytes::Bytes::copy_from_slice(d)).map(drop),
         ),
         case(
             "deserialize_write3args",
@@ -267,7 +272,7 @@ fn nfs_cases() -> Vec<Case> {
                 stable: stable_how::DATA_SYNC,
                 data: b"abcdefghijkl".to_vec(),
             },
-            |d| NfsMessage::deserialize_write3args(&bytes::Bytes::copy_from_slice(d)).is_ok(),
+            |d| NfsMessage::deserialize_write3args(&bytes::Bytes::copy_from_slice(d)).map(drop),
         ),
         case(
             "deserialize_create3args",
@@ -277,7 +282,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: padded_name(),
                 how: createhow3::UNCHECKED(every_attribute()),
             },
-            |d| NfsMessage::deserialize_create3args(d).is_ok(),
+            |d| NfsMessage::deserialize_create3args(d).map(drop),
         ),
         case(
             "deserialize_create3args",
@@ -287,7 +292,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: name(),
                 how: createhow3::GUARDED(no_attribute()),
             },
-            |d| NfsMessage::deserialize_create3args(d).is_ok(),
+            |d| NfsMessage::deserialize_create3args(d).map(drop),
         ),
         case(
             "deserialize_create3args",
@@ -297,7 +302,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: name(),
                 how: createhow3::EXCLUSIVE(createverf3([1, 2, 3, 4, 5, 6, 7, 8])),
             },
-            |d| NfsMessage::deserialize_create3args(d).is_ok(),
+            |d| NfsMessage::deserialize_create3args(d).map(drop),
         ),
         case(
             "deserialize_mkdir3args",
@@ -307,7 +312,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: padded_name(),
                 attributes: every_attribute(),
             },
-            |d| NfsMessage::deserialize_mkdir3args(d).is_ok(),
+            |d| NfsMessage::deserialize_mkdir3args(d).map(drop),
         ),
         case(
             "deserialize_symlink3args",
@@ -320,7 +325,7 @@ fn nfs_cases() -> Vec<Case> {
                     symlink_data: nfspath3("../dir/target/xy".to_string()),
                 },
             },
-            |d| NfsMessage::deserialize_symlink3args(d).is_ok(),
+            |d| NfsMessage::deserialize_symlink3args(d).map(drop),
         ),
         case(
             "deserialize_symlink3args",
@@ -333,7 +338,7 @@ fn nfs_cases() -> Vec<Case> {
                     symlink_data: nfspath3("target".to_string()),
                 },
             },
-            |d| NfsMessage::deserialize_symlink3args(d).is_ok(),
+            |d| NfsMessage::deserialize_symlink3args(d).map(drop),
         ),
         case(
             "deserialize_mknod3args",
@@ -347,7 +352,7 @@ fn nfs_cases() -> Vec<Case> {
                     minor: 3,
                 }),
             },
-            |d| NfsMessage::deserialize_mknod3args(d).is_ok(),
+            |d| NfsMessage::deserialize_mknod3args(d).map(drop),
         ),
         case(
             "deserialize_mknod3args",
@@ -357,7 +362,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: padded_name(),
                 what: mknoddata3::NF3SOCK(no_attribute()),
             },
-            |d| NfsMessage::deserialize_mknod3args(d).is_ok(),
+            |d| NfsMessage::deserialize_mknod3args(d).map(drop),
         ),
         case(
             "deserialize_mknod3args",
@@ -367,7 +372,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: name(),
                 what: mknoddata3::NF3REG,
             },
-            |d| NfsMessage::deserialize_mknod3args(d).is_ok(),
+            |d| NfsMessage::deserialize_mknod3args(d).map(drop),
         ),
         case(
             "deserialize_mknod3args",
@@ -381,7 +386,7 @@ fn nfs_cases() -> Vec<Case> {
                     minor: 1,
                 }),
             },
-            |d| NfsMessage::deserialize_mknod3args(d).is_ok(),
+            |d| NfsMessage::deserialize_mknod3args(d).map(drop),
         ),
         case(
             "deserialize_mknod3args",
@@ -391,7 +396,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: padded_name(),
                 what: mknoddata3::NF3FIFO(some_attributes()),
             },
-            |d| NfsMessage::deserialize_mknod3args(d).is_ok(),
+            |d| NfsMessage::deserialize_mknod3args(d).map(drop),
         ),
         case(
             "deserialize_mknod3args",
@@ -401,7 +406,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: name(),
                 what: mknoddata3::NF3DIR,
             },
-            |d| NfsMessage::deserialize_mknod3args(d).is_ok(),
+            |d| NfsMessage::deserialize_mknod3args(d).map(drop),
         ),
         case(
             "deserialize_mknod3args",
@@ -411,7 +416,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: padded_name(),
                 what: mknoddata3::NF3LNK,
             },
-            |d| NfsMessage::deserialize_mknod3args(d).is_ok(),
+            |d| NfsMessage::deserialize_mknod3args(d).map(drop),
         ),
         case(
             "deserialize_remove3args",
@@ -420,7 +425,7 @@ fn nfs_cases() -> Vec<Case> {
                 dir: handle(),
                 name: padded_name(),
             },
-            |d| NfsMessage::deserialize_remove3args(d).is_ok(),
+            |d| NfsMessage::deserialize_remove3args(d).map(drop),
         ),
         case(
             "deserialize_rmdir3args",
@@ -429,7 +434,7 @@ fn nfs_cases() -> Vec<Case> {
                 dir: handle(),
                 name: name(),
             },
-            |d| NfsMessage::deserialize_rmdir3args(d).is_ok(),
+            |d| NfsMessage::deserialize_rmdir3args(d).map(drop),
         ),
         case(
             "deserialize_rename3args",
@@ -440,7 +445,7 @@ fn nfs_cases() -> Vec<Case> {
                 to_dir: padded_handle(),
                 to_name: name(),
             },
-            |d| NfsMessage::deserialize_rename3args(d).is_ok(),
+            |d| NfsMessage::deserialize_rename3args(d).map(drop),
         ),
         case(
             "deserialize_link3args",
@@ -450,7 +455,7 @@ fn nfs_cases() -> Vec<Case> {
                 link_dir: padded_handle(),
                 name: name(),
             },
-            |d| NfsMessage::deserialize_link3args(d).is_ok(),
+            |d| NfsMessage::deserialize_link3args(d).map(drop),
         ),
         case(
             "deserialize_readdir3args",
@@ -461,7 +466,7 @@ fn nfs_cases() -> Vec<Case> {
                 cookieverf: cookieverf3([1, 2, 3, 4, 5, 6, 7, 8]),
                 count: 4096,
             },
-            |d| NfsMessage::deserialize_readdir3args(d).is_ok(),
+            |d| NfsMessage::deserialize_readdir3args(d).map(drop),
         ),
         case(
             "deserialize_readdirplus3args",
@@ -473,25 +478,25 @@ fn nfs_cases() -> Vec<Case> {
                 dircount: 1024,
                 maxcount: 4096,
             },
-            |d| NfsMessage::deserialize_readdirplus3args(d).is_ok(),
+            |d| NfsMessage::deserialize_readdirplus3args(d).map(drop),
         ),
         case(
             "deserialize_fsstat3args",
             "FSSTAT",
             &FSSTAT3args { fsroot: handle() },
-            |d| NfsMessage::deserialize_fsstat3args(d).is_ok(),
+            |d| NfsMessage::deserialize_fsstat3args(d).map(drop),
         ),
         case(
             "deserialize_fsinfo3args",
             "FSINFO",
             &FSINFO3args { fsroot: handle() },
-            |d| NfsMessage::deserialize_fsinfo3args(d).is_ok(),
+            |d| NfsMessage::deserialize_fsinfo3args(d).map(drop),
         ),
         case(
             "deserialize_pathconf3args",
             "PATHCONF",
             &PATHCONF3args { object: handle() },
-            |d| NfsMessage::deserialize_pathconf3args(d).is_ok(),
+            |d| NfsMessage::deserialize_pathconf3args(d).map(drop),
         ),
         case(
             "deserialize_commit3args",
@@ -501,7 +506,7 @@ fn nfs_cases() -> Vec<Case> {
                 offset: 1 << 33,
                 count: 0,
             },
-            |d| NfsMessage::deserialize_commit3args(d).is_ok(),
+            |d| NfsMessage::deserialize_commit3args(d).map(drop),
         ),
     ]
 }
@@ -512,13 +517,13 @@ fn other_cases() -> Vec<Case> {
             "deserialize_dirpath",
             "MOUNT MNT and UMNT",
             &dirpath("/data".to_string()),
-            |d| MountMessage::deserialize_dirpath(d).is_ok(),
+            |d| MountMessage::deserialize_dirpath(d).map(drop),
         ),
         case(
             "deserialize_dirpath",
             "MOUNT MNT and UMNT, a path of whole words",
             &dirpath("/exp".to_string()),
-            |d| MountMessage::deserialize_dirpath(d).is_ok(),
+            |d| MountMessage::deserialize_dirpath(d).map(drop),
         ),
         case(
             "deserialize_mapping",
@@ -529,7 +534,7 @@ fn other_cases() -> Vec<Case> {
                 prot: 6,
                 port: 2049,
             },
-            |d| PortmapMessage::deserialize_mapping(d).is_ok(),
+            |d| PortmapMessage::deserialize_mapping(d).map(drop),
         ),
         case(
             "deserialize_call",
@@ -544,7 +549,7 @@ fn other_cases() -> Vec<Case> {
                 cred: credential(&xdr(&auth_sys())),
                 verf: no_verifier(),
             },
-            |d| RpcMessage::deserialize_call(d).is_ok(),
+            |d| RpcMessage::deserialize_call(d).map(drop),
         ),
         // The body of a whole credential, cut: what `parse_credentials`
         // decodes once the header has.
@@ -552,13 +557,18 @@ fn other_cases() -> Vec<Case> {
             "parse_credentials",
             "the body of an AUTH_SYS credential",
             &auth_sys(),
-            |d| crate::rpc::auth::parse_credentials(&credential(d), &no_verifier()).is_ok(),
+            |d| {
+                crate::rpc::auth::parse_credentials(&credential(d), &no_verifier())
+                    .map(drop)
+                    .map_err(|stat| anyhow::anyhow!("{stat:?}"))
+            },
         ),
     ]
 }
 
 /// What is wrong with `case`: its whole arguments not decoded, any
-/// shorter prefix decoded, or a decode that did not answer within
+/// shorter prefix decoded, or refused other than as [`GarbageArgs`]
+/// when it must be, or a decode that did not answer within
 /// [`DEADLINE`] (after which the rest of the case is not tried: its
 /// thread is still in that decode).
 fn check(case: &Case) -> Vec<String> {
@@ -576,12 +586,14 @@ fn check(case: &Case) -> Vec<String> {
     });
     let mut wrong = Vec::new();
     let mut decoded_short = Vec::new();
+    let mut not_garbage = Vec::new();
     for cut in (0..=whole).rev() {
         match answers.recv_timeout(DEADLINE) {
-            Ok((_, true)) if cut < whole => decoded_short.push(cut),
-            Ok((_, false)) if cut == whole => {
-                wrong.push(format!("{label}: the whole {whole} bytes are refused"))
+            Ok((_, Ok(()))) if cut < whole => decoded_short.push(cut),
+            Ok((_, Err(e))) if cut == whole => {
+                wrong.push(format!("{label}: the whole {whole} bytes are refused: {e}"))
             }
+            Ok((_, Err(e))) if case.garbage && !e.is::<GarbageArgs>() => not_garbage.push(cut),
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => {
                 wrong.push(format!(
@@ -601,6 +613,12 @@ fn check(case: &Case) -> Vec<String> {
         decoded_short.reverse();
         wrong.push(format!(
             "{label}: decoded when cut to {decoded_short:?} of {whole} bytes"
+        ));
+    }
+    if !not_garbage.is_empty() {
+        not_garbage.reverse();
+        wrong.push(format!(
+            "{label}: refused when cut to {not_garbage:?} of {whole} bytes, not as GarbageArgs"
         ));
     }
     wrong
@@ -737,9 +755,19 @@ fn every_decoder_has_a_case() {
     assert!(missing.is_empty(), "no case for:\n{}", missing.join("\n"));
 }
 
+/// `Ok` when `decoded`, else [`GarbageArgs`].
+fn ok_if(decoded: bool) -> anyhow::Result<()> {
+    if decoded {
+        Ok(())
+    } else {
+        Err(GarbageArgs::new("as asked").into())
+    }
+}
+
 /// The check finds what it is for: a decoder that takes a prefix, one
-/// that refuses the whole, one that panics, and one that does not
-/// answer (it waits, without spinning, until the test binary exits).
+/// that refuses the whole, one that refuses other than as `GarbageArgs`,
+/// one that panics, and one that does not answer (it waits, without
+/// spinning, until the test binary exits).
 #[test]
 fn the_check_finds_what_it_is_for() {
     let with = |decodes: Decodes| Case {
@@ -748,19 +776,37 @@ fn the_check_finds_what_it_is_for() {
         wire: vec![0; 8],
         shown: String::new(),
         decodes,
+        garbage: true,
     };
-    assert!(check(&with(|d| d.len() == 8)).is_empty());
-    let short = check(&with(|d| d.len() >= 4));
+    assert!(check(&with(|d| ok_if(d.len() == 8))).is_empty());
+    let short = check(&with(|d| ok_if(d.len() >= 4)));
     assert!(
         short.len() == 1 && short[0].contains("[4, 5, 6, 7]"),
         "{short:?}"
     );
-    let refused = check(&with(|_| false));
+    let refused = check(&with(|_| ok_if(false)));
     assert!(
         refused.len() == 1 && refused[0].contains("whole"),
         "{refused:?}"
     );
-    let panics = check(&with(|d| d.len() == 8 || panic!("as asked")));
+    let other = |d: &[u8]| match d.len() {
+        8 => Ok(()),
+        _ => Err(anyhow::anyhow!("not GarbageArgs")),
+    };
+    let not_garbage = check(&with(other));
+    assert!(
+        not_garbage.len() == 1 && not_garbage[0].contains("[0, 1, 2, 3, 4, 5, 6, 7]"),
+        "{not_garbage:?}"
+    );
+    let header = Case {
+        garbage: false,
+        ..with(other)
+    };
+    assert!(
+        check(&header).is_empty(),
+        "the call header is not arguments"
+    );
+    let panics = check(&with(|d| ok_if(d.len() == 8 || panic!("as asked"))));
     assert!(
         panics.len() == 1 && panics[0].contains("panicked"),
         "{panics:?}"
@@ -769,7 +815,7 @@ fn the_check_finds_what_it_is_for() {
         while d.len() < 6 {
             std::thread::park();
         }
-        true
+        ok_if(true)
     }));
     assert!(
         hangs.len() == 2 && hangs[0].contains("cut to 5 of 8 bytes, no answer"),

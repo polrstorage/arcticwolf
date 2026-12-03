@@ -1071,9 +1071,8 @@ mod tests {
     }
 
     /// A `time_how` that is none of the three cannot be decoded: the
-    /// handler fails, and nothing is set. (RFC 5531 answers arguments that
-    /// do not decode GARBAGE_ARGS; this server answers a handler's failure
-    /// PROG_UNAVAIL, the known gap `dispatcher.rs` describes.)
+    /// handler fails with `GarbageArgs`, which the server answers
+    /// GARBAGE_ARGS (RFC 5531), and nothing is set.
     #[tokio::test]
     async fn a_time_how_that_is_none_of_the_three_is_not_decoded() {
         let (temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
@@ -1088,7 +1087,8 @@ mod tests {
             let at = wire.len() - 8;
             wire[at..at + 4].copy_from_slice(&raw.to_be_bytes());
             let answer = handle_setattr(1, &wire, fs.as_ref(), &Credentials::root()).await;
-            assert!(answer.is_err(), "{raw}");
+            let garbage = answer.is_err_and(|e| e.is::<crate::protocol::v3::rpc::GarbageArgs>());
+            assert!(garbage, "{raw}");
         }
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o644);
     }

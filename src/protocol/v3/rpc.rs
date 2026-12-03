@@ -90,6 +90,16 @@ impl RpcMessage {
 
     /// Create an RPC error reply for unsupported programs
     pub fn create_prog_unavail_reply(xid: u32) -> Result<BytesMut> {
+        Self::create_accepted_error_reply(xid, accept_stat::PROG_UNAVAIL)
+    }
+
+    /// The reply to a call whose arguments do not decode ([`GarbageArgs`]).
+    pub fn create_garbage_args_reply(xid: u32) -> Result<BytesMut> {
+        Self::create_accepted_error_reply(xid, accept_stat::GARBAGE_ARGS)
+    }
+
+    /// An accepted reply that carries no result, only `stat`.
+    fn create_accepted_error_reply(xid: u32, stat: accept_stat) -> Result<BytesMut> {
         let rpc_reply = rpc_reply_msg {
             xid,
             mtype: msg_type::REPLY,
@@ -98,8 +108,82 @@ impl RpcMessage {
                 flavor: auth_flavor::AUTH_NONE,
                 body: vec![],
             },
-            accept_stat: accept_stat::PROG_UNAVAIL,
+            accept_stat: stat,
         };
         Self::serialize_reply(&rpc_reply)
+    }
+}
+
+/// A procedure's arguments that do not decode: cut short, a length over
+/// a field's maximum, a discriminant no arm has, a name that is no UTF-8.
+/// The server answers the call GARBAGE_ARGS (RFC 5531 section 9), as nfsd
+/// does when a procedure's `pc_decode` fails (`nfsd_dispatch`,
+/// fs/nfsd/nfssvc.c), and as mountd does for every procedure, UMNT
+/// included, when `svc_getargs` fails (`rpc_dispatch`, nfs-utils
+/// support/nfs/rpcdispatch.c: `svcerr_decode`). A Linux client sends the
+/// call twice more, then fails it with EIO (`rpc_decode_header`,
+/// net/sunrpc/clnt.c; `tk_garb_retry`). The call header and credential
+/// are not arguments: they are not answered so.
+#[derive(Debug)]
+pub struct GarbageArgs(String);
+
+impl GarbageArgs {
+    pub fn new(why: impl std::fmt::Display) -> Self {
+        Self(why.to_string())
+    }
+}
+
+impl std::fmt::Display for GarbageArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "arguments that do not decode: {}", self.0)
+    }
+}
+
+impl std::error::Error for GarbageArgs {}
+
+/// A procedure's arguments, decoded from `data` by the generated decoder;
+/// a failure is [`GarbageArgs`]. Every `deserialize_*` of the protocol
+/// middleware but `RpcMessage::deserialize_call` decodes through this.
+pub fn decode_args<T>(data: &[u8]) -> Result<T>
+where
+    T: for<'a> Unpack<Cursor<&'a [u8]>>,
+{
+    let (args, _bytes_read) = T::unpack(&mut Cursor::new(data)).map_err(GarbageArgs::new)?;
+    Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The words of `bytes`.
+    fn words(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
+            .collect()
+    }
+
+    /// An accepted reply that carries only its `accept_stat`: xid, REPLY,
+    /// MSG_ACCEPTED, an empty AUTH_NONE verifier, the stat, nothing after.
+    #[test]
+    fn error_replies_carry_their_accept_stat_and_nothing_else() {
+        let unavail = RpcMessage::create_prog_unavail_reply(7).unwrap();
+        assert_eq!(words(&unavail), [7, 1, 0, 0, 0, 1]);
+        let garbage = RpcMessage::create_garbage_args_reply(8).unwrap();
+        assert_eq!(words(&garbage), [8, 1, 0, 0, 0, 4]);
+    }
+
+    /// Arguments that do not decode say so, and why.
+    #[test]
+    fn garbage_args_say_why() {
+        let error = decode_args::<mismatch_info>(&[0, 0, 0, 1]).unwrap_err();
+        assert!(error.is::<GarbageArgs>());
+        let said = error.to_string();
+        let prefix = "arguments that do not decode: ";
+        assert!(
+            said.starts_with(prefix) && said.len() > prefix.len(),
+            "{said}"
+        );
     }
 }

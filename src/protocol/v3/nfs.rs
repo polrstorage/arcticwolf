@@ -7,6 +7,7 @@ use bytes::{Bytes, BytesMut};
 use std::io::Cursor;
 use xdr_codec::{Pack, Unpack};
 
+use super::rpc::{GarbageArgs, decode_args};
 use crate::fsal;
 
 // Include xdrgen-generated NFS types
@@ -107,9 +108,7 @@ impl Default for sattr3 {
 impl NfsMessage {
     /// Deserialize GETATTR request
     pub fn deserialize_getattr3args(data: &[u8]) -> Result<GETATTR3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = GETATTR3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Serialize GETATTR response
@@ -121,9 +120,7 @@ impl NfsMessage {
 
     /// Deserialize LOOKUP request
     pub fn deserialize_lookup3args(data: &[u8]) -> Result<LOOKUP3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = LOOKUP3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Serialize LOOKUP response
@@ -160,9 +157,7 @@ impl NfsMessage {
 
     /// Deserialize READ request
     pub fn deserialize_read3args(data: &[u8]) -> Result<READ3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = READ3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Serialize READ response
@@ -228,14 +223,18 @@ impl NfsMessage {
     ///   undecodable (`xdr_stream_subsegment` fails); bytes past it are
     ///   not read.
     ///
-    /// Undecodable is answered as any request the server cannot decode,
-    /// today PROG_UNAVAIL; the next change to `src/rpc/server.rs` makes it
-    /// GARBAGE_ARGS, nfsd's answer. The data is taken from the request
-    /// directly, not through the generated decoder: nfsd takes no more of
-    /// it than the count it has cut, and does not ask for its padding.
-    /// Nothing is allocated or copied for it: what is kept, at most
-    /// `MAX_DATA`, is a share of `data`, the record the request came in.
+    /// Undecodable is [`GarbageArgs`], answered GARBAGE_ARGS, nfsd's
+    /// answer. The data is taken from the request directly, not through
+    /// the generated decoder: nfsd takes no more of it than the count it
+    /// has cut, and does not ask for its padding. Nothing is allocated or
+    /// copied for it: what is kept, at most `MAX_DATA`, is a share of
+    /// `data`, the record the request came in.
     pub fn deserialize_write3args(data: &Bytes) -> Result<WriteArgs> {
+        Self::write3args(data).map_err(|why| GarbageArgs::new(format!("{why:#}")).into())
+    }
+
+    /// [`Self::deserialize_write3args`], its failures of any kind.
+    fn write3args(data: &Bytes) -> Result<WriteArgs> {
         let mut cursor = Cursor::new(&data[..]);
         let (file, _) = fhandle3::unpack(&mut cursor)?;
         let (offset, _) = u64::unpack(&mut cursor)?;
@@ -299,9 +298,7 @@ impl NfsMessage {
 
     /// Deserialize SETATTR request
     pub fn deserialize_setattr3args(data: &[u8]) -> Result<SETATTR3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = SETATTR3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Create a SETATTR error response
@@ -319,9 +316,7 @@ impl NfsMessage {
 
     /// Deserialize CREATE request
     pub fn deserialize_create3args(data: &[u8]) -> Result<CREATE3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = CREATE3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Create a CREATE error response
@@ -339,9 +334,7 @@ impl NfsMessage {
 
     /// Deserialize ACCESS request
     pub fn deserialize_access3args(data: &[u8]) -> Result<ACCESS3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = ACCESS3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Serialize ACCESS response
@@ -370,9 +363,7 @@ impl NfsMessage {
 
     /// Deserialize FSSTAT request
     pub fn deserialize_fsstat3args(data: &[u8]) -> Result<FSSTAT3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = FSSTAT3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Serialize FSSTAT response
@@ -419,18 +410,14 @@ impl NfsMessage {
 
     /// Deserialize PATHCONF request
     pub fn deserialize_pathconf3args(data: &[u8]) -> Result<PATHCONF3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = PATHCONF3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     // ===== FSINFO Helpers =====
 
     /// Deserialize FSINFO request
     pub fn deserialize_fsinfo3args(data: &[u8]) -> Result<FSINFO3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = FSINFO3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Serialize FSINFO response
@@ -661,9 +648,7 @@ impl NfsMessage {
 
     /// Deserialize READDIR request
     pub fn deserialize_readdir3args(data: &[u8]) -> Result<READDIR3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = READDIR3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Serialize READDIR response
@@ -696,9 +681,7 @@ impl NfsMessage {
 
     /// Deserialize READDIRPLUS3args from XDR bytes
     pub fn deserialize_readdirplus3args(data: &[u8]) -> Result<READDIRPLUS3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = READDIRPLUS3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Create a READDIRPLUS error response
@@ -710,44 +693,32 @@ impl NfsMessage {
 
     /// Deserialize REMOVE3args from XDR bytes
     pub fn deserialize_remove3args(data: &[u8]) -> Result<REMOVE3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = REMOVE3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Deserialize MKDIR3args from XDR bytes
     pub fn deserialize_mkdir3args(data: &[u8]) -> Result<MKDIR3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = MKDIR3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Deserialize RMDIR3args from XDR bytes
     pub fn deserialize_rmdir3args(data: &[u8]) -> Result<RMDIR3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = RMDIR3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Deserialize RENAME3args from XDR bytes
     pub fn deserialize_rename3args(data: &[u8]) -> Result<RENAME3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = RENAME3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Deserialize READLINK3args from XDR bytes
     pub fn deserialize_readlink3args(data: &[u8]) -> Result<READLINK3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = READLINK3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Deserialize SYMLINK3args from XDR bytes
     pub fn deserialize_symlink3args(data: &[u8]) -> Result<SYMLINK3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = SYMLINK3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// The length the target of a SYMLINK claims, read from the raw
@@ -804,23 +775,17 @@ impl NfsMessage {
 
     /// Deserialize LINK3args from XDR bytes
     pub fn deserialize_link3args(data: &[u8]) -> Result<LINK3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = LINK3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Deserialize COMMIT3args from XDR bytes
     pub fn deserialize_commit3args(data: &[u8]) -> Result<COMMIT3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = COMMIT3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 
     /// Deserialize MKNOD3args from XDR bytes
     pub fn deserialize_mknod3args(data: &[u8]) -> Result<MKNOD3args> {
-        let mut cursor = Cursor::new(data);
-        let (args, _bytes_read) = MKNOD3args::unpack(&mut cursor)?;
-        Ok(args)
+        decode_args(data)
     }
 }
 

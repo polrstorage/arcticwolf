@@ -4,8 +4,9 @@
 
 use anyhow::Result;
 use bytes::BytesMut;
-use std::io::Cursor;
-use xdr_codec::{Pack, Unpack};
+use xdr_codec::Pack;
+
+use super::rpc::decode_args;
 
 use crate::fsal::ExportInfo;
 
@@ -41,9 +42,7 @@ pub struct MountMessage;
 impl MountMessage {
     /// Deserialize MOUNT request arguments (dirpath)
     pub fn deserialize_dirpath(data: &[u8]) -> Result<String> {
-        let mut cursor = Cursor::new(data);
-        let (path_wrapper, _bytes_read) = dirpath::unpack(&mut cursor)?;
-        Ok(path_wrapper.0) // Extract String from newtype wrapper
+        decode_args(data).map(|path_wrapper: dirpath| path_wrapper.0)
     }
 
     /// Serialize MOUNT response

@@ -159,12 +159,18 @@ mod tests {
 
         let null = handle_mount_call(&call(MOUNT_PROGRAM, 3, 0), &[], fs.as_ref()).await;
         assert_eq!(&null.unwrap()[..8], &[0, 0, 0, 5, 0, 0, 0, 1]);
-        // UMNT is answered even when its path does not decode (a debug
-        // line, not an info line, for it).
+        // UMNT acknowledges a path that decodes. One that does not is
+        // `GarbageArgs`, answered GARBAGE_ARGS, as mountd answers it
+        // (`rpc_dispatch`, nfs-utils support/nfs/rpcdispatch.c). This
+        // test used to assert that UMNT acknowledged it too, as success:
+        // that told a client its request was taken when the server could
+        // not read which path it named.
         let umnt = call(MOUNT_PROGRAM, 3, procedures::UMNT);
-        for args in [&[0u8, 0, 0, 1][..], &[0, 0, 0, 1, b'/', 0, 0, 0][..]] {
-            let reply = handle_mount_call(&umnt, args, fs.as_ref()).await.unwrap();
-            assert_eq!(&reply[..8], &[0, 0, 0, 5, 0, 0, 0, 1], "{args:?}");
-        }
+        let path = [0, 0, 0, 1, b'/', 0, 0, 0];
+        let reply = handle_mount_call(&umnt, &path, fs.as_ref()).await.unwrap();
+        assert_eq!(&reply[..8], &[0, 0, 0, 5, 0, 0, 0, 1]);
+        let cut = handle_mount_call(&umnt, &path[..4], fs.as_ref()).await;
+        let garbage = cut.is_err_and(|e| e.is::<crate::protocol::v3::rpc::GarbageArgs>());
+        assert!(garbage, "a path of 1 byte with none sent");
     }
 }

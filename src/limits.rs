@@ -19,9 +19,9 @@
 //! | WRITE `count` other than the data's length | - | decode failure |
 //! | offset + length | [`MAX_FILE_SIZE`] | WRITE: NFS3ERR_FBIG; READ: a short read |
 //!
-//! "Decode failure" is what the server answers for arguments it cannot
-//! decode, today PROG_UNAVAIL; the next change to `src/rpc/server.rs`
-//! makes it GARBAGE_ARGS, which is nfsd's answer to each of these.
+//! "Decode failure" is GARBAGE_ARGS, what the server answers for
+//! arguments it cannot decode (`protocol::v3::rpc::GarbageArgs`), and
+//! nfsd's answer to each of these.
 //!
 //! Fields RFC 1813 and RFC 5531 give a maximum of their own keep it: a
 //! file handle (64 bytes), a credential or verifier body (400), the
