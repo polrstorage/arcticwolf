@@ -185,14 +185,13 @@ struct Member {
 pub const SPARE_CONNECTIONS: usize = 8;
 
 /// The most one connection can make the server hold at once, in bytes:
-/// four records of the longest and 256 KiB, measured (4,330,917 bytes at
-/// most, a SYMLINK). Executing a request of the most is the worst, and
+/// four records of the longest and 256 KiB, measured (4,272,957 bytes at
+/// most, a READ). Executing a request of the most is the worst, and
 /// the copies made of its data are what count:
-/// - SYMLINK with a target of the most, four: the record, the target
-///   decoded from it, `fsal::local`'s own `String` of it for the blocking
-///   call, and the C string the call makes of it (the filesystem then
-///   refuses it, NAMETOOLONG; nfsd refuses a target past NFS3_MAXPATHLEN
-///   before copying anything);
+/// - SYMLINK with a target of the most, none: the record alone (1,184,284
+///   bytes, measured). The handler refuses a target past NFS3_MAXPATHLEN
+///   by the length it claims, NAMETOOLONG, before anything is decoded, as
+///   nfsd refuses it before copying anything (`limits::MAX_PATH`);
 /// - READ of the most, four: the data read, the reply body packed around
 ///   it (`nfs::read`), the `BytesMut` made of that, and the reply with its
 ///   RPC header (`RpcMessage::create_success_reply_with_data`);

@@ -145,6 +145,12 @@ impl<B> FaultyBackend<B> {
         &self.inner
     }
 
+    /// The backend underneath, given back: no failure is injected any
+    /// more.
+    pub fn into_inner(self) -> B {
+        self.inner
+    }
+
     /// The error `op` was told to fail with, wrapped the way a backend
     /// wraps an OS error: in a context message.
     fn check(&self, op: Op) -> Result<()> {
