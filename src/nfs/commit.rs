@@ -92,7 +92,9 @@ pub async fn handle_commit(
         }
         Err(e) => {
             warn!("COMMIT failed: {}", e);
-            let status = map_error_to_status(&e);
+            // By the kind of the error the sync, or what came before it,
+            // failed with.
+            let status = super::error::io_error_status(&e);
             let file_attr = file_before.map(|attr| NfsMessage::fsal_to_fattr3(&attr));
             create_commit_response(xid, status, file_attr, None)
         }
@@ -159,26 +161,6 @@ fn create_commit_response(
     RpcMessage::create_success_reply_with_data(xid, res_data)
 }
 
-/// Map filesystem errors to NFS status codes
-fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
-    if let Some(status) = super::error::not_synced_status(error) {
-        return status;
-    }
-    let error_msg = error.to_string().to_lowercase();
-
-    if error_msg.contains("not found") || error_msg.contains("no such file") {
-        nfsstat3::NFS3ERR_NOENT // 2 - No such file or directory
-    } else if error_msg.contains("permission denied") || error_msg.contains("access denied") {
-        nfsstat3::NFS3ERR_ACCES // 13 - Permission denied
-    } else if error_msg.contains("is a directory") {
-        nfsstat3::NFS3ERR_ISDIR // 21 - Is a directory
-    } else if error_msg.contains("read-only") {
-        nfsstat3::NFS3ERR_ROFS // 30 - Read-only filesystem
-    } else {
-        nfsstat3::NFS3ERR_IO // 5 - I/O error
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +207,33 @@ mod tests {
         let reply = commit(fs.as_ref(), file).await;
 
         assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+    }
+
+    /// A COMMIT the backend fails is answered by the kind of the OS error
+    /// it failed with: a device that fails, before the sync or at it; a
+    /// file that is gone.
+    #[tokio::test]
+    async fn a_commit_the_backend_fails_is_answered_by_the_kind_of_its_error() {
+        use crate::fsal::LocalFilesystem;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use std::io::ErrorKind;
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::write(temp_dir.path().join("file"), b"data").unwrap();
+        let fs = LocalFilesystem::new(temp_dir.path(), 1, crate::fsal::HandleKey::for_test());
+        let fs = fs.unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        let backend = FaultyBackend::new(fs);
+        for (kind, status) in [
+            (ErrorKind::Other, nfsstat3::NFS3ERR_IO),
+            (ErrorKind::NotFound, nfsstat3::NFS3ERR_STALE),
+        ] {
+            backend.fail(Op::Commit, kind);
+            let reply = commit(&backend, file.clone()).await;
+            assert_eq!(status_of(&reply), status as i32, "{kind:?}");
+        }
     }
 
     /// COMMIT takes a regular file, as READ and WRITE do. What is neither

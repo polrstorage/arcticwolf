@@ -75,18 +75,8 @@ pub async fn handle_read(
         Ok(read) => read,
         Err(e) => {
             debug!("READ failed: {}", e);
-            // Return appropriate NFS error
-            let error_status = if e.to_string().contains("not found")
-                || e.to_string().contains("Invalid handle")
-            {
-                nfsstat3::NFS3ERR_STALE
-            } else if e.to_string().contains("Not a file") {
-                nfsstat3::NFS3ERR_ISDIR
-            } else if e.to_string().contains("Permission denied") {
-                nfsstat3::NFS3ERR_ACCES
-            } else {
-                nfsstat3::NFS3ERR_IO
-            };
+            // By the kind of the error the read failed with.
+            let error_status = super::error::io_error_status(&e);
 
             let res_data = NfsMessage::create_read_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
@@ -368,6 +358,49 @@ mod tests {
         assert_eq!((count, eof), (max, false));
         let (_, count, eof, _) = read_of(&content, u64::from(max), u32::MAX).await;
         assert_eq!((count, eof), (10, true));
+    }
+
+    /// A READ the backend fails is answered by the kind of the OS error
+    /// it failed with: a device that fails, a file the daemon may not
+    /// open, a file that is gone.
+    #[tokio::test]
+    async fn a_read_the_backend_fails_is_answered_by_the_kind_of_its_error() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::{READ3args, fhandle3};
+        use std::io::ErrorKind;
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("file"), b"abc").unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        let mut args = Vec::new();
+        READ3args {
+            file: fhandle3(file),
+            offset: 0,
+            count: 3,
+        }
+        .pack(&mut args)
+        .unwrap();
+        let backend = FaultyBackend::new(*fs);
+        for (kind, status) in [
+            (ErrorKind::Other, nfsstat3::NFS3ERR_IO),
+            (ErrorKind::PermissionDenied, nfsstat3::NFS3ERR_ACCES),
+            (ErrorKind::NotFound, nfsstat3::NFS3ERR_STALE),
+        ] {
+            backend.fail(Op::Read, kind);
+            let reply = handle_read(1, &args, &backend, &Credentials::root())
+                .await
+                .unwrap();
+            let answered = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+            assert_eq!(answered, status as i32, "{kind:?}");
+        }
     }
 
     /// An offset past the largest the server reads at (FSINFO's
