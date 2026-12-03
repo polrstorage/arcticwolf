@@ -129,8 +129,8 @@ mod tests {
             }),
             ("MKDIR", 9, "", |r| r.join("new").is_dir()),
             ("SYMLINK", 10, "", |r| r.join("new").is_symlink()),
-            // The link is made in `sub`, whose filesystem is synced
-            // through `sub`; its times are set and synced through the
+            // The link is made in `sub`, which is synced; its times are
+            // set after, and its filesystem synced for them through the
             // export root.
             ("SYMLINK sent times", 10, "", |r| {
                 r.join("sub/new").is_symlink()

@@ -751,10 +751,11 @@ impl Filesystem for LocalFilesystem {
             let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("SYMLINK: {:?} in {} -> {}", name, dir.id(), text);
-            // A link cannot be opened to be synced: its filesystem is,
-            // which takes the link, its owner and its entry
-            // (`calls::Sync`).
-            let synced = calls::sync(&canary, &[Sync::of(&new, &dir)]);
+            // The directory, whose fsync commits the transaction that made
+            // the link with its entry: a link cannot be opened to be
+            // synced. It was made as its caller, and nothing of it has
+            // changed since (`calls::Sync`).
+            let synced = calls::sync(&canary, &[Sync::Itself(&dir)]);
             durable(handles.handle(&new)?, synced, || {
                 format!("SYMLINK in {}", dir.id())
             })
@@ -930,10 +931,11 @@ impl Filesystem for LocalFilesystem {
             let node = calls::hold_node(&dir, &name, file_type, &made_as)?;
             let new = handles.reached(node)?;
             created(&*handles, &dir, &name, &new);
-            // A node cannot be opened to be synced: its filesystem is,
-            // which takes the node, its owner, its mode and its entry
-            // (`calls::Sync`).
-            let synced = calls::sync(&canary, &[Sync::of(&new, &dir)]);
+            // The directory, whose fsync commits the transaction that made
+            // the node with its entry: a node cannot be opened to be
+            // synced. It was made as its caller with its mode, and
+            // nothing of it has changed since (`calls::Sync`).
+            let synced = calls::sync(&canary, &[Sync::Itself(&dir)]);
             durable(handles.handle(&new)?, synced, || {
                 format!("MKNOD in {}", dir.id())
             })

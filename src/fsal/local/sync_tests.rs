@@ -203,10 +203,13 @@ fn every_attribute(ftype: FileType) -> SetAttributes {
 /// nfsd commits, in nfsd's order: a new object then its directory; both
 /// directories of a RENAME, the one the name went to first; the directory
 /// of a LINK then the object; the object of a SETATTR, WRITE and COMMIT.
-/// Where the object cannot be opened to be synced (a symbolic link, a
-/// FIFO), its filesystem is instead, once, through a directory of it,
-/// which takes the directory's change too; READ, LOOKUP and the other
-/// operations that change nothing sync nothing.
+/// A new link or FIFO, which cannot be opened to be synced, is synced
+/// through its directory alone, and no filesystem is synced for it: it
+/// is made as its caller, and nothing of it changes after. Where a change
+/// is made to one that was there before (SETATTR, LINK), its filesystem
+/// is synced instead, once, through a directory of it, which takes the
+/// directory's change too; READ, LOOKUP and the other operations that
+/// change nothing sync nothing.
 #[tokio::test]
 async fn every_change_is_synced_before_it_is_answered() {
     let [
@@ -291,7 +294,7 @@ async fn every_change_is_synced_before_it_is_answered() {
             }
             Op::Symlink => {
                 let made = fs.symlink(root, &new_link, "file", &crate::fsal::Caller::DAEMON);
-                holds(s, "SYMLINK", &[("", Syncfs)], made).await;
+                holds(s, "SYMLINK", &[("", Fsync)], made).await;
             }
             Op::Mknod => {
                 let fifo = FileType::NamedPipe;
@@ -303,7 +306,7 @@ async fn every_change_is_synced_before_it_is_answered() {
                     (0, 0),
                     &crate::fsal::Caller::DAEMON,
                 );
-                holds(s, "MKNOD", &[("", Syncfs)], made).await;
+                holds(s, "MKNOD", &[("", Fsync)], made).await;
             }
             Op::Remove => holds(s, "REMOVE", &[("", Fsync)], fs.remove(root, &gone)).await,
             Op::Rmdir => {

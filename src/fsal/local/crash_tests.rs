@@ -70,6 +70,13 @@ fn superuser() -> Caller {
     Caller::client(0, OWNER.1, Vec::new())
 }
 
+/// The text of a link too long for the link's inode: 900 bytes, more than
+/// ext4 stores in an inode (60) or XFS in its literal area, so each gives
+/// it a block of its own; btrfs keeps it in its tree.
+fn long_text() -> String {
+    "a/long/target/".repeat(64) + "ends"
+}
+
 /// The verifier of the exclusive create.
 const VERIFIER: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
@@ -102,6 +109,10 @@ enum Step {
     Commit,
     Mkdir,
     Symlink,
+    /// SYMLINK of a text too long to be stored in the link's inode
+    /// ([`long_text`]): it takes a block of its own on ext4 and XFS, which
+    /// the sync of the link's directory has to put on the device with it.
+    SymlinkLong,
     MknodFifo,
     MknodDevice,
     Remove,
@@ -137,7 +148,7 @@ fn steps_of(op: Op) -> &'static [Step] {
         Op::Write => &[Step::Write],
         Op::Commit => &[Step::Commit],
         Op::Mkdir => &[Step::Mkdir],
-        Op::Symlink => &[Step::Symlink],
+        Op::Symlink => &[Step::Symlink, Step::SymlinkLong],
         Op::Mknod => &[Step::MknodFifo, Step::MknodDevice],
         Op::Remove => &[Step::Remove, Step::RemoveOneName],
         Op::Rmdir => &[Step::Rmdir],
@@ -217,6 +228,7 @@ impl Step {
             Step::Commit => (&["c"], &[]),
             Step::Mkdir => (&["", "made-dir"], &[]),
             Step::Symlink => (&["", "made-link"], &[]),
+            Step::SymlinkLong => (&["", "made-long-link"], &[]),
             Step::MknodFifo => (&["", "made-fifo"], &[]),
             Step::MknodDevice => (&["", "made-chr"], &[]),
             Step::Remove => (&[""], &["gone"]),
@@ -282,6 +294,10 @@ impl Step {
             }
             Step::Symlink => {
                 fs.symlink(root, &entry("made-link"), "some/target", owner)
+                    .await?;
+            }
+            Step::SymlinkLong => {
+                fs.symlink(root, &entry("made-long-link"), &long_text(), owner)
                     .await?;
             }
             Step::MknodFifo => {
@@ -473,6 +489,12 @@ fn contents(runtime: &tokio::runtime::Runtime, export: &Path, step: Step) -> Vec
                 wrong.push("\"made-link\": the link's text is not there".to_string());
             }
         }
+        Step::SymlinkLong => {
+            let text = fs::read_link(export.join("made-long-link")).ok();
+            if text != Some(long_text().into()) {
+                wrong.push("\"made-long-link\": the link's text is not there".to_string());
+            }
+        }
         Step::CreateExclusive => {
             // A retransmit finds the file: the verifier was stored.
             let retransmit = runtime.block_on(async {
@@ -498,13 +520,23 @@ fn contents(runtime: &tokio::runtime::Runtime, export: &Path, step: Step) -> Vec
 enum Cut {
     /// After the operation answered.
     After,
+    /// After the operation answered, another writer's change having been
+    /// synced with the filesystem ([`another_writer`], which works: the
+    /// device is alive) the moment each new object existed and between
+    /// every step's change and its first sync. A new object's owner,
+    /// group and mode are in the transaction that makes it, and that sync
+    /// puts the transaction on the device before the step's own: what the
+    /// step then syncs has to be enough all the same. (Made as the daemon
+    /// and given to its owner after, a new link or FIFO lost its owner
+    /// here, on XFS and btrfs, unless its whole filesystem was synced.)
+    AfterAnotherSync,
     /// The device fails every write from before the operation
     /// (`Flakey::fail_writes`) to the cut: the operation is to fail, or
     /// what it answered is to be there after the cut.
     DeviceDead,
     /// As `DeviceDead`, and another writer's change synced with the
-    /// filesystem, which fails ([`another_writer`]), between
-    /// the making of a new object and its handing over to its owner, and
+    /// filesystem, which fails ([`another_writer`]), the moment each new
+    /// object exists and
     /// between every step's change and its first sync (as another request's
     /// sync would), so that the step's own syncs find the failure taken:
     /// btrfs goes read-only there, and its `syncfs` answers 0 after; ext4's
@@ -533,10 +565,10 @@ fn survives(kind: &'static str, cut: Cut) -> Vec<String> {
     while let Some(op) = next {
         for step in steps_of(op) {
             volume.settle();
-            if cut != Cut::After {
+            if matches!(cut, Cut::DeviceDead | Cut::DeviceDeadBetween) {
                 volume.fail_writes();
             }
-            if cut == Cut::DeviceDeadBetween {
+            if matches!(cut, Cut::AfterAnotherSync | Cut::DeviceDeadBetween) {
                 between::set(Some(another_writer(&volume.at)));
             }
             let told = runtime.block_on(operate(&export, *step));
@@ -566,7 +598,9 @@ fn survives(kind: &'static str, cut: Cut) -> Vec<String> {
                         wrong.push(format!("{step:?}: {missing}"));
                     }
                 }
-                None if cut == Cut::After => wrong.push(format!("{step:?}: failed")),
+                None if matches!(cut, Cut::After | Cut::AfterAnotherSync) => {
+                    wrong.push(format!("{step:?}: failed"))
+                }
                 None => {}
             }
         }
@@ -575,11 +609,13 @@ fn survives(kind: &'static str, cut: Cut) -> Vec<String> {
     wrong
 }
 
-/// What [`Cut::DeviceDeadBetween`] does between a change and its first
-/// sync: another writer's change, to a file `elsewhere` in `at` (outside
-/// the export), and a sync of the filesystem, which takes the failure of
-/// the dead device: the filesystem has failed a commit before the
-/// change's own sync, which may then find nothing left to write.
+/// What [`Cut::AfterAnotherSync`] and [`Cut::DeviceDeadBetween`] do the
+/// moment a new object exists and between a change and its first sync:
+/// another writer's change, to a file `elsewhere` in `at` (outside the
+/// export), and a sync of the filesystem. On a live device that writes
+/// out what the step has done so far. On a dead one it takes the failure:
+/// the filesystem has failed a commit before the change's own sync, which
+/// may then find nothing left to write.
 fn another_writer(at: &Path) -> Box<dyn FnMut() + Send> {
     let at = at.to_path_buf();
     Box::new(move || {
@@ -592,7 +628,12 @@ fn another_writer(at: &Path) -> Box<dyn FnMut() + Send> {
 /// [`survives`] each way of cutting the power, on a `kind` filesystem.
 fn survives_a_crash(kind: &'static str) {
     let mut wrong = Vec::new();
-    for cut in [Cut::After, Cut::DeviceDead, Cut::DeviceDeadBetween] {
+    for cut in [
+        Cut::After,
+        Cut::AfterAnotherSync,
+        Cut::DeviceDead,
+        Cut::DeviceDeadBetween,
+    ] {
         for what in survives(kind, cut) {
             wrong.push(format!("{cut:?}, {what}"));
         }
