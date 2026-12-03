@@ -487,6 +487,47 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   sudo rm -rf "${a}"
   echo "attributes are set and seen as a client expects"
 
+  # WRITE's `stable` is honoured: what a program writes without O_SYNC a
+  # Linux client sends as WRITEs asked UNSTABLE, and its fsync as a
+  # COMMIT. The client sends that COMMIT only for WRITEs the server
+  # answered UNSTABLE (`nfs_write_need_commit`, fs/nfs/write.c): a server
+  # that syncs every WRITE and answers FILE_SYNC, as this one did, gets
+  # none. Eight WRITEs' worth, at the most a WRITE carries (1 MiB, which
+  # is what a mount without wsize sends, see above): a flush that fits
+  # one WRITE and has nothing waiting to be committed is sent FILE_SYNC
+  # by the client itself (`nfs_generic_pgio`, fs/nfs/pagelist.c), so
+  # there have to be at least two, however large the client makes them;
+  # and the one fsync is one COMMIT, of the whole file. Through a mount of
+  # its own, whose counters (/proc/self/mountstats) start at nothing;
+  # read back through another, whose cache has none of it.
+  log "Verify a buffered write and its fsync arrive as UNSTABLE and COMMIT"
+  local unstable writes commits
+  unstable="$(sudo mktemp)"
+  sudo dd if=/dev/urandom of="${unstable}" bs=1M count=8 status=none
+  sudo mkdir -p /mnt/nfs_data4
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache "${ip}:/data" /mnt/nfs_data4
+  ops() {
+    awk -v at=/mnt/nfs_data4 -v op="$1:" \
+      '$1 == "device" { here = ($5 == at) } here && $1 == op { print $2 }' /proc/self/mountstats
+  }
+  sudo dd if="${unstable}" of=/mnt/nfs_data4/unstable bs=1M conv=fsync status=none
+  writes="$(ops WRITE)"
+  commits="$(ops COMMIT)"
+  echo "8 MiB written and fsynced: ${writes} WRITE, ${commits} COMMIT"
+  if [ "${writes:-0}" -lt 2 ] || [ "${commits:-0}" -ne 1 ]; then
+    echo "FAILURE: a buffered write and its fsync took ${writes} WRITE and ${commits} COMMIT, not two WRITEs or more and one COMMIT: the client sends a COMMIT only when its WRITEs were answered UNSTABLE" >&2
+    exit 1
+  fi
+  sudo umount /mnt/nfs_data4
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache "${ip}:/data" /mnt/nfs_data4
+  if ! sudo cmp "${unstable}" /mnt/nfs_data4/unstable; then
+    echo "FAILURE: what was written UNSTABLE and committed is not what is read back" >&2
+    exit 1
+  fi
+  sudo rm -f /mnt/nfs_data4/unstable "${unstable}"
+  sudo umount /mnt/nfs_data4
+  echo "a buffered write is answered UNSTABLE, committed by fsync, and read back"
+
   log "Verify root squash on /scratch"
   sudo mkdir -p /mnt/nfs_scratch
   sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/scratch" /mnt/nfs_scratch
@@ -711,6 +752,7 @@ cmd_cleanup() {
   sudo umount /mnt/nfs_data 2>/dev/null || true
   sudo umount /mnt/nfs_data2 2>/dev/null || true
   sudo umount /mnt/nfs_data3 2>/dev/null || true
+  sudo umount /mnt/nfs_data4 2>/dev/null || true
   sudo umount /mnt/nfs_backup 2>/dev/null || true
   sudo umount /mnt/nfs_scratch 2>/dev/null || true
   # Only this run's namespace goes, PVC included; anything deployed from
