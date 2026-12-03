@@ -75,11 +75,21 @@ pub async fn handle_fsinfo(
     // server enforces, from `crate::limits`, where their basis is: READ
     // and WRITE are cut to rtmax / wtmax (a short read or write), and a
     // WRITE past maxfilesize is NFS3ERR_FBIG.
+    //
+    // The preferred sizes are the maxima: RFC 1813 3.3.19 says rtpref and
+    // wtpref "should be the same as rtmax [wtmax] unless there is a clear
+    // benefit in performance or efficiency", and nfsd answers
+    // `svc_max_payload` for all four (fs/nfsd/nfs3proc.c,
+    // `nfsd3_proc_fsinfo`). They matter: a Linux client mounted without
+    // rsize/wsize takes them as its transfer sizes (fs/nfs/client.c,
+    // `nfs_server_set_fsinfo`), so a smaller rtpref is more READs for the
+    // same bytes. What a connection may hold is budgeted for requests of
+    // the maxima already (`rpc::connections::CONNECTION_MEMORY`).
     let rtmax = crate::limits::MAX_DATA;
-    let rtpref = 64 * 1024; // 64 KB - preferred read size
+    let rtpref = crate::limits::MAX_DATA;
     let rtmult = 4096; // 4 KB - suggested read multiple
     let wtmax = crate::limits::MAX_DATA;
-    let wtpref = 64 * 1024; // 64 KB - preferred write size
+    let wtpref = crate::limits::MAX_DATA;
     let wtmult = 4096; // 4 KB - suggested write multiple
     let dtpref = 8192; // 8 KB - preferred READDIR size
     let maxfilesize = crate::limits::MAX_FILE_SIZE;
@@ -170,7 +180,8 @@ mod tests {
         assert!(!reply.is_empty(), "Reply should contain data");
     }
 
-    /// rtmax, wtmax and maxfilesize are the limits READ and WRITE enforce.
+    /// rtmax, wtmax and maxfilesize are the limits READ and WRITE enforce,
+    /// and the preferred sizes are those maxima.
     #[tokio::test]
     async fn it_advertises_the_limits_the_server_enforces() {
         use crate::protocol::v3::nfs::FSINFO3args;
@@ -197,7 +208,9 @@ mod tests {
         let word = |at: usize| u32::from_be_bytes(reply[at..at + 4].try_into().unwrap());
         assert_eq!(word(24), nfsstat3::NFS3_OK as u32);
         assert_eq!(word(116), crate::limits::MAX_DATA, "rtmax");
+        assert_eq!(word(120), crate::limits::MAX_DATA, "rtpref");
         assert_eq!(word(128), crate::limits::MAX_DATA, "wtmax");
+        assert_eq!(word(132), crate::limits::MAX_DATA, "wtpref");
         let maxfilesize = u64::from_be_bytes(reply[144..152].try_into().unwrap());
         assert_eq!(maxfilesize, crate::limits::MAX_FILE_SIZE);
     }
