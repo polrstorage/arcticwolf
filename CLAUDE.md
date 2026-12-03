@@ -600,11 +600,13 @@ CI runs it in four shards, each mutant in one; `make mutants SHARD=k/n`
 (k from 0) runs one shard locally.
 
 A change may also edit the checks themselves: a lint level, a new `#[allow]`,
-a line added to `ci/nfstest-posix.known-failures`, `tests/rfc1813/`,
+a line added to `ci/nfstest-posix.known-failures`,
+`ci/cthon04.known-failures`, `ci/pjdfstest.known-failures`, `tests/rfc1813/`,
 `tests/handle-object-types/known-failures.txt`,
 `tests/entry-names/known-failures.txt` or `.cargo/mutants.toml`, a removed
-test, a CI script. That can be right, but it must not go unseen: run
-`make guards` and put what it prints in the pull request description.
+test, a CI script or the client suites' image (`nfstest/client`). That can
+be right, but it must not go unseen: run `make guards` and put what it
+prints in the pull request description.
 
 ### Logging Initialization Order
 Do not use `tracing::info!` or other tracing macros before `tracing_subscriber::init()` - messages will be silently dropped. Use `println!` or `eprintln!` for output before tracing is initialized.
