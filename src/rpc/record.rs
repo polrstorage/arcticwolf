@@ -93,7 +93,14 @@ async fn read_whole<R: AsyncRead + Unpin>(
         if fragment > MAX_RECORD - so_far {
             return Err(RecordError::TooLong { so_far, fragment });
         }
-        record.reserve(fragment);
+        // Room is made once, at a record's first fragment: the fragment's
+        // for a record of one, and all a record may take for a record of
+        // more. Growing the buffer fragment by fragment doubles it, and
+        // for a moment holds the old one beside the new (three records'
+        // worth for one sent in two unequal fragments).
+        if so_far == 0 {
+            record.reserve(if last { fragment } else { MAX_RECORD });
+        }
         let mut wanted = fragment;
         while wanted > 0 {
             let read = (&mut *reader).take(wanted as u64).read_buf(record).await?;
@@ -158,6 +165,48 @@ mod tests {
         assert_eq!((next, &record[..]), (Next::Record, &b"12345678"[..]));
         let next = read_record(&mut reader, &mut record, &close).await.unwrap();
         assert_eq!(next, Next::PeerClosed);
+    }
+
+    /// The buffer of a record is given its room once: a record of one
+    /// fragment the fragment's, and no more; a record of several all that
+    /// a record may take, at its first, so that it is not grown, and
+    /// doubled, fragment by fragment.
+    #[tokio::test]
+    async fn a_record_is_given_its_room_once() {
+        let read = |bytes: Vec<u8>| async move {
+            let mut reader = &bytes[..];
+            let mut record = BytesMut::with_capacity(8192);
+            let close = CancellationToken::new();
+            let next = read_record(&mut reader, &mut record, &close).await.unwrap();
+            assert_eq!(next, Next::Record);
+            (record.len(), record.capacity())
+        };
+        let one = [&header(true, 100_000)[..], &vec![b'x'; 100_000]].concat();
+        let (length, room) = read(one).await;
+        assert_eq!(length, 100_000);
+        assert!((100_000..110_000).contains(&room), "{room}");
+
+        let two = [
+            &header(false, 10)[..],
+            &[b'x'; 10],
+            &header(true, 10),
+            &[b'y'; 10],
+        ]
+        .concat();
+        let (length, room) = read(two).await;
+        assert_eq!(length, 20);
+        assert!((MAX_RECORD..MAX_RECORD + 4096).contains(&room), "{room}");
+
+        // As long as a record may be, in three unequal fragments.
+        let parts = [MAX_RECORD - 300_000, 299_000, 1000];
+        let mut longest = Vec::new();
+        for (number, part) in parts.iter().enumerate() {
+            longest.extend_from_slice(&header(number == 2, *part as u32));
+            longest.resize(longest.len() + part, b'z');
+        }
+        let (length, room) = read(longest).await;
+        assert_eq!(length, MAX_RECORD);
+        assert!((MAX_RECORD..MAX_RECORD + 4096).contains(&room), "{room}");
     }
 
     /// A record shorter than an xid and a message type ends the

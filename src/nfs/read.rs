@@ -54,10 +54,24 @@ pub async fn handle_read(
     // (`nfsd3_proc_read` clamps count and offset).
     let range = ReadRange::clamped(args.offset, args.count);
     //
+    // The reply is built once, around the data: the RPC reply header and
+    // room for what READ3resok says before its data, then the data, which
+    // the backend reads straight to its place there. Nothing of it is
+    // copied between the file and the reply the connection sends. The
+    // room is for the count asked and for the padding after it: the
+    // backend has the kernel fill the count and no more, and the padding
+    // of a count that is no multiple of four is put in the room left,
+    // not in a second allocation of the whole reply.
+    //
     // The attributes the reply carries, and that say whether the read
     // reached the end of the file, are the backend's answer with the data:
     // the file's, read from the descriptor the data came from.
-    let (data, file_attrs) = match filesystem.read(&args.file.0, range).await {
+    let header = RpcMessage::serialize_reply(&RpcMessage::create_null_reply(xid))?;
+    let before_data = header.len() + BEFORE_DATA;
+    let mut reply = Vec::with_capacity(before_data + (range.count() as usize).next_multiple_of(4));
+    reply.extend_from_slice(&header);
+    reply.resize(before_data, 0);
+    let (mut reply, file_attrs) = match filesystem.read(&args.file.0, range, reply).await {
         Ok(read) => read,
         Err(e) => {
             debug!("READ failed: {}", e);
@@ -80,7 +94,7 @@ pub async fn handle_read(
     };
 
     // Determine if we've reached end of file
-    let bytes_read = data.len() as u32;
+    let bytes_read = reply.len().saturating_sub(before_data) as u32;
     // No overflow: the range's offset is at most `MAX_FILE_SIZE`, and it
     // reads at most `MAX_DATA` bytes.
     let eof = (range.offset() + u64::from(bytes_read)) >= file_attrs.size;
@@ -90,9 +104,9 @@ pub async fn handle_read(
     // Convert FSAL attributes to NFS fattr3
     let nfs_attrs = NfsMessage::fsal_to_fattr3(&file_attrs);
 
-    // Create READ response manually with post_op_attr format
+    // What READ3resok says before its data, into the room kept for it.
     use xdr_codec::Pack;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(BEFORE_DATA);
 
     // 1. nfsstat3 status = NFS3_OK (0)
     (nfsstat3::NFS3_OK as i32).pack(&mut buf)?;
@@ -107,21 +121,29 @@ pub async fn handle_read(
     // 4. eof (end of file)
     eof.pack(&mut buf)?;
 
-    // 5. data (opaque<>) - pack as variable-length opaque data
-    // XDR opaque format: length (u32) + data + padding to 4-byte boundary
-    let data_len = data.len() as u32;
-    data_len.pack(&mut buf)?;
-    buf.extend_from_slice(&data);
+    // 5. data (opaque<>): its length, and then the data, which is there
+    // already.
+    bytes_read.pack(&mut buf)?;
+    match reply.get_mut(header.len()..before_data) {
+        Some(room) if room.len() == buf.len() => room.copy_from_slice(&buf),
+        _ => anyhow::bail!(
+            "READ3resok is {} bytes before its data, not {BEFORE_DATA}",
+            buf.len()
+        ),
+    }
 
-    // Add padding to align to 4-byte boundary
-    let padding = (4 - (data.len() % 4)) % 4;
-    buf.resize(buf.len() + padding, 0);
+    // Padding to a 4-byte boundary, as XDR pads an opaque.
+    let padding = (4 - (bytes_read as usize % 4)) % 4;
+    reply.resize(reply.len() + padding, 0);
 
-    let res_data = BytesMut::from(&buf[..]);
-
-    // Wrap in RPC reply
-    RpcMessage::create_success_reply_with_data(xid, res_data)
+    // The buffer the data was read into is the reply: handed on as it is.
+    Ok(BytesMut::from(bytes::Bytes::from(reply)))
 }
+
+/// How many bytes READ3resok (RFC 1813 3.3.6) holds before its data: the
+/// status, the attributes with the word that says they follow (84 bytes of
+/// `fattr3`), the count, `eof`, and the length of the data.
+const BEFORE_DATA: usize = 4 + 4 + 84 + 4 + 4 + 4;
 
 #[cfg(test)]
 mod tests {
@@ -171,6 +193,50 @@ mod tests {
 
         let reply = result.unwrap();
         assert!(!reply.is_empty(), "Reply should contain data");
+    }
+
+    /// The reply is READ3resok as RFC 1813 3.3.6 has it, around the data
+    /// read: the count and the length of the data, the data itself where
+    /// it was read to, and XDR's padding to a multiple of four, for every
+    /// length modulo four.
+    #[tokio::test]
+    async fn the_reply_holds_the_data_and_pads_it_to_four() {
+        use crate::protocol::v3::nfs::{READ3args, fhandle3};
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let content = b"0123456789";
+        fs::write(temp_dir.path().join("file"), content).unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        for count in 0..=8u32 {
+            let mut args = Vec::new();
+            READ3args {
+                file: fhandle3(file.clone()),
+                offset: 1,
+                count,
+            }
+            .pack(&mut args)
+            .unwrap();
+            let reply = handle_read(7, &args, fs.as_ref(), &Credentials::root())
+                .await
+                .unwrap();
+            let word = |at: usize| u32::from_be_bytes(reply[at..at + 4].try_into().unwrap());
+            // The xid; then, after the RPC header: the status, the
+            // attributes (4 + 84), the count, eof, the data's length.
+            assert_eq!((word(0), word(24), word(28)), (7, 0, 1), "count {count}");
+            assert_eq!((word(116), word(120), word(124)), (count, 0, count));
+            let data = count as usize;
+            assert_eq!(&reply[128..128 + data], &content[1..1 + data]);
+            assert_eq!(reply.len(), 128 + data.next_multiple_of(4), "count {count}");
+            assert!(reply[128 + data..].iter().all(|pad| *pad == 0));
+        }
     }
 
     #[tokio::test]

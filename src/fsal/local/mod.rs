@@ -581,36 +581,34 @@ impl Filesystem for LocalFilesystem {
         &self,
         handle: &FileHandle,
         range: ReadRange,
+        mut into: Vec<u8>,
     ) -> Result<(Vec<u8>, FileAttributes)> {
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
         let (offset, count) = (range.offset(), range.count());
 
         // Up to count bytes from offset, through the descriptor kept
-        // for the file. The buffer is never larger than
-        // `limits::MAX_DATA`: `ReadRange` holds no more.
+        // for the file, read to where they are wanted: after what `into`
+        // holds, and never copied from there. No more than
+        // `limits::MAX_DATA` is made room for: `ReadRange` holds no more.
         let (files, export) = self.files();
         //
         // The attributes are asked of the same descriptor, after the
         // read: they are the file's the data came from, whatever its
         // handle would open by now, and take no second look at the handle.
-        let (mut buffer, bytes_read, after) = blocking(move || {
+        let (buffer, bytes_read, after) = blocking(move || {
             let file = files
                 .open(&object, Access::Read, &export)
                 .context(format!("Failed to open file: {id}"))?;
-            let mut buffer = vec![0u8; count as usize];
             let bytes_read = file
-                .read_at(&mut buffer, offset)
+                .read_into(&mut into, count as usize, offset)
                 .context("Failed to read file")?;
             let after = file
                 .attributes()
                 .context("Failed to read the attributes of the file read")?;
-            Ok::<_, anyhow::Error>((buffer, bytes_read, after))
+            Ok::<_, anyhow::Error>((into, bytes_read, after))
         })
         .await??;
-
-        // Truncate buffer to actual bytes read
-        buffer.truncate(bytes_read);
 
         debug!(
             "READ: {} offset={} count={} -> {} bytes",
@@ -645,18 +643,19 @@ impl Filesystem for LocalFilesystem {
         Ok((entries, eof))
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written> {
         let (files, export) = self.files();
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
-        let (offset, data, how) = (at.offset(), at.data(), at.how());
+        // The data is shared with whoever holds it (a request's record),
+        // not copied, on its way to the thread that writes it.
+        let (offset, data, how) = (at.offset(), at.shared(), at.how());
 
         // No O_CREAT: the handle names a file that exists, and a file that
         // vanished must fail rather than reappear owned by the daemon.
         // O_CREAT would also trip fs.protected_regular, which refuses it
         // to root on another user's file in a world-writable sticky dir.
         let length = data.len();
-        let data = data.to_vec();
         let written = blocking(move || {
             let file = files
                 .open(&object, Access::Write, &export)
@@ -1766,7 +1765,10 @@ mod tests {
         std::fs::write(temp_dir.path().join("file"), b"content").unwrap();
         let root = fs.root_file_handle();
         let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
-        let (read, after) = fs.read(&file, ReadRange::clamped(2, 100)).await.unwrap();
+        let (read, after) = fs
+            .read(&file, ReadRange::clamped(2, 100), Vec::new())
+            .await
+            .unwrap();
         assert_eq!(
             (&read[..], after.size, after.ftype),
             (&b"ntent"[..], 7, FileType::RegularFile)
@@ -2042,7 +2044,7 @@ mod tests {
         fs.remove(&root, &checked_entry("last")).await.unwrap();
         assert_eq!(fs.open_files.kept_now(), 2);
         let stale = fs
-            .read(last, ReadRange::clamped(0, 8))
+            .read(last, ReadRange::clamped(0, 8), Vec::new())
             .await
             .map(|read| read.0)
             .unwrap_err();
@@ -2051,7 +2053,7 @@ mod tests {
         fs.remove(&root, &checked_entry("linked")).await.unwrap();
         assert_eq!(fs.open_files.kept_now(), 2, "it has another name");
         let read = fs
-            .read(linked, ReadRange::clamped(0, 8))
+            .read(linked, ReadRange::clamped(0, 8), Vec::new())
             .await
             .map(|read| read.0)
             .unwrap();
@@ -2074,13 +2076,13 @@ mod tests {
         // file someone holds open is.
         std::fs::remove_file(path.join("second")).unwrap();
         let read = fs
-            .read(linked, ReadRange::clamped(0, 1))
+            .read(linked, ReadRange::clamped(0, 1), Vec::new())
             .await
             .map(|read| read.0)
             .unwrap();
         assert_eq!((fs.open_files.kept_now(), &read[..]), (0, &b"W"[..]));
         let stale = fs
-            .read(linked, ReadRange::clamped(0, 1))
+            .read(linked, ReadRange::clamped(0, 1), Vec::new())
             .await
             .map(|read| read.0)
             .unwrap_err();
@@ -2176,7 +2178,11 @@ mod tests {
 
         // Read data back
         let read_data = fs
-            .read(&file_handle, ReadRange::clamped(0, data.len() as u32))
+            .read(
+                &file_handle,
+                ReadRange::clamped(0, data.len() as u32),
+                Vec::new(),
+            )
             .await
             .map(|read| read.0)
             .expect("Failed to read");
@@ -2184,7 +2190,7 @@ mod tests {
 
         // Read partial data
         let partial = fs
-            .read(&file_handle, ReadRange::clamped(7, 3))
+            .read(&file_handle, ReadRange::clamped(7, 3), Vec::new())
             .await
             .map(|read| read.0)
             .expect("Failed to read partial");
@@ -2266,7 +2272,7 @@ mod tests {
             .expect("Failed to write");
 
         let content = fs
-            .read(&file, ReadRange::clamped(0, 100))
+            .read(&file, ReadRange::clamped(0, 100), Vec::new())
             .await
             .map(|read| read.0)
             .expect("Failed to read");
@@ -2987,7 +2993,7 @@ mod tests {
             let refused = [
                 (
                     "read",
-                    fs.read(handle, ReadRange::clamped(0, 16))
+                    fs.read(handle, ReadRange::clamped(0, 16), Vec::new())
                         .await
                         .map(|read| read.0)
                         .err(),
@@ -3031,9 +3037,12 @@ mod tests {
         let refused = [
             (
                 "read",
-                answer_without_opening(&path, fs.read(&fifo, ReadRange::clamped(0, 16)))
-                    .await
-                    .err(),
+                answer_without_opening(
+                    &path,
+                    fs.read(&fifo, ReadRange::clamped(0, 16), Vec::new()),
+                )
+                .await
+                .err(),
             ),
             (
                 "write",
@@ -4001,7 +4010,7 @@ mod tests {
                     )
                 })),
                 Op::Read => said(
-                    fs.read(file, ReadRange::clamped(0, 4096))
+                    fs.read(file, ReadRange::clamped(0, 4096), Vec::new())
                         .await
                         .map(|read| read.0)
                         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
@@ -4516,7 +4525,7 @@ mod descriptors_per_request {
                     fs.getattr(file).await?;
                 }
                 Op::Read => {
-                    fs.read(file, ReadRange::clamped(0, 4))
+                    fs.read(file, ReadRange::clamped(0, 4), Vec::new())
                         .await
                         .map(|read| read.0)?;
                 }
@@ -4560,7 +4569,7 @@ mod descriptors_per_request {
                     // by a file kept open: the entry replaced is held
                     // across the call, beside the two directories.
                     let taken = fs.lookup(&self.root, &checked_lookup("taken")).await?;
-                    fs.read(&taken, ReadRange::clamped(0, 4))
+                    fs.read(&taken, ReadRange::clamped(0, 4), Vec::new())
                         .await
                         .map(|read| read.0)?;
                     fs.rename(dir, &entry("f"), &self.root, &entry("taken"))
@@ -4659,7 +4668,7 @@ mod descriptors_per_request {
             let before = count();
             for (number, file) in files.iter().enumerate() {
                 if number % 2 == 0 {
-                    fs.read(file, ReadRange::clamped(0, 4)).await.map(|read| read.0).unwrap();
+                    fs.read(file, ReadRange::clamped(0, 4), Vec::new()).await.map(|read| read.0).unwrap();
                 } else {
                     fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await.unwrap();
                 }
@@ -4672,7 +4681,7 @@ mod descriptors_per_request {
             for (number, file) in files.iter().enumerate() {
                 let was = leave_free(DESCRIPTORS_PER_REQUEST);
                 let outcome = match number % 3 {
-                    0 => fs.read(file, ReadRange::clamped(0, 4)).await.map(|read| read.0).map(|_| ()),
+                    0 => fs.read(file, ReadRange::clamped(0, 4), Vec::new()).await.map(|read| read.0).map(|_| ()),
                     1 => fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await.map(|_| ()),
                     _ => fs.commit(file, 0, 0).await.map(|_| ()),
                 };

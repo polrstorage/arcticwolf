@@ -3,7 +3,7 @@
 // Wraps xdrgen-generated NFS types and provides serialization helpers
 
 use anyhow::Result;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use std::io::Cursor;
 use xdr_codec::{Pack, Unpack};
 
@@ -28,6 +28,19 @@ mod generated {
 
 // Re-export generated types
 pub use generated::*;
+
+/// WRITE3args (RFC 1813 3.3.7) as the server takes them
+/// ([`NfsMessage::deserialize_write3args`]): the fields of the generated
+/// `WRITE3args`, with the data a share of the record it came in, not a
+/// copy of it.
+#[derive(Debug)]
+pub struct WriteArgs {
+    pub file: fhandle3,
+    pub offset: u64,
+    pub count: u32,
+    pub stable: stable_how,
+    pub data: Bytes,
+}
 
 /// Wrapper for NFS messages providing serialization helpers
 pub struct NfsMessage;
@@ -220,9 +233,10 @@ impl NfsMessage {
     /// GARBAGE_ARGS, nfsd's answer. The data is taken from the request
     /// directly, not through the generated decoder, which would read a
     /// claimed length past the bytes present as short data. Nothing is
-    /// allocated for it beyond the bytes kept, at most `MAX_DATA`.
-    pub fn deserialize_write3args(data: &[u8]) -> Result<WRITE3args> {
-        let mut cursor = Cursor::new(data);
+    /// allocated or copied for it: what is kept, at most `MAX_DATA`, is a
+    /// share of `data`, the record the request came in.
+    pub fn deserialize_write3args(data: &Bytes) -> Result<WriteArgs> {
+        let mut cursor = Cursor::new(&data[..]);
         let (file, _) = fhandle3::unpack(&mut cursor)?;
         let (offset, _) = u64::unpack(&mut cursor)?;
         let (count, _) = u32::unpack(&mut cursor)?;
@@ -232,22 +246,19 @@ impl NfsMessage {
             anyhow::bail!("WRITE3args: count {count} is not the data's length, {length}");
         }
         let count = count.min(crate::limits::MAX_DATA);
-        let carried = usize::try_from(cursor.position())
-            .ok()
-            .and_then(|at| data.get(at..))
-            .unwrap_or_default();
-        let Some(kept) = carried.get(..count as usize) else {
-            anyhow::bail!(
-                "WRITE3args: {count} bytes of data claimed, {} carried",
-                carried.len()
-            );
-        };
-        Ok(WRITE3args {
+        let at = usize::try_from(cursor.position())
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        let carried = data.len() - at;
+        if carried < count as usize {
+            anyhow::bail!("WRITE3args: {count} bytes of data claimed, {carried} carried");
+        }
+        Ok(WriteArgs {
             file,
             offset,
             count,
             stable,
-            data: kept.to_vec(),
+            data: data.slice(at..at + count as usize),
         })
     }
 

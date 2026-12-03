@@ -18,4 +18,11 @@ exclude_re = [
     # `^` gives the same value as `|`. Mutants inside a function end with
     # " in <function>"; the `$` keeps this entry to the constant.
     'src/nfs/perm\.rs:\d+:\d+: replace \| with \^$',
+    # READ's reply keeps room for what READ3resok says before its data
+    # (`BEFORE_DATA`), and what is packed there afterwards is of that
+    # length, the fields being of fixed sizes: the guard that compares the
+    # two before copying is always true. It is there so that a change to
+    # the reply that forgets the constant fails the request, where an
+    # unguarded copy would panic.
+    'src/nfs/read\.rs:\d+:\d+: replace match guard room\.len\(\) == buf\.len\(\) with true in handle_read$',
 ]

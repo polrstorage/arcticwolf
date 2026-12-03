@@ -208,9 +208,10 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         &self,
         handle: &FileHandle,
         range: ReadRange,
+        into: Vec<u8>,
     ) -> Result<(Vec<u8>, FileAttributes)> {
         self.check(Op::Read)?;
-        self.inner.read(handle, range).await
+        self.inner.read(handle, range, into).await
     }
 
     async fn readdir(
@@ -223,7 +224,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         self.inner.readdir(dir_handle, cookie, count).await
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written> {
         self.check(Op::Write)?;
         self.inner.write(handle, at).await
     }

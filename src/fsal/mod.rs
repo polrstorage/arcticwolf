@@ -485,16 +485,21 @@ pub trait Filesystem: Send + Sync {
     /// * `handle` - File handle
     /// * `range` - Where, and how many bytes: never more than
     ///   `crate::limits::MAX_DATA`, which is the most a backend allocates
+    /// * `into` - What the bytes read are put after: a front end hands
+    ///   over the reply it is building, with room for the range, so that
+    ///   the data is read into its place and never copied; `Vec::new()`
+    ///   for the data alone
     ///
     /// # Returns
-    /// Vector of bytes read (may be shorter than the range if EOF
-    /// reached), and the file's attributes after the read, from the
+    /// `into`, with the bytes read after what it held (fewer than the
+    /// range if EOF is reached), and the file's attributes after the read, from the
     /// descriptor it was read through: what says whether the read reached
     /// the end of the file, and what a reply carries
     async fn read(
         &self,
         handle: &FileHandle,
         range: ReadRange,
+        into: Vec<u8>,
     ) -> Result<(Vec<u8>, FileAttributes)>;
 
     /// Read directory entries
@@ -529,7 +534,7 @@ pub trait Filesystem: Send + Sync {
     /// less far than was asked and may be further, the write verifier
     /// of the filesystem ([`durable`]), and the file's attributes after
     /// the write
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written>;
+    async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written>;
 
     /// Set every attribute `attrs` sets on the object `handle` names, and
     /// leave the rest as they are.

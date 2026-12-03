@@ -3,7 +3,7 @@
 // Writes data to a file
 
 use anyhow::Result;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tracing::debug;
 
 use crate::fsal::{NfsBackend, Requires, WriteAt};
@@ -19,14 +19,17 @@ use super::access_check::ReadOnly;
 ///
 /// # Arguments
 /// * `xid` - Transaction ID from the request
-/// * `args_data` - Serialized WRITE3args (file handle + offset + count + stable + data)
+/// * `args_data` - Serialized WRITE3args (file handle + offset + count +
+///   stable + data), as a share of the record they came in: the data is
+///   handed to the backend as a share of it too, and is copied nowhere
+///   between the record and the call that writes it
 /// * `filesystem` - Filesystem instance
 ///
 /// # Returns
 /// Serialized RPC reply message with write status
 pub async fn handle_write(
     xid: u32,
-    args_data: &[u8],
+    args_data: &Bytes,
     filesystem: &dyn NfsBackend,
     cred: &Credentials,
 ) -> Result<BytesMut> {
@@ -51,7 +54,7 @@ pub async fn handle_write(
     // `stable` is honoured (RFC 1813 3.3.7): the backend answers how far
     // the data got, which is what `committed` says below.
     let asked = NfsMessage::stability(args.stable);
-    let at = match WriteAt::new(args.offset, &args.data) {
+    let at = match WriteAt::sharing(args.offset, args.data) {
         Ok(at) => at.asking(asked),
         Err(past) => {
             debug!("WRITE refused: {}", past);
@@ -164,6 +167,16 @@ mod tests {
     use crate::fsal::{BackendConfig, Filesystem, LocalFilesystem};
     use std::fs;
     use tempfile::TempDir;
+
+    /// The handler, given arguments nobody shares yet, as a test has them.
+    async fn handle_write(
+        xid: u32,
+        args: &[u8],
+        filesystem: &dyn NfsBackend,
+        cred: &Credentials,
+    ) -> Result<BytesMut> {
+        super::handle_write(xid, &Bytes::copy_from_slice(args), filesystem, cred).await
+    }
 
     #[tokio::test]
     async fn test_write_file() {

@@ -300,13 +300,34 @@ impl OpenFile {
         self.writable || matches!(access, Access::Read)
     }
 
-    /// Up to `buffer.len()` bytes from `offset`: one `pread(2)`.
-    pub(in crate::fsal::local) fn read_at(
+    /// Up to `count` bytes from `offset`, read to after what `into`
+    /// holds: one `pread(2)`, into room that is made for them and not
+    /// filled first (zeroing a megabyte the kernel is about to write over
+    /// costs as much as copying it). How many bytes were read.
+    ///
+    /// The kernel is given `count` bytes of that room and no more,
+    /// whatever room `into` has beyond them: the caller's, for what it
+    /// puts after the data (a reply's padding), which then takes no
+    /// second allocation. A read is of `count` bytes exactly besides: one
+    /// that reached past `limits::MAX_FILE_SIZE` would be refused, EINVAL.
+    pub(in crate::fsal::local) fn read_into(
         &self,
-        buffer: &mut [u8],
+        into: &mut Vec<u8>,
+        count: usize,
         offset: u64,
     ) -> io::Result<usize> {
-        self.file()?.read_at(buffer, offset)
+        let held = into.len();
+        into.reserve(count);
+        let room = into.spare_capacity_mut();
+        let room = room.get_mut(..count).unwrap_or_default();
+        let (read, _) = rustix::io::pread(self.file()?, room, offset)?;
+        let read = read.len();
+        // SAFETY: `pread` wrote the first `read` bytes of the room after
+        // the `held` bytes the buffer has, and `read` is at most `count`,
+        // which the buffer has capacity for: its first `held + read`
+        // bytes are initialized.
+        unsafe { into.set_len(held + read) };
+        Ok(read)
     }
 
     /// `data` at `offset`, as much of it as one `pwrite(2)` takes, into
@@ -1871,9 +1892,9 @@ mod tests {
 
     /// What `lease` reads from the start of its file.
     fn text(lease: &Lease) -> String {
-        let mut buffer = [0u8; 16];
-        let length = lease.read_at(&mut buffer, 0).unwrap();
-        String::from_utf8_lossy(&buffer[..length]).into_owned()
+        let mut buffer = Vec::new();
+        lease.read_into(&mut buffer, 16, 0).unwrap();
+        String::from_utf8_lossy(&buffer).into_owned()
     }
 
     fn descriptors() -> usize {
@@ -1897,6 +1918,31 @@ mod tests {
         assert!(Arc::ptr_eq(&first.file, &after_rename.file));
         assert_eq!(table.kept_now(), 1);
         assert_eq!(text(&after_rename), "0");
+    }
+
+    /// A read is put after what the buffer holds, and is never longer
+    /// than was asked for, however much room the buffer has; one of no
+    /// bytes, or from the end of the file, adds nothing.
+    #[test]
+    fn a_read_goes_after_what_the_buffer_holds_and_is_no_longer_than_asked() {
+        let dir = files(1);
+        std::fs::write(dir.path().join("0"), b"0123456789").unwrap();
+        let (table, of) = (OpenFiles::holding(4), export(dir.path()));
+        let file = open(&table, dir.path(), "0", Access::Read, &of);
+        // More room than the read is to fill: the room stays the
+        // buffer's, for what its owner puts after.
+        let mut into = Vec::with_capacity(64);
+        into.extend_from_slice(b"held:");
+        assert_eq!(file.read_into(&mut into, 4, 2).unwrap(), 4);
+        assert_eq!(into, b"held:2345");
+        assert_eq!(into.capacity(), 64);
+        assert_eq!(file.read_into(&mut into, 0, 0).unwrap(), 0);
+        assert_eq!(file.read_into(&mut into, 8, 8).unwrap(), 2);
+        assert_eq!(into, b"held:234589");
+        let mut none = Vec::new();
+        assert_eq!(file.read_into(&mut none, 0, 0).unwrap(), 0);
+        assert_eq!(file.read_into(&mut none, 4, 10).unwrap(), 0);
+        assert!(none.is_empty());
     }
 
     /// Never more files kept than the bound, however many are opened; at

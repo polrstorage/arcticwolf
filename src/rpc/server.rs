@@ -3,7 +3,7 @@
 // Implements Sun RPC over TCP with record marking protocol (RFC 5531)
 
 use anyhow::{Result, anyhow};
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -219,6 +219,9 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
         // One request: answered, and the answer sent.
         {
+            // The record, to be shared and not copied: a WRITE's data goes
+            // from it to the call that writes it.
+            let buffer = std::mem::take(&mut buffer).freeze();
             debug!("Complete RPC message received ({} bytes)", buffer.len());
 
             let response = match handle_rpc_message(
@@ -259,7 +262,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             let succeeded = connection.answered(&buffer, &response);
             // The request is done with: its record, which may be as long
             // as the longest, is not held while the reply is.
-            drop(std::mem::take(&mut buffer));
+            drop(buffer);
 
             // The record mark and the reply, in one write (`writev`), and
             // no second copy of the reply beside it.
@@ -320,12 +323,11 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             }
 
             debug!("Sent response ({} bytes)", response.len());
-
-            // A large record's buffer is not kept while the connection
-            // waits for the next one: a fresh one, of the size it starts
-            // with, for each request.
-            buffer = BytesMut::with_capacity(RECORD_BUFFER);
         }
+        // A large record's buffer is not kept while the connection waits
+        // for the next one: a fresh one, of the size it starts with, for
+        // each request.
+        buffer = BytesMut::with_capacity(RECORD_BUFFER);
     }
 
     Ok(())
@@ -337,7 +339,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 /// it actually needs: MOUNT only touches `ExportRegistry`, while NFS still
 /// needs the full `Filesystem`. Trait upcasting is stable since Rust 1.86.
 async fn handle_rpc_message(
-    data: &[u8],
+    data: &Bytes,
     registry: &Registry,
     filesystem: &dyn NfsBackend,
     allowed_programs: &[u32],
@@ -390,7 +392,7 @@ async fn handle_rpc_message(
 /// auth, downstream handler failure) is counted once as an RPC error.
 async fn route_rpc_call(
     call: &rpc_call_msg,
-    data: &[u8],
+    data: &Bytes,
     registry: &Registry,
     filesystem: &dyn NfsBackend,
     allowed_programs: &[u32],
@@ -427,7 +429,9 @@ async fn route_rpc_call(
     // each is flavor(4) + length(4) + body padded to a 4-byte boundary.
     let pad4 = |len: usize| (len + 3) & !3;
     let args_offset = 24 + 8 + pad4(call.cred.body.len()) + 8 + pad4(call.verf.body.len());
-    let args_data = data.get(args_offset..).unwrap_or(&[]);
+    // A share of the record, not a copy of it.
+    let args = data.slice(args_offset.min(data.len())..);
+    let args_data: &[u8] = &args;
 
     // Route to appropriate handler based on program number
     match call.prog {
@@ -445,7 +449,7 @@ async fn route_rpc_call(
         100003 => {
             // NFS protocol (program 100003)
             debug!("Routing to NFS protocol handler");
-            crate::nfs::dispatch(call, args_data, filesystem, metrics, &cred).await
+            crate::nfs::dispatch_record(call, &args, filesystem, metrics, &cred).await
         }
         _ => {
             debug!("Unknown program number: {}", call.prog);
@@ -460,6 +464,19 @@ mod tests {
     use crate::config::{BackendConfig, ExportConfig};
     use crate::fsal::MultiExportFilesystem;
     use std::sync::atomic::Ordering::Relaxed;
+
+    /// [`super::handle_rpc_message`], given a record nobody shares yet, as
+    /// a test has it.
+    async fn handle_rpc_message(
+        data: &[u8],
+        registry: &Registry,
+        filesystem: &dyn NfsBackend,
+        allowed_programs: &[u32],
+        metrics: &Metrics,
+    ) -> Result<BytesMut> {
+        let record = Bytes::copy_from_slice(data);
+        super::handle_rpc_message(&record, registry, filesystem, allowed_programs, metrics).await
+    }
 
     /// A frame whose RPC call header can't be decoded must bump
     /// `rpc_decode_errors_total` while leaving `rpc_requests_total` (decoded
@@ -608,6 +625,57 @@ mod tests {
         // xid, REPLY, MSG_ACCEPTED, verf AUTH_NONE (flavor, len), SUCCESS
         assert_eq!(words, vec![9, 1, 0, 0, 0, 0]);
         assert_eq!(metrics.server.rpc_errors_total.load(Relaxed), 0);
+    }
+
+    /// The arguments of a call start after its credential and its
+    /// verifier, whatever the length of either: a GETATTR sent with an
+    /// AUTH_SYS credential and a verifier that has a body is answered, its
+    /// handle read from where it is.
+    #[tokio::test]
+    async fn the_arguments_are_found_after_a_credential_and_a_verifier_of_any_length() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exports = vec![ExportConfig {
+            name: "/data".to_string(),
+            uid: 1,
+            read_only: false,
+            squash: Default::default(),
+            anonuid: crate::config::DEFAULT_ANON_ID,
+            anongid: crate::config::DEFAULT_ANON_ID,
+            backend: BackendConfig::Local {
+                path: tmp.path().to_path_buf(),
+                handles: crate::config::Handles::Kernel,
+            },
+        }];
+        let served =
+            MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
+                .expect("build_from_config");
+        let root = served.root_handle_for("/data").unwrap();
+        let (registry, metrics) = (Registry::new(), Metrics::new());
+
+        // AUTH_SYS body: stamp, machinename "client" (6 + 2 pad), uid, gid,
+        // no more gids: 28 bytes. The verifier: AUTH_NONE, with 4 bytes.
+        let mut frame = Vec::new();
+        for word in [11u32, 0, 2, 100003, 3, 1, 1, 28, 1, 6] {
+            frame.extend_from_slice(&word.to_be_bytes());
+        }
+        frame.extend_from_slice(b"client\0\0");
+        for word in [1000u32, 100, 0, 0, 4, 0xfeed_f00d, root.len() as u32] {
+            frame.extend_from_slice(&word.to_be_bytes());
+        }
+        frame.extend_from_slice(&root);
+        frame.resize(frame.len().next_multiple_of(4), 0);
+
+        let reply = handle_rpc_message(&frame, &registry, &served, &[100003], &metrics)
+            .await
+            .expect("GETATTR of the root");
+        let words: Vec<u32> = reply
+            .chunks_exact(4)
+            .take(8)
+            .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // xid, REPLY, MSG_ACCEPTED, verf (flavor, length), SUCCESS; then
+        // NFS3_OK and the attributes of a directory (NF3DIR, 2).
+        assert_eq!(words, vec![11, 1, 0, 0, 0, 0, 0, 2]);
     }
 
     /// The connection tests, end to end through `serve`: what a client is
@@ -1163,15 +1231,17 @@ mod tests {
         crate::test_children::Setup::Plain,
         /// The most one connection makes the server hold while a request
         /// of the longest is executed, measured as the process's peak:
-        /// WRITE of the most (three copies of the data), READ of the most
-        /// (four; the copies are named at `CONNECTION_MEMORY`), and
-        /// SYMLINK with a target of the most, which is refused by its
-        /// claimed length before anything is made of it: the record and
-        /// no copy (1,184,284 bytes, measured). The client streams what it
-        /// sends and reads, so that what is measured is the server's. None
-        /// is more than `CONNECTION_MEMORY`, which the memory budget
-        /// divides by, and the worst is within 512 KiB of it: a copy
-        /// removed fails this until the constant is lowered with it.
+        /// WRITE of the most, sent whole and in fragments, READ of the
+        /// most, each also at the three lengths below the most that are no
+        /// multiple of four, and SYMLINK with a target of the most, which
+        /// is refused by its claimed length before anything is made of
+        /// it. Each holds its data once: the record, or the reply a READ's
+        /// data is read into. The client streams what it sends and reads,
+        /// so that what is measured is the server's. None is more than one
+        /// record and 256 KiB: a copy made of a request's data anywhere on
+        /// its way fails this. `CONNECTION_MEMORY`, which the memory
+        /// budget divides by, is four records, and none is more than that
+        /// either.
         fn what_one_executing_request_holds_at_most(_alone) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1195,6 +1265,48 @@ mod tests {
                 client.write_all(&chunk[..now]).await.unwrap();
                 left -= now;
             }
+            let mut mark = [0u8; 4];
+            let read = tokio::time::timeout(CEILING, client.read_exact(&mut mark)).await;
+            read.unwrap().unwrap();
+            let reply = (u32::from_be_bytes(mark) & 0x7fff_ffff) as usize;
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut got = 0;
+            while got < reply {
+                let now = (reply - got).min(buffer.len());
+                let read = tokio::time::timeout(CEILING, client.read_exact(&mut buffer[..now]));
+                read.await.unwrap().unwrap();
+                got += now;
+            }
+            reply
+        }
+
+        /// [`streamed`], the record sent as fragments of at most 64 KiB:
+        /// the head as one, then the zero bytes, the last marked last.
+        async fn streamed_in_fragments(
+            client: &mut DuplexStream,
+            head: &[u8],
+            zeros: usize,
+        ) -> usize {
+            let chunk = vec![0u8; 64 * 1024];
+            client
+                .write_all(&(head.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            client.write_all(head).await.unwrap();
+            let mut left = zeros;
+            while left > 0 {
+                let now = left.min(chunk.len());
+                left -= now;
+                let last = if left == 0 { 0x8000_0000 } else { 0 };
+                let header = (now as u32 | last).to_be_bytes();
+                client.write_all(&header).await.unwrap();
+                client.write_all(&chunk[..now]).await.unwrap();
+            }
+            reply_length(client).await
+        }
+
+        /// Reads a reply 64 KiB at a time: its length.
+        async fn reply_length(client: &mut DuplexStream) -> usize {
             let mut mark = [0u8; 4];
             let read = tokio::time::timeout(CEILING, client.read_exact(&mut mark)).await;
             read.unwrap().unwrap();
@@ -1239,30 +1351,52 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(1)).await;
 
             let data = MAX_DATA as usize;
-            let mut write = call_head(7, &file);
-            for word in [0u32, 0, MAX_DATA, 2, MAX_DATA] {
-                write.extend_from_slice(&word.to_be_bytes());
-            }
-            let mut read = call_head(6, &file);
-            for word in [0u32, 0, MAX_DATA] {
-                read.extend_from_slice(&word.to_be_bytes());
-            }
+            let write_of = |length: u32| {
+                let mut write = call_head(7, &file);
+                for word in [0u32, 0, length, 2, length] {
+                    write.extend_from_slice(&word.to_be_bytes());
+                }
+                write
+            };
+            let read_of = |count: u32| {
+                let mut read = call_head(6, &file);
+                for word in [0u32, 0, count] {
+                    read.extend_from_slice(&word.to_be_bytes());
+                }
+                read
+            };
             let mut symlink = call_head(10, &server.root);
             symlink.extend_from_slice(&1u32.to_be_bytes());
             symlink.extend_from_slice(b"s\0\0\0");
             symlink.extend_from_slice(&[0u8; 24]);
             symlink.extend_from_slice(&MAX_DATA.to_be_bytes());
 
+            let mut cases = vec![
+                ("WRITE".to_string(), write_of(MAX_DATA), data),
+                ("WRITE in fragments".to_string(), write_of(MAX_DATA), data),
+                ("READ".to_string(), read_of(MAX_DATA), 0),
+                ("SYMLINK".to_string(), symlink, data),
+            ];
+            // And every length modulo four at the most: XDR pads the data
+            // of a WRITE's record and of a READ's reply to a multiple of
+            // four, and the padding takes no second copy of either.
+            for short in 1..4 {
+                let length = MAX_DATA - short;
+                let padded = (length as usize).next_multiple_of(4);
+                cases.push((format!("WRITE of {length}"), write_of(length), padded));
+                cases.push((format!("READ of {length}"), read_of(length), 0));
+            }
             let mut held = Vec::new();
-            for (name, head, zeros) in [
-                ("WRITE", &write, data),
-                ("READ", &read, 0),
-                ("SYMLINK", &symlink, data),
-            ] {
+            for (name, head, zeros) in &cases {
+                let (name, zeros) = (name.as_str(), *zeros);
                 let base = live_bytes();
                 peak_reset();
                 let mut client = server.connect_buffered(64 * 1024);
-                let reply = streamed(&mut client, head, zeros).await;
+                let reply = if name == "WRITE in fragments" {
+                    streamed_in_fragments(&mut client, head, zeros).await
+                } else {
+                    streamed(&mut client, head, zeros).await
+                };
                 let peak = usize::try_from(peak_bytes() - base).unwrap();
                 drop(client);
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1276,14 +1410,22 @@ mod tests {
                     "{name}: {peak} bytes, more than {most}: {held:?}"
                 );
             }
-            let worst = held.iter().map(|(_, peak)| *peak).max().unwrap();
-            assert!(worst > most - 512 * 1024, "{held:?}");
-            let write = held.iter().find(|(name, _)| *name == "WRITE").unwrap().1;
-            assert!(write > 3 * crate::limits::MAX_DATA as usize, "{held:?}");
-            // The record, and no copy of the target in it.
-            let symlink = held.iter().find(|(name, _)| *name == "SYMLINK").unwrap().1;
-            let record = crate::limits::MAX_RECORD;
-            assert!(symlink < record + 256 * 1024, "{held:?}");
+            // Each holds its data once, and no less: the record a WRITE or
+            // a SYMLINK came in (a SYMLINK's target is refused by its
+            // length, before anything is made of it), sent whole or in
+            // fragments, and the reply a READ's data is read into,
+            // whatever the length is modulo four. (Before: a WRITE three
+            // times, a READ four.) What is beside it: the connection's own
+            // buffers, and a reply's few bytes. `CONNECTION_MEMORY` counts
+            // four records all the same, for what this does not measure
+            // (it says what).
+            let once = crate::limits::MAX_RECORD + 256 * 1024;
+            for (name, peak) in &held {
+                assert!(
+                    (data..=once).contains(peak),
+                    "{name}: {peak} bytes: {held:?}"
+                );
+            }
         }
 
         /// A LOOKUP of `name` in `dir` on a duplex client: the handle.

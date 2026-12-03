@@ -1402,12 +1402,12 @@ mod tests {
             Op::Read => (
                 nothing,
                 t.worked(
-                    fs.read(file, ReadRange::clamped(0, 100))
+                    fs.read(file, ReadRange::clamped(0, 100), Vec::new())
                         .await
                         .map(|read| read.0),
                 )?,
                 t.failed(
-                    fs.read(dir, ReadRange::clamped(0, 100))
+                    fs.read(dir, ReadRange::clamped(0, 100), Vec::new())
                         .await
                         .map(|read| read.0),
                 )?,

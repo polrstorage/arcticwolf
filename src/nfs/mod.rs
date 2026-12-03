@@ -31,7 +31,7 @@ mod stale;
 mod symlink;
 mod write;
 
-pub use dispatcher::dispatch;
+pub use dispatcher::{dispatch, dispatch_record};
 
 /// The status a modifying procedure answers its success with, NFS3_OK,
 /// had from the [`Durable`](crate::fsal::Durable) the backend answered the

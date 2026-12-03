@@ -857,12 +857,15 @@ impl Filesystem for MultiExportFilesystem {
         &self,
         handle: &FileHandle,
         range: ReadRange,
+        into: Vec<u8>,
     ) -> Result<(Vec<u8>, FileAttributes)> {
         use std::sync::atomic::Ordering::Relaxed;
         let (inner, metrics) = self.inner_for_handle(handle)?;
-        match inner.read(handle, range).await {
+        let held = into.len();
+        match inner.read(handle, range, into).await {
             Ok((data, after)) => {
-                metrics.bytes_read.fetch_add(data.len() as u64, Relaxed);
+                let read = data.len().saturating_sub(held);
+                metrics.bytes_read.fetch_add(read as u64, Relaxed);
                 Ok((data, after))
             }
             Err(err) => {
@@ -884,7 +887,7 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written> {
         use std::sync::atomic::Ordering::Relaxed;
         let (inner, metrics) = self.inner_for_handle(handle)?;
         match inner.write(handle, at).await {
@@ -1279,7 +1282,7 @@ mod tests {
         // returning prefixed handles for the same path.
         assert_eq!(
             router
-                .read(&from_data, ReadRange::clamped(0, 64))
+                .read(&from_data, ReadRange::clamped(0, 64), Vec::new())
                 .await
                 .map(|read| read.0)
                 .unwrap(),
@@ -1287,7 +1290,7 @@ mod tests {
         );
         assert_eq!(
             router
-                .read(&from_backup, ReadRange::clamped(0, 64))
+                .read(&from_backup, ReadRange::clamped(0, 64), Vec::new())
                 .await
                 .map(|read| read.0)
                 .unwrap(),
@@ -1617,7 +1620,7 @@ mod tests {
             std::fs::write(dir.path().join("file"), b"content").unwrap();
             let root = fs.root_handle_for(name).unwrap();
             let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
-            fs.read(&file, ReadRange::clamped(0, 4))
+            fs.read(&file, ReadRange::clamped(0, 4), Vec::new())
                 .await
                 .map(|read| read.0)
                 .unwrap();
@@ -1628,7 +1631,7 @@ mod tests {
         assert_eq!(shared.kept_open(), 1);
         let root = fs.root_handle_for("/backup").unwrap();
         let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
-        fs.read(&file, ReadRange::clamped(0, 4))
+        fs.read(&file, ReadRange::clamped(0, 4), Vec::new())
             .await
             .map(|read| read.0)
             .unwrap();

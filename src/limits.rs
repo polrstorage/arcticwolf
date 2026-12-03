@@ -224,7 +224,10 @@ mod tests {
             (
                 "WRITE's data",
                 request(&[handle, &[0; 8], &word(4), &word(2), &claim, b"abcd"]),
-                |bytes| NfsMessage::deserialize_write3args(bytes).is_err(),
+                |bytes| {
+                    let record = bytes::Bytes::copy_from_slice(bytes);
+                    NfsMessage::deserialize_write3args(&record).is_err()
+                },
             ),
             (
                 "fhandle3 (GETATTR's object)",

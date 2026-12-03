@@ -3,6 +3,8 @@
 //! read, to write more than that, or to address past [`MAX_FILE_SIZE`].
 //! The bounds and their basis are in `crate::limits`.
 
+use bytes::Bytes;
+
 use super::durable::Stability;
 use crate::limits::{MAX_DATA, MAX_FILE_SIZE};
 
@@ -42,10 +44,15 @@ impl ReadRange {
 /// answered: to stable storage with the file's metadata
 /// ([`Stability::FileSync`]) unless it says otherwise
 /// ([`asking`](Self::asking)).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WriteAt<'a> {
+///
+/// It holds its data as a share of whatever holds the bytes (for a
+/// request, the record it came in), so that the data goes from there to
+/// the call that writes it without being copied on the way, across the
+/// thread a backend writes on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteAt {
     offset: u64,
-    data: &'a [u8],
+    data: Bytes,
     how: Stability,
 }
 
@@ -56,13 +63,23 @@ pub struct WriteAt<'a> {
 #[error("the write would end past the largest file offset the server writes to")]
 pub struct PastMaxFileSize;
 
-impl<'a> WriteAt<'a> {
+impl WriteAt {
+    /// The write of a copy of `data` at `offset`: [`sharing`](Self::sharing)
+    /// for bytes nobody shares yet, which this copies. A request's data is
+    /// shared, not copied (`crate::nfs::write`).
+    pub fn new(offset: u64, data: &[u8]) -> Result<Self, PastMaxFileSize> {
+        let data = data.get(..MAX_DATA as usize).unwrap_or(data);
+        Self::sharing(offset, Bytes::copy_from_slice(data))
+    }
+
     /// The write of `data` at `offset` the server makes: the first
     /// [`MAX_DATA`] bytes of it (a short write, RFC 1813 section 3.3.7;
     /// nfsd's WRITE decoder cuts the data the same way), or
     /// [`PastMaxFileSize`] when those would end past [`MAX_FILE_SIZE`].
-    pub fn new(offset: u64, data: &'a [u8]) -> Result<Self, PastMaxFileSize> {
-        let data = data.get(..MAX_DATA as usize).unwrap_or(data);
+    /// Nothing is copied: the write shares the bytes with whoever gave
+    /// them.
+    pub fn sharing(offset: u64, mut data: Bytes) -> Result<Self, PastMaxFileSize> {
+        data.truncate(MAX_DATA as usize);
         match offset.checked_add(data.len() as u64) {
             Some(end) if end <= MAX_FILE_SIZE => Ok(Self {
                 offset,
@@ -90,8 +107,14 @@ impl<'a> WriteAt<'a> {
     }
 
     /// At most [`MAX_DATA`] bytes.
-    pub fn data(&self) -> &'a [u8] {
-        self.data
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The data, as a share of the bytes it was made from: what a backend
+    /// takes to the thread it writes on, in place of a copy.
+    pub fn shared(&self) -> Bytes {
+        self.data.clone()
     }
 }
 
@@ -139,6 +162,15 @@ mod tests {
         assert_eq!(WriteAt::new(0, &exact).unwrap().data().len(), exact.len());
         let short = WriteAt::new(5, b"abc").unwrap();
         assert_eq!((short.offset(), short.data()), (5, &b"abc"[..]));
+        // Shared, the data is where it was: nothing is copied, cut or not.
+        let held = Bytes::from(data);
+        let cut = WriteAt::sharing(0, held.clone()).unwrap();
+        assert_eq!(cut.data().len(), MAX_DATA as usize);
+        assert_eq!(cut.data().as_ptr(), held.as_ptr());
+        assert_eq!(cut.shared().as_ptr(), held.as_ptr());
+        let rest = WriteAt::sharing(7, held.slice(MAX_DATA as usize..)).unwrap();
+        assert_eq!((rest.offset(), rest.data().len()), (7, 9));
+        assert!(std::ptr::eq(rest.data().as_ptr(), &held[MAX_DATA as usize]));
     }
 
     #[test]
@@ -146,6 +178,12 @@ mod tests {
         assert!(WriteAt::new(MAX_FILE_SIZE - 3, b"abc").is_ok());
         assert_eq!(
             WriteAt::new(MAX_FILE_SIZE - 2, b"abc"),
+            Err(PastMaxFileSize)
+        );
+        let shared = Bytes::from_static(b"abc");
+        assert!(WriteAt::sharing(MAX_FILE_SIZE - 3, shared.clone()).is_ok());
+        assert_eq!(
+            WriteAt::sharing(MAX_FILE_SIZE - 2, shared),
             Err(PastMaxFileSize)
         );
         assert_eq!(WriteAt::new(u64::MAX, b"a"), Err(PastMaxFileSize));

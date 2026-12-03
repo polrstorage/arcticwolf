@@ -9,7 +9,7 @@
 // configuration against the caller's credentials.
 
 use anyhow::{Result, anyhow};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tracing::debug;
 
 use crate::fsal::NfsBackend;
@@ -47,6 +47,22 @@ pub async fn dispatch(
     metrics: &Metrics,
     cred: &Credentials,
 ) -> Result<BytesMut> {
+    let shared = Bytes::copy_from_slice(args_data);
+    dispatch_record(call, &shared, backend, metrics, cred).await
+}
+
+/// [`dispatch`], for arguments that are a share of the record the request
+/// came in: what the server calls. A WRITE's data is then taken from the
+/// record to the call that writes it without a copy, where `dispatch`,
+/// for a caller that holds the arguments by itself, copies them once.
+pub async fn dispatch_record(
+    call: &rpc_call_msg,
+    args: &Bytes,
+    backend: &dyn NfsBackend,
+    metrics: &Metrics,
+    cred: &Credentials,
+) -> Result<BytesMut> {
+    let args_data: &[u8] = args;
     let procedure = call.proc_;
     let xid = call.xid;
 
@@ -124,7 +140,7 @@ pub async fn dispatch(
         }
         7 => {
             // WRITE - write to file
-            write::handle_write(xid, args_data, backend, cred).await
+            write::handle_write(xid, args, backend, cred).await
         }
         8 => {
             // CREATE - create file
