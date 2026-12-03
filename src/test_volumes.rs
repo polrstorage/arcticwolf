@@ -33,7 +33,7 @@
 
 use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -329,8 +329,96 @@ pub(crate) struct Flakey {
     drop: String,
     pub(crate) at: PathBuf,
     mounted: bool,
+    /// What takes its targets away should this process end without having
+    /// done so.
+    keeper: Keeper,
     /// Declared last: the loop device under the target, let go after it.
     _device: Loop,
+}
+
+/// What sees to the targets of a [`Flakey`] volume when the process that
+/// made them ends without taking them away, however it ends: a test that
+/// fails, a panic, a child killed with its parent (`setpriv --pdeathsig`),
+/// a timeout that kills the whole test binary. A process of its own, in
+/// a session of its own (a signal sent to the test's process group does
+/// not reach it), which waits for the other end of a pipe to close: the
+/// kernel closes it when the test's process is gone, whatever took it.
+/// Then it resumes each target of the volume, unmounts the filesystem
+/// (it shares the test's mount namespace, which lives on with it), and
+/// removes the targets.
+///
+/// Why resume: a device left suspended blocks whoever has something to
+/// write to it, as the unmount of its filesystem has, without end and
+/// beyond the reach of any signal, and the first to do so is the dying
+/// process itself, the last of its mount namespace. That is
+/// how one killed test once kept a whole mutation run from ending (its
+/// parent died of a mutant while it was between `dmsetup suspend` and
+/// `resume`; the harness had it there then, see [`Flakey::load`]). The
+/// harness no longer leaves a device suspended; this is for whatever
+/// else may.
+///
+/// The end of the pipe this process holds is the lowest-numbered
+/// descriptor the volume has, and its devices' descriptors are kept above
+/// it ([`Keeper::above`]): a process that dies closes its descriptors in
+/// the order of their numbers, so the keeper is told before the close of
+/// a device can block.
+struct Keeper {
+    alive: Option<OwnedFd>,
+    child: std::process::Child,
+}
+
+impl Keeper {
+    /// The keeper of the targets `owner` makes for the volume `base`,
+    /// whose filesystem is mounted at `at`.
+    fn start(owner: Owner, base: &str, at: &Path) -> Self {
+        const SCRIPT: &str = r#"read -r _
+names=$(dmsetup ls --noudevsync 2>/dev/null | cut -f1 | grep -e "$1")
+for name in $names; do dmsetup resume --noudevsync "$name"; done
+umount "$2" 2>/dev/null || umount -l "$2" 2>/dev/null
+for name in $names; do dmsetup remove --noudevsync --retry "$name"; done
+"#;
+        // Each target's name says when it was made, then who made it.
+        let names = format!(
+            "^{FLAKEY_PREFIX}[0-9]*-{}-{}-{}-{base}-[0-9]*$",
+            owner.namespace, owner.pid, owner.start
+        );
+        let (told, alive) = std::io::pipe().unwrap();
+        let child = Command::new("setsid")
+            .args(["sh", "-c", SCRIPT, "sh", &names])
+            .arg(at)
+            .env("DM_DISABLE_UDEV", "1")
+            .stdin(told)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("setsid sh (the keeper of a flakey volume): {e}"));
+        // The lowest number free, which is at most the one the other end
+        // had here until the keeper was started.
+        let lowest = rustix::io::fcntl_dupfd_cloexec(&alive, 0).unwrap();
+        assert!(lowest.as_raw_fd() < alive.as_raw_fd());
+        Self {
+            alive: Some(lowest),
+            child,
+        }
+    }
+
+    /// `device`, held by a descriptor numbered above the keeper's.
+    fn above(&self, device: fs::File) -> fs::File {
+        let floor = self.alive.as_ref().map_or(0, |alive| alive.as_raw_fd() + 1);
+        if device.as_raw_fd() >= floor {
+            return device;
+        }
+        fs::File::from(rustix::io::fcntl_dupfd_cloexec(&device, floor).unwrap())
+    }
+}
+
+impl Drop for Keeper {
+    /// The volume is gone, its targets with it, or about to be: the
+    /// keeper is told, finds what is left, and is waited for.
+    fn drop(&mut self) {
+        self.alive = None;
+        let _ = self.child.wait();
+    }
 }
 
 /// The names of the device-mapper devices tests make start so.
@@ -518,6 +606,9 @@ impl Flakey {
         );
         Self::control();
         Self::sweep();
+        let at = dir.join(name);
+        // Before any device of the volume is opened: see `Keeper`.
+        let keeper = Keeper::start(Owner::this(), name, &at);
         let image = dir.join(format!("{name}.img"));
         let size: u64 = 320 << 20;
         fs::File::create(&image).unwrap().set_len(size).unwrap();
@@ -537,7 +628,6 @@ impl Flakey {
         let sectors = size / 512;
         let allow = format!("0 {sectors} flakey {under} 0 180 0");
         let drop = format!("0 {sectors} flakey {under} 0 0 180 1 drop_writes");
-        let at = dir.join(name);
         fs::create_dir(&at).unwrap();
         let mut volume = Self {
             kind,
@@ -551,6 +641,7 @@ impl Flakey {
             drop,
             at,
             mounted: false,
+            keeper,
             _device: device,
         };
         volume.target();
@@ -599,6 +690,7 @@ impl Flakey {
         )
         .unwrap_or_else(|e| panic!("mknod {}: {e}", node.display()));
         let held = fs::File::open(&node).unwrap_or_else(|e| panic!("{}: {e}", node.display()));
+        let held = self.keeper.above(held);
         (self.name, self.node, self.held) = (name, node, Some(held));
     }
 
@@ -611,10 +703,18 @@ impl Flakey {
 
     /// Replace the table of the device with `table`, without freezing the
     /// filesystem (a freeze would write out what it holds).
+    ///
+    /// The table is staged (`load`) and put in place by one `resume`:
+    /// inside that one call the kernel suspends the device, swaps the
+    /// tables and resumes it (`do_resume`, drivers/md/dm-ioctl.c: "Suspend
+    /// if it isn't already suspended"). The device is never suspended
+    /// between two commands of this process, which may die between any
+    /// two (a test is killed with its parent). It used to be: `suspend`,
+    /// `load`, `resume`, and a test killed after the first left a device
+    /// that blocked its own exit for ever ([`Keeper`]).
     fn load(&self, table: &str) {
-        Self::dmsetup(&["suspend", "--nolockfs", &self.name]);
         Self::dmsetup(&["load", &self.name, "--table", table]);
-        Self::dmsetup(&["resume", &self.name]);
+        Self::dmsetup(&["resume", "--nolockfs", &self.name]);
     }
 
     fn mount(&mut self) {
@@ -750,6 +850,71 @@ mod tests {
     fn no_volume_is_made_in_the_shared_process() {
         let said = refused_here().expect("a volume was made in the shared process");
         assert!(said.contains("own mount namespace"), "{said}");
+    }
+
+    /// Set, in the child that
+    /// [`a_volume_whose_test_is_killed_is_resumed_and_taken_away`] kills,
+    /// to the file it says its target's name in.
+    const KILLED: &str = "ARCTICWOLF_TEST_KILLED_VOLUME";
+
+    volume_test! {
+    /// A test that is killed with a volume in its hands, its target
+    /// suspended, leaves nothing behind and nothing blocked: the keeper
+    /// resumes the target, unmounts its filesystem and takes it away.
+    /// (Without a keeper the child never ends: it is the last process of
+    /// its mount namespace, so its filesystem is unmounted as it goes, and
+    /// an unmount writes to the device, which waits for a suspended one
+    /// beyond the reach of the signal that killed the process.) The child
+    /// kills itself as `--pdeathsig` kills a test whose parent is gone:
+    /// SIGKILL, at a moment of its choosing.
+    fn a_volume_whose_test_is_killed_is_resumed_and_taken_away() {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(said) = std::env::var_os(KILLED) {
+            let base = tempfile::TempDir::with_prefix("killed-").unwrap();
+            let volume = Flakey::make("ext4", base.path(), "killed");
+            fs::write(volume.at.join("file"), b"not written out").unwrap();
+            Flakey::dmsetup(&["suspend", "--nolockfs", &volume.name]);
+            fs::write(said, &volume.name).unwrap();
+            let _ = rustix::process::kill_process(
+                rustix::process::getpid(),
+                rustix::process::Signal::KILL,
+            );
+            unreachable!("killed");
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let said = dir.path().join("target");
+        let (ended, has_ended) = std::sync::mpsc::channel();
+        let env_said = said.clone();
+        // On a thread of this test's name, which is how a child is told
+        // which test to run; and off this one, which is not to wait for
+        // ever for a child that cannot end.
+        let named = std::thread::Builder::new().name(crate::test_children::this_test());
+        named
+            .spawn(move || {
+                let setup = crate::test_children::Setup::MountNamespace;
+                let out = crate::test_children::run(setup, &[(KILLED, env_said.as_os_str())]);
+                let _ = ended.send(out.status);
+            })
+            .unwrap();
+        let status = has_ended.recv_timeout(std::time::Duration::from_secs(60));
+        let name = fs::read_to_string(&said).unwrap_or_default();
+        let Ok(status) = status else {
+            // Let the child go before saying so.
+            let _ = Flakey::try_dmsetup(&["resume", &name]);
+            panic!("the killed test never ended: it waits for its suspended target {name}");
+        };
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+        assert!(name.starts_with(FLAKEY_PREFIX), "the child made no target: {name:?}");
+        let mut there = true;
+        for _ in 0..100 {
+            there = Flakey::dmsetup(&["ls"]).lines().any(|line| line.starts_with(&name));
+            if !there {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!there, "{name} is still there");
+    }
     }
 
     volume_test! {
