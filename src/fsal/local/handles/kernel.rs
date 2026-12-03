@@ -13,7 +13,7 @@ use rustix::fs::{Mode, OFlags};
 use super::fh::{self, KernelFh};
 use super::volume::{self, Volume};
 use super::wire::{self, Export, HandleKey, MAX_KERNEL_LEN, TooLong};
-use super::{HOLD, HandleScheme, ObjectId, Pinned, Reached, Unopened, Within, startup};
+use super::{HOLD, HandleScheme, ObjectId, Pinned, Reached, Unopened, Within, journal, startup};
 use crate::fsal::handle::{FileHandle, HandleError};
 use crate::fsal::{Boundary, Requires};
 
@@ -263,6 +263,9 @@ pub(in crate::fsal::local) struct KernelHandles {
     /// The identity of the filesystem the root is on, which signatures
     /// cover.
     volume: Volume,
+    /// What to warn of where it could not be told that an ext4 has a
+    /// journal (`journal::required`).
+    journal_unchecked: Option<String>,
     /// The id of the mount the root is reached through.
     root_mount_id: i32,
     /// The root's handle.
@@ -310,6 +313,10 @@ impl KernelHandles {
                 root.display()
             )
         })?;
+        // An ext4 without a journal does not keep what the server answers:
+        // such an export is refused here (`journal`, the one place).
+        let journal_unchecked = journal::required(mount.as_fd(), &filesystem)
+            .map_err(|why| anyhow!("The export {} cannot be served: {why}", root.display()))?;
         let export = Export {
             uid: export_uid,
             volume: &volume.bytes,
@@ -324,6 +331,7 @@ impl KernelHandles {
             root_id,
             root_fh,
             volume,
+            journal_unchecked,
             root_mount_id,
             root_handle,
             #[cfg(test)]
@@ -525,7 +533,11 @@ impl HandleScheme for KernelHandles {
     }
 
     fn volume_warning(&self) -> Option<String> {
-        self.volume.warning()
+        let warnings: Vec<String> = [self.volume.warning(), self.journal_unchecked.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!warnings.is_empty()).then(|| warnings.join(" Also: "))
     }
 }
 

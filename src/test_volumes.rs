@@ -69,7 +69,7 @@ impl Loop {
     const CTL_GET_FREE: libc::Ioctl = 0x4c82;
     const LO_FLAGS_AUTOCLEAR: u32 = 4;
 
-    fn attach(image: &Path) -> Self {
+    pub(crate) fn attach(image: &Path) -> Self {
         let rw = || {
             let mut options = fs::OpenOptions::new();
             options.read(true).write(true);
@@ -161,6 +161,12 @@ impl Volume {
 
     /// A fresh `kind` filesystem in `dir`, named `name`, mounted.
     pub(crate) fn make(kind: &'static str, dir: &Path, name: &str) -> Self {
+        Self::make_with(kind, dir, name, &[])
+    }
+
+    /// [`make`](Self::make), with `mkfs` given to the filesystem's `mkfs`
+    /// besides.
+    pub(crate) fn make_with(kind: &'static str, dir: &Path, name: &str, mkfs: &[&str]) -> Self {
         assert_eq!(
             crate::test_children::alone_as(),
             Some(crate::test_children::Setup::MountNamespace),
@@ -177,7 +183,12 @@ impl Volume {
             "vfat" => &[],
             _ => &["-q", "-f"],
         };
-        Self::run(Command::new(format!("mkfs.{kind}")).args(quiet).arg(&image));
+        Self::run(
+            Command::new(format!("mkfs.{kind}"))
+                .args(quiet)
+                .args(mkfs)
+                .arg(&image),
+        );
         Self::of(kind, image, dir.join(name))
     }
 

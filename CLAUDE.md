@@ -411,9 +411,21 @@ is not the only check because it takes the export root's inode lock
 refused on a sticky root the caller does not own; for that reason the
 checks run with the daemon's own credentials. An export on a read-only
 mount makes no such file and takes no change; once it is mounted
-read-write again, the next change makes it. ext4 without a journal is not
-covered: a transaction cannot fail to start there, and only the syncs'
-own errors tell.
+read-write again, the next change makes it.
+
+An export on ext4 without a journal (`mkfs.ext4 -O ^has_journal`, or ext2
+mounted by the ext4 driver) is refused when it is made, at startup or when
+added, saying so: there is no transaction there for a sync to put on
+stable storage, so the syncs above do not keep what was answered (after a
+power cut a new link, FIFO or device answered made was gone, and link
+counts and times were not those answered), and the unnamed file cannot
+tell that the filesystem has stopped taking changes. The server reads it
+from `/sys/fs/ext4/<device>/journal_task` (`<none>` without a journal; a
+journal on another device counts as one), `<device>` from
+`/sys/dev/block/<major>:<minor>`: it needs neither the device's node nor
+its superblock. Where `/sys` does not say, it serves the export and warns
+on standard error that the check was not made
+(`src/fsal/local/handles/journal.rs`).
 
 After a device failure, even a passing one, the filesystem stays failed
 until it is mounted again: ext4 answers EROFS to every change, btrfs EROFS

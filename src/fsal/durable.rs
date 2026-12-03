@@ -266,7 +266,9 @@ pub(super) fn syncfs(file: &fs::File) -> io::Result<Answered> {
 ///
 /// Not covered: ext4 without a journal, where a transaction cannot fail to
 /// start (fs/ext4/ext4_jbd2.c, `ext4_journal_check_start`), so the canary
-/// says nothing there; the syncs' own errors are what tells.
+/// says nothing there. The local backend serves no export on one
+/// (`local::handles::journal`): its syncs do not keep there what is
+/// answered either.
 ///
 /// Run with the daemon's own credentials, as everything is but the one
 /// call that makes a new object (`local::handles::as_caller`): a confirm
