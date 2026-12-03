@@ -9,4 +9,36 @@ disallowed-methods = [
     { path = "libc::umask", reason = "the umask is set only by startup::clear_umask" },
     { path = "nix::sys::stat::umask", reason = "the umask is set only by startup::clear_umask", allow-invalid = true },
     { path = "rustix::process::umask", reason = "the umask is set only by startup::clear_umask" },
+    # A thread's identity is changed in one place, for one system call
+    # (`fsal::local::handles::as_caller`, which expects this lint), with
+    # the raw calls: the C library's change every thread of the process,
+    # and an identity left on a thread serves the next request as a
+    # client. `tests/test_architecture.rs` holds test code to it.
+    { path = "libc::syscall", reason = "raw system calls are made in fsal::local::handles::as_caller only" },
+    { path = "libc::setuid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::seteuid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::setreuid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::setresuid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::setfsuid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::setgid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::setegid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::setregid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::setresgid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::setfsgid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::setgroups", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "libc::initgroups", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "nix::unistd::setuid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "nix::unistd::seteuid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "nix::unistd::setresuid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "nix::unistd::setfsuid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "nix::unistd::setgid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "nix::unistd::setegid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "nix::unistd::setresgid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "nix::unistd::setfsgid", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "nix::unistd::setgroups", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    { path = "nix::unistd::initgroups", reason = "an identity is put on a thread by fsal::local::handles::as_caller only" },
+    # A request must not be able to take the daemon down. The one
+    # exception expects this lint and says why: a thread that could not
+    # take the daemon's identity back after acting as a client.
+    { path = "std::process::abort", reason = "a request must not take the daemon down; the one exception is in fsal::local::handles::as_caller" },
 ]

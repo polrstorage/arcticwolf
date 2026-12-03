@@ -66,7 +66,12 @@ async fn metrics_counts_admin_commands_and_per_export_io() {
     // create + write + read on /data (uid 1) → 3 requests, 11 bytes each way.
     let root = fs.root_handle_for("/data").expect("/data root handle");
     let file = fs
-        .create(&root, &checked_entry("probe.bin"), 0o644, None)
+        .create(
+            &root,
+            &checked_entry("probe.bin"),
+            0o644,
+            &arcticwolf::fsal::Caller::DAEMON,
+        )
         .await
         .expect("create probe file");
     let written = fs

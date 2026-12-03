@@ -1,17 +1,19 @@
 //! POSIX permission checks for NFS procedures (RFC 1813 §4.4).
 //!
-//! The server runs every backend operation as its own process identity, so
-//! the kernel never sees the NFS caller. These helpers reproduce the
+//! The server runs its backend operations as its own process identity,
+//! but the one call that makes a new object, which the local backend
+//! makes as the caller (`crate::fsal::Caller`): for everything else the
+//! kernel never sees the NFS caller. These helpers reproduce the
 //! `generic_permission()` rules in user space against the attributes the
 //! FSAL reports: owner / group / other mode bits, supplementary groups and
 //! the uid 0 bypass. Each NFS handler calls them on entry via
 //! [`super::access_check`], before touching the filesystem.
 //!
 //! This is check-then-act: a concurrent chmod between the check and the
-//! backend call is not caught. User-space NFS servers (unfs3, Ganesha's
-//! VFS FSAL without `setfsuid`) share that window; `setfsuid(2)` is not an
-//! option here because it is per-thread and tokio tasks migrate between
-//! threads.
+//! backend call is not caught, except by the creating procedures, where
+//! the kernel checks the caller again as the object is made. The other
+//! procedures can follow: an identity is per thread, and a backend call
+//! stays on one blocking thread from start to end.
 //!
 //! Mode bits only mean something on an object of the kind the procedure is
 //! for: a symbolic link's own mode is 0777, whoever it belongs to. So the
@@ -276,10 +278,13 @@ pub fn check_setattr(
 //
 // nfsd has both from the kernel: it acts as the caller, its fsgid and
 // supplementary groups the credential's, and with CAP_FSETID dropped for
-// anyone but uid 0 (`nfsd_setuser`, fs/nfsd/auth.c). This server acts as
-// root, which the kernel lets keep the bit, so the rule is asked here, of
-// the caller as the export's squash leaves it: the superuser keeps the
-// bit, as nfsd's uid 0 does with its CAP_FSETID.
+// anyone but uid 0 (`nfsd_setuser`, fs/nfsd/auth.c). This server changes
+// a mode as root, which the kernel lets keep the bit, so the rule is
+// asked here, of the caller as the export's squash leaves it: the
+// superuser keeps the bit, as nfsd's uid 0 does with its CAP_FSETID. A
+// new object it makes as the caller (`crate::fsal::Caller`), so there the
+// kernel applies the second rule itself; `mode_for_new` asks it as well,
+// to the same answer, and is kept until the first is the kernel's too.
 
 /// The set-gid bit of `mode`.
 const SETGID: u32 = 0o2000;

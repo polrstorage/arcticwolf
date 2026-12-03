@@ -72,8 +72,7 @@ pub async fn handle_create(
 
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
-    // order. The attributes double as the pre-op view for ownership
-    // inheritance.
+    // order.
     let dir_before = match super::access_check::require(
         filesystem,
         &args.where_dir.0,
@@ -92,11 +91,10 @@ pub async fn handle_create(
         }
     };
 
-    // The backend hands the new object to the caller itself, through the
-    // descriptor it created it with, so nothing a concurrent rename swaps
-    // into the directory meanwhile can be handed over by mistake.
-    let owner =
-        super::access_check::owner_for_new(filesystem, &args.where_dir.0, &dir_before, cred);
+    // The backend makes the new object as the caller: it is the caller's
+    // from the moment it exists, and the filesystem's own rules are
+    // applied to the caller, whatever the gate above let through.
+    let made_as = super::access_check::caller_for_new(filesystem, &args.where_dir.0, cred);
     let created = match how {
         CreateHow::Unchecked(sent) | CreateHow::Guarded(sent) => {
             let mode = super::access_check::mode_for_new(
@@ -107,14 +105,14 @@ pub async fn handle_create(
                 &sent,
             );
             filesystem
-                .create(&args.where_dir.0, &filename, mode, Some(owner))
+                .create(&args.where_dir.0, &filename, mode, &made_as)
                 .await
         }
         // EXCLUSIVE stores the verifier in the file's times, so a
         // retransmit with the same verifier finds its file and succeeds.
         CreateHow::Exclusive(verifier) => {
             filesystem
-                .create_exclusive(&args.where_dir.0, &filename, Some(owner), verifier)
+                .create_exclusive(&args.where_dir.0, &filename, &made_as, verifier)
                 .await
         }
     };

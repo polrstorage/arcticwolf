@@ -268,9 +268,10 @@ pub(super) fn syncfs(file: &fs::File) -> io::Result<Answered> {
 /// start (fs/ext4/ext4_jbd2.c, `ext4_journal_check_start`), so the canary
 /// says nothing there; the syncs' own errors are what tells.
 ///
-/// Run with the daemon's own credentials: a confirm under a client's
-/// (creating as the caller, planned) would be refused the witness on a
-/// sticky export root the client does not own (EPERM, measured; the test
+/// Run with the daemon's own credentials, as everything is but the one
+/// call that makes a new object (`local::handles::as_caller`): a confirm
+/// under a client's would be refused the witness on a sticky export root
+/// the client does not own (EPERM, measured; the test
 /// `the_witness_is_refused_on_a_sticky_root_to_one_without_cap_fowner`).
 pub struct Canary {
     /// The export root, to make the canary in and to ask the witness of:
@@ -666,7 +667,7 @@ mod tests {
             .unwrap();
             let root = export.root_file_handle();
             let refused = export
-                .create(&root, &checked_entry("before"), 0o644, None)
+                .create(&root, &checked_entry("before"), 0o644, &crate::fsal::Caller::DAEMON)
                 .await
                 .unwrap_err();
             assert!(super::not_synced(&refused).is_none(), "{refused:#}");
@@ -701,7 +702,7 @@ mod tests {
             let _ = Command::new("umount").arg(&second).status();
             run(&["-o", "remount,rw,bind", at_s]);
             let made = export
-                .create(&root, &checked_entry("after"), 0o644, None)
+                .create(&root, &checked_entry("after"), 0o644, &crate::fsal::Caller::DAEMON)
                 .await;
             assert!(made.is_ok(), "{:#}", made.err().unwrap());
             assert!(inner.join("after").exists());

@@ -868,10 +868,10 @@ impl Filesystem for MultiExportFilesystem {
         dir_handle: &FileHandle,
         name: &EntryName,
         mode: u32,
-        owner: Option<super::Owner>,
+        made_as: &super::Caller,
     ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
-        let r = inner.create(dir_handle, name, mode, owner).await;
+        let r = inner.create(dir_handle, name, mode, made_as).await;
         metrics.record_result(&r);
         r
     }
@@ -880,12 +880,12 @@ impl Filesystem for MultiExportFilesystem {
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
-        owner: Option<super::Owner>,
+        made_as: &super::Caller,
         verifier: [u8; 8],
     ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner
-            .create_exclusive(dir_handle, name, owner, verifier)
+            .create_exclusive(dir_handle, name, made_as, verifier)
             .await;
         metrics.record_result(&r);
         r
@@ -903,10 +903,10 @@ impl Filesystem for MultiExportFilesystem {
         dir_handle: &FileHandle,
         name: &EntryName,
         mode: u32,
-        owner: Option<super::Owner>,
+        made_as: &super::Caller,
     ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
-        let r = inner.mkdir(dir_handle, name, mode, owner).await;
+        let r = inner.mkdir(dir_handle, name, mode, made_as).await;
         metrics.record_result(&r);
         r
     }
@@ -944,10 +944,10 @@ impl Filesystem for MultiExportFilesystem {
         dir_handle: &FileHandle,
         name: &EntryName,
         target: &str,
-        owner: Option<super::Owner>,
+        made_as: &super::Caller,
     ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
-        let r = inner.symlink(dir_handle, name, target, owner).await;
+        let r = inner.symlink(dir_handle, name, target, made_as).await;
         metrics.record_result(&r);
         r
     }
@@ -986,11 +986,11 @@ impl Filesystem for MultiExportFilesystem {
         file_type: FileType,
         mode: u32,
         rdev: (u32, u32),
-        owner: Option<super::Owner>,
+        made_as: &super::Caller,
     ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
         let r = inner
-            .mknod(dir_handle, name, file_type, mode, rdev, owner)
+            .mknod(dir_handle, name, file_type, mode, rdev, made_as)
             .await;
         metrics.record_result(&r);
         r
@@ -1182,7 +1182,7 @@ mod tests {
             .await
             .unwrap();
         router
-            .mkdir(&outer_root, &inner, 0o755, None)
+            .mkdir(&outer_root, &inner, 0o755, &crate::fsal::Caller::DAEMON)
             .await
             .unwrap();
 

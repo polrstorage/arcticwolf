@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use super::handle::{HandleError, Unusable};
 use super::name::{EntryName, LookupName};
 use super::{
-    DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType,
-    Filesystem, FsStats, Owner, ReadRange, SetAttributes, SquashPolicy, WriteAt,
+    Caller, DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType,
+    Filesystem, FsStats, ReadRange, SetAttributes, SquashPolicy, WriteAt,
 };
 
 /// One operation of [`Filesystem`].
@@ -234,22 +234,22 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         dir_handle: &FileHandle,
         name: &EntryName,
         mode: u32,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         self.check(Op::Create)?;
-        self.inner.create(dir_handle, name, mode, owner).await
+        self.inner.create(dir_handle, name, mode, made_as).await
     }
 
     async fn create_exclusive(
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
-        owner: Option<Owner>,
+        made_as: &Caller,
         verifier: [u8; 8],
     ) -> Result<Durable<FileHandle>> {
         self.check(Op::CreateExclusive)?;
         self.inner
-            .create_exclusive(dir_handle, name, owner, verifier)
+            .create_exclusive(dir_handle, name, made_as, verifier)
             .await
     }
 
@@ -263,10 +263,10 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         dir_handle: &FileHandle,
         name: &EntryName,
         mode: u32,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         self.check(Op::Mkdir)?;
-        self.inner.mkdir(dir_handle, name, mode, owner).await
+        self.inner.mkdir(dir_handle, name, mode, made_as).await
     }
 
     async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
@@ -292,10 +292,10 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         dir_handle: &FileHandle,
         name: &EntryName,
         target: &str,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         self.check(Op::Symlink)?;
-        self.inner.symlink(dir_handle, name, target, owner).await
+        self.inner.symlink(dir_handle, name, target, made_as).await
     }
 
     async fn readlink(&self, handle: &FileHandle) -> Result<String> {
@@ -325,11 +325,11 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         file_type: FileType,
         mode: u32,
         rdev: (u32, u32),
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         self.check(Op::Mknod)?;
         self.inner
-            .mknod(dir_handle, name, file_type, mode, rdev, owner)
+            .mknod(dir_handle, name, file_type, mode, rdev, made_as)
             .await
     }
 

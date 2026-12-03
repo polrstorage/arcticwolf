@@ -29,7 +29,7 @@
 // whatever the export allows.
 
 use crate::fsal::{
-    Durable, EntryName, ExportRegistry, FileAttributes, FileHandle, LookupName, NfsBackend, Owner,
+    Caller, Durable, EntryName, ExportRegistry, FileAttributes, FileHandle, LookupName, NfsBackend,
     Requires, SetAttributes,
 };
 use crate::protocol::v3::nfs::nfsstat3;
@@ -212,27 +212,32 @@ pub async fn require_read(
     Ok(attrs)
 }
 
-/// Owner for an object the caller is about to create.
+/// Who an object the caller is about to create is made as: the caller, as
+/// the export of `dir_handle` leaves it ([`identity_for`]), with its
+/// supplementary groups.
 ///
-/// The daemon creates everything as its own uid, so CREATE / MKDIR /
-/// SYMLINK / MKNOD pass this to the backend, which applies it to the new
-/// object through the descriptor it created it with — the way the kernel
-/// would have assigned ownership had the caller run `open(2)` locally. It
-/// is the squashed caller identity; a set-gid parent directory passes its
-/// gid on instead of the caller's primary gid, as `mkdir(2)` does.
-pub fn owner_for_new(
+/// CREATE, MKDIR, SYMLINK and MKNOD pass this to the backend, which makes
+/// the object as that caller (`crate::fsal::Caller`), the way nfsd makes
+/// it under the credentials `fh_verify` put on its thread
+/// (fs/nfsd/auth.c, `nfsd_setuser`). The object is then the caller's from
+/// the moment it exists, and what the filesystem decides for a new object
+/// it decides for the caller: the group of a set-gid directory, its
+/// set-gid bit for a directory made in it, quota. Nobody is given the
+/// object after.
+///
+/// The gates of this module are asked first, and answer what they
+/// answered before; the backend's call, made as the caller, is the
+/// second check, and the last word: nfsd's `nfsd_create_locked` does the
+/// same two (`nfsd_permission`, then `vfs_create` as the caller). Where
+/// only the filesystem refuses (an ACL on the directory; a mode changed
+/// since the gate looked), the handler answers by its error.
+pub fn caller_for_new(
     backend: &dyn NfsBackend,
     dir_handle: &FileHandle,
-    dir_attrs: &FileAttributes,
     cred: &Credentials,
-) -> Owner {
+) -> Caller {
     let who = identity_for(backend, dir_handle, cred);
-    let gid = if dir_attrs.mode & 0o2000 != 0 {
-        dir_attrs.gid
-    } else {
-        who.gid
-    };
-    Owner { uid: who.uid, gid }
+    Caller::client(who.uid, who.gid, who.gids)
 }
 
 /// Mode for an object the caller is about to create (CREATE UNCHECKED and
@@ -272,7 +277,9 @@ pub fn mode_for_new(
 ///   been set by file creation");
 /// - a uid or gid only when the caller is the superuser, once the
 ///   export's squash is applied ("Setting uid/gid works only for root");
-///   anyone else's new object is theirs, with the group of `owner_for_new`;
+///   anyone else's new object is theirs, with the group it was made with
+///   ([`caller_for_new`]). This is the one change of owner a creating
+///   procedure makes;
 /// - the size and the times, as a SETATTR of the new object would set
 ///   them: with the same rules (`perm::check_setattr`, no guard) and the
 ///   same backend call. The caller owns what it just made, so the rules
@@ -903,16 +910,21 @@ mod tests {
         assert_eq!(link.ftype, crate::fsal::FileType::SymbolicLink);
     }
 
+    /// A new object is made as the caller the export's squash leaves, with
+    /// its groups: its owner the caller's uid, its group the caller's gid,
+    /// or the directory's where that is set-gid, which the filesystem
+    /// decides, not this module.
     #[tokio::test]
-    async fn new_objects_get_the_caller_owner_and_inherit_a_setgid_group() {
+    async fn new_objects_are_made_as_the_caller_and_inherit_a_setgid_group() {
         if unsafe { libc::geteuid() } != 0 {
-            eprintln!("skipping: needs root to chown to another uid");
+            eprintln!("skipping: needs root to act as another uid");
             return;
         }
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let data = TempDir::new().unwrap();
+        std::fs::set_permissions(data.path(), PermissionsExt::from_mode(0o777)).unwrap();
         std::fs::create_dir(data.path().join("sgid")).unwrap();
-        std::fs::set_permissions(data.path().join("sgid"), PermissionsExt::from_mode(0o2775))
+        std::fs::set_permissions(data.path().join("sgid"), PermissionsExt::from_mode(0o2777))
             .unwrap();
         let c = std::ffi::CString::new(data.path().join("sgid").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::chown(c.as_ptr(), 0, 4242) }, 0);
@@ -922,7 +934,7 @@ mod tests {
                 "/data",
                 1,
                 data.path().to_path_buf(),
-                Squash::None,
+                Squash::Root,
             )],
             crate::fsal::HandleKey::for_test(),
         )
@@ -931,21 +943,24 @@ mod tests {
         let cred = Credentials::Sys {
             uid: 1000,
             gid: 100,
-            gids: vec![],
+            gids: vec![24, 0],
         };
         use crate::fsal::Filesystem;
 
-        let root_attrs = router.getattr(&root_h).await.unwrap();
-        let owner = owner_for_new(&router, &root_h, &root_attrs, &cred);
+        // The caller as sent, a 0 among its groups squashed (the export's
+        // anonymous ids are 4000 and 4001); root, squashed; no credential.
+        let made_as = caller_for_new(&router, &root_h, &cred);
+        assert_eq!(made_as, Caller::client(1000, 100, vec![24, 4001]));
         assert_eq!(
-            owner,
-            Owner {
-                uid: 1000,
-                gid: 100
-            }
+            caller_for_new(&router, &root_h, &Credentials::root()),
+            Caller::client(4000, 4001, Vec::new())
+        );
+        assert_eq!(
+            caller_for_new(&router, &root_h, &Credentials::Anonymous),
+            Caller::client(4000, 4001, Vec::new())
         );
         router
-            .create(&root_h, &checked_entry("plain"), 0o644, Some(owner))
+            .create(&root_h, &checked_entry("plain"), 0o644, &made_as)
             .await
             .unwrap();
         let m = std::fs::metadata(data.path().join("plain")).unwrap();
@@ -955,17 +970,9 @@ mod tests {
             .lookup(&root_h, &checked_lookup("sgid"))
             .await
             .unwrap();
-        let sgid_attrs = router.getattr(&sgid_h).await.unwrap();
-        let owner = owner_for_new(&router, &sgid_h, &sgid_attrs, &cred);
-        assert_eq!(
-            owner,
-            Owner {
-                uid: 1000,
-                gid: 4242
-            }
-        );
+        assert_eq!(caller_for_new(&router, &sgid_h, &cred), made_as);
         router
-            .create(&sgid_h, &checked_entry("inherits"), 0o644, Some(owner))
+            .create(&sgid_h, &checked_entry("inherits"), 0o644, &made_as)
             .await
             .unwrap();
         let m = std::fs::metadata(data.path().join("sgid/inherits")).unwrap();

@@ -37,7 +37,7 @@ use rustix::fs::AtFlags;
 use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
-    Applied, DirEntry, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats, Owner,
+    Applied, Caller, DirEntry, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats,
     ReadRange, Requires, SetAttributes, Synced, WriteAt,
     durable::{Canary, NotSynced},
 };
@@ -185,11 +185,23 @@ impl LocalFilesystem {
             .map_err(unopened)
             .with_context(|| format!("Failed to open root path: {:?}", root_path))?;
 
+        // Every new object is made as the caller that asked for it, with
+        // that caller's identity on the thread that makes it
+        // (`handles::as_caller`). A server that cannot put one on, or that
+        // would keep its own privileges under it, would make everything as
+        // itself, or fail every creating request: so it is tried here, on
+        // this thread, and such a server does not serve the export.
+        handles::as_caller::check()
+            .with_context(|| format!("The export {} cannot be served", root_path.display()))?;
+
         // Opening a file for I/O, setting a mode or times and making a
         // hard link go through `/proc/self/fd` (see `handles::proc_fd`). Where that does
         // not lead to the object, those would not work, and the statuses a
         // client got would not say why: so the export root is tried here,
-        // and a daemon without `/proc` does not start.
+        // and a daemon without `/proc` does not start. After the check
+        // above, which has made the process as it will be once it has
+        // served a creating request (no longer dumpable: its `/proc`
+        // entries are root's), so this shows the root still opens then.
         calls::check_proc(&root).with_context(|| {
             format!(
                 "The local backend needs /proc: it reads, writes, sets the mode and times of and links \
@@ -525,21 +537,22 @@ impl Filesystem for LocalFilesystem {
         dir_handle: &FileHandle,
         name: &EntryName,
         mode: u32,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
+        let made_as = made_as.clone();
 
         // O_EXCL turns an existing entry into an error instead of
-        // truncating it, so the caller can tell a file it just made (and
-        // may hand to the client) from one that was already there. The
-        // handle is that of the object the creating open holds.
+        // truncating it, so the caller can tell a file it just made from
+        // one that was already there. The handle is that of the object
+        // the creating open holds.
         // The new file, then its directory, as nfsd commits them
-        // (`nfsd_create_setattr`): the file with its owner and mode, set
-        // after it was made, and the entry that names it.
+        // (`nfsd_create_setattr`): the file with its owner and mode,
+        // which it was made with, and the entry that names it.
         let made = blocking(move || {
-            let made = at(calls::create(&dir, &name, mode, owner), &name)?;
+            let made = at(calls::create(&dir, &name, mode, &made_as), &name)?;
             let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("CREATE: {:?} in {} mode={:o}", name, dir.id(), mode);
@@ -556,7 +569,7 @@ impl Filesystem for LocalFilesystem {
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
-        owner: Option<Owner>,
+        made_as: &Caller,
         verifier: [u8; 8],
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
@@ -564,8 +577,10 @@ impl Filesystem for LocalFilesystem {
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
 
         let times = verifier_times(verifier);
+        let made_as = made_as.clone();
         let made = blocking(move || {
-            let held = match at(calls::create_exclusive(&dir, &name, owner, times), &name)? {
+            let made = calls::create_exclusive(&dir, &name, &made_as, times);
+            let held = match at(made, &name)? {
                 Exclusive::Made(made) => {
                     let new = handles.reached(made)?;
                     created(&*handles, &dir, &name, &new);
@@ -615,21 +630,22 @@ impl Filesystem for LocalFilesystem {
         dir_handle: &FileHandle,
         name: &EntryName,
         mode: u32,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
+        let made_as = made_as.clone();
 
-        // Owner and mode go through a descriptor of the directory just
-        // made, so a concurrent rename cannot point them at something
-        // else; the handle is that of the directory it holds.
+        // The directory is made with its mode, as its caller, and held
+        // by a descriptor taken of it then: the handle is that of the
+        // directory it holds.
         let made = blocking(move || {
-            let made = at(calls::make_directory(&dir, &name, mode, owner), &name)?;
+            let made = at(calls::make_directory(&dir, &name, mode, &made_as), &name)?;
             let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("MKDIR: {:?} in {} mode={:o}", name, dir.id(), mode);
-            // The new directory with its owner, then the one it is in.
+            // The new directory, then the one it is in.
             let synced = calls::sync(&canary, &[Sync::Itself(&new), Sync::Itself(&dir)]);
             durable(handles.handle(&new)?, synced, || {
                 format!("MKDIR in {}", dir.id())
@@ -719,7 +735,7 @@ impl Filesystem for LocalFilesystem {
         dir_handle: &FileHandle,
         name: &EntryName,
         target: &str,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
@@ -729,8 +745,9 @@ impl Filesystem for LocalFilesystem {
         // `AlreadyExists` and is left as it is. The text is stored as it
         // is given: it is no name, and nothing here follows it.
         let text = target.to_string();
+        let made_as = made_as.clone();
         let made = blocking(move || {
-            let made = at(calls::make_symlink(&dir, &name, &text, owner), &name)?;
+            let made = at(calls::make_symlink(&dir, &name, &text, &made_as), &name)?;
             let new = handles.reached(made)?;
             created(&*handles, &dir, &name, &new);
             debug!("SYMLINK: {:?} in {} -> {}", name, dir.id(), text);
@@ -865,11 +882,12 @@ impl Filesystem for LocalFilesystem {
         file_type: FileType,
         mode: u32,
         rdev: (u32, u32),
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
         let dir = self.pin(dir_handle, Requires::Directory).await?;
         let (handles, name) = (self.scheme(), name.clone());
+        let made_as = made_as.clone();
 
         debug!(
             "MKNOD: {:?} in {} type={:?} mode={:o} rdev=({}, {})",
@@ -905,11 +923,11 @@ impl Filesystem for LocalFilesystem {
                     return Err(anyhow!("Invalid file type for MKNOD: {:?}", file_type));
                 }
             };
-            if let Err(error) = calls::make_node(&dir, &name, kind, mode, dev) {
+            if let Err(error) = calls::make_node(&dir, &name, kind, mode, dev, &made_as) {
                 let said = format!("{failed}: {error}");
                 return Err(anyhow::Error::from(error).context(said));
             }
-            let node = calls::hold_node(&dir, &name, file_type, mode, owner)?;
+            let node = calls::hold_node(&dir, &name, file_type, &made_as)?;
             let new = handles.reached(node)?;
             created(&*handles, &dir, &name, &new);
             // A node cannot be opened to be synced: its filesystem is,
@@ -1264,11 +1282,21 @@ mod tests {
         let (fs, temp_dir) = create_test_fs();
         let root = fs.root_file_handle();
         let file = fs
-            .create(&root, &checked_entry("owned"), 0o644, None)
+            .create(
+                &root,
+                &checked_entry("owned"),
+                0o644,
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .unwrap();
         let link = fs
-            .symlink(&root, &checked_entry("link"), "owned", None)
+            .symlink(
+                &root,
+                &checked_entry("link"),
+                "owned",
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .unwrap();
 
@@ -1316,7 +1344,12 @@ mod tests {
         let (fs, temp_dir) = create_test_fs();
         let root = fs.root_file_handle();
         let file = fs
-            .create(&root, &checked_entry("gone"), 0o644, None)
+            .create(
+                &root,
+                &checked_entry("gone"),
+                0o644,
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .unwrap();
         std::fs::remove_file(temp_dir.path().join("gone")).unwrap();
@@ -1344,7 +1377,12 @@ mod tests {
         std::fs::set_permissions(&taken, fs::Permissions::from_mode(0o644)).unwrap();
 
         let err = fs
-            .create(&root, &checked_entry("taken"), 0o600, None)
+            .create(
+                &root,
+                &checked_entry("taken"),
+                0o600,
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .unwrap_err();
         assert_eq!(
@@ -1363,7 +1401,12 @@ mod tests {
 
         // Create a file
         let file_handle = fs
-            .create(&root, &checked_entry("test.txt"), 0o644, None)
+            .create(
+                &root,
+                &checked_entry("test.txt"),
+                0o644,
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .expect("Failed to create file");
 
@@ -1395,7 +1438,12 @@ mod tests {
 
         // Create file
         let file_handle = fs
-            .create(&root, &checked_entry("data.txt"), 0o644, None)
+            .create(
+                &root,
+                &checked_entry("data.txt"),
+                0o644,
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .expect("Failed to create file");
 
@@ -1429,7 +1477,12 @@ mod tests {
 
         // Create directory
         let dir_handle = fs
-            .mkdir(&root, &checked_entry("subdir"), 0o755, None)
+            .mkdir(
+                &root,
+                &checked_entry("subdir"),
+                0o755,
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .expect("Failed to create directory");
 
@@ -1456,18 +1509,33 @@ mod tests {
 
         // Create nested directory structure
         let dir1 = fs
-            .mkdir(&root, &checked_entry("dir1"), 0o755, None)
+            .mkdir(
+                &root,
+                &checked_entry("dir1"),
+                0o755,
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .expect("Failed to create dir1");
 
         let dir2 = fs
-            .mkdir(&dir1, &checked_entry("dir2"), 0o755, None)
+            .mkdir(
+                &dir1,
+                &checked_entry("dir2"),
+                0o755,
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .expect("Failed to create dir2");
 
         // Create file in nested directory
         let file = fs
-            .create(&dir2, &checked_entry("nested.txt"), 0o644, None)
+            .create(
+                &dir2,
+                &checked_entry("nested.txt"),
+                0o644,
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .expect("Failed to create nested file");
 
@@ -1489,9 +1557,14 @@ mod tests {
         let root = fs.root_file_handle();
 
         // Create and remove file
-        fs.create(&root, &checked_entry("temp.txt"), 0o644, None)
-            .await
-            .expect("Failed to create file");
+        fs.create(
+            &root,
+            &checked_entry("temp.txt"),
+            0o644,
+            &crate::fsal::Caller::DAEMON,
+        )
+        .await
+        .expect("Failed to create file");
 
         fs.remove(&root, &checked_entry("temp.txt"))
             .await
@@ -1508,9 +1581,14 @@ mod tests {
         let root = fs.root_file_handle();
 
         // Create and remove directory
-        fs.mkdir(&root, &checked_entry("tempdir"), 0o755, None)
-            .await
-            .expect("Failed to create directory");
+        fs.mkdir(
+            &root,
+            &checked_entry("tempdir"),
+            0o755,
+            &crate::fsal::Caller::DAEMON,
+        )
+        .await
+        .expect("Failed to create directory");
 
         fs.rmdir(&root, &checked_entry("tempdir"))
             .await
@@ -1592,9 +1670,14 @@ mod tests {
         let names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["inside"]);
         assert!(fs.lookup(&parent, &checked_lookup("secret")).await.is_err());
-        fs.create(&parent, &checked_entry("planted"), 0o644, None)
-            .await
-            .unwrap();
+        fs.create(
+            &parent,
+            &checked_entry("planted"),
+            0o644,
+            &crate::fsal::Caller::DAEMON,
+        )
+        .await
+        .unwrap();
         assert!(base.path().join("export-was/planted").exists());
         assert!(!path.join("planted").exists());
         assert!(!base.path().join("planted").exists());
@@ -1613,14 +1696,28 @@ mod tests {
         for (index, kind) in kinds.into_iter().enumerate() {
             let name = format!("node-{index}");
             let node = fs
-                .mknod(&root, &checked_entry(&name), kind, 0o600, (1, 3), None)
+                .mknod(
+                    &root,
+                    &checked_entry(&name),
+                    kind,
+                    0o600,
+                    (1, 3),
+                    &crate::fsal::Caller::DAEMON,
+                )
                 .await;
             let attributes = fs.getattr(&node.unwrap()).await.unwrap();
             assert_eq!(attributes.ftype, kind, "{name}");
         }
         let socket = FileType::Socket;
         let error = fs
-            .mknod(&root, &checked_entry("socket"), socket, 0o600, (0, 0), None)
+            .mknod(
+                &root,
+                &checked_entry("socket"),
+                socket,
+                0o600,
+                (0, 0),
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1634,7 +1731,7 @@ mod tests {
                 FileType::RegularFile,
                 0o600,
                 (0, 0),
-                None,
+                &crate::fsal::Caller::DAEMON,
             )
             .await
             .unwrap_err();
@@ -1692,9 +1789,14 @@ mod tests {
         let root = fs.root_file_handle();
 
         // Create file
-        fs.create(&root, &checked_entry("file.txt"), 0o644, None)
-            .await
-            .expect("Failed to create file");
+        fs.create(
+            &root,
+            &checked_entry("file.txt"),
+            0o644,
+            &crate::fsal::Caller::DAEMON,
+        )
+        .await
+        .expect("Failed to create file");
 
         // Lookup multiple times should return same handle
         let handle1 = fs
@@ -1724,49 +1826,147 @@ mod tests {
         assert_eq!(attrs.size, "/nowhere".len() as u64);
     }
 
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// Each creating call makes its object its caller's, in the caller's
+    /// group, and with the mode asked for, set-id bits included: the
+    /// moment it exists (what a test sees between the making and the
+    /// first sync, `calls::between`), and when the call has answered.
+    /// Nothing is given to anyone after.
+    /// In a process of its own: what is done between is the process's.
+    fn every_new_object_is_its_callers_from_the_moment_it_exists(_alone) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (fs, temp_dir) = create_test_fs();
+            std::fs::set_permissions(temp_dir.path(), PermissionsExt::from_mode(0o777)).unwrap();
+            let root = fs.root_file_handle();
+            let made_as = &Caller::client(1000, 1001, vec![1002]);
+
+            // What every entry of the export is, each time an object has just
+            // been made (and again before each first sync).
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (dir, noted) = (temp_dir.path().to_path_buf(), Arc::clone(&seen));
+            handles::calls::between::set(Some(Box::new(move || {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+                    let name = entry.file_name().into_string().unwrap();
+                    let is = (meta.uid(), meta.gid(), meta.mode() & 0o7777);
+                    noted.lock().unwrap().push((name, is));
+                }
+            })));
+            fs.create(&root, &checked_entry("f"), 0o6755, made_as)
+                .await
+                .unwrap();
+            fs.create_exclusive(&root, &checked_entry("x"), made_as, [3; 8])
+                .await
+                .unwrap();
+            fs.mkdir(&root, &checked_entry("d"), 0o2750, made_as)
+                .await
+                .unwrap();
+            fs.symlink(&root, &checked_entry("l"), "f", made_as)
+                .await
+                .unwrap();
+            let fifo = FileType::NamedPipe;
+            fs.mknod(&root, &checked_entry("p"), fifo, 0o4600, (0, 0), made_as)
+                .await
+                .unwrap();
+            handles::calls::between::set(None);
+
+            // The directory's set-id bits are dropped by mkdir(2) itself, as
+            // they are for nfsd: a directory is set-gid only by a set-gid
+            // parent (fs/namei.c, `vfs_mkdir`; fs/inode.c, `inode_init_owner`).
+            let wanted = [
+                ("f", 0o6755),
+                ("x", 0),
+                ("d", 0o750),
+                ("l", 0o777),
+                ("p", 0o4600),
+            ];
+            let seen = seen.lock().unwrap();
+            for (name, mode) in wanted {
+                let every: Vec<_> = seen.iter().filter(|(seen, _)| seen == name).collect();
+                // When it was made, and before its first sync, at the least.
+                assert!(every.len() >= 2, "{name}: {seen:?}");
+                for (_, is) in every {
+                    assert_eq!(*is, (1000, 1001, mode), "{name}, when seen");
+                }
+                let meta = std::fs::symlink_metadata(temp_dir.path().join(name)).unwrap();
+                let is = (meta.uid(), meta.gid(), meta.mode() & 0o7777);
+                assert_eq!(is, (1000, 1001, mode), "{name}");
+            }
+
+        });
+    }
+    }
+
+    /// The filesystem judges the caller, whatever was checked before the
+    /// backend was asked: in a directory the caller may not write, each
+    /// creating call is refused as access denied (`PermissionDenied`,
+    /// EACCES and not EPERM) and nothing is made; a device is refused to
+    /// anyone but the superuser, as not permitted (EPERM). In a directory
+    /// the caller may write and search but not read, the object is made,
+    /// and synced: the syncs open the directory as the server.
     #[tokio::test]
-    async fn test_create_sets_owner_through_the_descriptor() {
+    async fn the_filesystem_refuses_a_caller_what_it_would_refuse_a_process() {
         if !running_as_root() {
-            eprintln!("skipping: needs root to chown to another uid");
+            eprintln!("skipping: needs root to act as another uid");
             return;
         }
         let (fs, temp_dir) = create_test_fs();
+        std::fs::set_permissions(temp_dir.path(), PermissionsExt::from_mode(0o755)).unwrap();
+        let blind = temp_dir.path().join("blind");
+        std::fs::create_dir(&blind).unwrap();
+        std::os::unix::fs::chown(&blind, Some(1000), Some(1001)).unwrap();
+        std::fs::set_permissions(&blind, PermissionsExt::from_mode(0o300)).unwrap();
         let root = fs.root_file_handle();
-        let owner = Owner {
-            uid: 1000,
-            gid: 1001,
-        };
-        fs.create(&root, &checked_entry("f"), 0o2644, Some(owner))
-            .await
-            .unwrap();
-        fs.mkdir(&root, &checked_entry("d"), 0o2750, Some(owner))
-            .await
-            .unwrap();
-        fs.symlink(&root, &checked_entry("l"), "f", Some(owner))
-            .await
-            .unwrap();
-        fs.mknod(
-            &root,
-            &checked_entry("p"),
-            FileType::NamedPipe,
-            0o600,
-            (0, 0),
-            Some(owner),
-        )
-        .await
-        .unwrap();
-        for name in ["f", "d", "l", "p"] {
-            let meta = std::fs::symlink_metadata(temp_dir.path().join(name)).unwrap();
-            assert_eq!((meta.uid(), meta.gid()), (1000, 1001), "{name}");
+        let blind_h = fs.lookup(&root, &checked_lookup("blind")).await.unwrap();
+        let made_as = &Caller::client(1000, 1001, Vec::new());
+        let fifo = FileType::NamedPipe;
+        let name = checked_entry;
+
+        let refused = [
+            fs.create(&root, &name("f"), 0o644, made_as).await,
+            fs.create_exclusive(&root, &name("x"), made_as, [3; 8])
+                .await,
+            fs.mkdir(&root, &name("d"), 0o755, made_as).await,
+            fs.symlink(&root, &name("l"), "f", made_as).await,
+            fs.mknod(&root, &name("p"), fifo, 0o600, (0, 0), made_as)
+                .await,
+        ];
+        for refused in refused {
+            let error = refused.err().expect("made where the caller may not write");
+            assert_eq!(kind_of(&error), Some(io::ErrorKind::PermissionDenied));
+            assert!(!crate::fsal::not_permitted(&error), "{error:#}");
         }
-        // The file's set-gid survives being given to its owner. The
-        // directory's is dropped by mkdir(2) itself, as it is for nfsd: a
-        // directory is set-gid only by a set-gid parent (fs/namei.c,
-        // `vfs_mkdir`; fs/inode.c, `inode_init_owner`).
-        let f = std::fs::metadata(temp_dir.path().join("f")).unwrap();
-        assert_eq!(f.mode() & 0o7777, 0o2644);
-        let d = std::fs::metadata(temp_dir.path().join("d")).unwrap();
-        assert_eq!(d.mode() & 0o7777, 0o750);
+        let entries: Vec<_> = std::fs::read_dir(temp_dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+
+        let device = FileType::CharDevice;
+        let refused = fs
+            .mknod(&blind_h, &name("chr"), device, 0o600, (1, 3), made_as)
+            .await;
+        let error = refused.err().expect("a device made by a client");
+        assert!(crate::fsal::not_permitted(&error), "{error:#}");
+
+        fs.create(&blind_h, &name("f"), 0o644, made_as)
+            .await
+            .unwrap();
+        fs.mkdir(&blind_h, &name("d"), 0o755, made_as)
+            .await
+            .unwrap();
+        fs.symlink(&blind_h, &name("l"), "f", made_as)
+            .await
+            .unwrap();
+        fs.mknod(&blind_h, &name("p"), fifo, 0o600, (0, 0), made_as)
+            .await
+            .unwrap();
+        let mut made: Vec<_> = std::fs::read_dir(&blind)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        made.sort();
+        assert_eq!(made, ["d", "f", "l", "p"]);
     }
 
     #[tokio::test]
@@ -1776,7 +1976,12 @@ mod tests {
         let verf = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
 
         let first = fs
-            .create_exclusive(&root, &checked_entry("x"), None, verf)
+            .create_exclusive(
+                &root,
+                &checked_entry("x"),
+                &crate::fsal::Caller::DAEMON,
+                verf,
+            )
             .await
             .unwrap();
         let meta = std::fs::metadata(temp_dir.path().join("x")).unwrap();
@@ -1786,14 +1991,24 @@ mod tests {
 
         // The same verifier is a retransmit and yields the same file.
         let again = fs
-            .create_exclusive(&root, &checked_entry("x"), None, verf)
+            .create_exclusive(
+                &root,
+                &checked_entry("x"),
+                &crate::fsal::Caller::DAEMON,
+                verf,
+            )
             .await
             .unwrap();
         assert_eq!(*again, *first);
         // A different one is a genuine collision.
         let other = [0x11, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
         let err = fs
-            .create_exclusive(&root, &checked_entry("x"), None, other)
+            .create_exclusive(
+                &root,
+                &checked_entry("x"),
+                &crate::fsal::Caller::DAEMON,
+                other,
+            )
             .await
             .unwrap_err();
         assert_eq!(
@@ -1803,9 +2018,14 @@ mod tests {
         // So is the same verifier once the file holds data.
         std::fs::write(temp_dir.path().join("x"), b"data").unwrap();
         assert!(
-            fs.create_exclusive(&root, &checked_entry("x"), None, verf)
-                .await
-                .is_err()
+            fs.create_exclusive(
+                &root,
+                &checked_entry("x"),
+                &crate::fsal::Caller::DAEMON,
+                verf
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -1883,7 +2103,12 @@ mod tests {
         /// `text`, from the `symlink` that makes it.
         async fn link(&self, name: &str, text: &str) -> FileHandle {
             self.fs
-                .symlink(&self.root, &checked_entry(name), text, None)
+                .symlink(
+                    &self.root,
+                    &checked_entry(name),
+                    text,
+                    &crate::fsal::Caller::DAEMON,
+                )
                 .await
                 .unwrap()
                 .into_inner()
@@ -1931,15 +2156,25 @@ mod tests {
                 ("readdir", fs.readdir(handle, 0, 100).await.err()),
                 (
                     "create",
-                    fs.create(handle, &checked_entry("new"), 0o644, None)
-                        .await
-                        .err(),
+                    fs.create(
+                        handle,
+                        &checked_entry("new"),
+                        0o644,
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await
+                    .err(),
                 ),
                 (
                     "create_exclusive",
-                    fs.create_exclusive(handle, &checked_entry("new"), None, [7; 8])
-                        .await
-                        .err(),
+                    fs.create_exclusive(
+                        handle,
+                        &checked_entry("new"),
+                        &crate::fsal::Caller::DAEMON,
+                        [7; 8],
+                    )
+                    .await
+                    .err(),
                 ),
                 (
                     "remove",
@@ -1947,9 +2182,14 @@ mod tests {
                 ),
                 (
                     "mkdir",
-                    fs.mkdir(handle, &checked_entry("new"), 0o755, None)
-                        .await
-                        .err(),
+                    fs.mkdir(
+                        handle,
+                        &checked_entry("new"),
+                        0o755,
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await
+                    .err(),
                 ),
                 ("rmdir", fs.rmdir(handle, &checked_entry("sub")).await.err()),
                 (
@@ -1976,9 +2216,14 @@ mod tests {
                 ),
                 (
                     "symlink",
-                    fs.symlink(handle, &checked_entry("new"), "anywhere", None)
-                        .await
-                        .err(),
+                    fs.symlink(
+                        handle,
+                        &checked_entry("new"),
+                        "anywhere",
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await
+                    .err(),
                 ),
                 (
                     "link",
@@ -1986,9 +2231,16 @@ mod tests {
                 ),
                 (
                     "mknod",
-                    fs.mknod(handle, &checked_entry("new"), pipe, 0o644, (0, 0), None)
-                        .await
-                        .err(),
+                    fs.mknod(
+                        handle,
+                        &checked_entry("new"),
+                        pipe,
+                        0o644,
+                        (0, 0),
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await
+                    .err(),
                 ),
             ];
             for (operation, error) in refused {
@@ -2060,7 +2312,7 @@ mod tests {
                 FileType::NamedPipe,
                 0o600,
                 (0, 0),
-                None,
+                &crate::fsal::Caller::DAEMON,
             )
             .await
             .unwrap();
@@ -2172,7 +2424,7 @@ mod tests {
             pipe,
             0o600,
             (0, 0),
-            None,
+            &crate::fsal::Caller::DAEMON,
         )
         .await
         .unwrap();
@@ -2368,7 +2620,12 @@ mod tests {
         for taken in ["file", "dir", "dangling"] {
             let error = trees
                 .fs
-                .symlink(&trees.root, &checked_entry(taken), "elsewhere", None)
+                .symlink(
+                    &trees.root,
+                    &checked_entry(taken),
+                    "elsewhere",
+                    &crate::fsal::Caller::DAEMON,
+                )
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -2401,7 +2658,13 @@ mod tests {
         let held = Pinned::open_for_test(&export.join("dir"), Requires::Directory).unwrap();
         std::fs::rename(export.join("dir"), export.join("moved-dir")).unwrap();
         std::os::unix::fs::symlink(trees.outside("dir"), export.join("dir")).unwrap();
-        calls::create(&held, &EntryName::new("new").unwrap(), 0o644, None).unwrap();
+        calls::create(
+            &held,
+            &EntryName::new("new").unwrap(),
+            0o644,
+            &Caller::DAEMON,
+        )
+        .unwrap();
         assert!(export.join("moved-dir/new").exists());
         assert!(!trees.outside.path().join("dir/new").exists());
         let (entries, eof) = calls::list(&held, 0, 100).unwrap();
@@ -2467,8 +2730,8 @@ mod tests {
     /// Every call that makes an object (CREATE, CREATE EXCLUSIVE, MKDIR,
     /// SYMLINK, MKNOD) ends with the mode nfsd would give it: made as the
     /// client, with no umask, by the kernel's rules (`calls`, "The mode of
-    /// a new object"). Set-id bits the client asked for survive the object
-    /// being given to it; `mkdir(2)` drops them and a set-gid parent gives
+    /// a new object"). Set-id bits the client asked for are given to the
+    /// object, which is the client's; `mkdir(2)` drops them and a set-gid parent gives
     /// its set-gid; EXCLUSIVE makes mode 0. Under a restrictive and a
     /// permissive inherited umask, in a child that, like the daemon, has
     /// cleared it first (`startup::clear_umask`); each child is started
@@ -2488,12 +2751,10 @@ mod tests {
             std::fs::set_permissions(at("sgid"), PermissionsExt::from_mode(0o2777)).unwrap();
             let root = fs.root_file_handle();
             let sgid = fs.lookup(&root, &checked_lookup("sgid")).await.unwrap();
-            // Given to nobody, as a squashed client's objects are: the chown
-            // that clears set-id bits on what is not a directory.
-            let nobody = Some(Owner {
-                uid: 65534,
-                gid: 65534,
-            });
+            // Made as nobody, as a squashed client's objects are; a device
+            // as the superuser, who alone may make one.
+            let nobody = &Caller::client(65534, 65534, Vec::new());
+            let superuser = &Caller::client(0, 0, Vec::new());
             let mode_of = |name: &str| std::fs::symlink_metadata(at(name)).unwrap().mode() & 0o7777;
             let mut seen = Vec::new();
 
@@ -2539,7 +2800,12 @@ mod tests {
                 ]);
             }
             for (name, kind, mode) in nodes {
-                fs.mknod(&root, &checked_entry(name), kind, mode, (1, 3), nobody)
+                let made_as = if kind == FileType::NamedPipe {
+                    nobody
+                } else {
+                    superuser
+                };
+                fs.mknod(&root, &checked_entry(name), kind, mode, (1, 3), made_as)
                     .await
                     .unwrap();
                 seen.push(("MKNOD", name, mode_of(name), mode));
@@ -2554,37 +2820,19 @@ mod tests {
         });
     }
 
-    /// The variable that tells
-    /// `an_object_not_handed_over_gets_no_set_id_bits` it is the child.
-    const WITHOUT_CHOWN: &str = "ARCTICWOLF_TEST_WITHOUT_CHOWN";
-
-    /// A daemon that cannot give a new object to its client (no
-    /// `CAP_CHOWN`) leaves it its own and does not give it the set-id bits
-    /// asked for, which would make it set-id to the daemon's user: a file
-    /// and a FIFO asked for 04755 and 04644 are 0755 and 0644, the
-    /// daemon's, and the calls succeed. In a child without the capability
-    /// (`Setup::WithoutChown`).
-    #[test]
-    fn an_object_not_handed_over_gets_no_set_id_bits() {
-        if std::env::var_os(WITHOUT_CHOWN).is_none() {
-            if !running_as_root() {
-                eprintln!("skipping: needs root to give up CAP_CHOWN alone");
-                return;
-            }
-            crate::test_children::rerun(
-                crate::test_children::Setup::WithoutChown,
-                &[(WITHOUT_CHOWN, std::ffi::OsStr::new("1"))],
-            );
-            return;
-        }
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::WithoutChown,
+    /// A daemon that cannot change an owner (no `CAP_CHOWN`) makes its
+    /// clients' objects all the same: each is made as its caller, and
+    /// nothing is given after. A file and a FIFO asked for 04755 and
+    /// 04644 are the client's, with those modes.
+    fn a_daemon_without_cap_chown_makes_objects_that_are_their_callers(_alone) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let (fs, temp_dir) = create_test_fs();
+            std::fs::set_permissions(temp_dir.path(), PermissionsExt::from_mode(0o777)).unwrap();
             let root = fs.root_file_handle();
-            let nobody = Some(Owner {
-                uid: 65534,
-                gid: 65534,
-            });
+            let nobody = &Caller::client(65534, 65533, Vec::new());
             fs.create(&root, &checked_entry("file"), 0o4755, nobody)
                 .await
                 .unwrap();
@@ -2598,12 +2846,13 @@ mod tests {
             )
             .await
             .unwrap();
-            for (name, mode) in [("file", 0o755), ("fifo", 0o644)] {
+            for (name, mode) in [("file", 0o4755), ("fifo", 0o4644)] {
                 let meta = std::fs::symlink_metadata(temp_dir.path().join(name)).unwrap();
-                assert_eq!(meta.uid(), 0, "{name}: the chown was refused");
+                assert_eq!((meta.uid(), meta.gid()), (65534, 65533), "{name}");
                 assert_eq!(meta.mode() & 0o7777, mode, "{name}");
             }
         });
+    }
     }
 
     // ===== Where /proc does not lead to the object =====
@@ -3079,13 +3328,34 @@ mod tests {
                     };
                     done(fs.setattr(file, &attrs).await)
                 }
-                Op::Create => made(fs.create(dir, &checked_entry("new"), 0o644, None).await),
+                Op::Create => made(
+                    fs.create(
+                        dir,
+                        &checked_entry("new"),
+                        0o644,
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
+                ),
                 Op::CreateExclusive => made(
-                    fs.create_exclusive(dir, &checked_entry("new"), None, [7; 8])
-                        .await,
+                    fs.create_exclusive(
+                        dir,
+                        &checked_entry("new"),
+                        &crate::fsal::Caller::DAEMON,
+                        [7; 8],
+                    )
+                    .await,
                 ),
                 Op::Remove => done(fs.remove(dir, &checked_entry("entry")).await),
-                Op::Mkdir => made(fs.mkdir(dir, &checked_entry("new"), 0o755, None).await),
+                Op::Mkdir => made(
+                    fs.mkdir(
+                        dir,
+                        &checked_entry("new"),
+                        0o755,
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
+                ),
                 Op::Rmdir => done(fs.rmdir(dir, &checked_entry("sub")).await),
                 Op::Rename if second => done(
                     fs.rename(root, &checked_entry("spare"), dir, &checked_entry("new"))
@@ -3096,16 +3366,28 @@ mod tests {
                         .await,
                 ),
                 Op::Symlink => made(
-                    fs.symlink(dir, &checked_entry("new"), "anywhere", None)
-                        .await,
+                    fs.symlink(
+                        dir,
+                        &checked_entry("new"),
+                        "anywhere",
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
                 ),
                 Op::Readlink => said(fs.readlink(&self.link).await),
                 Op::Link if second => made(fs.link(&self.spare, dir, &checked_entry("new")).await),
                 Op::Link => made(fs.link(file, root, &checked_entry("new")).await),
                 Op::Commit => done(fs.commit(file, 0, 0).await),
                 Op::Mknod => made(
-                    fs.mknod(dir, &checked_entry("new"), pipe, 0o644, (0, 0), None)
-                        .await,
+                    fs.mknod(
+                        dir,
+                        &checked_entry("new"),
+                        pipe,
+                        0o644,
+                        (0, 0),
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
                 ),
                 // What tells the export's filesystem from `/proc` whatever
                 // the export is on: it has room for data, and `/proc`
@@ -3531,17 +3813,19 @@ mod descriptors_per_request {
                     fs.setattr(file, &every).await?;
                 }
                 Op::Create => {
-                    fs.create(dir, &entry("new"), 0o644, None).await?;
+                    fs.create(dir, &entry("new"), 0o644, &crate::fsal::Caller::DAEMON)
+                        .await?;
                 }
                 Op::CreateExclusive => {
-                    fs.create_exclusive(dir, &entry("excl"), None, [7; 8])
+                    fs.create_exclusive(dir, &entry("excl"), &crate::fsal::Caller::DAEMON, [7; 8])
                         .await?;
                 }
                 Op::Remove => {
                     fs.remove(dir, &entry("gone")).await?;
                 }
                 Op::Mkdir => {
-                    fs.mkdir(dir, &entry("sub"), 0o755, None).await?;
+                    fs.mkdir(dir, &entry("sub"), 0o755, &crate::fsal::Caller::DAEMON)
+                        .await?;
                 }
                 Op::Rmdir => {
                     fs.rmdir(dir, &entry("empty")).await?;
@@ -3553,7 +3837,8 @@ mod descriptors_per_request {
                         .await?;
                 }
                 Op::Symlink => {
-                    fs.symlink(dir, &entry("sym"), "f", None).await?;
+                    fs.symlink(dir, &entry("sym"), "f", &crate::fsal::Caller::DAEMON)
+                        .await?;
                 }
                 Op::Readlink => {
                     fs.readlink(&self.link).await?;
@@ -3566,8 +3851,15 @@ mod descriptors_per_request {
                 }
                 Op::Mknod => {
                     let fifo = FileType::NamedPipe;
-                    fs.mknod(dir, &entry("fifo"), fifo, 0o644, (0, 0), None)
-                        .await?;
+                    fs.mknod(
+                        dir,
+                        &entry("fifo"),
+                        fifo,
+                        0o644,
+                        (0, 0),
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await?;
                 }
                 Op::FsStats => {
                     fs.fs_stats(dir).await?;
@@ -3594,7 +3886,7 @@ mod descriptors_per_request {
         assert_eq!(count() - before, DESCRIPTORS_PER_EXPORT);
         assert_eq!(fs.descriptors_to_come(), 0);
         let root = fs.root_file_handle();
-        let made = runtime.block_on(fs.create(&root, &checked_entry("new"), 0o644, None));
+        let made = runtime.block_on(fs.create(&root, &checked_entry("new"), 0o644, &crate::fsal::Caller::DAEMON));
         assert!(made.is_ok(), "{:#}", made.err().unwrap());
         assert_eq!(count() - before, DESCRIPTORS_PER_EXPORT);
         drop(fs);

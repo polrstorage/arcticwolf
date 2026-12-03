@@ -1,0 +1,825 @@
+// The one system call that makes an object, made as the caller
+//
+// A new object is the caller's from the moment it exists: the call that
+// makes it (`openat(2)` with `O_CREAT | O_EXCL`, `mkdirat(2)`,
+// `symlinkat(2)`, `mknodat(2)`) is made with the caller's uid, gid and
+// supplementary groups on the thread that makes it, and no owner is set
+// after. The kernel then applies to the caller what it applies to any
+// process: who may add an entry to the directory (ACLs included), the
+// group a set-gid directory or a `grpid` mount gives, the set-gid bit a
+// caller outside that group may not give (fs/inode.c, `mode_strip_sgid`),
+// quota and its hard limits, ext4's reserved blocks, a device node only
+// from the superuser. Linux nfsd does the same for every request
+// (fs/nfsd/auth.c, `nfsd_setuser`, from `fh_verify`), and NFS-Ganesha's
+// VFS backend around the same four calls (`fsal_set_credentials`,
+// src/FSAL/access_check.c; FSAL_VFS/handle.c).
+//
+// How. Credentials are per thread in the kernel; the C library's
+// `setuid(3)` family changes every thread of the process, so the calls
+// are made raw. Three before the creating call, three after:
+//
+//     setgroups(groups); setresgid(-1, gid, -1); setresuid(-1, uid, -1)
+//     <the creating call>
+//     setresuid(-1, own, -1); setresgid(-1, own, -1); setgroups(own)
+//
+// The effective ids change, and with them the ids file access goes by
+// (fsuid and fsgid follow them: kernel/sys.c, `__sys_setresuid`); the
+// real and saved ids stay the daemon's, which is what lets the thread
+// take its own back with no privilege. When the effective uid leaves 0
+// the kernel empties the effective capability set, and fills it again
+// from the permitted one when it returns (security/commoncap.c,
+// `cap_emulate_setxuid`): so the creating call has none of the
+// capabilities that override file permissions, and the order above is the
+// only one that works (groups and gid need `CAP_SETGID`, which goes with
+// the uid and comes back with it).
+//
+// Why not `setfsuid(2)` and `setfsgid(2)`, which change only the ids file
+// access goes by and are what nfsd's own credentials amount to: they
+// return the previous id whether they worked or not (kernel/sys.c,
+// `__sys_setfsuid`), so each takes a second call to check; and they drop
+// only the capabilities of `CAP_FS_MASK`, leaving `CAP_SYS_RESOURCE`,
+// with which quota hard limits and ext4's reserved blocks do not apply
+// (fs/quota/dquot.c, `ignore_hardlimit`; fs/ext4/balloc.c,
+// `ext4_has_free_clusters`). nfsd drops that one too (`cap_drop_nfsd_set`).
+//
+// What must not happen, and what keeps it from happening:
+//
+// - Anything but the creating call made as the caller. Opening by handle
+//   needs `CAP_DAC_READ_SEARCH`; a reopen through `/proc/self/fd` would be
+//   judged as the caller; the syncs open the directory to read it; the
+//   canary and the witness (`crate::fsal::durable`) are refused to a
+//   caller (EACCES in a root-owned export root, EPERM on a sticky one).
+//   So nothing outside this file can put an identity on a thread: the
+//   guard ([`Acting`]) is private, and what is exported is the four
+//   functions below, each of which makes exactly one system call under
+//   it. Their names are C strings made before, so that not even an
+//   allocation falls inside.
+// - A thread left with a caller's identity. The guard takes the daemon's
+//   back when it is dropped: on success, on failure, on an unwind. It is
+//   made before the first id is changed, so a change that fails part of
+//   the way is undone as well. The work runs on a blocking thread, start
+//   to end, whether or not the request that asked for it is still waited
+//   for.
+// - A caller that is no caller: an id of `u32::MAX` is `-1`, "leave it as
+//   it is" to `setresuid(2)`, which would make the object as the daemon
+//   and answer a success. It is refused before any call ([`Ids::of`]).
+// - The identity put on by another road: `clippy.toml` refuses the calls
+//   that set an id, raw system calls and `abort` everywhere but here, and
+//   `tests/test_architecture.rs` their names.
+//
+// When the daemon's identity cannot be taken back ([`taken_back`]). The
+// calls that take it back need no privilege (the real and saved ids are
+// the daemon's) but `setgroups`, which needs the `CAP_SETGID` that has
+// just returned. What they can still answer (kernel/sys.c,
+// kernel/groups.c, kernel/cred.c, v6.12): ENOMEM, where the kernel cannot
+// allocate the new credentials (`prepare_creds`, `groups_alloc`), and
+// whatever a security module's `task_fix_setuid`, `task_fix_setgid` or
+// `task_fix_setgroups` refuses with. (Not EAGAIN: `set_cred_ucounts`
+// answers it only when the real uid changes, and it does not. Not EPERM:
+// an id that is the thread's real or saved one needs no capability, and
+// `CAP_SETGID` is back.) The first passes, so each call is tried again,
+// [`TRIES`] times over about a second. After that the
+// process ends ([`left_as_a_caller`]): a thread that is a client must
+// never run anything else, the pool it belongs to would hand it the next
+// request, and nothing lets a thread of that pool end by itself. No
+// request can cause it by what it carries; and every reply follows its
+// sync, so nothing a client was told is lost with the process. That is
+// the one place a request's path may end the daemon, on purpose.
+// The alternative that needs no taking back: a thread of its own for
+// each creating call, which ends instead (measured: see the pull
+// request). It would replace [`acting`] alone.
+//
+// What it does to the process: the first change of identity makes it
+// non-dumpable, for good (kernel/cred.c, `commit_creds`: `suid_dumpable`),
+// as every server that acts for its clients this way is: no core dump
+// unless `fs.suid_dumpable` says otherwise. `/proc/self/fd` still leads
+// to the objects held, which the startup check makes sure of after a
+// change and back ([`check`], then `proc_fd::check`).
+//
+// NFSv4: OPEN with CREATE and CREATE make their objects through the same
+// four calls, as the same caller. The non-creating procedures can follow
+// (nfsd makes every call as the caller): each a function here that makes
+// its one call.
+
+use std::ffi::CStr;
+use std::io;
+use std::marker::PhantomData;
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use rustix::fs::{Dev, FileType, Mode, OFlags};
+
+use crate::fsal::Caller;
+
+/// "Leave this id as it is", to `setresuid(2)` and `setresgid(2)`: `-1`.
+const KEEP: libc::c_long = -1;
+
+/// The id that is none: `-1` as a `uid_t` or a `gid_t`.
+const NO_ID: u32 = u32::MAX;
+
+/// How many times each call that takes the daemon's identity back is
+/// made before the thread is given up, [`PAUSE`] apart: a second in all.
+const TRIES: u32 = 11;
+
+/// How long the thread waits before it tries such a call again.
+const PAUSE: Duration = Duration::from_millis(100);
+
+/// A uid, a gid and supplementary groups: a caller's, or the daemon's.
+struct Ids<'a> {
+    uid: u32,
+    gid: u32,
+    groups: &'a [u32],
+}
+
+impl<'a> Ids<'a> {
+    /// The ids of `who`, a client: `None` for the daemon itself (tests),
+    /// which needs none put on. Refused (`InvalidInput`) when one of them
+    /// is none.
+    fn of(who: &'a Caller) -> io::Result<Option<Self>> {
+        let Some((uid, gid, groups)) = who.ids() else {
+            return Ok(None);
+        };
+        if uid == NO_ID || gid == NO_ID || groups.contains(&NO_ID) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a caller with an id of 4294967295, which is no id, cannot be acted as",
+            ));
+        }
+        Ok(Some(Self { uid, gid, groups }))
+    }
+}
+
+/// The daemon's own identity, as the thread that first asks has it. Every
+/// thread has it but while it makes one creating call, and none asks
+/// then.
+struct Own {
+    uid: u32,
+    gid: u32,
+    groups: Vec<u32>,
+}
+
+fn own() -> io::Result<&'static Own> {
+    static OWN: OnceLock<Own> = OnceLock::new();
+    if let Some(own) = OWN.get() {
+        return Ok(own);
+    }
+    let groups = nix::unistd::getgroups().map_err(io::Error::from)?;
+    let read = Own {
+        uid: nix::unistd::geteuid().as_raw(),
+        gid: nix::unistd::getegid().as_raw(),
+        groups: groups.into_iter().map(nix::unistd::Gid::as_raw).collect(),
+    };
+    Ok(OWN.get_or_init(|| read))
+}
+
+/// `setresuid(-1, uid, -1)` for this thread alone.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the raw call changes this thread alone; the C library's changes every thread"
+)]
+fn set_uid(uid: u32) -> io::Result<()> {
+    // SAFETY: setresuid(2) takes three integers and no pointer; it
+    // changes the credentials of the calling thread and nothing else.
+    let rc = unsafe { libc::syscall(libc::SYS_setresuid, KEEP, libc::c_long::from(uid), KEEP) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// `setresgid(-1, gid, -1)` for this thread alone.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the raw call changes this thread alone; the C library's changes every thread"
+)]
+fn set_gid(gid: u32) -> io::Result<()> {
+    // SAFETY: setresgid(2) takes three integers and no pointer; it
+    // changes the credentials of the calling thread and nothing else.
+    let rc = unsafe { libc::syscall(libc::SYS_setresgid, KEEP, libc::c_long::from(gid), KEEP) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// `setgroups(groups)` for this thread alone.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the raw call changes this thread alone; the C library's changes every thread"
+)]
+fn set_groups(groups: &[u32]) -> io::Result<()> {
+    // SAFETY: setgroups(2) reads `groups.len()` ids of 32 bits from the
+    // pointer, which is a slice of exactly that many, alive for the call;
+    // it changes the credentials of the calling thread and nothing else.
+    let rc = unsafe { libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The thread is a caller while this lives, and the daemon again once it
+/// is dropped. Private: nothing outside this file can make one, so
+/// nothing but the functions below runs as a caller.
+struct Acting {
+    /// The daemon's own identity, to take back.
+    own: &'static Own,
+    /// Which of the caller's ids were put on, and so are to be taken off:
+    /// a call that was refused changed nothing, and taking back what was
+    /// never changed can itself be refused (`setgroups` without
+    /// `CAP_SETGID`, whatever the list).
+    groups: bool,
+    gid: bool,
+    uid: bool,
+    /// Neither sent to another thread nor shared with one: the identity
+    /// is this thread's.
+    _this_thread: PhantomData<*const ()>,
+}
+
+impl Acting {
+    /// Put the ids `who` on this thread. When one cannot be put on, those
+    /// already on are taken off again (the guard is made first), and the
+    /// error is why.
+    fn begin(who: &Ids<'_>) -> io::Result<Self> {
+        let mut acting = Self {
+            // Read before anything changes.
+            own: own()?,
+            groups: false,
+            gid: false,
+            uid: false,
+            _this_thread: PhantomData,
+        };
+        set_groups(who.groups)?;
+        acting.groups = true;
+        set_gid(who.gid)?;
+        acting.gid = true;
+        set_uid(who.uid)?;
+        acting.uid = true;
+        Ok(acting)
+    }
+}
+
+impl Drop for Acting {
+    /// Take the daemon's identity back, uid first (the capability the
+    /// groups take comes back with it): each call tried until it works
+    /// ([`taken_back`]).
+    fn drop(&mut self) {
+        let own = self.own;
+        if self.uid {
+            taken_back("setresuid", || set_uid(own.uid));
+        }
+        if self.gid {
+            taken_back("setresgid", || set_gid(own.gid));
+        }
+        if self.groups {
+            taken_back("setgroups", || set_groups(&own.groups));
+        }
+    }
+}
+
+/// `step`, one of the calls that take the daemon's identity back, made
+/// until it works: [`TRIES`] times, [`PAUSE`] apart. When none works the thread is left a caller, and the
+/// process ends ([`left_as_a_caller`]). The one place a failure to take
+/// the identity back is handled: see the top of this file for what it can
+/// be, and for what could replace it.
+fn taken_back(name: &str, step: impl Fn() -> io::Result<()>) {
+    let mut last = None;
+    for _ in 0..TRIES {
+        #[cfg(test)]
+        let tried = tests::failing_first().map_or_else(&step, Err);
+        #[cfg(not(test))]
+        let tried = step();
+        match tried {
+            Ok(()) => return,
+            Err(error) => last = Some(error),
+        }
+        std::thread::sleep(PAUSE);
+    }
+    left_as_a_caller(name, last);
+}
+
+/// The thread could not take the daemon's identity back: say so, and end
+/// the process. See the top of this file for why nothing less will do.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a thread left with a client's identity must not serve another request, and \
+              nothing ends a thread of the blocking pool but the end of the process"
+)]
+fn left_as_a_caller(step: &str, error: Option<io::Error>) -> ! {
+    let why = error.map_or_else(|| "no error".to_string(), |error| error.to_string());
+    let said = format!(
+        "a thread that made an object as a client could not take the server's own identity \
+         back ({step}: {why}, tried {TRIES} times). It must not serve anything else, so the \
+         server ends here. Every change a client was told is made is on stable storage."
+    );
+    eprintln!("arcticwolf: {said}");
+    std::process::abort();
+}
+
+/// `call`, the one system call that makes an object, made as `who`.
+///
+/// What a thread of its own for each call would replace: it would put the
+/// identity on, make the call and end, with nothing to take back.
+fn acting<T>(who: &Caller, call: impl FnOnce() -> rustix::io::Result<T>) -> io::Result<T> {
+    let ids = Ids::of(who)?;
+    let acting = match &ids {
+        Some(ids) => Some(Acting::begin(ids)?),
+        None => None,
+    };
+    let made = call();
+    drop(acting);
+    Ok(made?)
+}
+
+/// How a new regular file is made, and the only way a file is opened as
+/// a caller: `O_EXCL` turns a name that is taken, by a dangling link too,
+/// into an error instead of opening what is there, so nothing that
+/// exists is ever opened under a caller's identity. Fixed here, not given
+/// by who asks: every function of this file makes an object.
+const NEW: OFlags = OFlags::WRONLY
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::CLOEXEC);
+
+/// A new regular file `name` in the directory `dir`, made with `mode` as
+/// `who` and opened to be written: `openat(2)` with `O_CREAT | O_EXCL`.
+pub(super) fn create_new(
+    who: &Caller,
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    mode: Mode,
+) -> io::Result<OwnedFd> {
+    acting(who, || rustix::fs::openat(dir, name, NEW, mode))
+}
+
+/// A new directory `name` in the directory `dir`, made with `mode`, as
+/// `who`: `mkdirat(2)`.
+pub(super) fn mkdir(who: &Caller, dir: BorrowedFd<'_>, name: &CStr, mode: Mode) -> io::Result<()> {
+    acting(who, || rustix::fs::mkdirat(dir, name, mode))
+}
+
+/// A new symbolic link `name` in the directory `dir`, holding `text`, as
+/// `who`: `symlinkat(2)`.
+pub(super) fn symlink(
+    who: &Caller,
+    text: &CStr,
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+) -> io::Result<()> {
+    acting(who, || rustix::fs::symlinkat(text, dir, name))
+}
+
+/// A new special file `name` in the directory `dir`, of the kind `kind`,
+/// made with `mode` for the device `dev`, as `who`: `mknodat(2)`.
+pub(super) fn mknod(
+    who: &Caller,
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    kind: FileType,
+    mode: Mode,
+    dev: Dev,
+) -> io::Result<()> {
+    acting(who, || rustix::fs::mknodat(dir, name, kind, mode, dev))
+}
+
+/// The capabilities that override what the filesystem would hold a client
+/// to, and that a thread acting as a client must not have in effect:
+/// `CAP_CHOWN` (0), `CAP_DAC_OVERRIDE` (1), `CAP_DAC_READ_SEARCH` (2),
+/// `CAP_FOWNER` (3), `CAP_FSETID` (4) and `CAP_MKNOD` (27), which override
+/// what a file's owner, group and mode allow, and `CAP_SYS_RESOURCE` (24),
+/// with which quota hard limits and ext4's reserved blocks do not apply:
+/// the kernel's `CAP_NFSD_SET` (include/linux/capability.h), which nfsd
+/// drops for a client. Bits 0 to 4, 24 and 27.
+const OVERRIDES: u32 = 0x0900_001f;
+
+/// The identity [`check`] puts on: nobody's.
+const NOBODY: u32 = 65534;
+
+/// The first 32 capabilities in effect for this thread: `capget(2)`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "capget(2) has no wrapper in the crates the server uses"
+)]
+fn capabilities_in_effect() -> io::Result<u32> {
+    /// `struct __user_cap_header_struct`.
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    /// `struct __user_cap_data_struct`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    /// `_LINUX_CAPABILITY_VERSION_3`, whose data is two structures.
+    const VERSION_3: u32 = 0x2008_0522;
+    let mut header = Header {
+        version: VERSION_3,
+        pid: 0,
+    };
+    let mut data = [Data::default(); 2];
+    // SAFETY: capget(2) with version 3 reads the header and writes two
+    // data structures through its pointers, which are to a header and to
+    // an array of two, alive for the call; pid 0 is the calling thread.
+    let rc = unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let [low, _high] = data;
+    Ok(low.effective)
+}
+
+/// Why the server cannot act as its clients here: in words an operator
+/// can act on.
+#[derive(Debug)]
+pub(in crate::fsal::local) struct CannotAct(String);
+
+impl std::fmt::Display for CannotAct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the server cannot act as its clients: {}. It makes each new object as the \
+             caller that asked for it, with that caller's uid, gid and groups on the thread \
+             that makes it, which takes a server that runs as root with CAP_SETUID and \
+             CAP_SETGID (both are in Docker's and containerd's default set; where a \
+             deployment drops all capabilities, add SETUID and SETGID)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for CannotAct {}
+
+/// Make sure this process can act as a caller and be itself again: put
+/// the identity of a client that is not the daemon on this thread, look
+/// at the capabilities in effect, and take the daemon's back. Run when an
+/// export is built, before anything is served, on the thread that builds
+/// it. An export is refused where the identity cannot be put on (no
+/// `CAP_SETUID` or `CAP_SETGID`), or where the capabilities that override
+/// file permissions or a client's quota ([`OVERRIDES`]) stay in effect
+/// under it: a server that is not root keeps them (the kernel empties the
+/// set only when the effective uid leaves 0), as does one with
+/// `SECBIT_NO_SETUID_FIXUP`, and the kernel would then not hold the caller
+/// to them.
+pub(in crate::fsal::local) fn check() -> Result<(), CannotAct> {
+    // Nobody's: not root's. (For a server that is nobody itself the uid
+    // does not change, nor do its capabilities, which is then why it is
+    // refused: it needs one of them to open by handle.)
+    let probe = Ids {
+        uid: NOBODY,
+        gid: NOBODY,
+        groups: &[NOBODY],
+    };
+    let acting = Acting::begin(&probe).map_err(|error| {
+        CannotAct(format!(
+            "it could not put the uid, gid and groups of a client on a thread ({error})"
+        ))
+    })?;
+    let in_effect = capabilities_in_effect();
+    drop(acting);
+    match in_effect {
+        Ok(in_effect) if in_effect & OVERRIDES == 0 => Ok(()),
+        Ok(in_effect) => Err(CannotAct(format!(
+            "as a client it keeps capabilities that override file permissions or a \
+             client's quota (in effect: {in_effect:#x}), so the kernel would not hold \
+             the client to them"
+        ))),
+        Err(error) => Err(CannotAct(format!("capget failed: {error}"))),
+    }
+}
+
+#[cfg(test)]
+pub(in crate::fsal::local) mod tests {
+    use std::cell::Cell;
+    use std::ffi::CString;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+
+    use super::*;
+    use crate::test_children::{Setup, alone_test};
+
+    thread_local! {
+        /// How many of the next calls that take the daemon's identity
+        /// back fail, on this thread, without being made.
+        static FAILING: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// The error the next call that takes the identity back is to fail
+    /// with, if one is to.
+    pub(super) fn failing_first() -> Option<io::Error> {
+        FAILING.with(|failing| {
+            let left = failing.get();
+            (left > 0).then(|| {
+                failing.set(left - 1);
+                io::Error::from_raw_os_error(libc::ENOMEM)
+            })
+        })
+    }
+
+    /// The identity of this thread as the kernel shows it: its four uids,
+    /// its four gids, its groups and its capabilities.
+    pub(in crate::fsal::local) fn identity_of_this_thread() -> String {
+        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+        let shown: Vec<&str> = status
+            .lines()
+            .filter(|line| {
+                ["Uid:", "Gid:", "Groups:", "CapEff:", "CapPrm:"]
+                    .iter()
+                    .any(|field| line.starts_with(field))
+            })
+            .collect();
+        assert_eq!(shown.len(), 5, "{status}");
+        shown.join(" ")
+    }
+
+    fn c(text: &str) -> CString {
+        CString::new(text).unwrap()
+    }
+
+    /// A directory `name` in `base`, with `mode`, given to `uid:gid`.
+    fn directory(base: &Path, name: &str, mode: u32, uid: u32, gid: u32) -> std::fs::File {
+        let path = base.join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::os::unix::fs::chown(&path, Some(uid), Some(gid)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::File::open(&path).unwrap()
+    }
+
+    /// What is at `path`: its owner, its group and its mode.
+    fn made(path: &Path) -> (u32, u32, u32) {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        (meta.uid(), meta.gid(), meta.mode() & 0o7777)
+    }
+
+    alone_test! {
+    Setup::Plain,
+    /// Each of the four calls makes its object the caller's, with the
+    /// caller's group, from the call itself; and whether it makes one or
+    /// is refused, the thread is afterwards who it was: its uids, gids,
+    /// groups and capabilities.
+    fn each_call_is_made_as_the_caller_and_leaves_the_thread_as_it_was(_alone) {
+        let base = tempfile::TempDir::new().unwrap();
+        let open = directory(base.path(), "open", 0o777, 0, 0);
+        let closed = directory(base.path(), "closed", 0o755, 0, 0);
+        let who = Caller::client(4321, 8765, vec![1111]);
+        let before = identity_of_this_thread();
+        let fifo = FileType::Fifo;
+        let mode = Mode::from_raw_mode(0o640);
+
+        for (dir, takes) in [(&open, true), (&closed, false)] {
+            let dir = dir.as_fd();
+            let made = [
+                create_new(&who, dir, &c("file"), mode).map(drop),
+                mkdir(&who, dir, &c("dir"), mode),
+                symlink(&who, &c("to/somewhere"), dir, &c("link")),
+                mknod(&who, dir, &c("fifo"), fifo, mode, 0),
+            ];
+            assert_eq!(identity_of_this_thread(), before);
+            let refused: Vec<_> = made
+                .iter()
+                .map(|made| made.as_ref().err().and_then(io::Error::raw_os_error))
+                .collect();
+            if takes {
+                assert_eq!(refused, [None; 4]);
+            } else {
+                assert_eq!(refused, [Some(libc::EACCES); 4]);
+            }
+        }
+        for (name, mode) in [("file", 0o640), ("dir", 0o640), ("link", 0o777), ("fifo", 0o640)] {
+            let at = base.path().join("open").join(name);
+            assert_eq!(made(&at), (4321, 8765, mode), "{name}");
+            assert!(std::fs::symlink_metadata(base.path().join("closed").join(name)).is_err());
+        }
+        // A name that is taken: refused as it would be to anyone.
+        let again = mkdir(&who, open.as_fd(), &c("dir"), mode).unwrap_err();
+        assert_eq!(again.raw_os_error(), Some(libc::EEXIST));
+        // A device is the superuser's to make, and a client is not it.
+        let chr = FileType::CharacterDevice;
+        let device = mknod(&who, open.as_fd(), &c("chr"), chr, mode, rustix::fs::makedev(1, 3));
+        assert_eq!(device.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert_eq!(identity_of_this_thread(), before);
+    }
+    }
+
+    alone_test! {
+    Setup::Plain,
+    /// The kernel's own rules are applied to the caller. A set-gid
+    /// directory gives its group, and its set-gid bit to a directory; a
+    /// caller outside that group may not make a group-executable set-gid
+    /// file there (the bit is dropped), one inside it (by a supplementary
+    /// group) may; a directory only a supplementary group may write takes
+    /// the caller's entry; and a set-uid file is the caller's own.
+    fn the_kernel_judges_the_caller_by_its_groups(_alone) {
+        let base = tempfile::TempDir::new().unwrap();
+        let others = directory(base.path(), "others", 0o2777, 0, 2222);
+        let ours = directory(base.path(), "ours", 0o2777, 0, 1111);
+        let group = directory(base.path(), "group", 0o770, 0, 1111);
+        let open = directory(base.path(), "open", 0o777, 0, 0);
+        let who = Caller::client(4321, 8765, vec![1111]);
+        let before = identity_of_this_thread();
+        let file = |dir: &std::fs::File, name: &str, mode: u32| {
+            let mode = Mode::from_raw_mode(mode);
+            create_new(&who, dir.as_fd(), &c(name), mode).map(drop)
+        };
+
+        file(&others, "exec", 0o2755).unwrap();
+        file(&others, "plain", 0o2745).unwrap();
+        mkdir(&who, others.as_fd(), &c("dir"), Mode::from_raw_mode(0o755)).unwrap();
+        file(&ours, "exec", 0o2755).unwrap();
+        file(&group, "file", 0o644).unwrap();
+        file(&open, "suid", 0o4755).unwrap();
+        assert_eq!(identity_of_this_thread(), before);
+
+        let at = |path: &str| made(&base.path().join(path));
+        assert_eq!(at("others/exec"), (4321, 2222, 0o755));
+        assert_eq!(at("others/plain"), (4321, 2222, 0o2745));
+        assert_eq!(at("others/dir"), (4321, 2222, 0o2755));
+        assert_eq!(at("ours/exec"), (4321, 1111, 0o2755));
+        assert_eq!(at("group/file"), (4321, 8765, 0o644));
+        assert_eq!(at("open/suid"), (4321, 8765, 0o4755));
+
+        // Without the supplementary group, the group's directory is shut.
+        let alone = Caller::client(4321, 8765, Vec::new());
+        let mode = Mode::from_raw_mode(0o644);
+        let shut = create_new(&alone, group.as_fd(), &c("shut"), mode).unwrap_err();
+        assert_eq!(shut.raw_os_error(), Some(libc::EACCES));
+        // The superuser, with groups of a client's: root's, in that gid.
+        let root = Caller::client(0, 8765, vec![1111]);
+        let closed = directory(base.path(), "closed", 0o700, 5000, 5000);
+        create_new(&root, closed.as_fd(), &c("roots"), mode).unwrap();
+        assert_eq!(at("closed/roots"), (0, 8765, 0o644));
+        assert_eq!(identity_of_this_thread(), before);
+    }
+    }
+
+    alone_test! {
+    Setup::Plain,
+    /// A caller with an id that is none is refused before anything is
+    /// changed or made: `setresuid(2)` would take it for "leave it", and
+    /// the object would be the daemon's.
+    fn a_caller_with_an_id_that_is_none_is_refused(_alone) {
+        let base = tempfile::TempDir::new().unwrap();
+        let open = directory(base.path(), "open", 0o777, 0, 0);
+        let before = identity_of_this_thread();
+        for who in [
+            Caller::client(NO_ID, 100, Vec::new()),
+            Caller::client(1000, NO_ID, Vec::new()),
+            Caller::client(1000, 100, vec![24, NO_ID]),
+        ] {
+            let mode = Mode::from_raw_mode(0o644);
+            let refused = create_new(&who, open.as_fd(), &c("file"), mode).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{who:?}");
+            assert_eq!(identity_of_this_thread(), before);
+        }
+        assert!(std::fs::symlink_metadata(base.path().join("open/file")).is_err());
+        // One below is an id like any other.
+        let last = Caller::client(NO_ID - 1, NO_ID - 1, vec![NO_ID - 1]);
+        mkdir(&last, open.as_fd(), &c("dir"), Mode::from_raw_mode(0o755)).unwrap();
+        assert_eq!(made(&base.path().join("open/dir")), (NO_ID - 1, NO_ID - 1, 0o755));
+        assert_eq!(identity_of_this_thread(), before);
+    }
+    }
+
+    alone_test! {
+    Setup::Plain,
+    /// A call that takes the daemon's identity back and fails is made
+    /// again: after ten failures of the first of them the thread is the
+    /// daemon, and the object made.
+    fn taking_the_identity_back_is_tried_again(_alone) {
+        let base = tempfile::TempDir::new().unwrap();
+        let open = directory(base.path(), "open", 0o777, 0, 0);
+        let who = Caller::client(4321, 8765, vec![1111]);
+        let before = identity_of_this_thread();
+        FAILING.with(|failing| failing.set(TRIES - 1));
+        mkdir(&who, open.as_fd(), &c("dir"), Mode::from_raw_mode(0o755)).unwrap();
+        assert_eq!(FAILING.with(Cell::get), 0);
+        assert_eq!(identity_of_this_thread(), before);
+        assert_eq!(made(&base.path().join("open/dir")), (4321, 8765, 0o755));
+    }
+    }
+
+    /// The variable that tells
+    /// `a_thread_left_as_a_caller_ends_the_process` it is the child.
+    const LEFT: &str = "ARCTICWOLF_TEST_LEFT_AS_A_CALLER";
+
+    /// A thread that cannot take the daemon's identity back, however
+    /// often it tries, ends the process, saying why: here a child, whose
+    /// every try is made to fail, dies of SIGABRT with the object made.
+    #[test]
+    fn a_thread_left_as_a_caller_ends_the_process() {
+        if let Some(dir) = std::env::var_os(LEFT) {
+            let open = std::fs::File::open(&dir).unwrap();
+            let who = Caller::client(4321, 8765, vec![1111]);
+            FAILING.with(|failing| failing.set(u32::MAX));
+            let _ = mkdir(&who, open.as_fd(), &c("dir"), Mode::from_raw_mode(0o755));
+            unreachable!("the thread went on as a caller");
+        }
+        let base = tempfile::TempDir::new().unwrap();
+        drop(directory(base.path(), "open", 0o777, 0, 0));
+        let open = base.path().join("open");
+        let out = crate::test_children::run(Setup::Plain, &[(LEFT, open.as_os_str())]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&out.status),
+            Some(libc::SIGABRT),
+            "{:?}\n{said}",
+            out.status
+        );
+        assert!(
+            said.contains("could not take the server's own identity back (setresuid:")
+                && said.contains("Cannot allocate memory")
+                && said.contains("tried 11 times"),
+            "{said}"
+        );
+        assert!(!said.contains("went on as a caller"), "{said}");
+        assert_eq!(made(&open.join("dir")), (4321, 8765, 0o755));
+    }
+
+    alone_test! {
+    Setup::Plain,
+    /// The startup check passes for a server that is root with its
+    /// capabilities, and leaves the thread as it was.
+    fn a_root_server_can_act_as_its_clients(_alone) {
+        let before = identity_of_this_thread();
+        check().unwrap();
+        assert_eq!(identity_of_this_thread(), before);
+        assert_eq!(capabilities_in_effect().unwrap() & OVERRIDES, OVERRIDES);
+        assert_eq!(OVERRIDES, 0b1_1111 | 1 << 24 | 1 << 27);
+    }
+    }
+
+    alone_test! {
+    Setup::KeepsSysResource,
+    /// `CAP_SYS_RESOURCE` alone, kept while the server is a client, is
+    /// enough to refuse it: a client's quota and ext4's reserve would not
+    /// hold. Here the server has none of the capabilities that override a
+    /// file's mode, and keeps the rest whatever uid it takes.
+    fn a_server_that_keeps_cap_sys_resource_as_a_client_is_refused(_alone) {
+        let before = identity_of_this_thread();
+        let own = capabilities_in_effect().unwrap();
+        assert_eq!(own & OVERRIDES, 1 << 24, "{own:#x}");
+        let said = check().unwrap_err().to_string();
+        assert!(
+            said.contains("as a client it keeps capabilities")
+                && said.contains(&format!("in effect: {own:#x}")),
+            "{said}"
+        );
+        assert_eq!(identity_of_this_thread(), before);
+    }
+    }
+
+    alone_test! {
+    Setup::WithoutSetuid,
+    /// A server without `CAP_SETUID` cannot act as its clients: the check
+    /// says so, with what to give it, and the thread is as it was (the
+    /// groups and the gid it had put on, taken off).
+    fn a_server_without_cap_setuid_is_told_it_cannot_act(_alone) {
+        let before = identity_of_this_thread();
+        let said = check().unwrap_err().to_string();
+        assert!(
+            said.contains("could not put the uid, gid and groups of a client on a thread")
+                && said.contains("CAP_SETUID and CAP_SETGID"),
+            "{said}"
+        );
+        assert_eq!(identity_of_this_thread(), before);
+    }
+    }
+
+    alone_test! {
+    Setup::KeepsCapabilities,
+    /// A server that keeps its capabilities while it is a client (here by
+    /// `SECBIT_NO_SETUID_FIXUP`; a server that is not root and was given
+    /// capabilities keeps them the same way) is refused: the kernel would
+    /// let such a client into any directory. The thread is as it was.
+    fn a_server_that_keeps_its_capabilities_as_a_client_is_refused(_alone) {
+        let before = identity_of_this_thread();
+        let said = check().unwrap_err().to_string();
+        assert!(
+            said.contains("as a client it keeps capabilities that override file permissions")
+                && said.contains("in effect: 0x"),
+            "{said}"
+        );
+        assert_eq!(identity_of_this_thread(), before);
+    }
+    }
+
+    alone_test! {
+    Setup::Uid(1000),
+    /// A server that is not root cannot either, and is told the same.
+    fn a_server_that_is_not_root_is_told_it_cannot_act(_alone) {
+        let before = identity_of_this_thread();
+        let said = check().unwrap_err().to_string();
+        assert!(said.contains("the server cannot act as its clients"), "{said}");
+        assert_eq!(identity_of_this_thread(), before);
+    }
+    }
+}

@@ -48,8 +48,8 @@ use std::sync::OnceLock;
 
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
-    DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType,
-    Filesystem, FsStats, NfsBackend, Owner, ReadRange, SetAttributes, SquashPolicy, WriteAt,
+    Caller, DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType,
+    Filesystem, FsStats, NfsBackend, ReadRange, SetAttributes, SquashPolicy, WriteAt,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -182,10 +182,10 @@ impl Filesystem for Watched<'_> {
         dir_handle: &FileHandle,
         name: &EntryName,
         mode: u32,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         self.note(
-            self.backend.create(dir_handle, name, mode, owner).await,
+            self.backend.create(dir_handle, name, mode, made_as).await,
             &[dir_handle],
         )
     }
@@ -194,12 +194,12 @@ impl Filesystem for Watched<'_> {
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
-        owner: Option<Owner>,
+        made_as: &Caller,
         verifier: [u8; 8],
     ) -> Result<Durable<FileHandle>> {
         let made = self
             .backend
-            .create_exclusive(dir_handle, name, owner, verifier)
+            .create_exclusive(dir_handle, name, made_as, verifier)
             .await;
         self.note(made, &[dir_handle])
     }
@@ -213,10 +213,10 @@ impl Filesystem for Watched<'_> {
         dir_handle: &FileHandle,
         name: &EntryName,
         mode: u32,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         self.note(
-            self.backend.mkdir(dir_handle, name, mode, owner).await,
+            self.backend.mkdir(dir_handle, name, mode, made_as).await,
             &[dir_handle],
         )
     }
@@ -244,10 +244,12 @@ impl Filesystem for Watched<'_> {
         dir_handle: &FileHandle,
         name: &EntryName,
         target: &str,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         self.note(
-            self.backend.symlink(dir_handle, name, target, owner).await,
+            self.backend
+                .symlink(dir_handle, name, target, made_as)
+                .await,
             &[dir_handle],
         )
     }
@@ -279,11 +281,11 @@ impl Filesystem for Watched<'_> {
         file_type: FileType,
         mode: u32,
         rdev: (u32, u32),
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         let made = self
             .backend
-            .mknod(dir_handle, name, file_type, mode, rdev, owner)
+            .mknod(dir_handle, name, file_type, mode, rdev, made_as)
             .await;
         self.note(made, &[dir_handle])
     }

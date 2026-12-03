@@ -121,14 +121,16 @@ async fn main() -> Result<()> {
     // so it can be shared with the admin context without a deep copy.
     let config = Arc::new(Config::load()?);
 
-    // Ownership of objects created through NFS is assigned with chown(2),
-    // which needs CAP_CHOWN. Say so up front rather than letting every
-    // CREATE log a warning and every client chown fail with NFS3ERR_PERM.
+    // Every object made through NFS is made as the caller that asked for
+    // it, and an owner a client sets is set with chown(2): both take root
+    // (CAP_SETUID and CAP_SETGID for the first, CAP_CHOWN for the second).
+    // Say so up front: a server that cannot act as its clients serves no
+    // export, and is told why when its exports are built.
     let euid = nix::unistd::geteuid().as_raw();
     if euid != 0 {
         eprintln!(
-            "Warning: running as uid {euid}, not root: new files will stay owned by uid {euid} \
-             and SETATTR uid/gid changes will fail with NFS3ERR_PERM"
+            "Warning: running as uid {euid}, not root: the server makes each new object as \
+             the client that asked for it and sets the owners clients ask for, which takes root"
         );
     }
 

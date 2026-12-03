@@ -31,7 +31,7 @@
 
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
@@ -42,21 +42,20 @@ use crate::fsal::name::EntryName;
 
 /// The path of the object `held` holds, for the three calls below.
 fn path_of(held: &Pinned) -> PathBuf {
-    path_of_fd(held.fd().as_raw_fd())
+    PathBuf::from(format!("/proc/self/fd/{}", held.fd().as_raw_fd()))
 }
 
-/// The path of the object the descriptor `fd` holds.
-fn path_of_fd(fd: RawFd) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{fd}"))
-}
-
-/// Make sure the path of an object held leads to that object: that
-/// `/proc` is mounted here and its `fd` entries lead where they say.
-/// Opening a file for I/O, setting a mode or times and making a hard
-/// link rest on it.
+/// Make sure the path of an object held leads to that object, and opens
+/// it: that `/proc` is mounted here and its `fd` entries lead where they
+/// say. Opening a file for I/O, setting a mode or times and making a hard
+/// link rest on it. `held` is a directory (an export root), opened to be
+/// read as a file is opened again for I/O. Asked once a thread of this
+/// process has acted as a client and is itself again
+/// (`as_caller::check`): the process is no longer dumpable then, and its
+/// `/proc` entries are root's, which must not shut it out of them.
 pub(super) fn check(held: &Pinned) -> io::Result<()> {
     let path = path_of(held);
-    let reached = fs::metadata(&path)?;
+    let reached = fs::File::open(&path)?.metadata()?;
     let meta = held.meta();
     if (reached.dev(), reached.ino()) != (meta.dev(), meta.ino()) {
         return Err(io::Error::other(format!(
@@ -88,16 +87,6 @@ pub(super) fn reopen(held: &Pinned, access: Access) -> io::Result<fs::File> {
 /// Set the mode of the object `held` holds, which is no symbolic link.
 pub(super) fn set_mode(held: &Pinned, mode: u32) -> io::Result<()> {
     fs::set_permissions(path_of(held), fs::Permissions::from_mode(mode))
-}
-
-/// Put back the mode of a special file just made and handed over, held by
-/// the `O_PATH` descriptor `made` (`calls::hold_node`), before it is
-/// pinned.
-pub(super) fn set_new_mode(made: &fs::File, mode: u32) -> io::Result<()> {
-    fs::set_permissions(
-        path_of_fd(made.as_raw_fd()),
-        fs::Permissions::from_mode(mode),
-    )
 }
 
 /// Set the times of the object `held` holds to `times`, a symbolic link's
