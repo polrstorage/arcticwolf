@@ -114,6 +114,8 @@ enum Step {
     /// the sync of the link's directory has to put on the device with it.
     SymlinkLong,
     MknodFifo,
+    /// MKNOD of a socket: a name, made as the client as a FIFO is.
+    MknodSocket,
     MknodDevice,
     Remove,
     /// REMOVE of one of two names.
@@ -149,7 +151,7 @@ fn steps_of(op: Op) -> &'static [Step] {
         Op::Commit => &[Step::Commit],
         Op::Mkdir => &[Step::Mkdir],
         Op::Symlink => &[Step::Symlink, Step::SymlinkLong],
-        Op::Mknod => &[Step::MknodFifo, Step::MknodDevice],
+        Op::Mknod => &[Step::MknodFifo, Step::MknodSocket, Step::MknodDevice],
         Op::Remove => &[Step::Remove, Step::RemoveOneName],
         Op::Rmdir => &[Step::Rmdir],
         Op::Rename => &[Step::Rename, Step::RenameWithin],
@@ -230,6 +232,7 @@ impl Step {
             Step::Symlink => (&["", "made-link"], &[]),
             Step::SymlinkLong => (&["", "made-long-link"], &[]),
             Step::MknodFifo => (&["", "made-fifo"], &[]),
+            Step::MknodSocket => (&["", "made-socket"], &[]),
             Step::MknodDevice => (&["", "made-chr"], &[]),
             Step::Remove => (&[""], &["gone"]),
             Step::RemoveOneName => (&["", "two-names-2"], &["two-names"]),
@@ -302,6 +305,11 @@ impl Step {
             }
             Step::MknodFifo => {
                 fs.mknod(root, &entry("made-fifo"), fifo, 0o604, (0, 0), owner)
+                    .await?;
+            }
+            Step::MknodSocket => {
+                let socket = FileType::Socket;
+                fs.mknod(root, &entry("made-socket"), socket, 0o614, (0, 0), owner)
                     .await?;
             }
             Step::MknodDevice => {
@@ -403,6 +411,8 @@ fn differences(export: &Path, name: &str, told: &Option<FileAttributes>) -> Vec<
         FileType::SymbolicLink
     } else if kind.is_fifo() {
         FileType::NamedPipe
+    } else if kind.is_socket() {
+        FileType::Socket
     } else if kind.is_char_device() {
         FileType::CharDevice
     } else {

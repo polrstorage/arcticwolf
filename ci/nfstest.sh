@@ -348,6 +348,19 @@ cmd_verify() {
   must_fail as_user mkdir "${d}/shut/dir"
   must_fail as_user ln -s /nowhere "${d}/shut/link"
   must_fail as_user mkfifo "${d}/shut/pipe"
+
+  # A user binds a UNIX socket on the export: the client asks the server
+  # for the name (MKNOD of a socket), which is the user's, and a socket.
+  as_user python3 -c 'import socket, sys
+socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
+  expect_owner "${d}/sock" "1000:${ugid}"
+  case "$(ls -ld "${d}/sock")" in
+    s*) ;;
+    *)
+      echo "FAILURE: ${d}/sock is not a socket: $(ls -ld "${d}/sock")" >&2
+      exit 1
+      ;;
+  esac
   echo "permission checks behave as expected on /data"
 
   # What SETATTR sets, and the attributes the client is sent back, as a

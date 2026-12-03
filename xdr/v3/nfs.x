@@ -525,6 +525,15 @@ union mknoddata3 switch (ftype3 type) {
         sattr3 sock_attributes;
     case NF3FIFO:
         sattr3 pipe_attributes;
+    /* Types MKNOD does not make: valid XDR, answered NFS3ERR_BADTYPE
+       (RFC 1813 3.3.11; nfsd's nfs3svc_decode_mknodargs decodes them
+       with no body, and nfsd3_proc_mknod answers nfserr_badtype). */
+    case NF3REG:
+        void;
+    case NF3DIR:
+        void;
+    case NF3LNK:
+        void;
 };
 
 struct MKNOD3args {
