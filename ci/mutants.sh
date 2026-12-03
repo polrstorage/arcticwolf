@@ -12,6 +12,15 @@
 # first kind. Record the second kind, with the reason, in
 # .cargo/mutants.toml.
 #
+# MUTANTS_SHARD=k/n (`make mutants SHARD=k/n`) runs one shard of those
+# mutants, k from 0 to n-1: cargo-mutants' `--shard k/n` with
+# `--sharding round-robin`, mutant i of the list (filtered by the diff)
+# on shard i % n, so the n shards together run each mutant exactly once.
+# Round-robin rather than consecutive slices: the mutants of one file
+# sit together in the list, and a slice would give one shard most of a
+# slow file. Every shard builds and tests the unmutated tree first. CI
+# runs four shards side by side.
+#
 # Each mutant is run against the unit tests only. Exits 0 when nothing is
 # missed, 1 when something is, 2 when the run itself failed.
 
@@ -19,6 +28,14 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 EARTHLY="${EARTHLY:-earthly}"
+shard="${MUTANTS_SHARD:-}"
+if [ -n "${shard}" ]; then
+  if ! [[ "${shard}" =~ ^([0-9]+)/([1-9][0-9]*)$ ]] ||
+    [ "${BASH_REMATCH[1]}" -ge "${BASH_REMATCH[2]}" ]; then
+    echo "mutants: shard ${shard}: expected k/n with 0 <= k < n" >&2
+    exit 2
+  fi
+fi
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/arcticwolf-mutants.XXXXXX")"
 trap 'rm -rf "${scratch}"' EXIT
 change="${scratch}/change.diff"
@@ -59,6 +76,11 @@ else
   echo "mutants: source lines changed since ${base_ref}"
 fi
 
+if [ -n "${shard}" ]; then
+  args="${args} --shard ${shard} --sharding round-robin"
+  echo "mutants: shard ${shard}"
+fi
+
 # -P: the RUN that executes the tests is privileged (see the Earthfile).
 if ! "${EARTHLY}" -P --secret-file "mutants_diff=${change}" +mutants --ARGS="${args}" \
   >"${log}" 2>&1; then
@@ -77,7 +99,7 @@ unmutable="$(printf '%s\n' "${report}" | grep -E '^ *INFO No mutants to filter$'
 
 if [ -z "${summary}" ]; then
   if [ -n "${unmutable}" ] || printf '%s\n' "${found}" | grep -q '^Found 0 '; then
-    echo "mutants: nothing in this change can be mutated"
+    echo "mutants: nothing in this change${shard:+ (shard ${shard})} can be mutated"
     exit 0
   fi
   echo "mutants: no result in the output" >&2

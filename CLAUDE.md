@@ -592,6 +592,8 @@ rather than another paragraph here.
 lists the edits every unit test survives; CI runs it on every pull request.
 Each line it prints is either a missing test, or an edit that makes no
 difference; record the second kind in `.cargo/mutants.toml` with the reason.
+CI runs it in four shards, each mutant in one; `make mutants SHARD=k/n`
+(k from 0) runs one shard locally.
 
 A change may also edit the checks themselves: a lint level, a new `#[allow]`,
 a line added to `ci/nfstest-posix.known-failures`, `tests/rfc1813/`,

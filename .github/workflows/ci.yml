@@ -59,12 +59,23 @@ jobs:
 
   # Breaks each line the pull request touched and fails when a break gets
   # past every unit test. An edit that changes nothing is recorded, with
-  # its reason, in .cargo/mutants.toml.
-  run-mutants:
-    name: Mutants
+  # its reason, in .cargo/mutants.toml. In four shards side by side
+  # (ci/mutants.sh: cargo-mutants' --shard k/n, round-robin), each mutant
+  # in exactly one, each shard with its own time limit and its own list of
+  # what it missed.
+  run-mutants-shard:
+    name: Mutants (${{ matrix.name }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { shard: 0/4, name: 1/4 }
+          - { shard: 1/4, name: 2/4 }
+          - { shard: 2/4, name: 3/4 }
+          - { shard: 3/4, name: 4/4 }
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -80,10 +91,45 @@ jobs:
       - name: Load dm-flakey for the crash tests
         run: ci/dm-flakey.sh
 
-      - name: Run mutation testing on the changed lines
+      - name: Run mutation testing on the changed lines, one shard
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: make mutants BASE="origin/${BASE_REF}"
+          SHARD: ${{ matrix.shard }}
+        run: make mutants BASE="origin/${BASE_REF}" SHARD="${SHARD}"
+
+  # The check of this name stands for all the shards (a required check
+  # keeps its name): it passes only when every shard succeeded, and fails
+  # when one failed, was cancelled or timed out, saying which.
+  run-mutants:
+    name: Mutants
+    if: always() && github.event_name == 'pull_request'
+    needs: run-mutants-shard
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Every shard succeeded
+        env:
+          RESULT: ${{ needs.run-mutants-shard.result }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # `needs` gives one result for the whole matrix; each shard's own
+          # conclusion is read from the run, to say which did not succeed.
+          if shards="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" \
+            --jq '.jobs[] | select(.name | startswith("Mutants (")) | "\(.name): \(.conclusion)"')"; then
+            echo "${shards}"
+          else
+            shards=""
+            echo "(the shards' own conclusions could not be read)"
+          fi
+          failed="$(printf '%s\n' "${shards}" | grep -v ': success$' | grep . || true)"
+          if [ "${RESULT}" != success ] || [ -n "${failed}" ]; then
+            echo "Mutants: not every shard succeeded (${RESULT}):" >&2
+            printf '%s\n' "${failed}" >&2
+            exit 1
+          fi
+          echo "Mutants: all four shards succeeded"
 
   run-nfstest:
     name: NFS Integration Test
