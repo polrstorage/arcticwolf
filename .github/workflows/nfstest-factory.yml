@@ -11,6 +11,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # The checker that judges the suites below, against its own tests.
+      - name: Test the known-failures checker
+        run: ./ci/nfstest.sh selftest
+
       - name: Setup Earthly
         uses: earthly/actions-setup@v1
         with:

@@ -1,0 +1,33 @@
+# The fixture logs' list: cthon04.log fails basic/test6, and runs these.
+basic/test6
+
+ran basic/test1
+ran basic/test2
+ran basic/test3
+ran basic/test4
+ran basic/test5
+ran basic/test6
+ran basic/test7
+ran basic/test8
+ran basic/test9
+ran general/smcomp
+ran general/tbl
+ran general/nroff
+ran general/lrgcomp
+ran general/4lrg
+ran general/makefile
+ran special/op_unlk
+ran special/op_ren
+ran special/op_chmod
+ran special/dupreq
+ran special/excltest
+ran special/negseek
+ran special/rename
+ran special/truncate
+ran special/holey
+ran special/nfsidem
+ran special/rewind
+ran special/telldir
+ran special/freesp
+ran special/bigfile
+ran special/bigfile2

@@ -2,6 +2,10 @@
 #
 #   <test case> | <assertion text>
 #
-# ci/nfstest-posix-check.py fails the run on a failure that is not listed
-# here, and also when a listed one stops failing: delete its line in the
-# change that fixes it.
+# ci/known-failures-check.py (nfstest_posix) fails the run on a failure
+# that is not listed here, and also when a listed one stops failing:
+# delete its line in the change that fixes it.
+
+# What a whole run runs at the pinned nfstest (nfstest/client/Dockerfile):
+# fewer or more fails the run, until this line changes with the reason.
+ran units=33 results=461

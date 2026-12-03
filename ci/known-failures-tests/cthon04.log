@@ -1,0 +1,138 @@
+
+./test1: File and directory creation test
+	created 155 files 62 directories 5 levels deep in 0.31 seconds
+	./test1 ok.
+CTHON04 PASS basic/test1
+
+./test2: File and directory removal test
+	removed 155 files 62 directories 5 levels deep in 0.41 seconds
+	./test2 ok.
+CTHON04 PASS basic/test2
+
+./test3: lookups across mount point
+	500 getcwd and stat calls in 0.0  seconds
+	./test3 ok.
+CTHON04 PASS basic/test3
+
+./test4: setattr, getattr, and lookup
+	1000 chmods and stats on 10 files in 0.96 seconds
+	./test4 ok.
+CTHON04 PASS basic/test4
+
+./test5: read and write
+	wrote 1048576 byte file 10 times in 0.51 seconds (20406623 bytes/sec)
+	read 1048576 byte file 10 times in 0.0  seconds (2147483647 bytes/sec)
+	./test5 ok.
+CTHON04 PASS basic/test5
+
+./test6: readdir
+	./test6: (/mnt/suite/cthon04.run/basic) didn't read '.' dir entry, pass 0
+	./test6: (/mnt/suite/cthon04.run/basic) didn't read '..' dir entry, pass 0
+	./test6: (/mnt/suite/cthon04.run/basic) Test failed with 2 errors
+CTHON04 FAIL basic/test6
+
+./test7: link and rename
+	200 renames and links on 10 files in 0.67 seconds
+	./test7 ok.
+CTHON04 PASS basic/test7
+
+./test8: symlink and readlink
+	400 symlinks and readlinks on 10 files in 0.50 seconds
+	./test8 ok.
+CTHON04 PASS basic/test8
+
+./test9: statfs
+	1500 statfs calls in 0.53 seconds
+	./test9 ok.
+CTHON04 PASS basic/test9
+
+Small Compile
+	0.0 (0.0) real	0.0 (0.0) user	0.0 (0.0) sys
+CTHON04 PASS general/smcomp
+
+Tbl
+	0.0 (0.0) real	0.0 (0.0) user	0.0 (0.0) sys
+CTHON04 PASS general/tbl
+
+Nroff
+	0.0 (0.0) real	0.0 (0.0) user	0.0 (0.0) sys
+CTHON04 PASS general/nroff
+
+Large Compile
+	0.0 (0.0) real	0.0 (0.0) user	0.0 (0.0) sys
+CTHON04 PASS general/lrgcomp
+
+Four simultaneous large compiles
+	0.1 (0.0) real	0.0 (0.0) user	0.0 (0.0) sys
+CTHON04 PASS general/4lrg
+
+Makefile
+	0.0 (0.0) real	0.0 (0.0) user	0.0 (0.0) sys
+CTHON04 PASS general/makefile
+
+nfsjunk files before unlink:
+  -rw-rw-rw- 1 root root 0 Dec  3 05:51 ./nfsKrV2Wj
+./nfsKrV2Wj open; unlink ret = 0
+nfsjunk files after unlink:
+  ls: cannot access './nfsKrV2Wj': No such file or directory
+data compare ok
+nfsjunk files after close:
+  ls: cannot access './nfsKrV2Wj': No such file or directory
+test completed successfully.
+CTHON04 PASS special/op_unlk
+
+nfsjunk files before rename:
+  -rwxrwxrwx 1 root root 0 Dec  3 05:51 ./nfsahWdjPR
+  -rwxrwxrwx 1 root root 0 Dec  3 05:51 ./nfsbHdpXWC
+./nfsbHdpXWC open; rename ret = 0
+nfsjunk files after rename:
+  ls: cannot access './nfsahWdjPR': No such file or directory
+  -rwxrwxrwx 1 root root 0 Dec  3 05:51 ./nfsbHdpXWC
+data compare ok
+nfsjunk files after close:
+  ls: cannot access './nfsahWdjPR': No such file or directory
+  ls: cannot access './nfsbHdpXWC': No such file or directory
+test completed successfully.
+CTHON04 PASS special/op_ren
+
+testfile before chmod:
+  -rw-rw-rw- 1 root root 0 Dec  3 05:51 ./nfsuWgHow
+./nfsuWgHow open; chmod ret = 0
+testfile after chmod:
+  ---------- 1 root root 0 Dec  3 05:51 ./nfsuWgHow
+data compare ok
+testfile after write/read:
+  ---------- 1 root root 100 Dec  3 05:51 ./nfsuWgHow
+test completed successfully.
+CTHON04 PASS special/op_chmod
+
+100 tries
+CTHON04 PASS special/dupreq
+
+CTHON04 PASS special/excltest
+
+lseek: Invalid argument
+CTHON04 PASS special/negseek
+
+CTHON04 PASS special/rename
+
+truncate succeeded
+CTHON04 PASS special/truncate
+
+Holey file test ok
+CTHON04 PASS special/holey
+
+testing 50 idempotencies in directory "testdir"
+CTHON04 PASS special/nfsidem
+
+CTHON04 PASS special/rewind
+
+CTHON04 PASS special/telldir
+
+fcntl(...F_FREESP...) not available on this platform.
+CTHON04 PASS special/freesp
+
+CTHON04 PASS special/bigfile
+
+CTHON04 PASS special/bigfile2
+CTHON04 DONE 30

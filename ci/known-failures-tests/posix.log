@@ -1,0 +1,906 @@
+    OPTS: 05:50:23.289758 - /opt/nfstest/test/nfstest_posix -s localhost --export=/data --nfsversion=3 -o nolock,noresvport --runtest=all
+
+    OPTS: 05:50:23.289936 - basename = 
+    OPTS: 05:50:23.289951 - bugmsgs = None
+    OPTS: 05:50:23.289958 - client-ipaddr = None
+    OPTS: 05:50:23.289967 - createlog = False
+    OPTS: 05:50:23.289980 - createtraces = False
+    OPTS: 05:50:23.289986 - datadir = 
+    OPTS: 05:50:23.289992 - export = /data
+    OPTS: 05:50:23.290010 - file = 
+    OPTS: 05:50:23.290016 - filesize = 64k
+    OPTS: 05:50:23.290026 - interface = None
+    OPTS: 05:50:23.290036 - iodelay = 0.1
+    OPTS: 05:50:23.290044 - iptables = iptables
+    OPTS: 05:50:23.290052 - isatty = False
+    OPTS: 05:50:23.290056 - keeptraces = False
+    OPTS: 05:50:23.290060 - kill = /usr/bin/kill
+    OPTS: 05:50:23.290067 - messages = /var/log/messages
+    OPTS: 05:50:23.290074 - mtopts = nolock,noresvport
+    OPTS: 05:50:23.290077 - mtpoint = /mnt/t
+    OPTS: 05:50:23.290084 - nconnect = 1
+    OPTS: 05:50:23.290087 - nfiles = 2
+    OPTS: 05:50:23.290091 - nfsdebug = 
+    OPTS: 05:50:23.290094 - nfserrors = False
+    OPTS: 05:50:23.290097 - nfsstat = /usr/sbin/nfsstat
+    OPTS: 05:50:23.290099 - nfsstats = False
+    OPTS: 05:50:23.290102 - nfsversion = 3
+    OPTS: 05:50:23.290106 - nocleanup = False
+    OPTS: 05:50:23.290109 - nomount = False
+    OPTS: 05:50:23.290112 - notimestamps = False
+    OPTS: 05:50:23.290115 - notty = False
+    OPTS: 05:50:23.290122 - offset-delta = 4k
+    OPTS: 05:50:23.290125 - pktdisp = False
+    OPTS: 05:50:23.290128 - port = 2049
+    OPTS: 05:50:23.290131 - proto = tcp
+    OPTS: 05:50:23.290134 - rexeclog = False
+    OPTS: 05:50:23.290137 - rmtraces = False
+    OPTS: 05:50:23.290142 - rpcdebug = 
+    OPTS: 05:50:23.290148 - rsize = 4k
+    OPTS: 05:50:23.290153 - runtest = all
+    OPTS: 05:50:23.290159 - sec = sys
+    OPTS: 05:50:23.290255 - server = localhost
+    OPTS: 05:50:23.290282 - sudo = /usr/bin/sudo
+    OPTS: 05:50:23.290293 - tag = 
+    OPTS: 05:50:23.290302 - tbsize = 192k
+    OPTS: 05:50:23.290310 - tcpdump = /usr/bin/tcpdump
+    OPTS: 05:50:23.290358 - tmpdir = /tmp
+    OPTS: 05:50:23.290376 - tracepoints = 
+    OPTS: 05:50:23.290391 - trcdelay = 2.0
+    OPTS: 05:50:23.290403 - trcevents = /sys/kernel/debug/tracing/events
+    OPTS: 05:50:23.290410 - trcpipe = /sys/kernel/debug/tracing/trace_pipe
+    OPTS: 05:50:23.290418 - tverbose = 1
+    OPTS: 05:50:23.290426 - verbose = opts|info|dbg1|dbg2|dbg3
+    OPTS: 05:50:23.290435 - warnings = False
+    OPTS: 05:50:23.290442 - wsize = 4k
+    OPTS: 05:50:23.290451 - xunit-report = False
+    OPTS: 05:50:23.290461 - xunit-report-file = None
+
+    INFO: 05:50:23.290502 - SYSTEM: Linux lima-arcticwolf-ci-26 7.0.0-34-generic #34-Ubuntu SMP PREEMPT_DYNAMIC Wed Sep  2 14:34:54 UTC 2026 aarch64
+    DBG3: 05:50:23.299434 - Creating mount point directory: mkdir -p /mnt/t
+    DBG2: 05:50:23.312933 - Unmount volume: umount -f /mnt/t
+    DBG2: 05:50:23.317873 - Trace start: /usr/bin/tcpdump -i lo -n -B 196608 -s 0 -w /tmp/nfstest_posix_20261203_055023_001.cap host 192.168.5.15
+    DBG2: 05:50:23.434157 - Mount volume: mount -o vers=3,proto=tcp,sec=sys,nolock,noresvport,actimeo=0 localhost:/data /mnt/t
+    DBG2: 05:50:23.465912 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_001] 65536@0
+    DBG2: 05:50:23.471986 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_002] 65536@0
+    DBG2: 05:50:23.476488 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_003] 65536@0
+    DBG3: 05:50:23.480378 - Creating symbolic link to file [/mnt/t/nfstest_posix_20261203_055023_f_004 -> /mnt/t/nfstest_posix_20261203_055023_f_003]
+    DBG3: 05:50:23.482649 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_001]
+    DBG3: 05:50:23.486084 - Creating symbolic link to directory [/mnt/t/nfstest_posix_20261203_055023_f_005 -> /mnt/t/nfstest_posix_20261203_055023_d_001]
+    DBG3: 05:50:23.488377 - Creating symbolic link to non-existent file [/mnt/t/nfstest_posix_20261203_055023_f_007 -> /mnt/t/nfstest_posix_20261203_055023_f_006]
+    DBG2: 05:50:23.493588 - Unmount volume: umount -f /mnt/t
+    DBG2: 05:50:23.503085 - Mount volume: mount -o vers=3,proto=tcp,sec=sys,nolock,noresvport,actimeo=0 localhost:/data /mnt/t
+    TIME: 2.251058s
+
+*** Verify POSIX API access() on NFSv3
+    TEST: Running test 'access'
+    DBG2: 05:50:25.528411 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_008] 65536@0
+    PASS: access - file access allowed with mode F_OK
+    PASS: access - file access not allowed with mode F_OK for a non-existent file
+    PASS: access - file access allowed with mode R_OK for file with permissions 0o777
+    PASS: access - file access allowed with mode W_OK for file with permissions 0o777
+    PASS: access - file access allowed with mode X_OK for file with permissions 0o777
+    PASS: access - file access allowed with mode R_OK|W_OK|X_OK for file with permissions 0o777
+    PASS: access - file access allowed with mode R_OK|W_OK for file with permissions 0o777
+    PASS: access - file access allowed with mode R_OK|X_OK for file with permissions 0o777
+    PASS: access - file access allowed with mode W_OK|X_OK for file with permissions 0o777
+    PASS: access - file access allowed with mode R_OK for file with permissions 0o666
+    PASS: access - file access allowed with mode W_OK for file with permissions 0o666
+    PASS: access - file access not allowed with mode X_OK for file with permissions 0o666
+    PASS: access - file access not allowed with mode R_OK|W_OK|X_OK for file with permissions 0o666
+    PASS: access - file access allowed with mode R_OK|W_OK for file with permissions 0o666
+    PASS: access - file access not allowed with mode R_OK|X_OK for file with permissions 0o666
+    PASS: access - file access not allowed with mode W_OK|X_OK for file with permissions 0o666
+    PASS: access - file access allowed with mode R_OK for file with permissions 0o555
+    PASS: access - file access allowed with mode W_OK for file with permissions 0o555
+    PASS: access - file access allowed with mode X_OK for file with permissions 0o555
+    PASS: access - file access allowed with mode R_OK|W_OK|X_OK for file with permissions 0o555
+    PASS: access - file access allowed with mode R_OK|W_OK for file with permissions 0o555
+    PASS: access - file access allowed with mode R_OK|X_OK for file with permissions 0o555
+    PASS: access - file access allowed with mode W_OK|X_OK for file with permissions 0o555
+    PASS: access - file access allowed with mode R_OK for file with permissions 0o333
+    PASS: access - file access allowed with mode W_OK for file with permissions 0o333
+    PASS: access - file access allowed with mode X_OK for file with permissions 0o333
+    PASS: access - file access allowed with mode R_OK|W_OK|X_OK for file with permissions 0o333
+    PASS: access - file access allowed with mode R_OK|W_OK for file with permissions 0o333
+    PASS: access - file access allowed with mode R_OK|X_OK for file with permissions 0o333
+    PASS: access - file access allowed with mode W_OK|X_OK for file with permissions 0o333
+    PASS: access - file access allowed with mode R_OK for file with permissions 0o444
+    PASS: access - file access allowed with mode W_OK for file with permissions 0o444
+    PASS: access - file access not allowed with mode X_OK for file with permissions 0o444
+    PASS: access - file access not allowed with mode R_OK|W_OK|X_OK for file with permissions 0o444
+    PASS: access - file access allowed with mode R_OK|W_OK for file with permissions 0o444
+    PASS: access - file access not allowed with mode R_OK|X_OK for file with permissions 0o444
+    PASS: access - file access not allowed with mode W_OK|X_OK for file with permissions 0o444
+    PASS: access - file access allowed with mode R_OK for file with permissions 0o222
+    PASS: access - file access allowed with mode W_OK for file with permissions 0o222
+    PASS: access - file access not allowed with mode X_OK for file with permissions 0o222
+    PASS: access - file access not allowed with mode R_OK|W_OK|X_OK for file with permissions 0o222
+    PASS: access - file access allowed with mode R_OK|W_OK for file with permissions 0o222
+    PASS: access - file access not allowed with mode R_OK|X_OK for file with permissions 0o222
+    PASS: access - file access not allowed with mode W_OK|X_OK for file with permissions 0o222
+    PASS: access - file access allowed with mode R_OK for file with permissions 0o111
+    PASS: access - file access allowed with mode W_OK for file with permissions 0o111
+    PASS: access - file access allowed with mode X_OK for file with permissions 0o111
+    PASS: access - file access allowed with mode R_OK|W_OK|X_OK for file with permissions 0o111
+    PASS: access - file access allowed with mode R_OK|W_OK for file with permissions 0o111
+    PASS: access - file access allowed with mode R_OK|X_OK for file with permissions 0o111
+    PASS: access - file access allowed with mode W_OK|X_OK for file with permissions 0o111
+    PASS: access - file access allowed with mode R_OK for file with permissions 0o0
+    PASS: access - file access allowed with mode W_OK for file with permissions 0o0
+    PASS: access - file access not allowed with mode X_OK for file with permissions 0o0
+    PASS: access - file access not allowed with mode R_OK|W_OK|X_OK for file with permissions 0o0
+    PASS: access - file access allowed with mode R_OK|W_OK for file with permissions 0o0
+    PASS: access - file access not allowed with mode R_OK|X_OK for file with permissions 0o0
+    PASS: access - file access not allowed with mode W_OK|X_OK for file with permissions 0o0
+    TIME: 0.051994s
+
+*** Verify POSIX API chdir() on NFSv3
+    TEST: Running test 'chdir'
+    DBG3: 05:50:25.580368 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_002]
+    DBG3: 05:50:25.582220 - Change to directory /mnt/t/nfstest_posix_20261203_055023_d_002 using POSIX API chdir()
+    PASS: chdir - chdir() should succeed
+    PASS: chdir - current working directory should be changed
+    PASS: chdir - chdir() should succeed
+    PASS: chdir - current working directory should be changed back to the original directory
+    PASS: chdir - changing to a non-existent directory should return an error
+    PASS: chdir - current working directory should not be changed
+    TIME: 0.003144s
+
+*** Verify POSIX API close() on NFSv3
+    TEST: Running test 'close'
+    DBG3: 05:50:25.583482 - Open file /mnt/t/nfstest_posix_20261203_055023_f_009 for writing
+    PASS: close - close() on write file should succeed
+    PASS: close - write after close should return an error
+    DBG3: 05:50:25.585196 - Open file /mnt/t/nfstest_posix_20261203_055023_f_009 for reading
+    PASS: close - close() on read file should succeed
+    PASS: close - read after close should return an error
+    TIME: 0.002923s
+
+*** Verify POSIX API closedir() on NFSv3
+    TEST: Running test 'closedir'
+    DBG3: 05:50:25.586663 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_003]
+    PASS: closedir - closedir() should succeed
+    TIME: 0.002901s
+
+*** Verify POSIX API creat() on NFSv3
+    TEST: Running test 'creat'
+    DBG3: 05:50:25.589299 - Create file /mnt/t/nfstest_posix_20261203_055023_f_010 using POSIX API creat()
+    PASS: creat - creat() should succeed
+    PASS: creat - file should be created
+    PASS: creat - mode permissions of created file should be correct
+    PASS: creat - file size should be correct
+    DBG3: 05:50:25.598675 - Open existing file /mnt/t/nfstest_posix_20261203_055023_f_010 using POSIX API creat()
+    PASS: creat - existent file open should succeed
+    PASS: creat - file should still exist
+    PASS: creat - mode permissions of opened file should not be changed
+    PASS: creat - existent file should be truncated
+    TIME: 0.012528s
+
+*** Verify POSIX API fcntl() on NFSv3
+    TEST: Running test 'fcntl'
+    fcntl on read file descriptor
+    DBG3: 05:50:25.601843 - Open file /mnt/t/nfstest_posix_20261203_055023_f_001 for reading
+    DBG3: 05:50:25.602575 - Read file
+    DBG3: 05:50:25.603174 - Read file
+    DBG3: 05:50:25.603357 - Read file
+    DBG3: 05:50:25.603537 - Read file
+    DBG3: 05:50:25.603719 - Read file
+    DBG3: 05:50:25.603870 - Read file
+    DBG3: 05:50:25.604047 - Read file
+    DBG3: 05:50:25.604247 - Read file
+    DBG3: 05:50:25.604430 - Read file
+    DBG3: 05:50:25.604592 - Read file
+    DBG3: 05:50:25.604772 - DUP file descriptor using POSIX API fcntl(fd, F_DUPFD, n)
+    PASS: fcntl - F_DUPFD should succeed
+    PASS: fcntl - DUP'ed file descriptor should be greater than or equal to the value given
+    DBG3: 05:50:25.604872 - Reposition file pointer using DUP'ed file descriptor
+    PASS: fcntl - repositioning file pointer using DUP'ed file descriptor should reposition it in the original file descriptor as well
+    DBG3: 05:50:25.604893 - Read file using original file descriptor
+    PASS: fcntl - read data is correct when repositioning file pointer using DUP'ed file descriptor
+    PASS: fcntl - F_GETFD should succeed
+    PASS: fcntl - F_SETFD should succeed
+    PASS: fcntl - F_SETFD should set the given file descriptor flag correctly
+    PASS: fcnlt - F_SETFD should change the flag for the given file descriptor only
+    PASS: fcntl - F_GETFL should succeed
+    PASS: fcntl - F_SETFL should succeed
+    PASS: fcntl - F_SETFL should set the given file status flag correctly
+    PASS: fcnlt - F_SETFL should change the flag for all file descriptors on the same file
+    DBG3: 05:50:25.605258 - Read file using original file descriptor
+    PASS: fcntl - read after closing original file descriptor should return an error
+    PASS: fcntl - F_SETLKW (F_RDLCK) should succeed
+    DBG3: 05:50:25.605452 - Read file using DUP'ed file descriptor
+    PASS: fcntl - read on DUP'ed descriptor after closing original file descriptor should succeed
+    PASS: fcntl - F_SETLKW (F_UNLCK) should succeed
+    PASS: fcntl - F_SETLK (F_RDLCK) should succeed
+    DBG3: 05:50:25.606125 - Read file using DUP'ed file descriptor
+    PASS: fcntl - F_SETLK (F_UNLCK) should succeed
+    fcntl on write file descriptor
+    DBG3: 05:50:25.607005 - Open file /mnt/t/nfstest_posix_20261203_055023_f_011 for writing
+    DBG3: 05:50:25.608407 - Write file
+    DBG3: 05:50:25.608490 - Write file
+    DBG3: 05:50:25.608509 - Write file
+    DBG3: 05:50:25.608521 - Write file
+    DBG3: 05:50:25.608532 - Write file
+    DBG3: 05:50:25.608544 - Write file
+    DBG3: 05:50:25.608555 - Write file
+    DBG3: 05:50:25.608581 - Write file
+    DBG3: 05:50:25.608592 - Write file
+    DBG3: 05:50:25.608603 - Write file
+    DBG3: 05:50:25.608614 - DUP file descriptor using POSIX API fcntl(fd, F_DUPFD, n)
+    PASS: fcntl - F_DUPFD should succeed
+    PASS: fcntl - DUP'ed file descriptor should be greater than or equal to the value given
+    DBG3: 05:50:25.608658 - Reposition file pointer using DUP'ed file descriptor
+    PASS: fcntl - repositioning file pointer using DUP'ed file descriptor should reposition it in the original file descriptor as well
+    DBG3: 05:50:25.608685 - Write file using original file descriptor
+    PASS: fcntl - written data is correct when repositioning file pointer using DUP'ed file descriptor
+    PASS: fcntl - F_GETFD should succeed
+    PASS: fcntl - F_SETFD should succeed
+    PASS: fcntl - F_SETFD should set the given file descriptor flag correctly
+    PASS: fcnlt - F_SETFD should change the flag for the given file descriptor only
+    PASS: fcntl - F_GETFL should succeed
+    PASS: fcntl - F_SETFL should succeed
+    PASS: fcntl - F_SETFL should set the given file status flag correctly
+    PASS: fcnlt - F_SETFL should change the flag for all file descriptors on the same file
+    DBG3: 05:50:25.611098 - Reposition file pointer using DUP'ed file descriptor
+    PASS: fcntl - repositioning file pointer using DUP'ed file descriptor should reposition it in the original file descriptor as well
+    DBG3: 05:50:25.611148 - Write file using DUP'ed file descriptor
+    PASS: fcntl - data is written correctly at the end of the file when O_APPEND is set regardless where the file pointer is set
+    DBG3: 05:50:25.613730 - Write file using original file descriptor
+    PASS: fcntl - write after closing original file descriptor should return an error
+    PASS: fcntl - F_SETLKW (F_WRLCK) should succeed
+    DBG3: 05:50:25.613840 - Write file using DUP'ed file descriptor
+    PASS: fcntl - write on DUP'ed descriptor after closing original file descriptor should succeed
+    PASS: fcntl - F_SETLKW (F_UNLCK) should succeed
+    PASS: fcntl - F_SETLK (F_WRLCK) should succeed
+    DBG3: 05:50:25.615251 - Write file using DUP'ed file descriptor
+    PASS: fcntl - F_SETLK (F_UNLCK) should succeed
+    TIME: 0.015193s
+
+*** Verify POSIX API fdatasync() on NFSv3
+    TEST: Running test 'fdatasync'
+    DBG3: 05:50:25.617043 - Open file /mnt/t/nfstest_posix_20261203_055023_f_012 for writing
+    DBG3: 05:50:25.618437 - Write data to file
+    DBG3: 05:50:26.622120 - Write data to file
+    DBG3: 05:50:27.626417 - Write data to file
+    DBG3: 05:50:27.629879 - Sync data to file
+    PASS: fdatasync - sync should succeed
+    PASS: fdatasync - sync after close should return an error
+    TIME: 2.019158s
+
+*** Verify POSIX API fstat() on NFSv3
+    TEST: Running test 'fstat'
+    Regular file
+    DBG2: 05:50:27.636216 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_013] 65536@0
+    DBG3: 05:50:27.642263 - fstat file [/mnt/t/nfstest_posix_20261203_055023_f_013]
+    DBG3: 05:50:27.642332 - Open file /mnt/t/nfstest_posix_20261203_055023_f_013 for reading
+    PASS: fstat - file permissions should be correct
+    PASS: fstat - object type should be a regular file
+    PASS: fstat - file st_nlink should be equal to 1
+    PASS: fstat - file st_uid should be correct
+    PASS: fstat - file st_gid should be correct
+    PASS: fstat - file st_size should be correct
+    PASS: fstat - file st_ino should be returned
+    PASS: fstat - file st_dev should be returned
+    PASS: fstat - file st_atime should be returned
+    PASS: fstat - file st_mtime should be returned
+    PASS: fstat - file st_ctime should be returned
+    Directory
+    DBG3: 05:50:27.643503 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_004]
+    DBG3: 05:50:27.645552 - fstat directory [/mnt/t/nfstest_posix_20261203_055023_d_004]
+    DBG3: 05:50:27.645617 - Open directory /mnt/t/nfstest_posix_20261203_055023_d_004
+    PASS: fstat - directory permissions should be correct
+    PASS: fstat - object type should be a directory
+    PASS: fstat - directory st_nlink should be equal to 2
+    PASS: fstat - directory st_uid should be correct
+    PASS: fstat - directory st_gid should be correct
+    PASS: fstat - directory st_size should be correct
+    PASS: fstat - directory st_ino should be returned
+    PASS: fstat - directory st_dev should be returned
+    PASS: fstat - directory st_atime should be returned
+    PASS: fstat - directory st_mtime should be returned
+    PASS: fstat - directory st_ctime should be returned
+    Symbolic link to a file
+    DBG3: 05:50:27.646607 - Creating symbolic link to file [/mnt/t/nfstest_posix_20261203_055023_f_014 -> /mnt/t/nfstest_posix_20261203_055023_f_013]
+    DBG3: 05:50:27.647972 - fstat symbolic link [/mnt/t/nfstest_posix_20261203_055023_f_014]
+    DBG3: 05:50:27.648017 - Open file /mnt/t/nfstest_posix_20261203_055023_f_014 for reading
+    PASS: fstat - object type should be a symbolic link
+    PASS: fstat - symbolic link st_nlink should be equal to 1
+    PASS: fstat - symbolic link st_uid should be correct
+    PASS: fstat - symbolic link st_gid should be correct
+    PASS: fstat - symbolic link st_size should be correct
+    PASS: fstat - symbolic link st_ino should be returned
+    PASS: fstat - symbolic link st_dev should be returned
+    PASS: fstat - symbolic link st_atime should be returned
+    PASS: fstat - symbolic link st_mtime should be returned
+    PASS: fstat - symbolic link st_ctime should be returned
+    Symbolic link to a directory
+    DBG3: 05:50:27.649708 - Creating symbolic link to directory [/mnt/t/nfstest_posix_20261203_055023_f_015 -> /mnt/t/nfstest_posix_20261203_055023_d_004]
+    DBG3: 05:50:27.652409 - fstat symbolic link [/mnt/t/nfstest_posix_20261203_055023_f_015]
+    DBG3: 05:50:27.652468 - Open file /mnt/t/nfstest_posix_20261203_055023_f_015 for reading
+    PASS: fstat - object type should be a symbolic link
+    PASS: fstat - symbolic link st_nlink should be equal to 2
+    PASS: fstat - symbolic link st_uid should be correct
+    PASS: fstat - symbolic link st_gid should be correct
+    PASS: fstat - symbolic link st_size should be correct
+    PASS: fstat - symbolic link st_ino should be returned
+    PASS: fstat - symbolic link st_dev should be returned
+    PASS: fstat - symbolic link st_atime should be returned
+    PASS: fstat - symbolic link st_mtime should be returned
+    PASS: fstat - symbolic link st_ctime should be returned
+    TIME: 0.017776s
+
+*** Verify POSIX API fstatvfs() on NFSv3
+    TEST: Running test 'fstatvfs'
+    DBG2: 05:50:27.653958 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_016] 65536@0
+    DBG3: 05:50:27.658231 - Open file /mnt/t/nfstest_posix_20261203_055023_f_016 for reading
+    DBG3: 05:50:27.658961 - fstatvfs file (3)
+    PASS: fstatvfs - fstatvfs() should succeed
+    PASS: fstatvfs - f_bsize should be returned for file
+    PASS: fstatvfs - f_frsize should be returned for file
+    PASS: fstatvfs - f_blocks should be returned for file
+    PASS: fstatvfs - f_bfree should be returned for file
+    PASS: fstatvfs - f_bavail should be returned for file
+    PASS: fstatvfs - f_files should be returned for file
+    PASS: fstatvfs - f_ffree should be returned for file
+    PASS: fstatvfs - f_favail should be returned for file
+    PASS: fstatvfs - f_flag should be returned for file
+    PASS: fstatvfs - f_namemax should be returned for file
+    DBG3: 05:50:27.659384 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_005]
+    DBG3: 05:50:27.660852 - Open directory /mnt/t/nfstest_posix_20261203_055023_d_005
+    DBG3: 05:50:27.661506 - fstatvfs directory (3)
+    PASS: fstatvfs - fstatvfs() should succeed
+    PASS: fstatvfs - f_bsize should be returned for directory
+    PASS: fstatvfs - f_frsize should be returned for directory
+    PASS: fstatvfs - f_blocks should be returned for directory
+    PASS: fstatvfs - f_bfree should be returned for directory
+    PASS: fstatvfs - f_bavail should be returned for directory
+    PASS: fstatvfs - f_files should be returned for directory
+    PASS: fstatvfs - f_ffree should be returned for directory
+    PASS: fstatvfs - f_favail should be returned for directory
+    PASS: fstatvfs - f_flag should be returned for directory
+    PASS: fstatvfs - f_namemax should be returned for directory
+    TIME: 0.008011s
+
+*** Verify POSIX API fsync() on NFSv3
+    TEST: Running test 'fsync'
+    DBG3: 05:50:27.661988 - Open file /mnt/t/nfstest_posix_20261203_055023_f_017 for writing
+    DBG3: 05:50:27.663378 - Write data to file
+    DBG3: 05:50:28.672015 - Write data to file
+    DBG3: 05:50:29.676164 - Write data to file
+    DBG3: 05:50:29.679621 - Sync data to file
+    PASS: fsync - sync should succeed
+    PASS: fsync - sync after close should return an error
+    TIME: 2.024783s
+
+*** Verify POSIX API link() on NFSv3
+    TEST: Running test 'link'
+    DBG3: 05:50:30.791073 - Create link /mnt/t/nfstest_posix_20261203_055023_f_018 -> /mnt/t/nfstest_posix_20261203_055023_f_001 using POSIX API link()
+    PASS: link - link() should succeed
+    PASS: link - link should be created
+    PASS: link - file st_nlink should be incremented by 1
+    PASS: link - file st_ctime should be updated
+    PASS: link - parent directory st_ctime should be updated
+    PASS: link - parent directory st_mtime should be updated
+    TIME: 1.109362s
+
+*** Verify POSIX API lseek() on NFSv3
+    TEST: Running test 'lseek'
+    DBG3: 05:50:30.796131 - Open file /mnt/t/nfstest_posix_20261203_055023_f_019 for writing
+    DBG3: 05:50:30.798008 - Write file [b'AAAAAAAAAAAAAAAAAAAA']
+    PASS: lseek - write should succeed at offset=0
+    DBG3: 05:50:30.798097 - Set file pointer lseek(4, SEEK_SET)
+    PASS: lseek - offset: 4, whence: SEEK_SET succeeds
+    DBG3: 05:50:30.798128 - Write file [b'BBBB']
+    DBG3: 05:50:30.798138 - Set file pointer lseek(8, SEEK_CUR)
+    PASS: lseek - offset: 8, whence: SEEK_CUR succeeds
+    DBG3: 05:50:30.798156 - Write file [b'CCCCCC']
+    DBG3: 05:50:30.798162 - Set file pointer lseek(1000, SEEK_END)
+    PASS: lseek - offset: 1000, whence: SEEK_END succeeds
+    DBG3: 05:50:30.798485 - Write file [b'DDDDDDDD']
+    DBG3: 05:50:30.798794 - Set file pointer lseek(2GB, SEEK_SET)
+    PASS: lseek - offset: 2GB, whence: SEEK_SET succeeds
+    DBG3: 05:50:30.798816 - Set file pointer lseek(2GB-1, SEEK_CUR)
+    PASS: lseek - offset: 4GB-1, whence: SEEK_CUR succeeds
+    DBG3: 05:50:30.798827 - Set file pointer lseek(2GB, SEEK_END)
+    PASS: lseek - offset: 2GB+22, whence: SEEK_END succeeds
+    DBG3: 05:50:30.800659 - Open file /mnt/t/nfstest_posix_20261203_055023_f_019 for reading
+    DBG3: 05:50:30.801740 - Set file pointer lseek(4, SEEK_SET)
+    DBG3: 05:50:30.801776 - Read 4 bytes
+    PASS: lseek - read data at offset = 4 should be correct
+    DBG3: 05:50:30.802063 - Set file pointer lseek(16, SEEK_SET)
+    DBG3: 05:50:30.802093 - Read 6 bytes
+    PASS: lseek - read data at offset = 16 should be correct
+    DBG3: 05:50:30.802346 - Set file pointer lseek(1022, SEEK_SET)
+    DBG3: 05:50:30.802412 - Read 8 bytes
+    PASS: lseek - read data at offset = 1022 should be correct
+    TIME: 0.006681s
+
+*** Verify POSIX API lstat() on NFSv3
+    TEST: Running test 'lstat'
+    Regular file
+    DBG2: 05:50:30.802794 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_020] 65536@0
+    DBG3: 05:50:30.809015 - lstat file [/mnt/t/nfstest_posix_20261203_055023_f_020]
+    PASS: lstat - file permissions should be correct
+    PASS: lstat - object type should be a regular file
+    PASS: lstat - file st_nlink should be equal to 1
+    PASS: lstat - file st_uid should be correct
+    PASS: lstat - file st_gid should be correct
+    PASS: lstat - file st_size should be correct
+    PASS: lstat - file st_ino should be returned
+    PASS: lstat - file st_dev should be returned
+    PASS: lstat - file st_atime should be returned
+    PASS: lstat - file st_mtime should be returned
+    PASS: lstat - file st_ctime should be returned
+    Directory
+    DBG3: 05:50:30.809723 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_006]
+    DBG3: 05:50:30.812035 - lstat directory [/mnt/t/nfstest_posix_20261203_055023_d_006]
+    PASS: lstat - directory permissions should be correct
+    PASS: lstat - object type should be a directory
+    PASS: lstat - directory st_nlink should be equal to 2
+    PASS: lstat - directory st_uid should be correct
+    PASS: lstat - directory st_gid should be correct
+    PASS: lstat - directory st_size should be correct
+    PASS: lstat - directory st_ino should be returned
+    PASS: lstat - directory st_dev should be returned
+    PASS: lstat - directory st_atime should be returned
+    PASS: lstat - directory st_mtime should be returned
+    PASS: lstat - directory st_ctime should be returned
+    Symbolic link to a file
+    DBG3: 05:50:30.812776 - Creating symbolic link to file [/mnt/t/nfstest_posix_20261203_055023_f_021 -> /mnt/t/nfstest_posix_20261203_055023_f_020]
+    DBG3: 05:50:30.814268 - lstat symbolic link [/mnt/t/nfstest_posix_20261203_055023_f_021]
+    PASS: lstat - object type should be a symbolic link
+    PASS: lstat - symbolic link st_nlink should be equal to 1
+    PASS: lstat - symbolic link st_uid should be correct
+    PASS: lstat - symbolic link st_gid should be correct
+    PASS: lstat - symbolic link st_size should be correct
+    PASS: lstat - symbolic link st_ino should be returned
+    PASS: lstat - symbolic link st_dev should be returned
+    PASS: lstat - symbolic link st_atime should be returned
+    PASS: lstat - symbolic link st_mtime should be returned
+    PASS: lstat - symbolic link st_ctime should be returned
+    Symbolic link to a directory
+    DBG3: 05:50:30.814875 - Creating symbolic link to directory [/mnt/t/nfstest_posix_20261203_055023_f_022 -> /mnt/t/nfstest_posix_20261203_055023_d_006]
+    DBG3: 05:50:30.817776 - lstat symbolic link [/mnt/t/nfstest_posix_20261203_055023_f_022]
+    PASS: lstat - object type should be a symbolic link
+    PASS: lstat - symbolic link st_nlink should be equal to 1
+    PASS: lstat - symbolic link st_uid should be correct
+    PASS: lstat - symbolic link st_gid should be correct
+    PASS: lstat - symbolic link st_size should be correct
+    PASS: lstat - symbolic link st_ino should be returned
+    PASS: lstat - symbolic link st_dev should be returned
+    PASS: lstat - symbolic link st_atime should be returned
+    PASS: lstat - symbolic link st_mtime should be returned
+    PASS: lstat - symbolic link st_ctime should be returned
+    TIME: 0.015627s
+
+*** Verify POSIX API mkdir() on NFSv3
+    TEST: Running test 'mkdir'
+    DBG3: 05:50:30.818418 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_007]
+    DBG3: 05:50:31.822230 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_007/nfstest_posix_20261203_055023_d_008]
+    PASS: mkdir - mkdir() should succeed
+    PASS: mkdir - directory should be created
+    PASS: mkdir - mode permissions of created directory should be correct
+    PASS: mkdir - parent directory st_ctime should be updated
+    PASS: mkdir - parent directory st_mtime should be updated
+    PASS: mkdir - create directory should return an error if name already exists as a directory
+    DBG2: 05:50:31.830150 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_023] 65536@0
+    PASS: mkdir - create directory should return an error if name already exists as a file
+    DBG3: 05:50:31.836262 - Creating symbolic link to directory [/mnt/t/nfstest_posix_20261203_055023_f_024 -> /mnt/t/nfstest_posix_20261203_055023_d_007]
+    PASS: mkdir - create directory should return an error if name already exists as a symbolic link
+    TIME: 1.020387s
+
+*** Verify POSIX API mmap() on NFSv3
+    TEST: Running test 'mmap'
+    DBG3: 05:50:31.838829 - Open file /mnt/t/nfstest_posix_20261203_055023_f_001 for reading
+    DBG3: 05:50:31.839905 - mmap file for reading
+    PASS: mmap - mmap for reading should succeed
+    PASS: mmap - read data should be correct
+    DBG3: 05:50:31.843341 - munmap file
+    PASS: mmap - munmap should succeed
+    DBG3: 05:50:31.843532 - mmap file for reading using aligned offset
+    PASS: mmap - mmap using aligned offset should succeed
+    PASS: mmap - read data should be correct
+    DBG3: 05:50:31.845897 - munmap file
+    PASS: mmap - munmap should succeed
+    DBG3: 05:50:31.846016 - mmap file for reading
+    PASS: mmap - mmap should succeed
+    DBG3: 05:50:31.846503 - Close file
+    PASS: mmap - read data after file descriptor has been closed should be correct
+    DBG3: 05:50:31.848453 - munmap file
+    PASS: mmap - munmap after the file has been closed should succeed
+    DBG3: 05:50:31.848611 - Open file /mnt/t/nfstest_posix_20261203_055023_f_025 for reading and writing
+    DBG3: 05:50:31.851728 - mmap file using length of 0
+    PASS: mmap - mmap with length of 0 should return an error
+    DBG3: 05:50:31.851854 - mmap file using a non-aligned offset
+    PASS: mmap - mmap with non-aligned offset should return an error
+    DBG3: 05:50:31.851885 - mmap file for writing
+    PASS: mmap - mmap for writing should succeed
+    DBG3: 05:50:31.855069 - munmap file
+    PASS: mmap - munmap with correct length should succeed
+    DBG3: 05:50:31.857461 - Read data from file to verify data written using mmap region
+    PASS: mmap - written data should be correct
+    DBG3: 05:50:31.863073 - mmap on closed file
+    PASS: mmap - mmap on closed file should return an error
+    TIME: 0.024493s
+
+*** Verify POSIX API munmap() on NFSv3
+    TEST: Running test 'munmap'
+    DBG3: 05:50:31.863336 - Open file /mnt/t/nfstest_posix_20261203_055023_f_001 for reading
+    DBG3: 05:50:31.864253 - mmap file for reading
+    PASS: munmap - mmap for reading should succeed
+    PASS: munmap - read data should be correct
+    DBG3: 05:50:31.866894 - munmap file
+    PASS: munmap - munmap should succeed
+    DBG3: 05:50:31.866966 - mmap file for reading using aligned offset
+    PASS: munmap - mmap using aligned offset should succeed
+    PASS: munmap - read data should be correct
+    DBG3: 05:50:31.869077 - munmap file
+    PASS: munmap - munmap should succeed
+    DBG3: 05:50:31.869121 - mmap file for reading
+    PASS: munmap - mmap should succeed
+    DBG3: 05:50:31.869676 - Close file
+    PASS: munmap - read data after file descriptor has been closed should be correct
+    DBG3: 05:50:31.872811 - munmap file
+    PASS: munmap - munmap after the file has been closed should succeed
+    DBG3: 05:50:31.872887 - Open file /mnt/t/nfstest_posix_20261203_055023_f_026 for reading and writing
+    DBG3: 05:50:31.875729 - mmap file for writing
+    PASS: munmap - mmap for writing should succeed
+    DBG3: 05:50:31.878578 - munmap file
+    DBG3: 05:50:31.878644 - munmap using length of 0
+    PASS: munmap - munmap with length of 0 should return an error
+    PASS: munmap - munmap with correct length should succeed
+    DBG3: 05:50:31.881029 - Read data from file to verify data written using mmap region
+    PASS: munmap - written data should be correct
+    TIME: 0.023805s
+
+*** Verify POSIX API opendir() on NFSv3
+    TEST: Running test 'opendir'
+    DBG3: 05:50:31.887108 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_009]
+    PASS: opendir - opendir() on an existent directory should succeed
+    PASS: opendir - opendir() on a non-existent directory should fail
+    TIME: 0.007889s
+
+*** Verify POSIX API read() on NFSv3
+    TEST: Running test 'read'
+    DBG3: 05:50:31.894994 - Open file /mnt/t/nfstest_posix_20261203_055023_f_002 for reading
+    DBG3: 05:50:32.896738 - Read data from file /mnt/t/nfstest_posix_20261203_055023_f_002 using POSIX API read()
+    PASS: read - read() should succeed
+    PASS: read - reading 0 bytes should return 0
+    PASS: read - read() should succeed
+    PASS: read - data returned should be correct
+    PASS: read - file st_atime should be updated
+    TIME: 1.004709s
+
+*** Verify POSIX API readdir() on NFSv3
+    TEST: Running test 'readdir'
+    DBG3: 05:50:32.899688 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_010]
+    DBG2: 05:50:32.900969 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_010/nfstest_posix_20261203_055023_f_027] 65536@0
+    PASS: readdir - readdir() on an open directory should succeed
+    PASS: readdir - file in directory should be returned by readdir()
+    PASS: readdir - readdir() should return 0 at the end of the list
+    TIME: 0.005808s
+
+*** Verify POSIX API readlink() on NFSv3
+    TEST: Running test 'readlink'
+    DBG3: 05:50:32.905485 - Reading symbolic link to file [/mnt/t/nfstest_posix_20261203_055023_f_004]
+    PASS: readlink - reading symbolic link to a file should succeed
+    PASS: readlink - data of symbolic link should be the name of the source file
+    DBG3: 05:50:32.906408 - Reading symbolic link to directory [/mnt/t/nfstest_posix_20261203_055023_f_005]
+    PASS: readlink - reading symbolic link to a directory should succeed
+    PASS: readlink - data of symbolic link should be the name of the source directory
+    DBG3: 05:50:32.907181 - Reading symbolic link to non-existent file [/mnt/t/nfstest_posix_20261203_055023_f_007]
+    PASS: readlink - reading symbolic link to a non-existent file should succeed
+    PASS: readlink - data of symbolic link should be the name of the non-existent file
+    DBG3: 05:50:32.908020 - Reading non-existent symbolic link [/mnt/t/nfstest_posix_20261203_055023_f_007_bogus]
+    PASS: readlink - reading non-existent symbolic link should fail
+    DBG3: 05:50:32.908408 - Reading a file as a symbolic link [/mnt/t/nfstest_posix_20261203_055023_f_003]
+    PASS: readlink - reading a file as a symbolic link should fail
+    DBG3: 05:50:32.908844 - Reading a directory as a symbolic link [/mnt/t/nfstest_posix_20261203_055023_d_001]
+    PASS: readlink - reading a directory as a symbolic link should fail
+    TIME: 0.003697s
+
+*** Verify POSIX API rename() on NFSv3
+    TEST: Running test 'rename'
+    Rename file
+    DBG2: 05:50:32.909185 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_028] 65536@0
+    DBG3: 05:50:32.911551 - Rename file /mnt/t/nfstest_posix_20261203_055023_f_028 to /mnt/t/nfstest_posix_20261203_055023_f_029 using POSIX API rename()
+    PASS: rename - rename() should succeed
+    PASS: rename - new file name should exist
+    PASS: rename - old file name should not exist
+    Rename directory
+    DBG3: 05:50:32.913401 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_011]
+    DBG3: 05:50:32.914349 - Rename directory /mnt/t/nfstest_posix_20261203_055023_d_011 to /mnt/t/nfstest_posix_20261203_055023_d_012 using POSIX API rename()
+    PASS: rename - rename() should succeed
+    PASS: rename - new directory name should exist
+    PASS: rename - old directory name should not exist
+    Rename symbolic link
+    DBG3: 05:50:32.916079 - Creating symbolic link [/mnt/t/nfstest_posix_20261203_055023_f_030 -> /mnt/t/nfstest_posix_20261203_055023_f_029]
+    DBG3: 05:50:32.917054 - Rename symbolic link /mnt/t/nfstest_posix_20261203_055023_f_030 to /mnt/t/nfstest_posix_20261203_055023_f_031 using POSIX API rename()
+    PASS: rename - rename() should succeed
+    PASS: rename - new symbolic link name should exist
+    PASS: rename - old symbolic link name should not exist
+    PASS: rename - new name should be a symbolic link
+    Rename file to an existing symbolic link
+    DBG2: 05:50:32.920094 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_032] 65536@0
+    DBG3: 05:50:32.922332 - Rename file /mnt/t/nfstest_posix_20261203_055023_f_032 to an existing symbolic link /mnt/t/nfstest_posix_20261203_055023_f_031 using POSIX API rename()
+    PASS: rename - rename() should succeed
+    PASS: rename - new file name should exist
+    PASS: rename - old file name should not exist
+    PASS: rename - new name should be a regular file
+    TIME: 0.016034s
+
+*** Verify POSIX API rewinddir() on NFSv3
+    TEST: Running test 'rewinddir'
+    DBG3: 05:50:32.925225 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_013]
+    DBG2: 05:50:32.926182 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_013/nfstest_posix_20261203_055023_f_033] 65536@0
+    DBG2: 05:50:32.928619 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_013/nfstest_posix_20261203_055023_f_034] 65536@0
+    DBG2: 05:50:32.931048 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_013/nfstest_posix_20261203_055023_f_035] 65536@0
+    DBG2: 05:50:32.935462 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_013/nfstest_posix_20261203_055023_f_036] 65536@0
+    DBG2: 05:50:32.937930 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_013/nfstest_posix_20261203_055023_f_037] 65536@0
+    PASS: rewinddir - directory rewind should succeed after reaching end of list
+    PASS: rewinddir - directory entry is correct after rewind
+    PASS: rewinddir - directory rewind from the middle of list should succeed
+    PASS: rewinddir - directory entry is correct after rewind
+    TIME: 0.017770s
+
+*** Verify POSIX API rmdir() on NFSv3
+    TEST: Running test 'rmdir'
+    DBG3: 05:50:32.943007 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_014]
+    DBG3: 05:50:32.943801 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_014/nfstest_posix_20261203_055023_d_015]
+    DBG3: 05:50:33.947415 - Remove directory /mnt/t/nfstest_posix_20261203_055023_d_014/nfstest_posix_20261203_055023_d_015 using POSIX API rmdir()
+    PASS: rmdir - rmdir() should succeed
+    PASS: rmdir - directory should be removed
+    PASS: rmdir - parent directory st_ctime should be updated
+    PASS: rmdir - parent directory st_mtime should be updated
+    PASS: rmdir - removing non-existent directory should return an error
+    DBG3: 05:50:33.952592 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_014/nfstest_posix_20261203_055023_d_016]
+    DBG2: 05:50:33.953949 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_014/nfstest_posix_20261203_055023_f_038] 65536@0
+    PASS: rmdir - removing non-empty directory should return an error
+    TIME: 1.014826s
+
+*** Verify POSIX API seekdir() on NFSv3
+    TEST: Running test 'seekdir'
+    DBG3: 05:50:33.957819 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_017]
+    DBG2: 05:50:33.958920 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_017/nfstest_posix_20261203_055023_f_039] 65536@0
+    DBG2: 05:50:33.962101 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_017/nfstest_posix_20261203_055023_f_040] 65536@0
+    DBG2: 05:50:33.964694 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_017/nfstest_posix_20261203_055023_f_041] 65536@0
+    DBG2: 05:50:33.967224 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_017/nfstest_posix_20261203_055023_f_042] 65536@0
+    DBG2: 05:50:33.969740 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_017/nfstest_posix_20261203_055023_f_043] 65536@0
+    PASS: seekdir - directory entry is correct at offset = 3
+    PASS: seekdir - directory entry is correct at offset = 0
+    PASS: seekdir - directory entry is correct at offset = 4
+    PASS: seekdir - directory entry is correct at offset = 2
+    PASS: seekdir - directory entry is correct at offset = 1
+    TIME: 0.019802s
+
+*** Verify POSIX API stat() on NFSv3
+    TEST: Running test 'stat'
+    Regular file
+    DBG2: 05:50:33.977628 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_044] 65536@0
+    DBG3: 05:50:33.980843 - stat file [/mnt/t/nfstest_posix_20261203_055023_f_044]
+    PASS: stat - file permissions should be correct
+    PASS: stat - object type should be a regular file
+    PASS: stat - file st_nlink should be equal to 1
+    PASS: stat - file st_uid should be correct
+    PASS: stat - file st_gid should be correct
+    PASS: stat - file st_size should be correct
+    PASS: stat - file st_ino should be returned
+    PASS: stat - file st_dev should be returned
+    PASS: stat - file st_atime should be returned
+    PASS: stat - file st_mtime should be returned
+    PASS: stat - file st_ctime should be returned
+    Directory
+    DBG3: 05:50:33.981294 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_018]
+    DBG3: 05:50:33.982672 - stat directory [/mnt/t/nfstest_posix_20261203_055023_d_018]
+    PASS: stat - directory permissions should be correct
+    PASS: stat - object type should be a directory
+    PASS: stat - directory st_nlink should be equal to 2
+    PASS: stat - directory st_uid should be correct
+    PASS: stat - directory st_gid should be correct
+    PASS: stat - directory st_size should be correct
+    PASS: stat - directory st_ino should be returned
+    PASS: stat - directory st_dev should be returned
+    PASS: stat - directory st_atime should be returned
+    PASS: stat - directory st_mtime should be returned
+    PASS: stat - directory st_ctime should be returned
+    Symbolic link to a file
+    DBG3: 05:50:33.983129 - Creating symbolic link to file [/mnt/t/nfstest_posix_20261203_055023_f_045 -> /mnt/t/nfstest_posix_20261203_055023_f_044]
+    DBG3: 05:50:33.984046 - stat symbolic link [/mnt/t/nfstest_posix_20261203_055023_f_045]
+    PASS: stat - object type should be a symbolic link
+    PASS: stat - symbolic link st_nlink should be equal to 1
+    PASS: stat - symbolic link st_uid should be correct
+    PASS: stat - symbolic link st_gid should be correct
+    PASS: stat - symbolic link st_size should be correct
+    PASS: stat - symbolic link st_ino should be returned
+    PASS: stat - symbolic link st_dev should be returned
+    PASS: stat - symbolic link st_atime should be returned
+    PASS: stat - symbolic link st_mtime should be returned
+    PASS: stat - symbolic link st_ctime should be returned
+    Symbolic link to a directory
+    DBG3: 05:50:33.985042 - Creating symbolic link to directory [/mnt/t/nfstest_posix_20261203_055023_f_046 -> /mnt/t/nfstest_posix_20261203_055023_d_018]
+    DBG3: 05:50:33.986998 - stat symbolic link [/mnt/t/nfstest_posix_20261203_055023_f_046]
+    PASS: stat - object type should be a symbolic link
+    PASS: stat - symbolic link st_nlink should be equal to 2
+    PASS: stat - symbolic link st_uid should be correct
+    PASS: stat - symbolic link st_gid should be correct
+    PASS: stat - symbolic link st_size should be correct
+    PASS: stat - symbolic link st_ino should be returned
+    PASS: stat - symbolic link st_dev should be returned
+    PASS: stat - symbolic link st_atime should be returned
+    PASS: stat - symbolic link st_mtime should be returned
+    PASS: stat - symbolic link st_ctime should be returned
+    TIME: 0.010216s
+
+*** Verify POSIX API statvfs() on NFSv3
+    TEST: Running test 'statvfs'
+    DBG2: 05:50:33.987838 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_047] 65536@0
+    DBG3: 05:50:33.990177 - statvfs file [/mnt/t/nfstest_posix_20261203_055023_f_047]
+    PASS: statvfs - statvfs() should succeed
+    PASS: statvfs - f_bsize should be returned for file
+    PASS: statvfs - f_frsize should be returned for file
+    PASS: statvfs - f_blocks should be returned for file
+    PASS: statvfs - f_bfree should be returned for file
+    PASS: statvfs - f_bavail should be returned for file
+    PASS: statvfs - f_files should be returned for file
+    PASS: statvfs - f_ffree should be returned for file
+    PASS: statvfs - f_favail should be returned for file
+    PASS: statvfs - f_flag should be returned for file
+    PASS: statvfs - f_namemax should be returned for file
+    DBG3: 05:50:33.990706 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_019]
+    DBG3: 05:50:33.991605 - statvfs directory [/mnt/t/nfstest_posix_20261203_055023_d_019]
+    PASS: statvfs - statvfs() should succeed
+    PASS: statvfs - f_bsize should be returned for directory
+    PASS: statvfs - f_frsize should be returned for directory
+    PASS: statvfs - f_blocks should be returned for directory
+    PASS: statvfs - f_bfree should be returned for directory
+    PASS: statvfs - f_bavail should be returned for directory
+    PASS: statvfs - f_files should be returned for directory
+    PASS: statvfs - f_ffree should be returned for directory
+    PASS: statvfs - f_favail should be returned for directory
+    PASS: statvfs - f_flag should be returned for directory
+    PASS: statvfs - f_namemax should be returned for directory
+    TIME: 0.004274s
+
+*** Verify POSIX API symlink() on NFSv3
+    TEST: Running test 'symlink'
+    DBG3: 05:50:33.992107 - Create symbolic link /mnt/t/nfstest_posix_20261203_055023_f_048 -> /mnt/t/nfstest_posix_20261203_055023_f_001 using POSIX API symlink()
+    PASS: symlink - symlink() should succeed
+    PASS: symlink - symbolic link should be created
+    PASS: symlink - object type should be a symbolic link
+    PASS: symlink - symbolic link data should be the name of the source file
+    TIME: 0.001671s
+
+*** Verify POSIX API sync() on NFSv3
+    TEST: Running test 'sync'
+    DBG3: 05:50:33.993776 - Open file /mnt/t/nfstest_posix_20261203_055023_f_049 for writing
+    DBG3: 05:50:33.994533 - Write data to file
+    DBG3: 05:50:34.997715 - Write data to file
+    DBG3: 05:50:36.000236 - Write data to file
+    DBG3: 05:50:36.001836 - Sync data to file
+    PASS: sync - sync should succeed
+    PASS: sync - sync after close should succeed
+    TIME: 2.023303s
+
+*** Verify POSIX API telldir() on NFSv3
+    TEST: Running test 'telldir'
+    DBG3: 05:50:36.017118 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_020]
+    DBG2: 05:50:36.019140 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_020/nfstest_posix_20261203_055023_f_050] 65536@0
+    DBG2: 05:50:36.023845 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_020/nfstest_posix_20261203_055023_f_051] 65536@0
+    DBG2: 05:50:36.028667 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_020/nfstest_posix_20261203_055023_f_052] 65536@0
+    DBG2: 05:50:36.033164 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_020/nfstest_posix_20261203_055023_f_053] 65536@0
+    DBG2: 05:50:36.037420 - Creating file [/mnt/t/nfstest_posix_20261203_055023_d_020/nfstest_posix_20261203_055023_f_054] 65536@0
+    PASS: telldir - directory entry is correct at offset = 2
+    PASS: telldir - directory entry is correct at offset = 1
+    PASS: telldir - directory entry is correct at offset = 4
+    PASS: telldir - directory entry is correct at offset = 0
+    PASS: telldir - directory entry is correct at offset = 3
+    TIME: 0.032331s
+
+*** Verify POSIX API unlink() on NFSv3
+    TEST: Running test 'unlink'
+    DBG2: 05:50:36.049447 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_055] 65536@0
+    Unlink file
+    DBG3: 05:50:37.054881 - Remove file /mnt/t/nfstest_posix_20261203_055023_f_055 using POSIX API unlink()
+    PASS: unlink - unlink() should succeed
+    PASS: unlink - file should be removed
+    PASS: unlink - parent directory st_ctime should be updated
+    PASS: unlink - parent directory st_mtime should be updated
+    Unlink symbolic link
+    DBG2: 05:50:37.062316 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_056] 65536@0
+    DBG3: 05:50:37.076850 - Remove symbolic link /mnt/t/nfstest_posix_20261203_055023_f_057 using POSIX API unlink()
+    PASS: unlink - unlink() should succeed
+    PASS: unlink - symbolic link should be removed
+    PASS: unlink - symbolic link source file should not be removed
+    Unlink opened file
+    DBG3: 05:50:37.083589 - Open file /mnt/t/nfstest_posix_20261203_055023_f_058 for writing
+    DBG3: 05:50:37.086787 - Remove file /mnt/t/nfstest_posix_20261203_055023_f_058 using POSIX API unlink()
+    PASS: unlink - unlink() should succeed
+    PASS: unlink - opened file should be removed
+    DBG3: 05:50:37.090034 - Write file /mnt/t/nfstest_posix_20261203_055023_f_058 65536@0
+    PASS: unlink - write should succeed after unlink()
+    PASS: unlink - opened file should be removed after close()
+    Unlink file after hard link is created
+    DBG2: 05:50:37.137783 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_059] 65536@0
+    DBG3: 05:50:37.145028 - Create hard link /mnt/t/nfstest_posix_20261203_055023_f_060 to file /mnt/t/nfstest_posix_20261203_055023_f_059
+    DBG3: 05:50:38.148900 - Remove file /mnt/t/nfstest_posix_20261203_055023_f_059 using POSIX API unlink()
+    PASS: unlink - unlink() should succeed
+    PASS: unlink - original file should be removed
+    PASS: unlink - hard link file should not be removed
+    PASS: unlink - file st_nlink should be decremented by 1
+    PASS: unlink - file st_ctime should be updated
+    TIME: 2.105958s
+
+*** Verify POSIX API write() on NFSv3
+    TEST: Running test 'write'
+    DBG3: 05:50:38.155595 - Open file /mnt/t/nfstest_posix_20261203_055023_f_061 for writing
+    DBG3: 05:50:39.158475 - Write 0 bytes to file /mnt/t/nfstest_posix_20261203_055023_f_061 using POSIX API write()
+    PASS: write - write() should succeed
+    PASS: write - writing 0 bytes should return 0
+    DBG3: 05:50:39.158627 - Write data to file /mnt/t/nfstest_posix_20261203_055023_f_061 at offset = 0 using POSIX API write()
+    PASS: write - write() should succeed
+    PASS: write - writing N bytes should return N
+    DBG3: 05:50:39.160514 - Write data to file /mnt/t/nfstest_posix_20261203_055023_f_061 at different offset = N using POSIX API write()
+    PASS: write - write() should succeed
+    PASS: write - file st_ctime should be updated
+    PASS: write - file st_mtime should be updated
+    DBG3: 05:50:39.207304 - Open file /mnt/t/nfstest_posix_20261203_055023_f_061 for reading
+    DBG3: 05:50:39.208261 - Read data from file /mnt/t/nfstest_posix_20261203_055023_f_061 at offset = 0
+    PASS: write - written data should be correct at offset = 0
+    PASS: write - written data should be correct at offset = N
+    PASS: write - hole in middle of file should be read correctly
+    TIME: 1.054686s
+
+*** Verify POSIX API open() on NFSv3
+    TEST: Running test 'open'
+    DBG2: 05:50:44.282323 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_063] 65536@0
+    DBG2: 05:50:47.063768 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_064] 65536@0
+    DBG3: 05:50:47.067391 - Creating symbolic link file [/mnt/t/nfstest_posix_20261203_055023_f_065 -> /mnt/t/nfstest_posix_20261203_055023_f_064]
+    PASS: open - opening non-existent file should return an error when O_CREAT is not used (1024 passed, 0 failed)
+    PASS: open - file should be created when O_CREAT is used (512 passed, 0 failed)
+    PASS: open - file should be created with correct permission mode (512 passed, 0 failed)
+    PASS: open - writing should return an error when opening with O_RDONLY (416 passed, 0 failed)
+    PASS: open - reading should succeed when opening with O_RDONLY or O_RDWR (832 passed, 0 failed)
+    PASS: open - opening non-existent file should be unspecified when O_RDONLY|O_EXCL (192 passed, 0 failed)
+    PASS: open - writing should succeed when opening with O_WRONLY or O_RDWR (832 passed, 0 failed)
+    PASS: open - reading should return an error when opening with O_WRONLY (416 passed, 0 failed)
+    PASS: open - file size should be 0 after open when O_TRUNC is used (832 passed, 0 failed)
+    PASS: open - opening non-existent file should be unspecified when O_CREAT|O_DIRECTORY is used (512 passed, 0 failed)
+    PASS: open - writing should be unspecified when opening with O_WRONLY|O_RDWR (416 passed, 0 failed)
+    PASS: open - reading should be unspecified when opening with O_WRONLY|O_RDWR (416 passed, 0 failed)
+    PASS: open - data should be written at the beginning of file when O_TRUNC is used (416 passed, 0 failed)
+    PASS: open - data should be written at the end of file when O_APPEND is used (208 passed, 0 failed)
+    PASS: open - opening existent file should succeed (672 passed, 0 failed)
+    PASS: open - permission mode should not be changed when opening existent file (672 passed, 0 failed)
+    PASS: open - opening existent file should be unspecified when O_RDONLY|O_TRUNC is used (96 passed, 0 failed)
+    PASS: open - opening existent file should return an error when O_DIRECTORY is used (256 passed, 0 failed)
+    PASS: open - opening existent file should return an error when O_EXCL|O_CREAT is used (256 passed, 0 failed)
+    PASS: open - opening existent file should be unspecified when O_RDONLY|O_EXCL (192 passed, 0 failed)
+    PASS: open - opening existent file should return EINVAL error when O_CREAT|O_DIRECTORY is used (512 passed, 0 failed)
+    PASS: open - opening existent file should be unspecified when O_EXCL is used and O_CREAT is not specified (256 passed, 0 failed)
+    PASS: open - opening symbolic link should succeed (336 passed, 0 failed)
+    PASS: open - permission mode should not be changed when opening symbolic link (336 passed, 0 failed)
+    PASS: open - opening symbolic link should be unspecified when O_RDONLY|O_TRUNC is used (80 passed, 0 failed)
+    PASS: open - opening symbolic link should return an error when O_DIRECTORY is used (256 passed, 0 failed)
+    PASS: open - opening symbolic link should return an error when O_NOFOLLOW is used (224 passed, 0 failed)
+    PASS: open - opening symbolic link should return an error when O_EXCL|O_CREAT is used (256 passed, 0 failed)
+    PASS: open - opening symbolic link should be unspecified when O_RDONLY|O_EXCL (224 passed, 0 failed)
+    PASS: open - opening symbolic link should return EINVAL error when O_CREAT|O_DIRECTORY is used (512 passed, 0 failed)
+    PASS: open - opening symbolic link should be unspecified when O_EXCL is used and O_CREAT is not specified (384 passed, 0 failed)
+    TIME: 11.237599s
+
+*** Verify POSIX API chmod() on NFSv3
+    TEST: Running test 'chmod'
+    DBG2: 05:50:50.447732 - Creating file [/mnt/t/nfstest_posix_20261203_055023_f_066] 65536@0
+    PASS: chmod - 4096 file permission mode changes succeeded
+    PASS: chmod - file st_ctime should be updated
+    DBG3: 05:50:58.420136 - Creating directory [/mnt/t/nfstest_posix_20261203_055023_d_021]
+    PASS: chmod - 4096 directory permission mode changes succeeded
+    PASS: chmod - directory st_ctime should be updated
+    TIME: 16.273179s
+
+    DBG2: 05:51:07.060355 - Unmount volume: umount -f /mnt/t
+
+461 tests (461 passed, 0 failed)
+
+Total time: 43.794947s

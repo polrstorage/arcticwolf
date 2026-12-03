@@ -6,7 +6,7 @@
 # already be in the local docker image store (`make image` +
 # `docker tag`).
 #
-# Usage: ci/nfstest.sh <setup|deploy|verify|posix|logs|cleanup|all>
+# Usage: ci/nfstest.sh <selftest|setup|deploy|verify|posix|logs|cleanup|all>
 
 set -euo pipefail
 
@@ -560,10 +560,20 @@ cmd_posix() {
       -o nolock,noresvport --runtest=${NFSTEST_CASES}" 2>&1 | tee "${out}" || true
 
   log "Compare with ci/nfstest-posix.known-failures"
-  "${REPO_ROOT}/ci/nfstest-posix-check.py" "${out}" \
-    "${REPO_ROOT}/ci/nfstest-posix.known-failures" || rc=$?
+  # A run of some test cases only is not held to the list's floor.
+  local subset=()
+  [ "${NFSTEST_CASES}" = all ] || subset=(--subset)
+  "${REPO_ROOT}/ci/known-failures-check.py" nfstest_posix "${out}" \
+    "${REPO_ROOT}/ci/nfstest-posix.known-failures" "${subset[@]}" || rc=$?
   rm -f "${out}"
   return "${rc}"
+}
+
+# The checker that judges the suites' runs, held to its own tests first
+# (ci/known-failures-tests/run.py), by the same python.
+cmd_selftest() {
+  log "Test the known-failures checker"
+  "${REPO_ROOT}/ci/known-failures-tests/run.py"
 }
 
 cmd_logs() {
@@ -586,6 +596,7 @@ cmd_cleanup() {
 }
 
 cmd_all() {
+  cmd_selftest
   cmd_setup
   # Start from a clean slate so reruns in a long-lived VM don't reuse
   # the previous run's PVC contents or pod.
@@ -597,9 +608,9 @@ cmd_all() {
 }
 
 case "${1:-}" in
-  setup|deploy|verify|posix|logs|cleanup|all) "cmd_$1" ;;
+  selftest|setup|deploy|verify|posix|logs|cleanup|all) "cmd_$1" ;;
   *)
-    echo "usage: $0 <setup|deploy|verify|posix|logs|cleanup|all>" >&2
+    echo "usage: $0 <selftest|setup|deploy|verify|posix|logs|cleanup|all>" >&2
     exit 2
     ;;
 esac
