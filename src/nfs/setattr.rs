@@ -316,7 +316,12 @@ mod tests {
         let target = temp_dir.path().join("target");
         fs::write(&target, b"all of it").unwrap();
         let link = fs
-            .symlink(&root_handle, &checked_entry("link"), "target", None)
+            .symlink(
+                &root_handle,
+                &checked_entry("link"),
+                "target",
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .unwrap();
         // Truncation is refused to no one for want of permission here:
@@ -373,7 +378,7 @@ mod tests {
                 pipe,
                 0o666,
                 (0, 0),
-                None,
+                &crate::fsal::Caller::DAEMON,
             )
             .await
             .unwrap();
@@ -410,7 +415,12 @@ mod tests {
         fs::write(&target, b"data").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
         let link = fs
-            .symlink(&root_handle, &checked_entry("link"), "target", None)
+            .symlink(
+                &root_handle,
+                &checked_entry("link"),
+                "target",
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .unwrap();
         let modes = || {
@@ -788,7 +798,12 @@ mod tests {
         let target = temp_dir.path().join("file");
         age(&target, 1000);
         let link = fs
-            .symlink(&fs.root_file_handle(), &checked_entry("link"), "file", None)
+            .symlink(
+                &fs.root_file_handle(),
+                &checked_entry("link"),
+                "file",
+                &crate::fsal::Caller::DAEMON,
+            )
             .await
             .unwrap();
         let stamp = sattr3 {

@@ -70,7 +70,23 @@ pub(crate) enum Setup {
     /// (`setpriv --inh-caps -fowner --bounding-set -fowner`): a daemon
     /// that may not change the mode of an object it does not own.
     WithoutFowner,
+    /// It runs as root and keeps its capabilities whatever uid it takes
+    /// (`setpriv --securebits +no_setuid_fixup`): a daemon the kernel
+    /// would check nothing for while it acts as a client.
+    KeepsCapabilities,
+    /// As [`KeepsCapabilities`](Self::KeepsCapabilities), without the six
+    /// capabilities that override a file's mode (`--bounding-set`): of
+    /// those a client must not have, it keeps `CAP_SYS_RESOURCE` alone.
+    KeepsSysResource,
+    /// It runs as root without `CAP_SETUID`, which it cannot get back
+    /// (`setpriv --inh-caps -setuid --bounding-set -setuid`): a daemon
+    /// that cannot act as its clients.
+    WithoutSetuid,
 }
+
+/// For `setpriv`: without the capabilities that override what a file's
+/// owner, group and mode allow.
+const MODE_OVERRIDES: &str = "-chown,-dac_override,-dac_read_search,-fowner,-fsetid,-mknod";
 
 /// The full name of the test this thread runs, as `cargo test --exact`
 /// takes it: libtest runs each test on a thread it names so, in the test
@@ -192,6 +208,15 @@ pub(crate) fn rerun(setup: Setup, env: &[(&str, &OsStr)]) -> Output {
     out
 }
 
+/// Runs the test that calls it ([`this_test`]) of this binary again, in a
+/// child set up as `setup` says, with `env` added to its environment, and
+/// answers what became of the child, whatever that is: for a test whose
+/// child is to end some other way than by passing (killed by a signal).
+/// Any other test wants [`rerun`], which fails unless the child passed.
+pub(crate) fn run(setup: Setup, env: &[(&str, &OsStr)]) -> Output {
+    spawn(&this_test(), setup, env)
+}
+
 /// Whether libtest's report `said` (with `--nocapture`) is of exactly
 /// the test `test`, run and passed: it names the test as it starts it
 /// (`test <name> ... `, after which the test's own output, if any, comes
@@ -228,6 +253,32 @@ fn spawn(test: &str, setup: Setup, env: &[(&str, &OsStr)]) -> Output {
         Setup::WithoutFowner => (
             OsStr::new("setpriv"),
             ["--inh-caps", "-fowner", "--bounding-set", "-fowner", "--"]
+                .map(OsStr::new)
+                .to_vec(),
+        ),
+        Setup::KeepsCapabilities => (
+            OsStr::new("setpriv"),
+            ["--securebits", "+no_setuid_fixup", "--"]
+                .map(OsStr::new)
+                .to_vec(),
+        ),
+        Setup::KeepsSysResource => (
+            OsStr::new("setpriv"),
+            [
+                "--securebits",
+                "+no_setuid_fixup",
+                "--inh-caps",
+                MODE_OVERRIDES,
+                "--bounding-set",
+                MODE_OVERRIDES,
+                "--",
+            ]
+            .map(OsStr::new)
+            .to_vec(),
+        ),
+        Setup::WithoutSetuid => (
+            OsStr::new("setpriv"),
+            ["--inh-caps", "-setuid", "--bounding-set", "-setuid", "--"]
                 .map(OsStr::new)
                 .to_vec(),
         ),

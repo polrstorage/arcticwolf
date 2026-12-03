@@ -49,18 +49,26 @@ use std::path::Path;
 use crate::fsal::faulty::{Op, operation_after};
 use crate::fsal::name::{checked_entry, checked_lookup};
 use crate::fsal::{
-    FileAttributes, FileHandle, FileTime, FileType, Filesystem, HandleKey, LocalFilesystem, Owner,
+    Caller, FileAttributes, FileHandle, FileTime, FileType, Filesystem, HandleKey, LocalFilesystem,
     SetAttributes, SetTime, WriteAt,
 };
 use crate::test_volumes::{Flakey, volume_test};
 
 use super::handles::calls::between;
 
-/// Who the objects made are given to, and the owner SETATTR gives.
-const OWNER: Owner = Owner {
-    uid: 4321,
-    gid: 8765,
-};
+/// Whose the objects made are, and the owner SETATTR gives: a uid and a
+/// gid.
+const OWNER: (u32, u32) = (4321, 8765);
+
+/// The client the objects are made as.
+fn caller() -> Caller {
+    Caller::client(OWNER.0, OWNER.1, Vec::new())
+}
+
+/// The superuser, in the client's group: who alone may make a device.
+fn superuser() -> Caller {
+    Caller::client(0, OWNER.1, Vec::new())
+}
 
 /// The verifier of the exclusive create.
 const VERIFIER: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -74,8 +82,8 @@ fn at(seconds: i64, nseconds: u32) -> SetTime {
 fn every(mode: Option<u32>, size: Option<u64>, seconds: i64) -> SetAttributes {
     SetAttributes {
         mode,
-        uid: Some(OWNER.uid),
-        gid: Some(OWNER.gid),
+        uid: Some(OWNER.0),
+        gid: Some(OWNER.1),
         size,
         atime: at(seconds, 100),
         mtime: at(seconds + 1, 200),
@@ -233,7 +241,8 @@ impl Step {
     async fn run(self, fs: &LocalFilesystem) -> anyhow::Result<()> {
         let root = &fs.root_file_handle();
         let entry = checked_entry;
-        let owner = Some(OWNER);
+        let (caller, superuser) = (caller(), superuser());
+        let owner = &caller;
         let to = &handle(fs, "to").await;
         let from = &handle(fs, "from").await;
         let fifo = FileType::NamedPipe;
@@ -281,7 +290,7 @@ impl Step {
             }
             Step::MknodDevice => {
                 let device = FileType::CharDevice;
-                fs.mknod(root, &entry("made-chr"), device, 0o620, (1, 3), owner)
+                fs.mknod(root, &entry("made-chr"), device, 0o620, (1, 3), &superuser)
                     .await?;
             }
             Step::Remove => {
@@ -469,7 +478,7 @@ fn contents(runtime: &tokio::runtime::Runtime, export: &Path, step: Step) -> Vec
             let retransmit = runtime.block_on(async {
                 let fs = LocalFilesystem::new(export, 1, HandleKey::for_test()).unwrap();
                 let root = fs.root_file_handle();
-                fs.create_exclusive(&root, &checked_entry("exclusive"), Some(OWNER), VERIFIER)
+                fs.create_exclusive(&root, &checked_entry("exclusive"), &caller(), VERIFIER)
                     .await
                     .map(|_| ())
             });
@@ -511,6 +520,8 @@ fn survives(kind: &'static str, cut: Cut) -> Vec<String> {
     let mut volume = Flakey::make(kind, base.path(), kind);
     let export = volume.at.join("export");
     fs::create_dir(&export).unwrap();
+    // The client makes its objects here, as itself.
+    fs::set_permissions(&export, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
     set_up(&export);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -699,7 +710,14 @@ fn full_and_served(kind: &'static str) -> Vec<String> {
         match LocalFilesystem::new(&export, 1, HandleKey::for_test()) {
             Ok(fs) => {
                 let root = fs.root_file_handle();
-                let made = fs.create(&root, &checked_entry("new"), 0o644, None).await;
+                let made = fs
+                    .create(
+                        &root,
+                        &checked_entry("new"),
+                        0o644,
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await;
                 if let Err(e) = made {
                     wrong.push(format!("CREATE: {e:#}"));
                 }

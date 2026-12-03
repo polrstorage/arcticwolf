@@ -492,7 +492,7 @@ mod tests {
                 FileType::NamedPipe,
                 0o666,
                 (0, 0),
-                None,
+                &crate::fsal::Caller::DAEMON,
             )
             .await
             .unwrap();

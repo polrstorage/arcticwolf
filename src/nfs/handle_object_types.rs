@@ -573,7 +573,12 @@ mod tests {
                         .unwrap(),
                     Some(text) => {
                         let made = backend
-                            .symlink(&root, &checked_entry(kind.name()), &text, None)
+                            .symlink(
+                                &root,
+                                &checked_entry(kind.name()),
+                                &text,
+                                &crate::fsal::Caller::DAEMON,
+                            )
                             .await
                             .unwrap()
                             .into_inner();

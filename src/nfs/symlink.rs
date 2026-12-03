@@ -80,8 +80,7 @@ pub async fn handle_symlink(
 
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
-    // order. The attributes double as the pre-op view for wcc_data and
-    // ownership.
+    // order. The attributes double as the pre-op view for wcc_data.
     let dir_before = match super::access_check::require(
         filesystem,
         &args.where_dir.0,
@@ -99,15 +98,14 @@ pub async fn handle_symlink(
         }
     };
 
-    // Perform symlink operation; the backend hands the link to the caller.
-    let owner =
-        super::access_check::owner_for_new(filesystem, &args.where_dir.0, &dir_before, cred);
+    // Perform symlink operation; the backend makes the link as the caller.
+    let made_as = super::access_check::caller_for_new(filesystem, &args.where_dir.0, cred);
     match filesystem
         .symlink(
             &args.where_dir.0,
             &name,
             &args.symlink.symlink_data.0,
-            Some(owner),
+            &made_as,
         )
         .await
     {

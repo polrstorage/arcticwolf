@@ -62,8 +62,7 @@ pub async fn handle_mkdir(
 
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
-    // order. The attributes double as the pre-op view for ownership
-    // inheritance.
+    // order.
     let dir_before = match super::access_check::require(
         filesystem,
         &args.where_dir.0,
@@ -85,11 +84,10 @@ pub async fn handle_mkdir(
     let mode =
         super::access_check::mode_for_new(filesystem, &args.where_dir.0, &dir_before, cred, &sent);
 
-    // Perform mkdir operation; the backend hands the directory to the caller.
-    let owner =
-        super::access_check::owner_for_new(filesystem, &args.where_dir.0, &dir_before, cred);
+    // Perform mkdir operation; the backend makes the directory as the caller.
+    let made_as = super::access_check::caller_for_new(filesystem, &args.where_dir.0, cred);
     match filesystem
-        .mkdir(&args.where_dir.0, &name, mode, Some(owner))
+        .mkdir(&args.where_dir.0, &name, mode, &made_as)
         .await
     {
         Ok(made) => {

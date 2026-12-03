@@ -271,31 +271,38 @@ async fn every_change_is_synced_before_it_is_answered() {
                 }
             }
             Op::Create => {
-                let made = fs.create(root, &new, 0o644, None);
+                let made = fs.create(root, &new, 0o644, &crate::fsal::Caller::DAEMON);
                 holds(s, "CREATE", &[("new", Fsync), ("", Fsync)], made).await;
             }
             Op::CreateExclusive => {
                 let verifier = [1, 2, 3, 4, 5, 6, 7, 8];
                 let want = [("new", Fsync), ("", Fsync)];
-                let made = fs.create_exclusive(root, &new, None, verifier);
+                let made = fs.create_exclusive(root, &new, &crate::fsal::Caller::DAEMON, verifier);
                 holds(s, "CREATE EXCLUSIVE", &want, made).await;
                 // A retransmit, which finds the file, syncs it again: the
                 // first request's sync may have failed.
-                let again = fs.create_exclusive(root, &new, None, verifier);
+                let again = fs.create_exclusive(root, &new, &crate::fsal::Caller::DAEMON, verifier);
                 let what = "CREATE EXCLUSIVE, again";
                 holds_as(s, what, Changes::Nothing, &want, again).await;
             }
             Op::Mkdir => {
-                let made = fs.mkdir(root, &new_dir, 0o755, None);
+                let made = fs.mkdir(root, &new_dir, 0o755, &crate::fsal::Caller::DAEMON);
                 holds(s, "MKDIR", &[("new-dir", Fsync), ("", Fsync)], made).await;
             }
             Op::Symlink => {
-                let made = fs.symlink(root, &new_link, "file", None);
+                let made = fs.symlink(root, &new_link, "file", &crate::fsal::Caller::DAEMON);
                 holds(s, "SYMLINK", &[("", Syncfs)], made).await;
             }
             Op::Mknod => {
                 let fifo = FileType::NamedPipe;
-                let made = fs.mknod(root, &new_fifo, fifo, 0o600, (0, 0), None);
+                let made = fs.mknod(
+                    root,
+                    &new_fifo,
+                    fifo,
+                    0o600,
+                    (0, 0),
+                    &crate::fsal::Caller::DAEMON,
+                );
                 holds(s, "MKNOD", &[("", Syncfs)], made).await;
             }
             Op::Remove => holds(s, "REMOVE", &[("", Fsync)], fs.remove(root, &gone)).await,
@@ -396,35 +403,48 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
             }
             Op::Create => {
                 let _failing = failing("");
-                eio(fs.create(root, &new, 0o644, None).await.unwrap_err());
+                eio(fs
+                    .create(root, &new, 0o644, &crate::fsal::Caller::DAEMON)
+                    .await
+                    .unwrap_err());
                 assert!(there("new"));
             }
             Op::CreateExclusive => {
                 let _failing = failing("");
                 let verifier = [1, 2, 3, 4, 5, 6, 7, 8];
-                let made = fs.create_exclusive(root, &new, None, verifier);
+                let made = fs.create_exclusive(root, &new, &crate::fsal::Caller::DAEMON, verifier);
                 eio(made.await.unwrap_err());
                 assert!(there("new"));
                 // The retransmit finds what the first made, and fails its
                 // sync again while the device does.
-                let again = fs.create_exclusive(root, &new, None, verifier);
+                let again = fs.create_exclusive(root, &new, &crate::fsal::Caller::DAEMON, verifier);
                 eio(again.await.unwrap_err());
             }
             Op::Mkdir => {
                 let _failing = failing("");
-                eio(fs.mkdir(root, &new_dir, 0o755, None).await.unwrap_err());
+                eio(fs
+                    .mkdir(root, &new_dir, 0o755, &crate::fsal::Caller::DAEMON)
+                    .await
+                    .unwrap_err());
                 assert!(there("new-dir"));
             }
             Op::Symlink => {
                 let _failing = failing("");
-                let made = fs.symlink(root, &new_link, "file", None);
+                let made = fs.symlink(root, &new_link, "file", &crate::fsal::Caller::DAEMON);
                 eio(made.await.unwrap_err());
                 assert!(there("new-link"));
             }
             Op::Mknod => {
                 let _failing = failing("");
                 let fifo = FileType::NamedPipe;
-                let made = fs.mknod(root, &new_fifo, fifo, 0o600, (0, 0), None);
+                let made = fs.mknod(
+                    root,
+                    &new_fifo,
+                    fifo,
+                    0o600,
+                    (0, 0),
+                    &crate::fsal::Caller::DAEMON,
+                );
                 eio(made.await.unwrap_err());
                 assert!(there("new-fifo"));
             }

@@ -53,3 +53,5 @@ mod entry_names;
 mod handle_object_types;
 #[cfg(test)]
 mod handle_promises;
+#[cfg(test)]
+mod made_as;

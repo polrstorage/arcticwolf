@@ -68,8 +68,7 @@ pub async fn handle_mknod(
 
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
-    // order. The attributes double as the pre-op view for wcc_data and
-    // ownership.
+    // order. The attributes double as the pre-op view for wcc_data.
     let dir_before = match super::access_check::require(
         filesystem,
         &args.where_dir.0,
@@ -127,11 +126,10 @@ pub async fn handle_mknod(
 
     let name = &checked;
 
-    // Perform mknod operation; the backend hands the node to the caller.
-    let owner =
-        super::access_check::owner_for_new(filesystem, &args.where_dir.0, &dir_before, cred);
+    // Perform mknod operation; the backend makes the node as the caller.
+    let made_as = super::access_check::caller_for_new(filesystem, &args.where_dir.0, cred);
     match filesystem
-        .mknod(&args.where_dir.0, name, file_type, mode, rdev, Some(owner))
+        .mknod(&args.where_dir.0, name, file_type, mode, rdev, &made_as)
         .await
     {
         Ok(made) => {

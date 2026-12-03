@@ -279,12 +279,64 @@ impl Requires {
     }
 }
 
-/// Owner to give a newly created object: the caller's identity after the
-/// export's squash policy, with the parent's gid when it is set-gid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Owner {
-    pub uid: u32,
-    pub gid: u32,
+/// Who a new object is made as: the caller of the request, as the
+/// export's squash policy leaves it, by its uid, its gid and its
+/// supplementary groups. Every method that makes an object takes one, and
+/// a backend makes the object as that caller, so that it is the caller's
+/// from the moment it exists and the filesystem's own rules are the
+/// caller's (who may add an entry to the directory, the group a set-gid
+/// directory gives, quota): the local backend puts the identity on its
+/// thread for the one system call that makes the object
+/// (`local::handles::as_caller`). No owner is set after.
+///
+/// Numbers, whatever the front end: NFSv3's AUTH_SYS sends them (at most
+/// 16 groups), and an NFSv4 front end maps what it is sent (a principal,
+/// `owner` and `owner_group` as `name@domain`) to them before it asks; the
+/// list of groups is not bounded here, since a server-side lookup can
+/// give more than 16.
+///
+/// An id of `u32::MAX` is `-1`, no id, and no caller has one: the front
+/// end maps it away (`crate::nfs::access_check::identity_for`), and a
+/// backend refuses a caller that has one (`InvalidInput`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller(Who);
+
+/// What a [`Caller`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Who {
+    /// A client, by its ids.
+    Client {
+        uid: u32,
+        gid: u32,
+        groups: Vec<u32>,
+    },
+    /// The daemon itself: what it makes is its own.
+    #[cfg(any(test, feature = "test-util"))]
+    Daemon,
+}
+
+impl Caller {
+    /// The client whose uid, gid and supplementary groups these are.
+    pub fn client(uid: u32, gid: u32, groups: Vec<u32>) -> Self {
+        Self(Who::Client { uid, gid, groups })
+    }
+
+    /// For tests: the daemon itself, for an object whose owner the test
+    /// does not look at, made with no change of identity. Not in a build
+    /// that ships: there every object is made as the caller that asked
+    /// for it, and there is no other way to ask.
+    #[cfg(any(test, feature = "test-util"))]
+    pub const DAEMON: Caller = Caller(Who::Daemon);
+
+    /// The uid, the gid and the supplementary groups of the client this
+    /// is; `None` for the daemon itself, which only tests have.
+    pub fn ids(&self) -> Option<(u32, u32, &[u32])> {
+        match &self.0 {
+            Who::Client { uid, gid, groups } => Some((*uid, *gid, groups)),
+            #[cfg(any(test, feature = "test-util"))]
+            Who::Daemon => None,
+        }
+    }
 }
 
 /// A time of a file: seconds since the epoch, signed, as `time_t` and
@@ -495,17 +547,15 @@ pub trait Filesystem: Send + Sync {
     /// The file is opened `O_CREAT | O_EXCL`: a name that already exists
     /// is an error (`std::io::ErrorKind::AlreadyExists`) and the existing
     /// file is left untouched, so a success always means a brand-new file.
-    /// `owner` is applied through the descriptor of that new file before
-    /// it is closed, so a concurrent rename in the directory cannot
-    /// redirect the change to another object. A chown the daemon may not
-    /// make (no `CAP_CHOWN`) is logged rather than reported: the file
-    /// exists, and the post-op attributes tell the client who owns it.
+    /// It is made as `made_as` ([`Caller`]): the caller's from the moment
+    /// it exists, and refused (`PermissionDenied`) where the filesystem
+    /// would refuse that caller, whatever the front end checked before.
     ///
     /// # Arguments
     /// * `dir_handle` - Directory handle
     /// * `name` - Name of new file
     /// * `mode` - File permissions
-    /// * `owner` - Owner of the new file; `None` leaves it to the daemon
+    /// * `made_as` - Who makes the file, and so whose it is
     ///
     /// # Returns
     /// File handle of created file
@@ -514,7 +564,7 @@ pub trait Filesystem: Send + Sync {
         dir_handle: &FileHandle,
         name: &EntryName,
         mode: u32,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>>;
 
     /// Create a file for NFS CREATE EXCLUSIVE (RFC 1813 §3.3.8).
@@ -531,7 +581,7 @@ pub trait Filesystem: Send + Sync {
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
-        owner: Option<Owner>,
+        made_as: &Caller,
         verifier: [u8; 8],
     ) -> Result<Durable<FileHandle>>;
 
@@ -548,9 +598,9 @@ pub trait Filesystem: Send + Sync {
     /// * `dir_handle` - Parent directory handle
     /// * `name` - Name of new directory
     /// * `mode` - Directory permissions
-    /// * `owner` - Owner of the new directory, as for [`create`](Self::create);
-    ///   an entry a concurrent rename swapped into its place is left alone
-    ///   and reported as an error
+    /// * `made_as` - Who makes the directory, as for [`create`](Self::create);
+    ///   an entry a concurrent rename swapped into its place is reported as
+    ///   an error
     ///
     /// # Returns
     /// File handle of created directory
@@ -559,7 +609,7 @@ pub trait Filesystem: Send + Sync {
         dir_handle: &FileHandle,
         name: &EntryName,
         mode: u32,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>>;
 
     /// Remove a directory
@@ -590,13 +640,13 @@ pub trait Filesystem: Send + Sync {
     /// * `dir_handle` - Parent directory handle
     /// * `name` - Symlink name
     /// * `target` - Target path the symlink points to
-    /// * `owner` - Owner of the new link, as for [`mkdir`](Self::mkdir)
+    /// * `made_as` - Who makes the link, as for [`mkdir`](Self::mkdir)
     async fn symlink(
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
         target: &str,
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>>;
 
     /// Read a symbolic link
@@ -646,7 +696,7 @@ pub trait Filesystem: Send + Sync {
     /// * `file_type` - Type of special file (BlockDevice, CharDevice, Socket, NamedPipe)
     /// * `mode` - File permissions
     /// * `rdev` - Device numbers (major, minor) for device files, ignored for FIFO/Socket
-    /// * `owner` - Owner of the new node, as for [`mkdir`](Self::mkdir)
+    /// * `made_as` - Who makes the node, as for [`mkdir`](Self::mkdir)
     ///
     /// # Returns
     /// File handle of created special file
@@ -657,7 +707,7 @@ pub trait Filesystem: Send + Sync {
         file_type: FileType,
         mode: u32,
         rdev: (u32, u32),
-        owner: Option<Owner>,
+        made_as: &Caller,
     ) -> Result<Durable<FileHandle>>;
 
     /// Report filesystem-wide statistics for the export that owns `handle`.

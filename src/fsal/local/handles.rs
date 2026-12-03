@@ -15,11 +15,13 @@
 // scheme makes one. Its descriptor is private to this module and the
 // modules below it, which make every call there is on a descriptor:
 // `calls`, the calls on an object held and on the entries of a directory
-// held; `proc_fd`, the three that have to go through /proc; `fh`, the
+// held; `as_caller`, the four that make an object, made as the caller;
+// `proc_fd`, the three that have to go through /proc; `fh`, the
 // kernel's handle calls. The operations (`super`) compose the functions
 // of `calls`, and never have a descriptor to make a call of their own
 // with.
 
+pub(super) mod as_caller;
 pub(super) mod calls;
 pub(super) mod fh;
 pub(super) mod kernel;
@@ -1419,32 +1421,63 @@ mod tests {
                 (nothing, worked, failed)
             }
             Op::Create => {
-                let worked = t.worked(fs.create(root, &checked_entry("new"), 0o644, None).await)?;
+                let worked = t.worked(
+                    fs.create(
+                        root,
+                        &checked_entry("new"),
+                        0o644,
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
+                )?;
                 (
                     vec![created(t.id("."), "new", t.id("new"))],
                     worked,
-                    t.failed(fs.create(root, &checked_entry("file"), 0o644, None).await)?,
+                    t.failed(
+                        fs.create(
+                            root,
+                            &checked_entry("file"),
+                            0o644,
+                            &crate::fsal::Caller::DAEMON,
+                        )
+                        .await,
+                    )?,
                 )
             }
             Op::CreateExclusive => {
                 let verifier = [7; 8];
                 let mut worked = t.worked(
-                    fs.create_exclusive(dir, &checked_entry("new"), None, verifier)
-                        .await,
+                    fs.create_exclusive(
+                        dir,
+                        &checked_entry("new"),
+                        &crate::fsal::Caller::DAEMON,
+                        verifier,
+                    )
+                    .await,
                 )?;
                 // A retransmit makes nothing, and tells nothing.
                 worked.extend(
                     t.worked(
-                        fs.create_exclusive(dir, &checked_entry("new"), None, verifier)
-                            .await,
+                        fs.create_exclusive(
+                            dir,
+                            &checked_entry("new"),
+                            &crate::fsal::Caller::DAEMON,
+                            verifier,
+                        )
+                        .await,
                     )?,
                 );
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
                     t.failed(
-                        fs.create_exclusive(root, &checked_entry("file"), None, verifier)
-                            .await,
+                        fs.create_exclusive(
+                            root,
+                            &checked_entry("file"),
+                            &crate::fsal::Caller::DAEMON,
+                            verifier,
+                        )
+                        .await,
                     )?,
                 )
             }
@@ -1470,11 +1503,27 @@ mod tests {
                 )
             }
             Op::Mkdir => {
-                let worked = t.worked(fs.mkdir(dir, &checked_entry("new"), 0o755, None).await)?;
+                let worked = t.worked(
+                    fs.mkdir(
+                        dir,
+                        &checked_entry("new"),
+                        0o755,
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
+                )?;
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
-                    t.failed(fs.mkdir(root, &checked_entry("dir"), 0o755, None).await)?,
+                    t.failed(
+                        fs.mkdir(
+                            root,
+                            &checked_entry("dir"),
+                            0o755,
+                            &crate::fsal::Caller::DAEMON,
+                        )
+                        .await,
+                    )?,
                 )
             }
             Op::Rmdir => {
@@ -1539,15 +1588,25 @@ mod tests {
             }
             Op::Symlink => {
                 let worked = t.worked(
-                    fs.symlink(dir, &checked_entry("new"), "anywhere", None)
-                        .await,
+                    fs.symlink(
+                        dir,
+                        &checked_entry("new"),
+                        "anywhere",
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
                 )?;
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
                     t.failed(
-                        fs.symlink(root, &checked_entry("file"), "anywhere", None)
-                            .await,
+                        fs.symlink(
+                            root,
+                            &checked_entry("file"),
+                            "anywhere",
+                            &crate::fsal::Caller::DAEMON,
+                        )
+                        .await,
                     )?,
                 )
             }
@@ -1577,15 +1636,29 @@ mod tests {
             ),
             Op::Mknod => {
                 let worked = t.worked(
-                    fs.mknod(dir, &checked_entry("new"), fifo, 0o644, (0, 0), None)
-                        .await,
+                    fs.mknod(
+                        dir,
+                        &checked_entry("new"),
+                        fifo,
+                        0o644,
+                        (0, 0),
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
                 )?;
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
                     t.failed(
-                        fs.mknod(root, &checked_entry("file"), fifo, 0o644, (0, 0), None)
-                            .await,
+                        fs.mknod(
+                            root,
+                            &checked_entry("file"),
+                            fifo,
+                            0o644,
+                            (0, 0),
+                            &crate::fsal::Caller::DAEMON,
+                        )
+                        .await,
                     )?,
                 )
             }
@@ -1659,31 +1732,64 @@ mod tests {
             | Op::Commit
             | Op::FsStats => return Ok(None),
             Op::Create => {
-                let told = t.worked(fs.create(dir, &checked_entry("new"), 0o644, None).await)?;
+                let told = t.worked(
+                    fs.create(
+                        dir,
+                        &checked_entry("new"),
+                        0o644,
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
+                )?;
                 (vec![made(&t)], told)
             }
             Op::CreateExclusive => {
                 let told = t.worked(
-                    fs.create_exclusive(dir, &checked_entry("new"), None, [7; 8])
-                        .await,
+                    fs.create_exclusive(
+                        dir,
+                        &checked_entry("new"),
+                        &crate::fsal::Caller::DAEMON,
+                        [7; 8],
+                    )
+                    .await,
                 )?;
                 (vec![made(&t)], told)
             }
             Op::Mkdir => {
-                let told = t.worked(fs.mkdir(dir, &checked_entry("new"), 0o755, None).await)?;
+                let told = t.worked(
+                    fs.mkdir(
+                        dir,
+                        &checked_entry("new"),
+                        0o755,
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
+                )?;
                 (vec![made(&t)], told)
             }
             Op::Symlink => {
                 let told = t.worked(
-                    fs.symlink(dir, &checked_entry("new"), "anywhere", None)
-                        .await,
+                    fs.symlink(
+                        dir,
+                        &checked_entry("new"),
+                        "anywhere",
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
                 )?;
                 (vec![made(&t)], told)
             }
             Op::Mknod => {
                 let told = t.worked(
-                    fs.mknod(dir, &checked_entry("new"), fifo, 0o644, (0, 0), None)
-                        .await,
+                    fs.mknod(
+                        dir,
+                        &checked_entry("new"),
+                        fifo,
+                        0o644,
+                        (0, 0),
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await,
                 )?;
                 (vec![made(&t)], told)
             }

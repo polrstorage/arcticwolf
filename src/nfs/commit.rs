@@ -251,7 +251,7 @@ mod tests {
                 pipe,
                 0o666,
                 (0, 0),
-                None,
+                &crate::fsal::Caller::DAEMON,
             )
             .await
             .unwrap();

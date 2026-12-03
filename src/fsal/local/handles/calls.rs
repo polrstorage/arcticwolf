@@ -16,30 +16,22 @@
 // The one step up, to the parent of a directory, is the scheme's
 // (`HandleScheme::parent`).
 
-use std::ffi::{CStr, OsString};
+use std::ffi::{CStr, CString, OsString};
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::time::{Duration, SystemTime};
 
 use rustix::fs::{AtFlags, Dev, Dir, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
-use tracing::warn;
 
-use super::{HOLD, HandleScheme, Pinned, Reached, ftype_of, proc_fd};
+use super::{HOLD, HandleScheme, Pinned, Reached, as_caller, ftype_of, proc_fd};
 use crate::fsal::durable::{self, Answered, Canary, Synced};
 use crate::fsal::name::EntryName;
-use crate::fsal::{DirEntry, FileType, FsStats, Owner, Requires, SetTime};
+use crate::fsal::{Caller, DirEntry, FileType, FsStats, Requires, SetTime};
 
 pub(in crate::fsal::local) use super::proc_fd::Access;
-
-/// How a new regular file is made: `O_EXCL` turns a name that is taken,
-/// by a dangling link too, into an error instead of opening what is there.
-const CREATE_NEW: OFlags = OFlags::WRONLY
-    .union(OFlags::CREATE)
-    .union(OFlags::EXCL)
-    .union(OFlags::CLOEXEC);
 
 /// How a directory is opened to be listed: for reading, as the directory
 /// it has to be, the entry itself and never what a link there points at.
@@ -63,10 +55,10 @@ fn changed_file(file: &fs::File) {
     crate::fsal::durable::record::changed_file(file);
 }
 
-/// For tests: what a test has done between the making of a new object and
-/// its handing over to its owner, and between every change and its first
-/// sync, for the test that has the filesystem write out its log, or fail,
-/// just then (`crate::fsal::local::crash_tests`, in a process of its own).
+/// For tests: what a test has done the moment a new object exists, and
+/// between every change and its first sync, for the test that looks at
+/// the object just then, or has the filesystem write out its log, or
+/// fail (`crate::fsal::local::crash_tests`, in a process of its own).
 /// Not in a build that ships.
 #[cfg(test)]
 pub(in crate::fsal::local) mod between {
@@ -76,8 +68,8 @@ pub(in crate::fsal::local) mod between {
 
     static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 
-    /// From now on, do `hook` between the making of each new object and its
-    /// handing over; `None`, nothing.
+    /// From now on, do `hook` the moment each new object exists and before
+    /// each change's first sync; `None`, nothing.
     pub(in crate::fsal::local) fn set(hook: Option<Hook>) {
         *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
     }
@@ -111,7 +103,7 @@ pub(in crate::fsal::local) fn meta(dir: &Pinned, name: &EntryName) -> io::Result
     open(dir, name, HOLD)?.metadata()
 }
 
-// The mode of a new object
+// The mode and the owner of a new object
 //
 // Each object is made with the mode the client asked for, in the call
 // that makes it (`openat`, `mkdirat`, `mknodat`), and the kernel decides
@@ -123,30 +115,15 @@ pub(in crate::fsal::local) fn meta(dir: &Pinned, name: &EntryName) -> io::Result
 // (`nfsd_create_setattr`). The daemon's umask is none
 // (`startup::clear_umask`), as nfsd's threads' is, so nothing cuts it.
 //
-// Where we differ from nfsd: nfsd makes the object as the client (its
-// fsuid and fsgid), we make it as the daemon and then give it to the
-// client (`chown_new`). Two things follow, for what is not a directory:
-//
-// - giving it to another owner clears its set-uid bit, and its set-gid
-//   bit when it is group-executable (fs/open.c, `chown_common`;
-//   fs/attr.c, `setattr_should_drop_sgid`); made as the client it would
-//   have kept them;
-// - made with them, it would be, until the chown, set-id to the daemon's
-//   user (root): a probe saw a new `CREATE 04755` as root's and set-uid
-//   688 times in 2000.
-//
-// So a file or a special file is made with the mode asked for less its
-// set-uid and set-gid bits, given to its owner, and only then given those
-// bits ([`hand_over`]), on top of whatever mode the kernel gave it (a
-// default ACL's mask included). A directory takes the whole mode: mkdir(2)
-// drops set-id bits itself and a chown leaves a directory's mode alone.
-// Not matched: a client that is not in the group of a set-gid directory,
-// making a group-executable set-gid file in it, has the set-gid dropped by
-// nfsd's kernel (fs/inode.c, `mode_strip_sgid`: nfsd drops CAP_FSETID for
-// a client that is not root, fs/nfsd/auth.c); here it is kept.
-//
-// Until the chown the object is the daemon's user's, with the permission
-// bits it ends with.
+// And each is made as the caller that asked for it, as nfsd makes it
+// (`as_caller`: the caller's uid, gid and groups on this thread for the
+// one call that makes the object). So it is the caller's from the moment
+// it exists, with the group the directory or the caller gives it, and no
+// owner is set after: set-id bits asked for are given in the creating
+// call, on an object that is the caller's own (a chown would clear them;
+// made as the daemon they would be set-id to root until it), less the
+// set-gid bit the kernel drops for a caller outside the group of a
+// set-gid directory (fs/inode.c, `mode_strip_sgid`).
 //
 // When a step after the making fails, the object stays and the error is
 // the reply, as nfsd leaves it: it does not undo the `vfs_create` when
@@ -161,80 +138,49 @@ pub(in crate::fsal::local) fn meta(dir: &Pinned, name: &EntryName) -> io::Result
 // set per request, so an NFSv4 front end has to work that out itself and
 // pass the mode it comes to.
 
-/// The set-uid and set-gid bits.
-const SET_ID: Mode = Mode::SUID.union(Mode::SGID);
-
 /// The bits of a client's mode that a creating call takes: permissions,
 /// sticky, set-uid and set-gid, never a file type.
 fn asked(mode: u32) -> Mode {
     Mode::from_raw_mode(mode)
 }
 
-/// What a file or a special file is made with: the mode asked for less
-/// its set-id bits, which [`hand_over`] gives it.
-fn made_with(mode: u32) -> Mode {
-    asked(mode).difference(SET_ID)
+/// `name`, as the creating calls take it: a C string, made before the
+/// identity of the caller is put on (`as_caller`). A checked name holds
+/// no NUL; one that did is no name (`InvalidInput`).
+fn c_name(name: &EntryName) -> io::Result<CString> {
+    c_text(name.as_str())
 }
 
-/// Give the object just made, `made`, to `owner`, then the set-id bits of
-/// `mode`, through `set_mode`, when it asked for any.
-///
-/// Only an object that was handed over gets them. Without an owner, or
-/// when the chown fails (a daemon without `CAP_CHOWN`, which `main` warns
-/// of), the object stays the daemon's user's, and set-id bits on it would
-/// make it set-id to that user, which no client asked for: it keeps the
-/// mode it was made with, less those bits, and the call succeeds, its
-/// reply showing the owner and mode the object has. nfsd has no such
-/// case: it makes the object as the client, and cannot be run without the
-/// capabilities.
-fn hand_over(
-    made: &fs::File,
-    mode: u32,
-    owner: Option<Owner>,
-    set_mode: fn(&fs::File, u32) -> io::Result<()>,
-) -> io::Result<()> {
-    #[cfg(test)]
-    between::now();
-    let Some(owner) = owner else {
-        return Ok(());
-    };
-    if !chown_new(made, owner) {
-        return Ok(());
-    }
-    let now = Mode::from_raw_mode(made.metadata()?.mode());
-    let wanted = now.union(asked(mode).intersection(SET_ID));
-    if wanted != now {
-        set_mode(made, wanted.bits())?;
-    }
-    Ok(())
+/// `text` as a C string; with a NUL in it, `InvalidInput`, as the kernel
+/// could not be given it.
+fn c_text(text: &str) -> io::Result<CString> {
+    CString::new(text).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
-/// Set the mode of a regular file through the descriptor that made it.
-fn set_file_mode(file: &fs::File, mode: u32) -> io::Result<()> {
-    file.set_permissions(fs::Permissions::from_mode(mode))
-}
-
-/// A new regular file `name` in `dir`, made with `O_EXCL` and `mode`, and
-/// handed over through the descriptor that made it: what was there is an
-/// error (`AlreadyExists`) and is left as it is.
+/// A new regular file `name` in `dir`, made with `O_EXCL` and `mode` as
+/// `made_as`: what was there is an error (`AlreadyExists`) and is left as
+/// it is.
 pub(in crate::fsal::local) fn create(
     dir: &Pinned,
     name: &EntryName,
     mode: u32,
-    owner: Option<Owner>,
+    made_as: &Caller,
 ) -> io::Result<Reached> {
-    let file = create_new(dir, name, mode)?;
-    #[cfg(test)]
-    changed(dir);
-    hand_over(&file, mode, owner, set_file_mode)?;
+    let file = create_new(dir, name, mode, made_as)?;
     #[cfg(test)]
     changed_file(&file);
     Ok(Reached(file.into()))
 }
 
-/// The file `name` of `dir`, made with `O_EXCL` and `mode`.
-fn create_new(dir: &Pinned, name: &EntryName, mode: u32) -> io::Result<fs::File> {
-    let fd = rustix::fs::openat(dir.fd(), name.as_str(), CREATE_NEW, made_with(mode))?;
+/// The file `name` of `dir`, made with `O_EXCL` and `mode` as `made_as`.
+fn create_new(dir: &Pinned, name: &EntryName, mode: u32, made_as: &Caller) -> io::Result<fs::File> {
+    let name = c_name(name)?;
+    let fd = as_caller::create_new(made_as, dir.fd(), &name, asked(mode))?;
+    #[cfg(test)]
+    {
+        changed(dir);
+        between::now();
+    }
     Ok(fs::File::from(fd))
 }
 
@@ -259,17 +205,15 @@ pub(in crate::fsal::local) enum Exclusive {
 pub(in crate::fsal::local) fn create_exclusive(
     dir: &Pinned,
     name: &EntryName,
-    owner: Option<Owner>,
+    made_as: &Caller,
     (mtime, atime): (u32, u32),
 ) -> io::Result<Exclusive> {
-    let taken = match create_new(dir, name, 0) {
+    let taken = match create_new(dir, name, 0, made_as) {
         Ok(file) => {
             let times = fs::FileTimes::new()
                 .set_accessed(SystemTime::UNIX_EPOCH + Duration::from_secs(atime.into()))
                 .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime.into()));
-            #[cfg(test)]
-            changed(dir);
-            hand_over(&file, 0, owner, set_file_mode)?;
+            // Through the descriptor that made it, as the daemon.
             file.set_times(times)?;
             #[cfg(test)]
             changed_file(&file);
@@ -293,92 +237,98 @@ pub(in crate::fsal::local) fn create_exclusive(
 
 /// Hold the object just made as the entry `name` of `dir`, itself (an
 /// `O_PATH` descriptor, following nothing), and make sure it is still the
-/// one made: the daemon makes it as itself, so an entry of another type or
-/// owner was swapped in by a concurrent rename and must not be touched.
-fn hold_new(dir: &Pinned, name: &EntryName, want: FileType) -> io::Result<fs::File> {
+/// one made: it was made as `made_as`, so an entry of another type or of
+/// another owner was put in its place by another request since, and is not
+/// what this one answers with. (One of the same type and owner, put there
+/// by the same caller meanwhile, is answered as the one made: nothing is
+/// done to it.)
+fn hold_new(
+    dir: &Pinned,
+    name: &EntryName,
+    want: FileType,
+    made_as: &Caller,
+) -> io::Result<fs::File> {
     let file = open(dir, name, HOLD)?;
     let meta = file.metadata()?;
-    if ftype_of(meta.file_type()) != want || meta.uid() != nix::unistd::geteuid().as_raw() {
+    let maker = match made_as.ids() {
+        Some((uid, _, _)) => uid,
+        None => nix::unistd::geteuid().as_raw(),
+    };
+    if ftype_of(meta.file_type()) != want || meta.uid() != maker {
         return Err(io::Error::other(
-            "the new entry was replaced before it could be handed over",
+            "the new entry was replaced before it could be held",
         ));
     }
     Ok(file)
 }
 
-/// A new directory `name` in `dir`, made with `mode`, held and given to
-/// `owner`. A directory given to another owner keeps its mode: nothing to
-/// put back.
+/// A new directory `name` in `dir`, made with `mode` as `made_as`, held.
 pub(in crate::fsal::local) fn make_directory(
     dir: &Pinned,
     name: &EntryName,
     mode: u32,
-    owner: Option<Owner>,
+    made_as: &Caller,
 ) -> io::Result<Reached> {
-    rustix::fs::mkdirat(dir.fd(), name.as_str(), asked(mode))?;
-    let made = hold_new(dir, name, FileType::Directory)?;
+    as_caller::mkdir(made_as, dir.fd(), &c_name(name)?, asked(mode))?;
     #[cfg(test)]
-    changed(dir);
-    #[cfg(test)]
-    between::now();
-    if let Some(owner) = owner {
-        chown_new(&made, owner);
+    {
+        changed(dir);
+        between::now();
     }
+    let made = hold_new(dir, name, FileType::Directory, made_as)?;
     #[cfg(test)]
     changed_file(&made);
     Ok(Reached(made.into()))
 }
 
-/// A new symbolic link `name` in `dir`, holding `text` as it is given, and
-/// given to `owner`.
+/// A new symbolic link `name` in `dir`, holding `text` as it is given,
+/// made as `made_as`, held.
 pub(in crate::fsal::local) fn make_symlink(
     dir: &Pinned,
     name: &EntryName,
     text: &str,
-    owner: Option<Owner>,
+    made_as: &Caller,
 ) -> io::Result<Reached> {
-    rustix::fs::symlinkat(text, dir.fd(), name.as_str())?;
-    let made = hold_new(dir, name, FileType::SymbolicLink)?;
+    as_caller::symlink(made_as, &c_text(text)?, dir.fd(), &c_name(name)?)?;
     #[cfg(test)]
-    changed(dir);
-    #[cfg(test)]
-    between::now();
-    if let Some(owner) = owner {
-        chown_new(&made, owner);
+    {
+        changed(dir);
+        between::now();
     }
+    let made = hold_new(dir, name, FileType::SymbolicLink, made_as)?;
     #[cfg(test)]
     changed_file(&made);
     Ok(Reached(made.into()))
 }
 
 /// A new special file `name` in `dir` of the kind `kind`, made with
-/// `mode` less its set-id bits, which [`hold_node`] gives it.
+/// `mode` as `made_as`.
 pub(in crate::fsal::local) fn make_node(
     dir: &Pinned,
     name: &EntryName,
     kind: rustix::fs::FileType,
     mode: u32,
     dev: Dev,
+    made_as: &Caller,
 ) -> io::Result<()> {
-    rustix::fs::mknodat(dir.fd(), name.as_str(), kind, made_with(mode), dev)?;
+    as_caller::mknod(made_as, dir.fd(), &c_name(name)?, kind, asked(mode), dev)?;
     #[cfg(test)]
-    changed(dir);
+    {
+        changed(dir);
+        between::now();
+    }
     Ok(())
 }
 
 /// The special file [`make_node`] just made as `name` in `dir`, of the
-/// kind `want`, held and handed over to `owner` with the set-id bits of
-/// `mode`. It is held by an `O_PATH` descriptor, which `fchmod(2)`
-/// refuses, so those bits are set through `/proc/self/fd` (`proc_fd`).
+/// kind `want`, as `made_as`: held.
 pub(in crate::fsal::local) fn hold_node(
     dir: &Pinned,
     name: &EntryName,
     want: FileType,
-    mode: u32,
-    owner: Option<Owner>,
+    made_as: &Caller,
 ) -> io::Result<Reached> {
-    let made = hold_new(dir, name, want)?;
-    hand_over(&made, mode, owner, proc_fd::set_new_mode)?;
+    let made = hold_new(dir, name, want, made_as)?;
     #[cfg(test)]
     changed_file(&made);
     Ok(Reached(made.into()))
@@ -535,37 +485,6 @@ pub(in crate::fsal::local) fn chown(
     Ok(())
 }
 
-/// Give the object behind `file`, just made, to `owner`.
-///
-/// `file` is the descriptor that made it, or one [`hold_new`] has
-/// checked, so a concurrent rename in the parent cannot redirect the
-/// chown to another user's object. It runs before any chmod, because
-/// chown clears set-id bits. Whether it was given, `true` when it was.
-/// Failure is logged, not returned: the object exists, and the usual
-/// cause is a daemon without `CAP_CHOWN`, which main.rs warns about at
-/// startup.
-fn chown_new(file: &fs::File, owner: Owner) -> bool {
-    let done = rustix::fs::chownat(
-        file,
-        "",
-        Some(Uid::from_raw_unchecked(owner.uid)),
-        Some(Gid::from_raw_unchecked(owner.gid)),
-        AtFlags::EMPTY_PATH,
-    );
-    match done {
-        Ok(()) => true,
-        Err(error) => {
-            warn!(
-                "could not set owner {}:{} on a new object: {}",
-                owner.uid,
-                owner.gid,
-                io::Error::from(error)
-            );
-            false
-        }
-    }
-}
-
 /// Set the mode of the object `held` holds, which is no symbolic link.
 pub(in crate::fsal::local) fn set_mode(held: &Pinned, mode: u32) -> io::Result<()> {
     proc_fd::set_mode(held, mode)?;
@@ -665,9 +584,9 @@ impl RegularFile {
 // a socket) is synced with the whole filesystem it is on (`syncfs(2)`),
 // through a directory of that filesystem: nothing narrower reaches its
 // change on every filesystem the backend is meant for. A change of owner
-// of a link or of a FIFO, made after the object (as every new object is
-// given to its client after it is made) or long after it (SETATTR), was
-// lost in a power cut on XFS after an fsync of its directory or of the
+// of a link or of a FIFO, made after the object (as every new object was
+// once given to its client after it was made) or long after it (SETATTR),
+// was lost in a power cut on XFS after an fsync of its directory or of the
 // export root, once XFS had written out its log between the object and the
 // change, and on btrfs after such an fsync of an existing object; and the
 // ctime of a FIFO given a second name (LINK) was lost on btrfs after an
@@ -676,16 +595,15 @@ impl RegularFile {
 // kept it on all three. Measured with the power cut of
 // `crate::fsal::local::crash_tests`, which holds the backend to it.
 //
+// A new object needs none of that: it is made as its caller
+// (`as_caller`), so its owner is in the transaction that makes it and its
+// entry, and nothing is changed after. Neither nfsd nor NFS-Ganesha syncs
+// a whole filesystem for a request: nfsd makes the object as the caller
+// and commits single inodes in the kernel; Ganesha (V15.13) makes it as
+// the caller and fsyncs the directory.
+//
 // Not done yet, and measured (in review, same power cut):
 //
-// - Making a new object as its client (the thread's fsuid and fsgid
-//   around the call that makes it), as nfsd does, puts the owner in the
-//   transaction that makes the object, with no chown after: then an fsync
-//   of the directory alone would do for SYMLINK and MKNOD in place of the
-//   `syncfs`. Neither nfsd nor NFS-Ganesha syncs a whole filesystem for a
-//   request: nfsd makes the object as the caller and commits single
-//   inodes in the kernel; Ganesha (V15.13) makes it as the caller and
-//   fsyncs the directory. It is the change planned after this one.
 // - For SETATTR and LINK of a link, a FIFO or a device, an fsync of an
 //   `O_TMPFILE` made on the same filesystem in place of the `syncfs` kept
 //   every change on ext4 and XFS (it forces their journal or log), and
@@ -725,11 +643,13 @@ impl<'a> Sync<'a> {
 /// (`crate::fsal::durable::Canary`): what the last answers. With none,
 /// nothing is synced and nothing can be answered (`InvalidInput`).
 ///
-/// For creating as the caller (planned): the confirm runs with the
-/// daemon's own credentials, whatever the change was made with. Without
-/// `CAP_FOWNER` the witness is refused on a sticky export root not owned
-/// (EPERM: `durable::tests::the_witness_is_refused_on_a_sticky_root_to_one_without_cap_fowner`),
-/// and every change on a full filesystem there would be answered an error.
+/// The syncs and the confirm run with the daemon's own credentials,
+/// whoever the change was made as: an object is made as its caller for
+/// the one call that makes it (`as_caller`), and nothing else can be.
+/// Without `CAP_FOWNER` the witness is refused on a sticky export root not
+/// owned (EPERM: `durable::tests::the_witness_is_refused_on_a_sticky_root_to_one_without_cap_fowner`),
+/// and every change on a full filesystem there would be answered an error;
+/// and a caller may not be able to open the directory it changed.
 pub(in crate::fsal::local) fn sync(canary: &Canary, syncs: &[Sync<'_>]) -> io::Result<Synced> {
     #[cfg(test)]
     between::now();
@@ -956,14 +876,14 @@ mod tests {
         let tree = tree();
         let dir = root_held(&tree);
         for taken in ["file", "to-file", "dangling", "dir"] {
-            let error = create(&dir, &name(taken), 0o600, None)
+            let error = create(&dir, &name(taken), 0o600, &Caller::DAEMON)
                 .err()
                 .unwrap_or_else(|| panic!("{taken} was made again"));
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
         }
         assert_eq!(std::fs::read(tree.path().join("file")).unwrap(), b"content");
         assert!(!tree.path().join("nothing").exists());
-        let made = create(&dir, &name("new"), 0o640, None).unwrap();
+        let made = create(&dir, &name("new"), 0o640, &Caller::DAEMON).unwrap();
         let made = fs::File::from(made.0).metadata().unwrap();
         assert!(made.is_file());
         assert_eq!(made.mode() & 0o777, 0o640);
@@ -976,9 +896,10 @@ mod tests {
     fn a_new_object_is_held_only_as_what_was_made() {
         let tree = tree();
         let dir = root_held(&tree);
-        assert!(hold_new(&dir, &name("dir"), FileType::Directory).is_ok());
-        assert!(hold_new(&dir, &name("to-file"), FileType::SymbolicLink).is_ok());
-        assert!(hold_new(&dir, &name("file"), FileType::RegularFile).is_ok());
+        let own = &Caller::DAEMON;
+        assert!(hold_new(&dir, &name("dir"), FileType::Directory, own).is_ok());
+        assert!(hold_new(&dir, &name("to-file"), FileType::SymbolicLink, own).is_ok());
+        assert!(hold_new(&dir, &name("file"), FileType::RegularFile, own).is_ok());
         for (taken, want) in [
             ("to-dir", FileType::Directory),
             ("to-file", FileType::RegularFile),
@@ -986,13 +907,24 @@ mod tests {
             ("dir", FileType::RegularFile),
             ("missing", FileType::RegularFile),
         ] {
-            assert!(hold_new(&dir, &name(taken), want).is_err(), "{taken}");
+            assert!(hold_new(&dir, &name(taken), want, own).is_err(), "{taken}");
         }
-        // Nor is an object of the right kind that is someone else's.
+        // Nor is an object of the right kind that is not its maker's: the
+        // daemon's own is not a client's, and a client's is neither the
+        // daemon's nor another client's.
         if running_as_root() {
+            let file = FileType::RegularFile;
+            let client = |uid| Caller::client(uid, 100, Vec::new());
+            let replaced = |made_as: &Caller| {
+                let error = hold_new(&dir, &name("file"), file, made_as).err()?;
+                assert!(error.to_string().contains("was replaced"), "{error}");
+                Some(())
+            };
+            assert!(replaced(&client(1234)).is_some());
             std::os::unix::fs::lchown(tree.path().join("file"), Some(1234), None).unwrap();
-            let error = hold_new(&dir, &name("file"), FileType::RegularFile).unwrap_err();
-            assert!(error.to_string().contains("was replaced"), "{error}");
+            assert!(replaced(own).is_some());
+            assert!(replaced(&client(1235)).is_some());
+            assert!(replaced(&client(1234)).is_none());
         }
     }
 

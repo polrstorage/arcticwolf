@@ -226,6 +226,133 @@ fn clear_umask_runs_only_in_main_or_in_a_child() {
     assert!(violations.is_empty(), "\n{}\n", violations.join("\n"));
 }
 
+/// The names through which a thread or a process is given another
+/// identity, a raw system call is made, or the process is ended at once:
+/// what only `src/fsal/local/handles/as_caller.rs` may name.
+const IDENTITY: [&str; 29] = [
+    "setuid",
+    "seteuid",
+    "setreuid",
+    "setresuid",
+    "setfsuid",
+    "setgid",
+    "setegid",
+    "setregid",
+    "setresgid",
+    "setfsgid",
+    "setgroups",
+    "initgroups",
+    "SYS_setuid",
+    "SYS_setreuid",
+    "SYS_setresuid",
+    "SYS_setfsuid",
+    "SYS_setgid",
+    "SYS_setregid",
+    "SYS_setresgid",
+    "SYS_setfsgid",
+    "SYS_setgroups",
+    "set_thread_uid",
+    "set_thread_gid",
+    "set_thread_res_uid",
+    "set_thread_res_gid",
+    "set_thread_groups",
+    "syscall",
+    "capset",
+    "abort",
+];
+
+/// Every line of `source`, outside comments and strings, that names one
+/// of [`IDENTITY`] as a word of its own, with its 1-based number and the
+/// name. `abort` counts where it is the process's (`process::abort`): a
+/// task's `abort` is another matter.
+fn identity_named_in(source: &str) -> Vec<(usize, &'static str)> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut named = Vec::new();
+    for (index, code) in code_of(source).lines().enumerate() {
+        for word in IDENTITY {
+            let found = code.match_indices(word).any(|(at, _)| {
+                let before = &code[..at];
+                let alone = !before.chars().next_back().is_some_and(is_ident)
+                    && !code[at + word.len()..].chars().next().is_some_and(is_ident);
+                alone && (word != "abort" || before.ends_with("process::"))
+            });
+            if found {
+                named.push((index + 1, word));
+            }
+        }
+    }
+    named
+}
+
+/// A thread is given another identity in one place,
+/// `src/fsal/local/handles/as_caller.rs`, for the one system call that
+/// makes an object, with the raw calls, which change that thread alone;
+/// and that file alone may end the process on the spot, when a thread
+/// cannot take the server's identity back. Anywhere else, a call of the C
+/// library's `setuid(3)` family would change every thread of the daemon
+/// while they serve, and an identity left on a thread would serve the next
+/// request as a client; in a test, it would be the identity of every test
+/// after it on that thread (a test that needs another identity gets a
+/// child with one: `src/test_children.rs`).
+///
+/// Shipping code is held to it by clippy too (`disallowed-methods` in
+/// clippy.toml). This check reads the text of every file, test code
+/// included, which clippy is not run on. What it cannot see: a name made
+/// at compile time, a call through an `extern` block of one's own, or a
+/// child process.
+#[test]
+fn a_thread_is_given_another_identity_in_one_place() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    rust_files(&root.join("tests"), &mut files);
+    let only = "src/fsal/local/handles/as_caller.rs";
+    let mut elsewhere = Vec::new();
+    let mut there = 0;
+    for file in files {
+        let source = fs::read_to_string(&file).unwrap();
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        for (line, name) in identity_named_in(&source) {
+            if shown == only {
+                there += 1;
+            } else {
+                elsewhere.push(format!("{shown}:{line}: {name}"));
+            }
+        }
+    }
+    assert!(
+        elsewhere.is_empty(),
+        "\nan identity is put on a thread, a raw system call made or the process ended \
+         only in {only}:\n{}\n",
+        elsewhere.join("\n")
+    );
+    // The three calls, the capabilities read, and the end of the process.
+    assert!(there >= 5, "{only} names {there}: has it moved?");
+}
+
+/// The check above sees a call, an import and a raw call number, and
+/// takes neither a longer name nor a task's `abort` for one.
+#[test]
+fn identity_named_in_sees_calls_and_not_longer_names() {
+    let source = "use libc::setuid;\n\
+                  let rc = unsafe { libc::syscall(libc::SYS_setresgid, -1, gid, -1) };\n\
+                  fn keep_setgid() {} // setuid\n\
+                  let text = \"setgroups\"; task.abort();\n\
+                  std::process::abort();\n\
+                  nix::unistd::setgroups(&[]);\n";
+    let named = identity_named_in(source);
+    assert_eq!(
+        named,
+        [
+            (1, "setuid"),
+            (2, "SYS_setresgid"),
+            (2, "syscall"),
+            (5, "abort"),
+            (6, "setgroups"),
+        ]
+    );
+}
+
 /// The code of a Rust source, line for line: comments, and the contents of
 /// string and character literals (raw ones too), blanked out, every
 /// newline kept so that line numbers stay.
