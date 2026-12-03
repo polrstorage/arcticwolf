@@ -244,6 +244,89 @@ pub fn raise_descriptor_limit() -> Option<String> {
     })
 }
 
+/// Tells glibc's allocator how many arenas it may make, at startup, so
+/// that it never has to find out later. Left to itself, malloc works the
+/// number out the first time a thread needs an arena when more than eight
+/// exist, by counting the processors online: it reads
+/// `/sys/devices/system/cpu/online` (glibc 2.41, malloc/arena.c,
+/// `arena_get2`: `narenas > mp_.arena_test`, then `__get_nprocs`). That
+/// is on whichever thread gets there, in its first allocation, whenever
+/// that comes, and on every thread that gets there before one of them is
+/// done: a descriptor each, open for the length of a read, which no
+/// request holds and no budget counts, taken while requests are served.
+/// With the descriptors all counted out, a request then lacks one it was
+/// counted on (EMFILE): seen in
+/// `no_request_holds_more_than_descriptors_per_request`, which failed
+/// once in some thousand runs on a busy machine: whenever the blocking
+/// pool had started that many threads and one of them made its first
+/// allocation with the limit lowered.
+///
+/// Told its number (`M_ARENA_MAX`), malloc asks for nothing. The number
+/// told is the one it would have worked out ([`arenas_for`]), so that
+/// nothing else changes, and the processors are counted here, once. What
+/// the operator has set (`MALLOC_ARENA_MAX`, or `glibc.malloc.arena_max`
+/// in `GLIBC_TUNABLES`) is left as set: malloc has its number then
+/// ([`arenas_set_by_operator`]). With another C library there is nothing
+/// to tell.
+///
+/// `main` calls this first; a test's own child does in its place
+/// (`test_children::alone`), where the tests that count descriptors run.
+///
+/// `mallopt` refusing is no reason not to start: it is warned of (the
+/// warning returned, for where startup warnings go).
+pub fn settle_arenas() -> Option<String> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let max = std::env::var_os("MALLOC_ARENA_MAX");
+        let tunables = std::env::var_os("GLIBC_TUNABLES");
+        if arenas_set_by_operator(max.as_deref(), tunables.as_deref()) {
+            return None;
+        }
+        // SAFETY: sysconf takes a name and answers a number; it changes
+        // nothing.
+        let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        let arenas = arenas_for(online, size_of::<libc::c_long>());
+        // SAFETY: mallopt takes two integers, and may be called with
+        // other threads allocating: it takes the main arena's lock.
+        let told = unsafe { libc::mallopt(libc::M_ARENA_MAX, arenas) };
+        if told != 1 {
+            return Some(format!(
+                "the allocator did not take its number of arenas (mallopt(M_ARENA_MAX, \
+                 {arenas}) answered {told}): a thread that starts may open a file to count \
+                 the processors, one descriptor more than the connection budget counts"
+            ));
+        }
+    }
+    None
+}
+
+/// The arenas glibc's malloc allows itself with `online` processors
+/// online, where `long` has `long_bytes` bytes (malloc/malloc.c,
+/// `NARENAS_FROM_NCORES`: eight a processor, two where `long` has four
+/// bytes; two processors when it does not know how many).
+fn arenas_for(online: libc::c_long, long_bytes: usize) -> libc::c_int {
+    let each = if long_bytes == 4 { 2 } else { 8 };
+    let processors = if online >= 1 { online } else { 2 };
+    libc::c_int::try_from(processors.saturating_mul(each)).unwrap_or(libc::c_int::MAX)
+}
+
+/// Whether the operator has told malloc its number of arenas, through
+/// the environment glibc reads at startup: `MALLOC_ARENA_MAX` (`max`), or
+/// `glibc.malloc.arena_max` among `GLIBC_TUNABLES` (`tunables`). What it
+/// is set to is glibc's to judge.
+fn arenas_set_by_operator(
+    max: Option<&std::ffi::OsStr>,
+    tunables: Option<&std::ffi::OsStr>,
+) -> bool {
+    let named = |tunables: &std::ffi::OsStr| {
+        tunables
+            .to_string_lossy()
+            .split(':')
+            .any(|tunable| tunable.starts_with("glibc.malloc.arena_max="))
+    };
+    max.is_some() || tunables.is_some_and(named)
+}
+
 /// How many connections the server may hold at once, all listeners
 /// together, worked out once startup has opened all it opens: the
 /// smaller of what the descriptors allow ([`by_descriptors`]) and what
@@ -690,6 +773,75 @@ mod tests {
         assert_eq!(cgroup_path("3:memory:/x\n0::/\n", ":memory:"), Some("/x"));
         assert_eq!(cgroup_path("0::/\n", ":memory:"), None);
         assert!(memory_limit().is_some());
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// Once the allocator is told its arenas, a thread that starts reads
+    /// no file: of more threads alive at once, each with an allocation of
+    /// its own, than glibc gives an arena before it counts the processors
+    /// (eight), none has made a read by the time it looks at its own
+    /// count of them. (Not told, one of them has made one, of the four
+    /// bytes of `/sys/devices/system/cpu/online` on four processors.)
+    fn a_thread_that_starts_reads_no_file(_alone) {
+        const THREADS: usize = 24;
+        assert_eq!(settle_arenas(), None);
+        let together = Arc::new(std::sync::Barrier::new(THREADS));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let together = Arc::clone(&together);
+                std::thread::spawn(move || {
+                    let held = std::hint::black_box(vec![0u8; 4096]);
+                    // The calls this thread has made, before this read of
+                    // them. Nothing here may panic: the others wait.
+                    let io = std::fs::read_to_string("/proc/thread-self/io")
+                        .unwrap_or_else(|error| format!("/proc/thread-self/io: {error}"));
+                    together.wait();
+                    drop(held);
+                    io
+                })
+            })
+            .collect();
+        for (nth, thread) in threads.into_iter().enumerate() {
+            let io = thread.join().unwrap();
+            let reads = io.lines().find_map(|line| line.strip_prefix("syscr: "));
+            assert_eq!(reads, Some("0"), "thread {nth} of {THREADS}:\n{io}");
+        }
+    }
+    }
+
+    /// The number told is glibc's own: eight arenas a processor, two
+    /// where `long` has four bytes, and two processors when their number
+    /// is not known.
+    #[test]
+    fn the_arenas_told_are_the_ones_malloc_would_make() {
+        assert_eq!(arenas_for(1, 8), 8);
+        assert_eq!(arenas_for(4, 8), 32);
+        assert_eq!(arenas_for(4, 4), 8);
+        assert_eq!(arenas_for(0, 8), 16);
+        assert_eq!(arenas_for(-1, 8), 16);
+        assert_eq!(arenas_for(-1, 4), 4);
+        assert_eq!(arenas_for(libc::c_long::MAX, 8), libc::c_int::MAX);
+    }
+
+    /// The operator's own number of arenas is found in either variable
+    /// glibc reads, and in nothing else.
+    #[test]
+    fn the_operators_arenas_are_seen_in_the_environment() {
+        use std::ffi::OsStr;
+        let set = |max: Option<&str>, tunables: Option<&str>| {
+            arenas_set_by_operator(max.map(OsStr::new), tunables.map(OsStr::new))
+        };
+        assert!(!set(None, None));
+        assert!(set(Some("2"), None));
+        assert!(set(None, Some("glibc.malloc.arena_max=2")));
+        assert!(set(
+            None,
+            Some("glibc.malloc.tcache_count=0:glibc.malloc.arena_max=2")
+        ));
+        assert!(!set(None, Some("glibc.malloc.tcache_count=0")));
+        assert!(!set(None, Some("glibc.malloc.arena_test=2")));
+        assert!(!set(None, Some("")));
     }
 
     crate::test_children::alone_test! {

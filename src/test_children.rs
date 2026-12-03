@@ -186,6 +186,12 @@ pub(crate) fn alone(setup: Setup) -> Option<Alone> {
             ALONE_AS.set(setup).is_ok(),
             "{test}: one alone test per child"
         );
+        // The child stands where the daemon does once `main` has begun:
+        // no thread that starts in it opens a file of the C library's
+        // (`startup::settle_arenas`). A test that counts the descriptors
+        // open, or leaves a request just as many as it may hold, is such
+        // a child's, and would meet that file once in thousands of runs.
+        assert_eq!(crate::startup::settle_arenas(), None);
         return Some(Alone(()));
     }
     let parent = mount_namespace();
