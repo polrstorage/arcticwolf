@@ -659,11 +659,25 @@ fn ok_named_in(source: &str) -> Vec<usize> {
     named
 }
 
+/// What a modifying procedure's success is had from: the `Durable` the
+/// backend answered the change with (`crate::nfs::durable_ok`), but for
+/// WRITE, whose answer is a `Written` (`crate::nfs::written_ok`): the one
+/// answer that says how far the data got and carries the write verifier
+/// (`src/fsal/durable.rs`). WRITE is held to its own type, not let off.
+fn success_of(name: &str) -> (&'static str, &'static str) {
+    if name == "write" {
+        ("super::written_ok(", "Written")
+    } else {
+        ("super::durable_ok(", "Durable")
+    }
+}
+
 /// A modifying procedure answers its success only once the backend has
 /// put the change on stable storage: from the `Durable` the backend
-/// answered it with (`crate::nfs::durable_ok`), never by naming NFS3_OK
-/// itself. A reply built from the status alone would answer a change no
-/// sync has reached (`src/fsal/durable.rs`).
+/// answered it with (`crate::nfs::durable_ok`; WRITE: from its `Written`,
+/// [`success_of`]), never by naming NFS3_OK itself. A reply built from
+/// the status alone would answer a change no sync has reached
+/// (`src/fsal/durable.rs`).
 #[test]
 fn a_modifying_procedure_answers_success_only_from_a_durable_change() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -671,17 +685,27 @@ fn a_modifying_procedure_answers_success_only_from_a_durable_change() {
     for name in MODIFYING {
         let shown = format!("src/nfs/{name}.rs");
         let source = fs::read_to_string(root.join(&shown)).unwrap();
+        let (call, answer) = success_of(name);
         for number in ok_named_in(&source) {
             violations.push(format!(
                 "{shown}:{number}: NFS3_OK named: answer a success with \
-                 `super::durable_ok(&done)`, `done` the `Durable` the backend \
+                 `{call}&done)`, `done` the `{answer}` the backend \
                  answered the change with"
             ));
         }
-        if !code_of(&source).contains("super::durable_ok(") {
+        let code = code_of(&source);
+        if !code.contains(call) {
             violations.push(format!(
-                "{shown}: answers no success from a `Durable` (`super::durable_ok`)"
+                "{shown}: answers no success from a `{answer}` (`{call}`)"
             ));
+        }
+        for (other, _) in ["write", "commit"].map(success_of) {
+            if other != call && code.contains(other) {
+                violations.push(format!(
+                    "{shown}: answers a success with `{other}`, which is another \
+                     procedure's"
+                ));
+            }
         }
     }
     assert!(violations.is_empty(), "\n{}\n", violations.join("\n"));
@@ -818,7 +842,17 @@ fn every_method_of_the_backend_is_classified_and_a_change_answers_durable() {
                  (tests/test_architecture.rs): say whether it changes anything"
             ));
         }
-        let durable = answers.starts_with("Result<Durable<");
+        // A write answers a `Written`, which only `src/fsal/durable.rs`
+        // makes, from the sync that put the data on stable storage; and
+        // nothing else answers one.
+        let written = answers == "Result<Written>";
+        if written != (name == "write") {
+            wrong.push(format!(
+                "Filesystem::{name} answers {answers}: `write`, and only it, answers \
+                 a Written"
+            ));
+        }
+        let durable = answers.starts_with("Result<Durable<") || written;
         if changing && !durable {
             wrong.push(format!(
                 "Filesystem::{name} changes something and answers {answers}: \

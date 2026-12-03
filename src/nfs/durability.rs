@@ -22,7 +22,7 @@ mod tests {
 
     use crate::fsal::durable::record;
     use crate::fsal::name::checked_lookup;
-    use crate::fsal::{FileHandle, Filesystem, HandleKey, LocalFilesystem};
+    use crate::fsal::{FileHandle, Filesystem, HandleKey, LocalFilesystem, NfsBackend};
     use crate::metrics::Metrics;
     use crate::protocol::v3::nfs::nfsstat3;
     use crate::protocol::v3::rpc::RpcMessage;
@@ -69,20 +69,43 @@ mod tests {
 
         /// One request of `procedure` with `arguments`: its status.
         async fn status(&self, procedure: u32, arguments: &[u8]) -> i32 {
-            let words = [0x0a0b_0c0d_u32, 0, 2, 100_003, 3, procedure, 0, 0, 0, 0];
-            let header: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
-            let call = RpcMessage::deserialize_call(&header).unwrap();
-            let reply = crate::nfs::dispatch(
-                &call,
-                arguments,
-                &self.fs,
-                &Metrics::new(),
-                &Credentials::root(),
-            )
-            .await
-            .unwrap();
-            i32::from_be_bytes(reply[24..28].try_into().unwrap())
+            status_of(&reply(&self.fs, procedure, arguments).await)
         }
+    }
+
+    /// One request of `procedure` with `arguments`, sent as root to
+    /// `backend`: the reply.
+    async fn reply(backend: &dyn NfsBackend, procedure: u32, arguments: &[u8]) -> Vec<u8> {
+        let words = [0x0a0b_0c0d_u32, 0, 2, 100_003, 3, procedure, 0, 0, 0, 0];
+        let header: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+        let call = RpcMessage::deserialize_call(&header).unwrap();
+        let metrics = Metrics::new();
+        crate::nfs::dispatch(&call, arguments, backend, &metrics, &Credentials::root())
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    /// The status of a reply: what follows the 24 bytes of its RPC header.
+    fn status_of(reply: &[u8]) -> i32 {
+        i32::from_be_bytes(reply[24..28].try_into().unwrap())
+    }
+
+    /// The write verifier of a WRITE answered NFS3_OK: after the status,
+    /// no attributes before, the attributes after (4 + 84), the count and
+    /// `committed`.
+    fn write_verifier(reply: &[u8]) -> [u8; 8] {
+        assert_eq!(status_of(reply), nfsstat3::NFS3_OK as i32, "WRITE");
+        assert_eq!(reply.len(), 136);
+        reply[128..136].try_into().unwrap()
+    }
+
+    /// The write verifier of a COMMIT answered NFS3_OK: after the status,
+    /// no attributes before and the attributes after (4 + 84).
+    fn commit_verifier(reply: &[u8]) -> [u8; 8] {
+        assert_eq!(status_of(reply), nfsstat3::NFS3_OK as i32, "COMMIT");
+        assert_eq!(reply.len(), 128);
+        reply[120..128].try_into().unwrap()
     }
 
     fn opaque(bytes: &[u8]) -> Vec<u8> {
@@ -190,5 +213,126 @@ mod tests {
             assert_eq!(answered, status as i32, "{name}, errno {errno}");
             assert!(made(&stage.root), "{name}: the change is not made");
         }
+    }
+
+    /// A WRITE and the COMMIT after it answer one write verifier, which
+    /// stays as it is while syncs work. A sync that fails, of whatever
+    /// object and for whatever request (here a SETATTR of a directory),
+    /// changes it: the next COMMIT answers another than the WRITE did, so
+    /// that a client which wrote before the failure writes again, and a
+    /// WRITE from then on answers the new one.
+    #[tokio::test]
+    async fn a_write_and_its_commit_answer_one_verifier_until_a_sync_fails() {
+        let stage = Stage::new();
+        let file = opaque(&stage.handle("file").await);
+        let sub = opaque(&stage.handle("sub").await);
+        // offset 0, count 1, FILE_SYNC, "W"; offset 0, count 0.
+        let write = [&file[..], &words(&[0, 0, 1, 2]), &opaque(b"W")].concat();
+        let commit = [&file[..], &words(&[0, 0, 0])].concat();
+
+        let written = write_verifier(&reply(&stage.fs, 7, &write).await);
+        let committed = commit_verifier(&reply(&stage.fs, 21, &commit).await);
+        assert_eq!(written, committed);
+        assert_eq!(write_verifier(&reply(&stage.fs, 7, &write).await), written);
+
+        {
+            let _failing = record::fail_syncs_of(record::at(&stage.path("sub")));
+            // mode 0700, nothing else; no guard.
+            let setattr = [&sub[..], &words(&[1, 0o700, 0, 0, 0, 0, 0, 0])].concat();
+            assert_eq!(stage.status(2, &setattr).await, nfsstat3::NFS3ERR_IO as i32);
+        }
+        let after = commit_verifier(&reply(&stage.fs, 21, &commit).await);
+        assert_ne!(after, written, "the verifier is as it was");
+        assert_eq!(write_verifier(&reply(&stage.fs, 7, &write).await), after);
+
+        // An export built anew, as after a restart, answers another.
+        let again = LocalFilesystem::new(&stage.root, 1, HandleKey::for_test()).unwrap();
+        let restarted = commit_verifier(&reply(&again, 21, &commit).await);
+        assert!(restarted != written && restarted != after);
+    }
+
+    crate::test_volumes::volume_test! {
+    /// The exports of one filesystem share its write verifier, by the
+    /// filesystem and not by `st_dev`: two exports on two subvolumes of
+    /// one btrfs filesystem, which have two device numbers and one
+    /// superblock (a syncfs through one writes out the other), answer one
+    /// verifier, and a sync that fails in one changes what the other
+    /// answers. An export on another filesystem has another verifier,
+    /// which that failure leaves as it is.
+    fn the_exports_of_one_filesystem_share_its_verifier() {
+        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Handles};
+        use crate::fsal::{ExportRegistry, MultiExportFilesystem};
+        use crate::test_volumes::Volume;
+
+        let base = TempDir::with_prefix("loop-volume-").unwrap();
+        let volume = Volume::make("btrfs", base.path(), "shared");
+        let elsewhere = TempDir::new().unwrap();
+        let (one, two) = (volume.at.join("one"), volume.at.join("two"));
+        for subvolume in [&one, &two] {
+            let made = std::process::Command::new("btrfs")
+                .args(["subvolume", "create"])
+                .arg(subvolume)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        let roots = [one.as_path(), two.as_path(), elsewhere.path()];
+        for root in roots {
+            std::fs::write(root.join("file"), b"content").unwrap();
+        }
+        let device = |path: &Path| std::fs::metadata(path).unwrap().dev();
+        assert_ne!(device(&one), device(&two), "two subvolumes, two st_dev");
+
+        let exports: Vec<ExportConfig> = roots
+            .iter()
+            .zip(1..)
+            .map(|(root, uid)| ExportConfig {
+                name: format!("/export{uid}"),
+                uid,
+                read_only: false,
+                squash: crate::config::Squash::None,
+                anonuid: DEFAULT_ANON_ID,
+                anongid: DEFAULT_ANON_ID,
+                backend: BackendConfig::Local {
+                    path: root.to_path_buf(),
+                    handles: Handles::Kernel,
+                },
+            })
+            .collect();
+        let served =
+            MultiExportFilesystem::build_from_config(&exports, HandleKey::for_test()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut commits = Vec::new();
+            for uid in 1..=3 {
+                let root = served.root_handle_for(&format!("/export{uid}")).unwrap();
+                let file = served.lookup(&root, &checked_lookup("file")).await.unwrap();
+                commits.push([&opaque(&file)[..], &words(&[0, 0, 0])].concat());
+            }
+            let mut before = Vec::new();
+            for commit in &commits {
+                before.push(commit_verifier(&reply(&served, 21, commit).await));
+            }
+            assert_eq!(before[0], before[1], "one filesystem, one verifier");
+            assert_ne!(before[0], before[2], "another filesystem, another");
+
+            {
+                let _failing = record::fail_syncs_of(record::at(&one.join("file")));
+                let failed = reply(&served, 21, &commits[0]).await;
+                assert_eq!(status_of(&failed), nfsstat3::NFS3ERR_IO as i32);
+            }
+            let mut after = Vec::new();
+            for commit in &commits {
+                after.push(commit_verifier(&reply(&served, 21, commit).await));
+            }
+            assert_ne!(after[1], before[1], "the other subvolume's export is told");
+            assert_eq!(after[0], after[1]);
+            assert_eq!(after[2], before[2], "the other filesystem's is not");
+        });
+        drop(served);
+    }
     }
 }

@@ -11,7 +11,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::{NfsBackend, Requires};
+use crate::fsal::{NfsBackend, Requires, Verifier};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -85,15 +85,10 @@ pub async fn handle_commit(
                 }
             };
 
-            // Create write verifier (8 bytes)
-            // In a production implementation, this should be:
-            // - Unique per server boot
-            // - Persistent across commits
-            // - Changed only when server reboots
-            // For now, we use a constant value
-            let writeverf: [u8; 8] = [0; 8];
-
-            create_commit_response(xid, super::durable_ok(&done), file_after, Some(writeverf))
+            // The write verifier of the file's filesystem, read once the
+            // sync had worked (`crate::fsal::durable`): what the client
+            // compares with the verifier of each WRITE it is committing.
+            create_commit_response(xid, super::durable_ok(&done), file_after, Some(*done))
         }
         Err(e) => {
             warn!("COMMIT failed: {}", e);
@@ -124,7 +119,7 @@ fn create_commit_response(
     xid: u32,
     status: nfsstat3,
     file_attr: Option<crate::protocol::v3::nfs::fattr3>,
-    writeverf: Option<[u8; 8]>,
+    writeverf: Option<Verifier>,
 ) -> Result<BytesMut> {
     use xdr_codec::Pack;
 
@@ -152,7 +147,7 @@ fn create_commit_response(
     if status == nfsstat3::NFS3_OK {
         if let Some(verf) = writeverf {
             // Write verifier is opaque[8] - 8 bytes, no length prefix needed
-            buf.extend_from_slice(&verf);
+            buf.extend_from_slice(&verf.bytes());
         } else {
             return Err(anyhow::anyhow!(
                 "Success status but no write verifier provided"

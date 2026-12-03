@@ -49,7 +49,8 @@ use std::sync::OnceLock;
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
     Caller, DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType,
-    Filesystem, FsStats, NfsBackend, ReadRange, SetAttributes, SquashPolicy, WriteAt,
+    Filesystem, FsStats, NfsBackend, ReadRange, SetAttributes, SquashPolicy, Verifier, WriteAt,
+    Written,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -169,7 +170,7 @@ impl Filesystem for Watched<'_> {
         )
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written> {
         self.note(self.backend.write(handle, at).await, &[handle])
     }
 
@@ -270,7 +271,12 @@ impl Filesystem for Watched<'_> {
         )
     }
 
-    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>> {
+    async fn commit(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        count: u32,
+    ) -> Result<Durable<Verifier>> {
         self.note(self.backend.commit(handle, offset, count).await, &[handle])
     }
 

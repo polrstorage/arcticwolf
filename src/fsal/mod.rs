@@ -26,7 +26,7 @@ use serde::Serialize;
 
 use crate::config::{AnonId, DEFAULT_ANON_ID, Squash};
 
-pub use durable::{Durable, NotSynced, Synced, not_synced};
+pub use durable::{Durable, NotSynced, Synced, Verifier, Written, not_synced};
 pub use handle::{FileHandle, FileHandleExt, Format, HandleError, Unusable};
 pub use local::{HandleKey, LocalFilesystem};
 pub use multi_export::MultiExportFilesystem;
@@ -515,8 +515,9 @@ pub trait Filesystem: Send + Sync {
     ///
     /// # Returns
     /// Number of bytes actually written, which are on stable storage with
-    /// the file's attributes (NFSv3's FILE_SYNC)
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>>;
+    /// the file's attributes (NFSv3's FILE_SYNC), and the write verifier
+    /// of the filesystem ([`durable`])
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written>;
 
     /// Set every attribute `attrs` sets on the object `handle` names, and
     /// leave the rest as they are.
@@ -685,8 +686,14 @@ pub trait Filesystem: Send + Sync {
     /// * `count` - Number of bytes (0 means to end of file)
     ///
     /// # Returns
-    /// Ok if data is committed to stable storage
-    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>>;
+    /// The write verifier of the filesystem, read once the data was
+    /// committed to stable storage ([`durable`])
+    async fn commit(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        count: u32,
+    ) -> Result<Durable<Verifier>>;
 
     /// Create a special file (device, FIFO, socket)
     ///

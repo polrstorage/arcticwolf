@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 use rustix::fs::{AtFlags, Dev, Dir, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
 
 use super::{HOLD, HandleScheme, Pinned, Reached, as_caller, ftype_of, proc_fd};
-use crate::fsal::durable::{self, Answered, Canary, Synced};
+use crate::fsal::durable::{Answered, Canary, Synced, WriteVerifier};
 use crate::fsal::name::EntryName;
 use crate::fsal::{Caller, DirEntry, FileType, FsStats, Requires, SetTime};
 
@@ -562,10 +562,11 @@ impl RegularFile {
         Ok(())
     }
 
-    /// Its data and attributes to stable storage (`fsync(2)`): what WRITE,
-    /// which answers FILE_SYNC, and COMMIT answer from.
-    pub(in crate::fsal::local) fn sync_all(&self) -> io::Result<Answered> {
-        durable::fsync(&self.0)
+    /// Its data and attributes to stable storage (`fsync(2)`, made
+    /// through `canary`, which a failure changes the write verifier of):
+    /// what WRITE, which answers FILE_SYNC, and COMMIT answer from.
+    pub(in crate::fsal::local) fn sync_all(&self, canary: &Canary) -> io::Result<Answered> {
+        canary.fsync(&self.0)
     }
 }
 
@@ -691,10 +692,10 @@ pub(in crate::fsal::local) fn sync(canary: &Canary, syncs: &[Sync<'_>]) -> io::R
     let mut last = None;
     for each in syncs {
         last = Some(match each {
-            Sync::Itself(held) => durable::fsync(&opened_to_sync(held)?)?,
+            Sync::Itself(held) => canary.fsync(&opened_to_sync(held)?)?,
             Sync::Filesystem(dir) => {
                 Requires::Directory.check(ftype_of(dir.meta().file_type()))?;
-                durable::syncfs(&open_itself(dir)?)?
+                canary.syncfs(&open_itself(dir)?)?
             }
         });
     }
@@ -706,16 +707,18 @@ pub(in crate::fsal::local) fn sync(canary: &Canary, syncs: &[Sync<'_>]) -> io::R
 /// The canary of the export whose root is `root`
 /// (`crate::fsal::durable::Canary`), in the root as `handles` holds it, or,
 /// where the scheme holds no descriptor to share, a duplicate of `root`'s.
-/// Not made yet.
+/// Not made yet. `verifier` is the write verifier of the export's
+/// filesystem, which a sync that fails changes.
 pub(in crate::fsal::local) fn canary(
     handles: &dyn HandleScheme,
     root: &Pinned,
+    verifier: std::sync::Arc<WriteVerifier>,
 ) -> io::Result<Canary> {
     let dir = match handles.held_root() {
         Some(held) => held,
         None => std::sync::Arc::new(rustix::io::fcntl_dupfd_cloexec(root.fd(), 0)?),
     };
-    Ok(Canary::in_dir(dir))
+    Ok(Canary::in_dir(dir, verifier))
 }
 
 /// The object `held` holds, opened so that it can be synced: a directory
@@ -1108,7 +1111,10 @@ mod tests {
         let file = open_regular(&held, Access::Write).unwrap();
         assert_eq!(file.write_at(b"XY", 1).unwrap(), 2);
         file.set_len(5).unwrap();
-        let _synced = file.sync_all().unwrap();
+        let dir = std::os::fd::OwnedFd::from(std::fs::File::open(t).unwrap());
+        let verifier = crate::fsal::durable::WriteVerifier::starting_at(1);
+        let canary = Canary::in_dir(std::sync::Arc::new(dir), std::sync::Arc::new(verifier));
+        let _synced = file.sync_all(&canary).unwrap();
         assert_eq!(std::fs::read(t.join("file")).unwrap(), b"cXYte");
     }
 

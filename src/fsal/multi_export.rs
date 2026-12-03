@@ -26,11 +26,11 @@ use crate::config::{BackendConfig as ConfigBackend, ExportConfig, Handles};
 use crate::metrics::{ExportMetrics, ExportMetricsSnapshot};
 
 use super::handle::{FileHandle, FileHandleExt, HandleError};
-use super::local::{HandleKey, LocalFilesystem};
+use super::local::{HandleKey, LocalFilesystem, Shared};
 use super::name::{EntryName, LookupName};
 use super::{
     DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem, FsStats,
-    ReadRange, SetAttributes, SquashPolicy, WriteAt,
+    ReadRange, SetAttributes, SquashPolicy, Verifier, WriteAt, Written,
 };
 
 /// Normalize and validate an export name.
@@ -107,12 +107,16 @@ fn validate_input_invariants(config: &ExportConfig) -> Result<()> {
 /// is no directory, a filesystem that cannot decode handles, a daemon
 /// without the capability. Its handles are signed with `key`, the
 /// server's one setting.
-fn build_backend(config: &ExportConfig, key: &HandleKey) -> Result<LocalFilesystem> {
+fn build_backend(
+    config: &ExportConfig,
+    key: &HandleKey,
+    shared: &Shared,
+) -> Result<LocalFilesystem> {
     match &config.backend {
         ConfigBackend::Local {
             path,
             handles: Handles::Kernel,
-        } => LocalFilesystem::new(path, config.uid, key.clone()).with_context(|| {
+        } => LocalFilesystem::sharing(path, config.uid, key.clone(), shared).with_context(|| {
             format!(
                 "Failed to initialize local backend for export '{}' at {:?}",
                 config.name, path
@@ -287,6 +291,9 @@ pub struct MultiExportFilesystem {
     /// The key the handles of every export are signed with: the server's
     /// one key, for the exports added later too.
     key: HandleKey,
+    /// What the exports share, those added later too: the write verifiers
+    /// of their filesystems.
+    shared: Shared,
 }
 
 impl MultiExportFilesystem {
@@ -333,6 +340,7 @@ impl MultiExportFilesystem {
 
         let mut by_uid: HashMap<u32, ExportEntry> = HashMap::with_capacity(exports.len());
         let mut by_name: HashMap<String, u32> = HashMap::with_capacity(exports.len());
+        let shared = Shared::default();
 
         for export in exports {
             if export.uid == 0 {
@@ -342,7 +350,7 @@ impl MultiExportFilesystem {
                 ));
             }
 
-            let fs = build_backend(export, &key)?;
+            let fs = build_backend(export, &key, &shared)?;
 
             let entry = ExportEntry {
                 name: export.name.clone(),
@@ -377,6 +385,7 @@ impl MultiExportFilesystem {
             state: ArcSwap::new(Arc::new(snapshot)),
             write_lock: Mutex::new(()),
             key,
+            shared,
         })
     }
 
@@ -523,7 +532,7 @@ impl MultiExportFilesystem {
         // initialization failure (path doesn't exist, not a directory, etc.)
         // surfaces with the operator's input still rejected and the live
         // snapshot unchanged.
-        let fs = build_backend(config, &self.key)?;
+        let fs = build_backend(config, &self.key, &self.shared)?;
 
         let entry = ExportEntry {
             name: config.name.clone(),
@@ -623,7 +632,7 @@ impl MultiExportFilesystem {
         // Exercise the same backend-init path `add_export` will take. The
         // returned `LocalFilesystem` is dropped immediately; only the
         // existence/dir checks inside `LocalFilesystem::new` matter here.
-        let _ = build_backend(config, &self.key)?;
+        let _ = build_backend(config, &self.key, &self.shared)?;
         Ok(())
     }
 
@@ -839,14 +848,14 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written> {
         use std::sync::atomic::Ordering::Relaxed;
         let (inner, metrics) = self.inner_for_handle(handle)?;
         match inner.write(handle, at).await {
             Ok(written) => {
                 metrics
                     .bytes_written
-                    .fetch_add(u64::from(*written), Relaxed);
+                    .fetch_add(u64::from(written.count()), Relaxed);
                 Ok(written)
             }
             Err(err) => {
@@ -972,7 +981,12 @@ impl Filesystem for MultiExportFilesystem {
         r
     }
 
-    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>> {
+    async fn commit(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        count: u32,
+    ) -> Result<Durable<Verifier>> {
         let (inner, metrics) = self.inner_for_handle(handle)?;
         let r = inner.commit(handle, offset, count).await;
         metrics.record_result(&r);

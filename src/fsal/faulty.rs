@@ -16,7 +16,7 @@ use super::handle::{HandleError, Unusable};
 use super::name::{EntryName, LookupName};
 use super::{
     Caller, DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType,
-    Filesystem, FsStats, ReadRange, SetAttributes, SquashPolicy, WriteAt,
+    Filesystem, FsStats, ReadRange, SetAttributes, SquashPolicy, Verifier, WriteAt, Written,
 };
 
 /// One operation of [`Filesystem`].
@@ -219,7 +219,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         self.inner.readdir(dir_handle, cookie, count).await
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written> {
         self.check(Op::Write)?;
         self.inner.write(handle, at).await
     }
@@ -313,7 +313,12 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         self.inner.link(file_handle, dir_handle, name).await
     }
 
-    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>> {
+    async fn commit(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        count: u32,
+    ) -> Result<Durable<Verifier>> {
         self.check(Op::Commit)?;
         self.inner.commit(handle, offset, count).await
     }
