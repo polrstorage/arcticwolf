@@ -111,18 +111,24 @@ pub async fn handle_mknod(
     let mode =
         super::access_check::mode_for_new(filesystem, &args.where_dir.0, &dir_before, cred, &sent);
 
-    // Device nodes need CAP_MKNOD; only (unsquashed) root gets them.
-    if matches!(file_type, FileType::CharDevice | FileType::BlockDevice)
-        && !super::access_check::identity_for(filesystem, &args.where_dir.0, cred).is_superuser()
-    {
-        debug!("MKNOD denied: device node requested by non-root caller");
-        let dir_attr = Some(NfsMessage::fsal_to_fattr3(&dir_before));
-        return create_mknod_response(xid, nfsstat3::NFS3ERR_PERM, None, None, dir_attr);
-    }
-
     let name = &checked;
 
-    // Perform mknod operation; the backend makes the node as the caller.
+    // Who may make a device node is the kernel's to decide, as it is for
+    // nfsd: the backend makes the node as the caller, and `vfs_mknod`
+    // (fs/namei.c) refuses a caller without `CAP_MKNOD` with EPERM,
+    // NFS3ERR_PERM, after a name that is taken (EEXIST, `may_create`).
+    // nfsd's thread drops `CAP_MKNOD` for any caller but an unsquashed
+    // root (fs/nfsd/auth.c, `nfsd_setuser`: `cap_drop_nfsd_set`), and so
+    // does the thread here (`as_caller`: a uid that is not 0 has no
+    // capabilities). One device is anyone's: the whiteout, a character
+    // device 0:0 (`WHITEOUT_DEV`, include/linux/fs.h), for which
+    // `vfs_mknod` does not ask for `CAP_MKNOD`. It has no driver behind
+    // it, and means something only to overlayfs, were the exported tree
+    // used as one of its layers. That is decided: the server does as the
+    // kernel and nfsd do. Were it ever to refuse it, this is the one place:
+    // a check here answering NFS3ERR_PERM for `FileType::CharDevice` with
+    // `rdev == (0, 0)` from a caller `identity_for` does not make the
+    // superuser.
     let made_as = super::access_check::caller_for_new(filesystem, &args.where_dir.0, cred);
     match filesystem
         .mknod(&args.where_dir.0, name, file_type, mode, rdev, &made_as)
@@ -689,6 +695,139 @@ mod tests {
             assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32, "{name}");
             let node = std::fs::symlink_metadata(root.path().join(name)).unwrap();
             assert_eq!((node.uid(), node.gid()), (1000, 1000), "{name}");
+        }
+    }
+
+    /// The kernel decides who makes a device, in its order: for a name
+    /// that is taken, NFS3ERR_EXIST comes before NFS3ERR_PERM
+    /// (`vfs_mknod`: `may_create`, then `CAP_MKNOD`), as nfsd answers.
+    #[tokio::test]
+    async fn a_name_that_is_taken_is_exist_before_a_device_is_refused() {
+        if !running_as_root() {
+            eprintln!("skipping: needs root to make objects as another caller");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new().unwrap();
+        std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o777)).unwrap();
+        std::fs::write(root.path().join("taken"), b"x").unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let dir = fs.root_file_handle();
+        let user = Credentials::sys(1000, 1000);
+        for ftype in [3u32, 4] {
+            let args = node_with(&dir, "taken", ftype, sattr3::default(), (1, 3));
+            let reply = handle_mknod(1, &args, &fs, &user).await.unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_EXIST as i32, "{ftype}");
+        }
+    }
+
+    /// The whiteout, a character device 0:0, is anyone's to make: the
+    /// kernel does not ask for `CAP_MKNOD` for it (fs/namei.c,
+    /// `vfs_mknod`: `is_whiteout`), and nfsd makes it for any caller who
+    /// may write the directory: the behaviour decided for this server.
+    /// Made as that caller, its own.
+    #[tokio::test]
+    async fn the_whiteout_is_anyones_to_make() {
+        use std::os::unix::fs::FileTypeExt;
+        if !running_as_root() {
+            eprintln!("skipping: needs root to make objects as another caller");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new().unwrap();
+        std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o777)).unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let args = node_with(&fs.root_file_handle(), "wh", 4, sattr3::default(), (0, 0));
+        let reply = handle_mknod(1, &args, &fs, &Credentials::sys(1000, 1000))
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        let node = std::fs::symlink_metadata(root.path().join("wh")).unwrap();
+        assert!(node.file_type().is_char_device());
+        assert_eq!(node.rdev(), 0);
+        assert_eq!((node.uid(), node.gid()), (1000, 1000));
+    }
+
+    /// Every device but the whiteout is the unsquashed superuser's: block
+    /// 0:0, character 1:3, block 7:0 and character 0:1 are NFS3ERR_PERM
+    /// for a plain user, one whose group is 0, one with 0 among its
+    /// groups, one whose ids are -1, an `AUTH_NONE` caller, and the
+    /// superuser under `squash = "root"` and `"all"`; and are made by the
+    /// superuser under `squash = "none"`.
+    #[tokio::test]
+    async fn every_other_device_is_the_unsquashed_superusers() {
+        if !running_as_root() {
+            eprintln!("skipping: needs root to make objects as another caller");
+            return;
+        }
+        use crate::config::{BackendConfig, ExportConfig, Handles, Squash};
+        use crate::fsal::{ExportRegistry, MultiExportFilesystem};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let exports: Vec<ExportConfig> = [("none", Squash::None), ("root", Squash::Root)]
+            .into_iter()
+            .chain([("all", Squash::All)])
+            .enumerate()
+            .map(|(index, (name, squash))| {
+                let path = temp.path().join(name);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::set_permissions(&path, PermissionsExt::from_mode(0o777)).unwrap();
+                ExportConfig {
+                    name: format!("/{name}"),
+                    uid: index as u32 + 1,
+                    read_only: false,
+                    squash,
+                    anonuid: crate::config::DEFAULT_ANON_ID,
+                    anongid: crate::config::DEFAULT_ANON_ID,
+                    backend: BackendConfig::Local {
+                        path,
+                        handles: Handles::Kernel,
+                    },
+                }
+            })
+            .collect();
+        let fs =
+            MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
+                .unwrap();
+        let devices = [(3u32, (0, 0)), (4, (1, 3)), (3, (7, 0)), (4, (0, 1))];
+        let sys = |uid, gid, gids: Vec<u32>| Credentials::Sys { uid, gid, gids };
+        let refused = [
+            ("none", sys(1000, 1000, vec![])),
+            ("none", sys(1000, 0, vec![])),
+            ("none", sys(1000, 1000, vec![0])),
+            ("none", sys(u32::MAX, u32::MAX, vec![])),
+            ("none", Credentials::Anonymous),
+            ("root", Credentials::root()),
+            ("all", Credentials::root()),
+        ];
+        for (export, cred) in &refused {
+            let dir = fs.root_handle_for(&format!("/{export}")).unwrap();
+            for (ftype, rdev) in devices {
+                let args = node_with(&dir, "device", ftype, sattr3::default(), rdev);
+                let reply = handle_mknod(1, &args, &fs, cred).await.unwrap();
+                let what = format!("{export} {cred:?} {ftype} {rdev:?}");
+                assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_PERM as i32, "{what}");
+                assert!(!temp.path().join(export).join("device").exists(), "{what}");
+            }
+        }
+        let dir = fs.root_handle_for("/none").unwrap();
+        for (index, (ftype, rdev)) in devices.into_iter().enumerate() {
+            let name = format!("device-{index}");
+            let args = node_with(&dir, &name, ftype, sattr3::default(), rdev);
+            let reply = handle_mknod(1, &args, &fs, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(
+                status_of(&reply),
+                nfsstat3::NFS3_OK as i32,
+                "{ftype} {rdev:?}"
+            );
+            let node = std::fs::symlink_metadata(temp.path().join("none").join(&name)).unwrap();
+            let numbers = (
+                rustix::fs::major(node.rdev()),
+                rustix::fs::minor(node.rdev()),
+            );
+            assert_eq!(numbers, rdev);
         }
     }
 }

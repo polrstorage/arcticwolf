@@ -487,8 +487,12 @@ filesystem decides for the caller what it decides for any process:
   the reserve and go past a block quota. Tested: an inode quota on XFS,
   and one MKDIR in ext4's reserve;
 - a device node is the superuser's to make (an export with `squash =
-  "none"`); the owner a superuser sends with a create is set after, the one
-  change of owner a creating procedure makes.
+  "none"`), but for the whiteout, a character device 0:0, which the
+  kernel lets any caller make (fs/namei.c, `vfs_mknod`) and nfsd with it:
+  it has no driver, and means something only to overlayfs, were the
+  exported tree one of its layers. That is decided, as nfsd has it
+  (`src/nfs/mknod.rs` says where it would be refused). The owner a superuser sends with a create is set after,
+  the one change of owner a creating procedure makes.
 
 What the server needs for it: to run as root with `CAP_SETUID` and
 `CAP_SETGID`, besides `CAP_DAC_READ_SEARCH`. Both are in Docker's and
