@@ -528,6 +528,13 @@ impl HandleScheme for KernelHandles {
         Ok(())
     }
 
+    /// The identity signatures cover (`volume::of`): the superblock's
+    /// UUID or its fold, which btrfs gives the same in every subvolume,
+    /// and which a bind mount shares with what it binds.
+    fn filesystem(&self) -> Option<Vec<u8>> {
+        Some(self.volume.bytes.clone())
+    }
+
     fn volume(&self) -> String {
         self.volume.to_string()
     }

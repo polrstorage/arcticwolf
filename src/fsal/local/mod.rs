@@ -38,8 +38,8 @@ use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
     Applied, Caller, DirEntry, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats,
-    ReadRange, Requires, SetAttributes, Synced, WriteAt,
-    durable::{Canary, NotSynced},
+    ReadRange, Requires, SetAttributes, Synced, Verifier, WriteAt, Written,
+    durable::{Canary, NotSynced, WriteVerifier, WriteVerifiers},
 };
 
 /// The most descriptors one request holds open at once; the basis is at
@@ -103,6 +103,16 @@ use super::handle::FileHandleExt;
 #[cfg(test)]
 use super::{ExportInfo, ExportRegistry, SquashPolicy};
 
+/// What the exports of one server share: the write verifiers of the
+/// filesystems they are on, one a filesystem, so that two exports of one
+/// filesystem answer one verifier (`crate::fsal::durable`). The router
+/// makes one and builds every export with it
+/// ([`LocalFilesystem::sharing`]), those added at run time too.
+#[derive(Clone, Default)]
+pub struct Shared {
+    verifiers: Arc<WriteVerifiers>,
+}
+
 /// Local filesystem implementation
 pub struct LocalFilesystem {
     /// How the handles of this export work: everything that concerns a
@@ -137,18 +147,45 @@ impl LocalFilesystem {
     /// refused, saying why, where they cannot be served: without
     /// `CAP_DAC_READ_SEARCH`, on a filesystem that cannot decode them, or
     /// with a root handle too long to fit.
+    ///
+    /// It shares nothing with another export: an export by itself, as the
+    /// tests make them. The exports of a server are made with
+    /// [`sharing`](Self::sharing).
     pub fn new<P: AsRef<Path>>(root_path: P, export_uid: u32, key: HandleKey) -> Result<Self> {
-        Self::with_handles(root_path, |root| {
+        Self::sharing(root_path, export_uid, key, &Shared::default())
+    }
+
+    /// [`new`](Self::new), as one of the exports of a server, which share
+    /// `shared`.
+    pub fn sharing<P: AsRef<Path>>(
+        root_path: P,
+        export_uid: u32,
+        key: HandleKey,
+        shared: &Shared,
+    ) -> Result<Self> {
+        Self::build(root_path, shared, |root| {
             let scheme: Arc<dyn HandleScheme> =
                 Arc::new(KernelHandles::new(export_uid, root, key)?);
             Ok(scheme)
         })
     }
 
-    /// The backend for the export at `root_path`, with the handle scheme
-    /// `scheme` makes for it from the canonical path of the export root.
+    /// For tests: an export by itself, with the handle scheme `scheme`
+    /// makes for it.
+    #[cfg(test)]
     fn with_handles<P: AsRef<Path>>(
         root_path: P,
+        scheme: impl FnOnce(&Path) -> Result<Arc<dyn HandleScheme>>,
+    ) -> Result<Self> {
+        Self::build(root_path, &Shared::default(), scheme)
+    }
+
+    /// The backend for the export at `root_path`, with the handle scheme
+    /// `scheme` makes for it from the canonical path of the export root,
+    /// sharing `shared` with the other exports of the server.
+    fn build<P: AsRef<Path>>(
+        root_path: P,
+        shared: &Shared,
         scheme: impl FnOnce(&Path) -> Result<Arc<dyn HandleScheme>>,
     ) -> Result<Self> {
         let root_path = root_path.as_ref().canonicalize().context(format!(
@@ -216,7 +253,22 @@ impl LocalFilesystem {
         // for want of room, the first change that can makes it; anything
         // else (no `O_TMPFILE`) would leave every change made and answered
         // an error, so the export is refused here.
-        let canary = calls::canary(&*handles, &root)
+        //
+        // The write verifier is the one of the filesystem the export is
+        // on, which every export of that filesystem shares; drawn now if
+        // this is the first. Without one no WRITE could be answered, so an
+        // export where none can be drawn is refused.
+        let verifier = match handles.filesystem() {
+            Some(filesystem) => shared.verifiers.of(&filesystem),
+            None => WriteVerifier::drawn().map(Arc::new),
+        }
+        .with_context(|| {
+            format!(
+                "The export {} cannot be served: no write verifier could be drawn                  (getrandom)",
+                root_path.display()
+            )
+        })?;
+        let canary = calls::canary(&*handles, &root, verifier)
             .with_context(|| format!("The export {} cannot be served", root_path.display()))?;
         canary.make_now().map_err(|error| {
             anyhow!(
@@ -458,7 +510,7 @@ impl Filesystem for LocalFilesystem {
         Ok((entries, eof))
     }
 
-    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Durable<u32>> {
+    async fn write(&self, handle: &FileHandle, at: WriteAt<'_>) -> Result<Written> {
         let canary = self.canary();
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
@@ -480,7 +532,7 @@ impl Filesystem for LocalFilesystem {
                 .write_at(&data, offset)
                 .context("Failed to write file")?;
             let synced = file
-                .sync_all()
+                .sync_all(&canary)
                 // With the daemon's own credentials (`calls::sync`).
                 .and_then(|answered| canary.confirm(answered));
             Ok::<_, anyhow::Error>((bytes_written, synced))
@@ -492,7 +544,11 @@ impl Filesystem for LocalFilesystem {
             id, offset, length, bytes_written
         );
 
-        durable(bytes_written as u32, synced, || format!("WRITE to {id}"))
+        answered(
+            synced,
+            || format!("WRITE to {id}"),
+            |synced| Written::synced(bytes_written as u32, synced),
+        )
     }
 
     async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>> {
@@ -843,7 +899,12 @@ impl Filesystem for LocalFilesystem {
         })
     }
 
-    async fn commit(&self, handle: &FileHandle, offset: u64, count: u32) -> Result<Durable<()>> {
+    async fn commit(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        count: u32,
+    ) -> Result<Durable<Verifier>> {
         let canary = self.canary();
         let object = self.pin(handle, Requires::RegularFile).await?;
         let id = object.id();
@@ -856,7 +917,7 @@ impl Filesystem for LocalFilesystem {
                 .context(format!("Failed to open file for commit: {id}"))?;
             Ok::<_, anyhow::Error>(
                 // With the daemon's own credentials (`calls::sync`).
-                file.sync_all()
+                file.sync_all(&canary)
                     .and_then(|answered| canary.confirm(answered)),
             )
         })
@@ -864,7 +925,7 @@ impl Filesystem for LocalFilesystem {
 
         debug!("COMMIT: {} (offset={}, count={})", id, offset, count);
 
-        durable((), synced, || format!("COMMIT of {id}"))
+        answered(synced, || format!("COMMIT of {id}"), Durable::committed)
     }
 
     async fn fs_stats(&self, handle: &FileHandle) -> Result<FsStats> {
@@ -971,8 +1032,18 @@ fn durable<T>(
     synced: io::Result<Synced>,
     change: impl FnOnce() -> String,
 ) -> Result<Durable<T>> {
+    answered(synced, change, |synced| Durable::new(value, synced))
+}
+
+/// [`durable`], for any answer `answer` makes of the sync that worked: a
+/// `Durable`, a WRITE's `Written`.
+fn answered<A>(
+    synced: io::Result<Synced>,
+    change: impl FnOnce() -> String,
+    answer: impl FnOnce(Synced) -> A,
+) -> Result<A> {
     match synced {
-        Ok(synced) => Ok(Durable::new(value, synced)),
+        Ok(synced) => Ok(answer(synced)),
         Err(failed) => {
             let change = change();
             error!("{change} is made, but could not be synced to stable storage: {failed}");
@@ -1470,7 +1541,7 @@ mod tests {
             .write(&file_handle, WriteAt::new(0, data).unwrap())
             .await
             .expect("Failed to write");
-        assert_eq!(*written, data.len() as u32, "Should write all bytes");
+        assert_eq!(written.count(), data.len() as u32, "Should write all bytes");
 
         // Read data back
         let read_data = fs
@@ -3305,7 +3376,7 @@ mod tests {
                 Op::Write => said(
                     fs.write(file, WriteAt::new(4, b"WRITTEN").unwrap())
                         .await
-                        .map(|count| format!("{} bytes", *count)),
+                        .map(|written| format!("{} bytes", written.count())),
                 ),
                 Op::Setattr => {
                     // Someone else when that can be done, which takes root.
@@ -3379,7 +3450,7 @@ mod tests {
                 Op::Readlink => said(fs.readlink(&self.link).await),
                 Op::Link if second => made(fs.link(&self.spare, dir, &checked_entry("new")).await),
                 Op::Link => made(fs.link(file, root, &checked_entry("new")).await),
-                Op::Commit => done(fs.commit(file, 0, 0).await),
+                Op::Commit => said(fs.commit(file, 0, 0).await.map(|_| "done".to_string())),
                 Op::Mknod => made(
                     fs.mknod(
                         dir,
@@ -3601,6 +3672,10 @@ mod tests {
         fn volume(&self) -> String {
             self.0.volume()
         }
+        fn filesystem(&self) -> Option<Vec<u8>> {
+            None
+        }
+
         fn volume_warning(&self) -> Option<String> {
             self.0.volume_warning()
         }
@@ -3660,6 +3735,10 @@ mod tests {
         fn volume(&self) -> String {
             self.0.volume()
         }
+        fn filesystem(&self) -> Option<Vec<u8>> {
+            None
+        }
+
         fn volume_warning(&self) -> Option<String> {
             self.0.volume_warning()
         }

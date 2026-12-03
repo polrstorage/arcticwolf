@@ -119,7 +119,8 @@ pub async fn handle_write(
 
     debug!(
         "WRITE success: wrote {} bytes (requested {})",
-        *bytes_written, args.count
+        bytes_written.count(),
+        args.count
     );
 
     // Convert FSAL attributes to NFS fattr3
@@ -130,7 +131,7 @@ pub async fn handle_write(
     let mut buf = Vec::new();
 
     // 1. nfsstat3 status = NFS3_OK (0), the data being on stable storage
-    (super::durable_ok(&bytes_written) as i32).pack(&mut buf)?;
+    (super::written_ok(&bytes_written) as i32).pack(&mut buf)?;
 
     // 2. file_wcc: wcc_data (weak cache consistency data)
     // For simplicity, we only provide post_op_attr (after)
@@ -142,18 +143,16 @@ pub async fn handle_write(
     nfs_after_attrs.pack(&mut buf)?;
 
     // 3. count (bytes written)
-    (*bytes_written).pack(&mut buf)?;
+    bytes_written.count().pack(&mut buf)?;
 
     // 4. committed (stable_how) - return same as requested
     // For simplicity, always return FILE_SYNC (2) to indicate data is committed
     let committed = 2i32; // FILE_SYNC
     committed.pack(&mut buf)?;
 
-    // 5. writeverf3 (write verifier) - 8 bytes
-    // This is used to detect server reboots between unstable writes and COMMIT
-    // For now, use a constant verifier (in production, use server boot time)
-    let verf: [u8; 8] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
-    buf.extend_from_slice(&verf);
+    // 5. writeverf3: the write verifier of the file's filesystem, as the
+    // backend answered it with the write (`crate::fsal::durable`).
+    buf.extend_from_slice(&bytes_written.verifier().bytes());
 
     let res_data = BytesMut::from(&buf[..]);
 

@@ -55,8 +55,10 @@ nix = { version = "0.29", features = ["socket", "user"] }
 # The local backend's calls on descriptors: the `*at` calls relative to a
 # directory it holds, and the reading of a directory through one. Already
 # in the tree through tempfile; `fs` is all it needs. `process` gives
-# `umask(2)` a safe call, made once at startup (`startup::clear_umask`).
-rustix = { version = "1.1", features = ["fs", "process"] }
+# `umask(2)` a safe call, made once at startup (`startup::clear_umask`);
+# `rand` gives `getrandom(2)`, which a write verifier is drawn with
+# (`fsal::durable::WriteVerifier`).
+rustix = { version = "1.1", features = ["fs", "process", "rand"] }
 # `arc-swap` backs the live export snapshot in
 # `fsal::multi_export::MultiExportFilesystem`. The NFS read path needs to
 # pick a backend for every request without ever blocking the (single) admin

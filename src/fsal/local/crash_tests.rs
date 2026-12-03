@@ -43,7 +43,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::Path;
 
 use crate::fsal::faulty::{Op, operation_after};
@@ -841,6 +843,102 @@ fn made_before_the_device_died(kind: &'static str) -> Vec<String> {
     });
     volume.crash();
     wrong
+}
+
+/// Have the kernel write out the data of the file at `path` now, and wait
+/// for it: `sync_file_range(2)`, which writes the file's pages and nothing
+/// else (no commit of a journal), and answers what became of them. What
+/// the kernel does by itself some seconds after a write, or sooner when
+/// much is waiting to be written, at a moment of the test's choosing.
+///
+/// The tests of a failed writeback have the device fail from before the
+/// data goes in until this has answered, so that the data cannot reach
+/// the device whenever the kernel writes it out, and with nothing else
+/// waiting to be written (`Flakey::settle` first), so that no commit of
+/// the journal meets the failure.
+fn write_out(path: &Path) -> io::Result<()> {
+    let outside = fs::File::open(path)?;
+    let how = libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    // SAFETY: a call on a descriptor that is open, which takes no pointer.
+    match unsafe { libc::sync_file_range(outside.as_raw_fd(), 0, 0, how) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// How many bytes of the file at `path` are `byte`.
+fn bytes_of(path: &Path, byte: u8) -> usize {
+    let on_disk = fs::read(path).unwrap();
+    on_disk.iter().filter(|found| **found == byte).count()
+}
+
+/// The megabyte the tests of a failed writeback write.
+const MEGABYTE: usize = 1 << 20;
+
+/// What the kernel tells of a writeback that failed, which the files kept
+/// open are built on (`crate::fsal::durable`, "the first line";
+/// `handles::open_files`): the device fails the writeback of a file's
+/// data and then works again, its filesystem still able to commit. Each
+/// descriptor that was open then is told once, at its own next `fsync`,
+/// and answered 0 by the one after; a descriptor opened once the failure
+/// has been told to someone is told nothing, twice; and the data is not on
+/// the device. What is not so.
+fn told_of_a_failed_writeback(kind: &'static str) -> Vec<String> {
+    let base = tempfile::TempDir::with_prefix("crash-").unwrap();
+    let mut volume = Flakey::make(kind, base.path(), kind);
+    let path = volume.at.join("file");
+    fs::write(&path, vec![b'o'; MEGABYTE]).unwrap();
+    volume.settle();
+    let mut wrong = Vec::new();
+    let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let reader = fs::File::open(&path).unwrap();
+    volume.fail_writes();
+    writer.write_all_at(&vec![b'n'; MEGABYTE], 0).unwrap();
+    let written_out = write_out(&path);
+    volume.heal();
+    if written_out.is_ok() {
+        wrong.push("the writeback did not fail".to_string());
+    }
+    let errno = |synced: io::Result<()>| synced.err().and_then(|error| error.raw_os_error());
+    for (name, open_then) in [("the writer's", &writer), ("another", &reader)] {
+        let told = (errno(open_then.sync_all()), errno(open_then.sync_all()));
+        if told != (Some(libc::EIO), None) {
+            wrong.push(format!("{name} descriptor, open at the failure: {told:?}"));
+        }
+    }
+    let late = fs::File::open(&path).unwrap();
+    let told = (errno(late.sync_all()), errno(late.sync_all()));
+    if told != (None, None) {
+        wrong.push(format!("a descriptor opened after it was told: {told:?}"));
+    }
+    // The filesystem can still commit.
+    let after = fs::write(volume.at.join("after"), b"after").and_then(|()| {
+        let dir = fs::File::open(&volume.at)?;
+        dir.sync_all()
+    });
+    if let Err(error) = after {
+        wrong.push(format!("a file made after: {error}"));
+    }
+    drop((writer, reader, late));
+    volume.crash();
+    let there = bytes_of(&path, b'n');
+    if there == MEGABYTE {
+        wrong.push("the data whose writeback failed is on the device".to_string());
+    }
+    wrong
+}
+
+volume_test! {
+/// [`told_of_a_failed_writeback`], on ext4, XFS and btrfs.
+fn a_failed_writeback_is_told_once_to_each_descriptor_open_at_it() {
+    let mut wrong = Vec::new();
+    for kind in ["ext4", "xfs", "btrfs"] {
+        for what in told_of_a_failed_writeback(kind) {
+            wrong.push(format!("{kind}: {what}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
 }
 
 volume_test! {

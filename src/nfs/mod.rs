@@ -43,6 +43,14 @@ fn durable_ok<T>(_done: &crate::fsal::Durable<T>) -> crate::protocol::v3::nfs::n
     crate::protocol::v3::nfs::nfsstat3::NFS3_OK
 }
 
+/// The status a WRITE answers its success with, NFS3_OK, had from the
+/// [`Written`](crate::fsal::Written) the backend answered the write with,
+/// which says how far the data got and carries the write verifier. WRITE
+/// names NFS3_OK nowhere else (`tests/test_architecture.rs`).
+fn written_ok(_done: &crate::fsal::Written) -> crate::protocol::v3::nfs::nfsstat3 {
+    crate::protocol::v3::nfs::nfsstat3::NFS3_OK
+}
+
 // Last, so that nothing after it is taken for test code by
 // tests/test_architecture.rs.
 #[cfg(test)]

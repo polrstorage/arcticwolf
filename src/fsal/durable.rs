@@ -44,18 +44,181 @@
 // and make the `Durable`s from the one `Synced`, before the reply. Nothing
 // here stands in the way: a `Durable` is made from a `Synced`, wherever
 // that came from.
+//
+// The write verifier
+//
+// WRITE and COMMIT answer a cookie, `verf`, "that the client can use to
+// determine whether the server has changed state between a call to WRITE
+// and a subsequent call to either WRITE or COMMIT. This cookie must be
+// consistent during a single instance of the NFS version 3 protocol
+// service and must be unique between instances of the NFS version 3
+// protocol server, where uncommitted data may be lost" (RFC 1813 3.3.7;
+// 3.3.21). A client keeps what it wrote UNSTABLE until a COMMIT answers
+// the verifier its WRITE answered, and writes it again when the two
+// differ.
+//
+// Read to the letter, the verifier changes only when the server starts
+// again. Here it also changes while the server runs, whenever uncommitted
+// data may have been lost, which the RFC's "instance" does not provide
+// for: a deliberate reading, and Linux nfsd's (`nfsd_reset_write_verifier`,
+// fs/nfsd/nfssvc.c, which `commit_reset_write_verifier` calls for
+// `nfsd_vfs_write` and `nfsd_commit` on an error other than EAGAIN or
+// ESTALE, fs/nfsd/vfs.c v6.12). What a client does with a verifier is
+// compare it, so a change costs it a rewrite and can hide nothing; a
+// verifier left as it was after a loss tells the client its data is safe.
+//
+// There is one [`WriteVerifier`] for each filesystem the server exports
+// (a superblock: [`WriteVerifiers`] keeps them by the identity the handle
+// scheme binds its handles to, which every export, subvolume and bind
+// mount of one filesystem shares), drawn from the kernel's random numbers
+// when the first export on that filesystem is built, so that it differs
+// from every earlier run's, and changed, by one, whenever a sync of
+// anything on that filesystem fails: an fsync of a file or of a directory,
+// a syncfs, the canary or the witness ([`Canary`], through which every
+// sync is made, so that none can fail unseen). A sync that fails may have
+// taken what another client wrote UNSTABLE with it (a syncfs writes out
+// everybody's data; a journal that cannot commit loses whatever was in
+// it), and after a failed writeback the pages are clean: a later sync of
+// the same data answers 0. So one failure changes the verifier at once,
+// and a later 0 proves nothing.
+//
+// This is the second line. The first is the descriptor: the kernel
+// reports a failed writeback to every descriptor that was open when it
+// happened (`errseq_check_and_advance`, lib/errseq.c), each at its own
+// next `fsync` and once, so the COMMIT of a file whose data was lost
+// fails by itself, as long as the descriptor the data went through is
+// still the one synced (`local::handles::open_files` keeps it). A
+// descriptor opened after the failure has been reported to someone is
+// told nothing. All of it is held by a test on ext4, XFS and btrfs, the
+// device failing a file's writeback and then working again
+// (`local::crash_tests`,
+// `a_failed_writeback_is_told_once_to_each_descriptor_open_at_it`): each
+// of two descriptors open at the failure answered EIO and then 0, one
+// opened after answered 0 twice, and the data was not on the device.
+//
+// Why one for a filesystem and not one for the server, as Linux nfsd has
+// one for a network namespace (`nfsd_reset_write_verifier`,
+// fs/nfsd/nfssvc.c): a filesystem that fails every sync (a dead device, a
+// read-only mount) would change a server's one verifier with every request
+// made of it, and no client of a healthy filesystem would ever see a
+// COMMIT answer the verifier of its WRITE. A client reaches one filesystem
+// through one mount (an export does not cross a mount point), so it sees
+// one verifier there; and the Linux client compares a COMMIT's verifier
+// with the one each WRITE of that file answered, request by request
+// (`nfs_write_completion` stores it in the request,
+// `nfs_commit_release_pages` compares, fs/nfs/write.c v6.12; fs/nfs/direct.c
+// the same).
+//
+// Which verifier an answer carries, and why the order matters:
+// - a write answered before it is synced carries the verifier as it was
+//   before the data went in: if a failure came between, the answer has
+//   the old verifier, and the client writes the data again, which is
+//   safe. The new verifier on data written before the failure would hide
+//   the loss. nfsd copies it before the write too (`nfsd_vfs_write`,
+//   fs/nfsd/vfs.c);
+// - a sync's answer (COMMIT, a write answered synced) carries the
+//   verifier read after the sync and its confirmation ([`Synced`]): one
+//   read before would answer the old verifier for a sync that came after
+//   another's failure.
+//
+// NFSv4 carries all of it over: WRITE4 and COMMIT4 answer a `verifier4`
+// with the same rule (RFC 8881 18.32.3, 18.3.3).
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::ops::Deref;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// The write verifier of one filesystem: see the top of this file.
+#[derive(Debug)]
+pub struct WriteVerifier(AtomicU64);
+
+impl WriteVerifier {
+    /// A verifier drawn from the kernel's random numbers (`getrandom(2)`):
+    /// 64 bits, so that it is another than any earlier run's but for a
+    /// chance of 2^-64 for each one a client still holds. Not the time the
+    /// server started, which RFC 1813 suggests and a clock set back
+    /// repeats; nfsd hashes its start time with a random key.
+    pub fn drawn() -> io::Result<Self> {
+        let mut bytes = [0u8; 8];
+        // All eight at once: a request of up to 256 bytes is filled whole
+        // once the kernel's pool is ready, which this waits for
+        // (getrandom(2)).
+        let filled = rustix::rand::getrandom(&mut bytes, rustix::rand::GetRandomFlags::empty())?;
+        if filled != bytes.len() {
+            return Err(io::Error::other(
+                "getrandom gave fewer bytes than a write verifier takes",
+            ));
+        }
+        Ok(Self(AtomicU64::new(u64::from_be_bytes(bytes))))
+    }
+
+    /// For tests: a verifier that starts at `value`.
+    #[cfg(test)]
+    pub(crate) fn starting_at(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+
+    /// The verifier as it is now.
+    pub(super) fn now(&self) -> Verifier {
+        Verifier(self.0.load(Ordering::SeqCst))
+    }
+
+    /// A sync failed: another verifier from now on, never one this run
+    /// has had (it counts up from where it was drawn).
+    fn change(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The write verifier as it was at one moment: what a WRITE or a COMMIT
+/// answers. Had only from the answer of a write ([`Written`]) or of a
+/// COMMIT ([`Durable::committed`]): a front end cannot make one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verifier(u64);
+
+impl Verifier {
+    /// Its eight bytes, as NFSv3's `writeverf3` and NFSv4's `verifier4`
+    /// carry them.
+    pub fn bytes(self) -> [u8; 8] {
+        self.0.to_be_bytes()
+    }
+}
+
+/// The write verifiers of the filesystems a server exports, one each, by
+/// the identity of the filesystem (what the handle scheme binds its
+/// handles to: the UUID of the superblock or its fold, the same through
+/// every export, subvolume and bind mount of it). Two filesystems that
+/// give one identity (a block-level copy mounted beside its original)
+/// share a verifier, which costs changes one of them did not need and
+/// loses none.
+#[derive(Debug, Default)]
+pub struct WriteVerifiers(Mutex<HashMap<Vec<u8>, Arc<WriteVerifier>>>);
+
+impl WriteVerifiers {
+    /// The verifier of the filesystem `filesystem` identifies: drawn when
+    /// it is first asked for, and kept for as long as the server runs,
+    /// whether or not an export of that filesystem is still served.
+    pub(super) fn of(&self, filesystem: &[u8]) -> io::Result<Arc<WriteVerifier>> {
+        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = known.get(filesystem) {
+            return Ok(Arc::clone(found));
+        }
+        let drawn = Arc::new(WriteVerifier::drawn()?);
+        known.insert(filesystem.to_vec(), Arc::clone(&drawn));
+        Ok(drawn)
+    }
+}
 
 /// A sync that worked: an `fsync(2)` or a `syncfs(2)` that returned 0, on
-/// a filesystem that can still commit. Only [`Canary::confirm`] makes one.
+/// a filesystem that can still commit, with the write verifier read once
+/// it had. Only [`Canary::confirm`] makes one.
 #[derive(Debug)]
 #[must_use = "a sync made is what a change is answered from"]
-pub struct Synced(());
+pub struct Synced(Verifier);
 
 /// `T`, the answer of a change that is on stable storage: made from the
 /// [`Synced`] of the sync that put it there ([`new`](Self::new)), and read
@@ -80,7 +243,7 @@ impl<T> Durable<T> {
     /// `value`, the answer of a change that `synced` put on stable
     /// storage.
     pub fn new(value: T, synced: Synced) -> Self {
-        let Synced(()) = synced;
+        let Synced(_) = synced;
         Self(value)
     }
 
@@ -119,6 +282,50 @@ impl Durable<()> {
     /// nothing of its own (a SETATTR) answering what a procedure answers.
     pub fn carrying<T>(self, value: T) -> Durable<T> {
         Durable(value)
+    }
+}
+
+impl Durable<Verifier> {
+    /// What a COMMIT answers: the write verifier as it was once `synced`,
+    /// the sync of the file, had worked.
+    pub fn committed(synced: Synced) -> Self {
+        Self(synced.0)
+    }
+}
+
+/// What a WRITE answers: how many bytes went in, and the write verifier.
+/// Made only from the sync that put them on stable storage
+/// ([`synced`](Self::synced)), so that, like a [`Durable`], it cannot
+/// answer what no sync has reached.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    must_use = "a write is answered from its Written, or it goes unanswered"
+)]
+pub struct Written {
+    count: u32,
+    verifier: Verifier,
+}
+
+impl Written {
+    /// `count` bytes written, which `synced` put on stable storage with
+    /// the file's attributes: the verifier is the one read after that
+    /// sync.
+    pub(super) fn synced(count: u32, synced: Synced) -> Self {
+        Self {
+            count,
+            verifier: synced.0,
+        }
+    }
+
+    /// How many bytes were written.
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// The write verifier this write is answered with.
+    pub fn verifier(&self) -> Verifier {
+        self.verifier
     }
 }
 
@@ -161,11 +368,8 @@ pub fn not_synced(error: &anyhow::Error) -> Option<io::ErrorKind> {
 #[must_use = "a sync that answered is confirmed before a change is answered from it"]
 pub struct Answered(());
 
-/// `fsync(2)` of `file`: its data and its metadata, and for a directory
-/// its entries, on stable storage. Never `fdatasync(2)`, which may leave
-/// out what a metadata change changed (on ext4, the transaction of a mode,
-/// an owner or a time: `i_datasync_tid` in fs/ext4/fsync.c).
-pub(super) fn fsync(file: &fs::File) -> io::Result<Answered> {
+/// `fsync(2)` of `file` ([`Canary::fsync`]).
+fn fsync(file: &fs::File) -> io::Result<Answered> {
     #[cfg(test)]
     record::refuse(file)?;
     file.sync_all()?;
@@ -174,10 +378,8 @@ pub(super) fn fsync(file: &fs::File) -> io::Result<Answered> {
     Ok(Answered(()))
 }
 
-/// `syncfs(2)` of the filesystem `file` is on: everything it holds, on
-/// stable storage. For an object that cannot be opened to be synced by
-/// itself; see the local backend (`local::handles::calls::sync`).
-pub(super) fn syncfs(file: &fs::File) -> io::Result<Answered> {
+/// `syncfs(2)` of the filesystem `file` is on ([`Canary::syncfs`]).
+fn syncfs(file: &fs::File) -> io::Result<Answered> {
     #[cfg(test)]
     record::refuse(file)?;
     rustix::fs::syncfs(file)?;
@@ -275,12 +477,20 @@ pub(super) fn syncfs(file: &fs::File) -> io::Result<Answered> {
 /// under a client's would be refused the witness on a sticky export root
 /// the client does not own (EPERM, measured; the test
 /// `the_witness_is_refused_on_a_sticky_root_to_one_without_cap_fowner`).
+///
+/// Every sync is made through it ([`fsync`](Self::fsync),
+/// [`syncfs`](Self::syncfs)) and confirmed by it, and it holds the write
+/// verifier of its filesystem: a sync, or its confirmation, that fails
+/// changes the verifier before the failure is answered to anyone (see the
+/// top of this file).
 pub struct Canary {
     /// The export root, to make the canary in and to ask the witness of:
     /// the descriptor the handle scheme holds it by, shared.
     dir: Arc<OwnedFd>,
     /// The canary, once made.
     file: std::sync::Mutex<Option<fs::File>>,
+    /// The write verifier of the filesystem the export is on.
+    verifier: Arc<WriteVerifier>,
 }
 
 /// The extended attribute the witness asks to remove, which nobody is
@@ -290,11 +500,38 @@ const WITNESS: &str = "user.arcticwolf.absent";
 impl Canary {
     /// The canary of the filesystem `dir`, an export root, is on: not made
     /// yet ([`make_now`](Self::make_now)).
-    pub(super) fn in_dir(dir: Arc<OwnedFd>) -> Self {
+    pub(super) fn in_dir(dir: Arc<OwnedFd>, verifier: Arc<WriteVerifier>) -> Self {
         Self {
             dir,
             file: std::sync::Mutex::new(None),
+            verifier,
         }
+    }
+
+    /// `fsync(2)` of `file`: its data and its metadata, and for a
+    /// directory its entries, on stable storage. Never `fdatasync(2)`,
+    /// which may leave out what a metadata change changed (on ext4, the
+    /// transaction of a mode, an owner or a time: `i_datasync_tid` in
+    /// fs/ext4/fsync.c). One that fails changes the write verifier.
+    pub(super) fn fsync(&self, file: &fs::File) -> io::Result<Answered> {
+        self.seen(fsync(file))
+    }
+
+    /// `syncfs(2)` of the filesystem `file` is on: everything it holds, on
+    /// stable storage. For an object that cannot be opened to be synced by
+    /// itself; see the local backend (`local::handles::calls::sync`). One
+    /// that fails changes the write verifier.
+    pub(super) fn syncfs(&self, file: &fs::File) -> io::Result<Answered> {
+        self.seen(syncfs(file))
+    }
+
+    /// `done`, what a sync or its confirmation came to: a failure changes
+    /// the write verifier before anyone is told of it.
+    fn seen<T>(&self, done: io::Result<T>) -> io::Result<T> {
+        if done.is_err() {
+            self.verifier.change();
+        }
+        done
     }
 
     /// Make the canary now, as an export is made: the error that kept it
@@ -322,7 +559,9 @@ impl Canary {
     /// `answered`, the syncs of a change, confirmed: the filesystem can
     /// still commit. The canary's size goes to 1 and back to 0, two
     /// transactions, each a change, so neither is skipped as nothing to
-    /// do; it is made first if it is not yet.
+    /// do; it is made first if it is not yet. A confirmation refused
+    /// changes the write verifier; one given carries the verifier as it is
+    /// after it.
     pub(super) fn confirm(&self, answered: Answered) -> io::Result<Synced> {
         let Answered(()) = answered;
         let mut held = self.held();
@@ -330,11 +569,12 @@ impl Canary {
             Some(file) => resize(file),
             None => self.make().and_then(|file| resize(held.insert(file))),
         };
-        match changed {
-            Ok(()) => Ok(Synced(())),
-            Err(error) if wants_room(&error) => witness(self.dir.as_fd()).map(|()| Synced(())),
-            Err(error) => Err(error),
-        }
+        drop(held);
+        let confirmed = match changed {
+            Err(error) if wants_room(&error) => witness(self.dir.as_fd()),
+            changed => changed,
+        };
+        self.seen(confirmed).map(|()| Synced(self.verifier.now()))
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, Option<fs::File>> {
@@ -346,7 +586,7 @@ impl Canary {
     /// A canary of `dir`, `file` made already (tests).
     #[cfg(test)]
     fn holding(dir: Arc<OwnedFd>, file: fs::File) -> Self {
-        let canary = Self::in_dir(dir);
+        let canary = Self::in_dir(dir, Arc::new(WriteVerifier::starting_at(7)));
         *canary.held() = Some(file);
         canary
     }
@@ -564,8 +804,13 @@ mod tests {
     use std::os::fd::{BorrowedFd, OwnedFd};
     use std::sync::Arc;
 
-    use super::{Canary, fsync, syncfs};
+    use super::{Canary, WriteVerifier, WriteVerifiers};
     use crate::test_volumes::volume_test;
+
+    /// A verifier of a test's own.
+    fn verifier() -> Arc<WriteVerifier> {
+        Arc::new(WriteVerifier::starting_at(7))
+    }
 
     /// `dir`, held by a descriptor of its own, as a canary holds an export
     /// root.
@@ -584,11 +829,67 @@ mod tests {
         let read_only = fs::File::open(dir.path().join("canary")).unwrap();
         assert!(super::witness(held.as_fd()).is_ok());
         let canary = Canary::holding(self::held(held.as_fd()), read_only);
-        let answered = canary.confirm(fsync(&held).unwrap());
+        let before = canary.verifier.now();
+        let answered = canary.confirm(canary.fsync(&held).unwrap());
         assert_eq!(
             answered.err().and_then(|e| e.raw_os_error()),
             Some(libc::EINVAL)
         );
+        assert_ne!(canary.verifier.now(), before, "the verifier changed");
+    }
+
+    /// Every sync that fails changes the verifier, each time, to a value
+    /// it has not had; one that works leaves it, and its `Synced` carries
+    /// it as it is then.
+    #[test]
+    fn a_sync_that_fails_changes_the_verifier_and_one_that_works_does_not() {
+        use super::record;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::File::open(dir.path()).unwrap();
+        let canary = Canary::in_dir(held(root.as_fd()), verifier());
+        let first = canary.verifier.now();
+        assert_eq!(first.bytes(), 7u64.to_be_bytes());
+
+        let synced = canary.confirm(canary.fsync(&root).unwrap()).unwrap();
+        assert_eq!(synced.0, first, "a sync that works changes nothing");
+        let synced = canary.confirm(canary.syncfs(&root).unwrap()).unwrap();
+        assert_eq!(synced.0, first);
+
+        let mut seen = vec![first];
+        let failing = record::fail_syncs_of(record::at(dir.path()));
+        assert!(canary.fsync(&root).is_err());
+        seen.push(canary.verifier.now());
+        assert!(canary.syncfs(&root).is_err());
+        seen.push(canary.verifier.now());
+        drop(failing);
+        let after = canary.confirm(canary.fsync(&root).unwrap()).unwrap();
+        assert_eq!(after.0, seen[2], "the next sync answers the new one");
+        assert_eq!(
+            seen.iter().map(|v| v.bytes()).collect::<Vec<_>>(),
+            [7u64, 8, 9].map(u64::to_be_bytes)
+        );
+    }
+
+    /// A filesystem has one verifier, whoever asks, and two filesystems
+    /// have two; another run draws another.
+    #[test]
+    fn a_filesystem_has_one_verifier_drawn_when_first_asked_for() {
+        let verifiers = WriteVerifiers::default();
+        let one = verifiers.of(b"filesystem one").unwrap();
+        let again = verifiers.of(b"filesystem one").unwrap();
+        let other = verifiers.of(b"filesystem two").unwrap();
+        assert!(Arc::ptr_eq(&one, &again));
+        assert!(!Arc::ptr_eq(&one, &other));
+        assert_ne!(one.now(), other.now());
+        let next_run = WriteVerifiers::default();
+        assert_ne!(next_run.of(b"filesystem one").unwrap().now(), one.now());
+        // A change is seen through every export of the filesystem, and
+        // by none of another.
+        let (was, others) = (one.now(), other.now());
+        one.change();
+        assert_ne!(again.now(), was);
+        assert_eq!(again.now(), one.now());
+        assert_eq!(other.now(), others);
     }
 
     crate::test_children::alone_test! {
@@ -607,7 +908,7 @@ mod tests {
         let root = fs::File::open(&sticky).unwrap();
         let refused = super::witness(root.as_fd()).err();
         assert_eq!(refused.and_then(|e| e.raw_os_error()), Some(libc::EPERM));
-        let canary = Canary::in_dir(held(root.as_fd()));
+        let canary = Canary::in_dir(held(root.as_fd()), verifier());
         assert!(canary.make_now().is_ok());
         assert!(canary.made());
     }
@@ -641,19 +942,19 @@ mod tests {
         assert!(super::witness(writable.as_fd()).is_ok());
         let refused = super::witness(read_only.as_fd()).err();
         assert_eq!(refused.and_then(|e| e.raw_os_error()), Some(libc::EROFS));
-        let canary = Canary::in_dir(held(read_only.as_fd()));
+        let canary = Canary::in_dir(held(read_only.as_fd()), verifier());
         assert!(canary.make_now().is_ok(), "a read-only mount is no reason");
         assert!(!canary.made());
         let erofs = canary
-            .confirm(syncfs(&read_only).unwrap())
+            .confirm(canary.syncfs(&read_only).unwrap())
             .err()
             .and_then(|error| error.raw_os_error());
         assert_eq!(erofs, Some(libc::EROFS));
-        let alive = Canary::in_dir(held(writable.as_fd()));
+        let alive = Canary::in_dir(held(writable.as_fd()), verifier());
         assert!(alive.make_now().is_ok());
         assert!(alive.made());
-        assert!(alive.confirm(fsync(&writable).unwrap()).is_ok());
-        assert!(alive.confirm(fsync(&writable).unwrap()).is_ok());
+        assert!(alive.confirm(alive.fsync(&writable).unwrap()).is_ok());
+        assert!(alive.confirm(alive.fsync(&writable).unwrap()).is_ok());
         drop((canary, alive));
 
         let runtime = tokio::runtime::Builder::new_current_thread()

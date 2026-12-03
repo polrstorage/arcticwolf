@@ -400,6 +400,14 @@ pub(super) trait HandleScheme: Send + Sync {
     fn held_root(&self) -> Option<std::sync::Arc<OwnedFd>> {
         None
     }
+
+    /// The identity of the filesystem the export is on, as bytes: the
+    /// same for every export, subvolume and bind mount of one filesystem
+    /// (one superblock), and what the exports of a filesystem share their
+    /// write verifier by (`crate::fsal::durable::WriteVerifiers`). `None`
+    /// when the scheme knows none; the export then has a verifier of its
+    /// own.
+    fn filesystem(&self) -> Option<Vec<u8>>;
 }
 
 /// An OS error with what was being done when it came: what `anyhow`'s
@@ -1239,6 +1247,10 @@ mod tests {
             self.inner.volume()
         }
 
+        fn filesystem(&self) -> Option<Vec<u8>> {
+            None
+        }
+
         fn volume_warning(&self) -> Option<String> {
             self.inner.volume_warning()
         }
@@ -1948,6 +1960,10 @@ mod tests {
 
         fn volume(&self) -> String {
             self.0.volume()
+        }
+
+        fn filesystem(&self) -> Option<Vec<u8>> {
+            None
         }
 
         fn volume_warning(&self) -> Option<String> {

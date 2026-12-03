@@ -749,6 +749,12 @@ impl Flakey {
         self.load(&table);
     }
 
+    /// Writes reach the device again, after [`fail_writes`](Self::fail_writes):
+    /// a failure that passed. What was failed meanwhile stays lost.
+    pub(crate) fn heal(&self) {
+        self.load(&self.allow);
+    }
+
     /// Write out everything the filesystem holds: what a test sets up
     /// before the operations it checks.
     pub(crate) fn settle(&self) {
