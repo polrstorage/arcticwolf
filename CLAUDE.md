@@ -342,7 +342,7 @@ Syncs made before the reply:
 | CREATE, MKDIR | 2 fsyncs: the new object, then its directory; sent a size or times (CREATE) or times (MKDIR), 3 |
 | CREATE EXCLUSIVE | 2 fsyncs, a retransmit too (nfsd: none for a retransmit) |
 | CREATE UNCHECKED of a name taken | a regular file: 2 fsyncs, the file then the directory; anything else: none, as nfsd |
-| SYMLINK, MKNOD | 1 `syncfs` of the filesystem; sent times or an owner, 2 |
+| SYMLINK, MKNOD | 1 fsync of the directory; sent times, or an owner by the superuser, 1 `syncfs` of the filesystem more |
 | REMOVE, RMDIR | 1 fsync of the directory |
 | RENAME | 2 fsyncs, both directories (1 within one directory) |
 | LINK | 2 fsyncs, the directory then the file; of a link, FIFO or device: 1 `syncfs` |
@@ -380,19 +380,20 @@ CREATE in the 7.0 VM took 0.7-0.9 ms earlier in the day and 3.4-5.0 ms
 at night): read them as orders of magnitude, not as figures.
 
 A symbolic link, a FIFO or a device cannot be opened to be synced by
-itself, and nothing narrower than a `syncfs` reached its change on XFS
-and btrfs (`src/fsal/local/handles/calls.rs` says what was tried). A
-`syncfs` writes out everything dirty on the filesystem, whoever wrote it:
-with 64 MiB of another process's unsynced data on the same filesystem, a
-SYMLINK took about a hundred milliseconds on ext4, tens on XFS and btrfs,
-where a CREATE, which fsyncs its own objects, took a few. Any client with
-write access to a directory
-can ask for that once per request (SYMLINK, MKNOD; and SETATTR of a link
-it owns), and nothing bounds how often. So **put each export on a
-filesystem of its own**: there, every WRITE is already synced and a
-`syncfs` finds little else to write. On a filesystem shared with other
-writers, every such request makes their dirty data be written out, at the
-rate the clients choose, and waits for it.
+itself. A new one needs no sync of its own: it is made as its caller
+(below), so everything of it is in the transaction that makes its entry,
+which the directory's fsync puts on stable storage. A change made to one
+later (SETATTR; LINK; the times a SYMLINK or MKNOD is sent, or the owner
+the superuser sends with one) is another matter: nothing narrower than a
+`syncfs` reached it on XFS and btrfs (`src/fsal/local/handles/calls.rs`
+says what was tried). A `syncfs` writes out everything dirty on the
+filesystem, whoever wrote it. Any client that may change such an object
+can ask for that once per request, and nothing bounds how often. So
+**put each export on a filesystem of its own**: there, every WRITE is
+already synced and a `syncfs` finds little else to write. On a
+filesystem shared with other writers, every such request makes their
+dirty data be written out, at the rate the clients choose, and waits for
+it.
 
 When a sync fails the change stays made, and the reply is the status of
 the sync's error, as nfsd answers `nfserrno` of its commit: NFS3ERR_NOSPC,

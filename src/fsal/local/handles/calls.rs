@@ -596,11 +596,30 @@ impl RegularFile {
 // `crate::fsal::local::crash_tests`, which holds the backend to it.
 //
 // A new object needs none of that: it is made as its caller
-// (`as_caller`), so its owner is in the transaction that makes it and its
-// entry, and nothing is changed after. Neither nfsd nor NFS-Ganesha syncs
-// a whole filesystem for a request: nfsd makes the object as the caller
-// and commits single inodes in the kernel; Ganesha (V15.13) makes it as
-// the caller and fsyncs the directory.
+// (`as_caller`), so its owner, its group and its mode are in the
+// transaction that makes it and its entry (ext4: `__ext4_new_inode` and
+// `ext4_add_nondir` under one handle; XFS: `xfs_inode_init` in the create
+// transaction; btrfs: `btrfs_create_new_inode`), and nothing is changed
+// after. nfsd commits the new object's inode and then its directory's,
+// whatever the object is (`nfsd_create_setattr`: `commit_metadata(resfhp)`,
+// then the parent's; fs/nfsd/vfs.c), in the kernel. Here a new file or
+// directory is synced by itself and then its directory; a new link, FIFO
+// or device cannot be, there being no way to fsync one from user space,
+// and is synced through its directory alone. What makes that enough is
+// not the directory's own blocks: on the journaling filesystems an export
+// is served on (an ext4 without a journal is refused, `journal`: its fsync
+// of a directory does not write a new entry's inode), the directory's
+// fsync commits the transaction that holds the new inode. ext4 commits
+// its journal (`ext4_fsync_journal`), XFS forces its log up to the
+// directory's last change (`xfs_dir_fsync`), btrfs logs the directory's
+// new entries with their inodes, a link whole (`log_new_dir_dentries`,
+// `btrfs_log_inode`). That is read from their sources and shown by the
+// power cut of `crate::fsal::local::crash_tests`, on the three
+// filesystems, with another writer's sync between the making and the
+// fsync, for a link whose text is in its inode and for one whose text
+// takes a block of its own. Neither nfsd nor NFS-Ganesha syncs a whole
+// filesystem for a request; Ganesha (V15.13) makes the object as the
+// caller and fsyncs the directory.
 //
 // Not done yet, and measured (in review, same power cut):
 //
@@ -618,14 +637,17 @@ pub(in crate::fsal::local) enum Sync<'a> {
     /// (`fsync(2)`).
     Itself(&'a Pinned),
     /// The filesystem the directory held is on, everything on it
-    /// (`syncfs(2)`): for an object that cannot be opened to be synced.
+    /// (`syncfs(2)`): for a change made to an object that was there
+    /// before and cannot be opened to be synced.
     Filesystem(&'a Pinned),
 }
 
 impl<'a> Sync<'a> {
-    /// The sync that reaches the change of the object `held`: by itself
-    /// when it is a directory or a regular file; with its filesystem,
-    /// through the directory `dir` of that filesystem, when it is not.
+    /// The sync that reaches a change made to the object `held`, which
+    /// was there before (SETATTR, LINK): by itself when it is a directory
+    /// or a regular file; with its filesystem, through the directory
+    /// `dir` of that filesystem, when it is not. Not for an object just
+    /// made, which its directory's sync takes (see above).
     pub(in crate::fsal::local) fn of(held: &'a Pinned, dir: &'a Pinned) -> Self {
         match ftype_of(held.meta().file_type()) {
             FileType::Directory | FileType::RegularFile => Sync::Itself(held),
