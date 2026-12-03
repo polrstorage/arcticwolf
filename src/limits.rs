@@ -267,8 +267,8 @@ mod tests {
                 "{field}: {largest} bytes allocated for a {}-byte request",
                 bytes.len()
             );
-            // Without a maximum the decoder also took the request: it
-            // reads a field short when the request ends first.
+            // The request ends long before the claim: refused for that
+            // too, were the maximum not checked first.
             assert!(was_refused, "{field}");
         }
     }

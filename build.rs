@@ -137,10 +137,70 @@ fn generate_xdr_types() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
+        let generated_code = with_strict_reads(&generated_code)
+            .map_err(|e| format!("code generated from {spec_file}: {e}"))?;
+
         fs::write(&output_path, generated_code.as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", output_path.display()))?;
 
         println!("cargo:warning=Generated {} from {}", output_file, spec_file);
     }
     Ok(())
+}
+
+/// The functions of xdr-codec (0.4.4) that read the bytes of an opaque
+/// or string field and misread input that ends early:
+/// `unpack_opaque_array` waits for ever for a byte, the other two read
+/// the field short. Every call the generated code makes to one is made
+/// to the function of the same name and signature in
+/// `src/protocol/xdr.rs`, which fails instead.
+const REPLACED: [&str; 3] = ["unpack_opaque_array", "unpack_opaque_flex", "unpack_string"];
+
+/// The other function of xdr-codec the generated decoder may call:
+/// `unpack_flex` reads each element of a variable-length array with the
+/// element's own `Unpack`, a word or more at a time (`read_exact`), so it
+/// fails at the end of input.
+const READ_WHOLE: [&str; 1] = ["unpack_flex"];
+
+/// `code`, with each call to a function of [`REPLACED`] made to ours
+/// instead, and each fixed-length opaque read into a zeroed buffer; an
+/// error if it then still makes a value with `mem::uninitialized`, or
+/// calls a function of xdr-codec
+/// named `unpack_*` that is not in [`READ_WHOLE`]: a new xdrgen may read
+/// a field another way, and what that way does at the end of input is
+/// to be read before it is let through.
+fn with_strict_reads(code: &str) -> Result<String, String> {
+    let mut code = code.to_string();
+    for function in REPLACED {
+        code = code.replace(
+            &format!("xdr_codec :: {function} ("),
+            &format!("crate :: protocol :: xdr :: {function} ("),
+        );
+    }
+    // The buffer a fixed-length opaque is read into, `[u8; N]`, starts
+    // zeroed rather than `mem::uninitialized()` (undefined behaviour for
+    // any type): `unpack_opaque_array` writes every byte of it or fails,
+    // so what is decoded is the same.
+    code = code.replace(
+        "unsafe { :: std :: mem :: uninitialized ( ) }",
+        "Default :: default ( )",
+    );
+    let compact: String = code.split_whitespace().collect();
+    if compact.contains("uninitialized") {
+        return Err(
+            "it makes a value with mem::uninitialized in a form build.rs does not replace".into(),
+        );
+    }
+    for after in compact.split("xdr_codec::unpack_").skip(1) {
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if !READ_WHOLE.contains(&format!("unpack_{name}").as_str()) {
+            return Err(format!(
+                "it calls xdr_codec::unpack_{name}, which build.rs neither replaces nor lets through"
+            ));
+        }
+    }
+    Ok(code)
 }

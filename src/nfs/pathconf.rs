@@ -32,11 +32,7 @@ pub async fn handle_pathconf(
 ) -> Result<BytesMut> {
     debug!("NFS PATHCONF: xid={}", xid);
 
-    // Parse arguments - just a file handle
-    // PATHCONF3args { fhandle3 object; }
-    let mut cursor = std::io::Cursor::new(args_data);
-    use xdr_codec::Unpack;
-    let (object, _) = crate::protocol::v3::nfs::fhandle3::unpack(&mut cursor)?;
+    let object = NfsMessage::deserialize_pathconf3args(args_data)?.object;
 
     debug!("  object handle: {} bytes", object.0.len());
 
