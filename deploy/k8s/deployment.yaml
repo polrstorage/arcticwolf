@@ -140,13 +140,20 @@ spec:
             - name: handle-key
               mountPath: /run/secrets/arcticwolf
               readOnly: true
+          # The memory limit stays, for two reasons: the server sizes the
+          # connections it accepts from it (src/startup.rs reads the
+          # cgroup's memory.max), and the page cache of the files it serves
+          # is charged to this container, so the limit below is also how
+          # much of the exports' data stays cached; a pod at its limit
+          # reads from disk. No CPU limit: a limit is enforced by
+          # throttling, which a client sees as stalls; the request is what
+          # the scheduler reserves for the server.
           resources:
             requests:
-              memory: "128Mi"
-              cpu: "100m"
-            limits:
               memory: "512Mi"
               cpu: "500m"
+            limits:
+              memory: "2Gi"
       volumes:
         - name: nfs-data
           persistentVolumeClaim:

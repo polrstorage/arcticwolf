@@ -58,8 +58,9 @@
 //!   process may use allows at `CONNECTION_MEMORY` each, or
 //!   `[server] max_connections`. At 1024 descriptors and plenty of memory
 //!   that is 140 (a quarter of the descriptors being the files kept open,
-//!   `fsal::local::open_files_for`); in the deployment's pod (512 MiB,
-//!   1,048,576 descriptors), 60. An export added at run time lowers it by what its
+//!   `fsal::local::open_files_for`); in the deployment's pod (2 GiB,
+//!   1,048,576 descriptors), 240, what the memory allows. An export
+//!   added at run time lowers it by what its
 //!   descriptor takes (`crate::startup::ConnectionPlan`). At the budget a
 //!   newcomer takes the place of the oldest unproven connection of any
 //!   listener, which closes at once; it is refused, counted and logged

@@ -606,7 +606,7 @@ mod tests {
     use crate::rpc::connections::ConnectionBudget;
     use std::sync::Arc;
 
-    /// What 512 MiB, the deployment pod's limit, allows: half of it at
+    /// What a pod limited to 512 MiB allows: half of it at
     /// `CONNECTION_MEMORY` a connection.
     const POD_MEMORY_ALLOWS: usize = 60;
 
