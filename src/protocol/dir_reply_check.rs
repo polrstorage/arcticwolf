@@ -1,4 +1,4 @@
-//! For the tests of the handlers: the reply of a READDIR, held
+//! For the tests of the handlers: the reply of a READDIR or a READDIRPLUS, held
 //! to the code generated from `xdr/v3/nfs.x`, and taken apart.
 //!
 //! `crate::nfs::dir_reply` writes these replies by hand; here each is
@@ -15,7 +15,10 @@ use std::io::Cursor;
 
 use xdr_codec::{Pack, Unpack};
 
-use super::v3::nfs::{READDIR3resfail, READDIR3resok, entry3, fattr3, nfsstat3, post_op_attr};
+use super::v3::nfs::{
+    READDIR3resfail, READDIR3resok, READDIRPLUS3resfail, READDIRPLUS3resok, entry3, entryplus3,
+    fattr3, nfsstat3, post_op_attr, post_op_fh3,
+};
 use super::v3::rpc::RpcMessage;
 
 /// What follows the status in `reply`, the reply to `xid`, read as a
@@ -58,6 +61,82 @@ pub(crate) fn readdir_failed(xid: u32, reply: &[u8]) -> (u32, post_op_attr) {
     let (status, result) = held::<READDIR3resfail>(xid, reply);
     assert_ne!(status, nfsstat3::NFS3_OK as u32);
     (status, result.dir_attributes)
+}
+
+/// The result of a READDIRPLUS that answered NFS3_OK.
+pub(crate) fn readdirplus_ok(xid: u32, reply: &[u8]) -> READDIRPLUS3resok {
+    let (status, result) = held::<READDIRPLUS3resok>(xid, reply);
+    assert_eq!(status, nfsstat3::NFS3_OK as u32);
+    result
+}
+
+/// The status of a READDIRPLUS that failed, and the attributes it
+/// sent.
+pub(crate) fn readdirplus_failed(xid: u32, reply: &[u8]) -> (u32, post_op_attr) {
+    let (status, result) = held::<READDIRPLUS3resfail>(xid, reply);
+    assert_ne!(status, nfsstat3::NFS3_OK as u32);
+    (status, result.dir_attributes)
+}
+
+/// One entry of a READDIRPLUS's result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Plus {
+    pub fileid: u64,
+    pub name: String,
+    pub cookie: u64,
+    pub attributes: Option<fattr3>,
+    pub handle: Option<Vec<u8>>,
+}
+
+impl Plus {
+    /// The bytes the entry has in a reply, as RFC 1813 3.3.17 has
+    /// them, said again here.
+    pub(crate) fn size(&self) -> usize {
+        let name = 4 + 8 + (4 + self.name.len().next_multiple_of(4)) + 8;
+        let attributes = self.attributes.map_or(4, |_| 4 + 84);
+        let handle = self
+            .handle
+            .as_ref()
+            .map_or(4, |handle| 4 + 4 + handle.len().next_multiple_of(4));
+        name + attributes + handle
+    }
+}
+
+/// `entries`, without the times their objects were last read at:
+/// listing a directory is reading it, so `.` has another in every
+/// reply.
+pub(crate) fn but_atime(entries: &[Plus]) -> Vec<Plus> {
+    let mut entries = entries.to_vec();
+    for entry in &mut entries {
+        if let Some(attributes) = &mut entry.attributes {
+            attributes.atime.seconds = 0;
+            attributes.atime.nseconds = 0;
+        }
+    }
+    entries
+}
+
+/// The entries of a READDIRPLUS's result, in order.
+pub(crate) fn plus(result: &READDIRPLUS3resok) -> Vec<Plus> {
+    let mut entries = Vec::new();
+    let mut next: &Option<Box<entryplus3>> = &result.reply.entries;
+    while let Some(entry) = next {
+        entries.push(Plus {
+            fileid: entry.fileid,
+            name: entry.name.0.clone(),
+            cookie: entry.cookie,
+            attributes: match entry.name_attributes {
+                post_op_attr::ATTRIBUTES_FOLLOW(attributes) => Some(attributes),
+                post_op_attr::NO_ATTRIBUTES => None,
+            },
+            handle: match &entry.name_handle {
+                post_op_fh3::HANDLE_FOLLOWS(handle) => Some(handle.0.clone()),
+                post_op_fh3::NO_HANDLE => None,
+            },
+        });
+        next = &entry.nextentry;
+    }
+    entries
 }
 
 /// A reply being read by hand, which fails the test at anything a
@@ -140,31 +219,49 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// One entry of a reply read by hand.
+/// One entry of a reply read by hand; of a READDIR's, with neither
+/// attributes nor handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Raw {
     pub fileid: u64,
     pub name: Vec<u8>,
     pub cookie: u64,
+    pub attributes: Option<fattr3>,
+    pub handle: Option<Vec<u8>>,
 }
 
 /// The entries of a READDIR reply to `xid` that answered NFS3_OK, and
-/// its `eof`, read by hand: for a reply of more entries than the
-/// generated decoder, which reads each entry inside the one before it,
-/// has stack for. As strict as that one: every byte of the reply is
-/// accounted for, and a name has 1 to 255 bytes ([`Walk`] has the
-/// rest).
+/// its `eof`, read by hand ([`raw`]).
 pub(crate) fn raw_names(xid: u32, reply: &[u8]) -> (Vec<Raw>, bool) {
+    raw(xid, reply, false)
+}
+
+/// The entries of a reply to `xid` that answered NFS3_OK, a READDIR's
+/// or, with `plus`, a READDIRPLUS's, and its `eof`, read by hand: for a
+/// reply of more entries than the generated decoder, which reads each
+/// entry inside the one before it, has stack for. As strict as that one:
+/// every byte of the reply is accounted for, a name has 1 to 255
+/// bytes and a handle 1 to 64 ([`Walk`] has the rest).
+pub(crate) fn raw(xid: u32, reply: &[u8], plus: bool) -> (Vec<Raw>, bool) {
     let mut walk = Walk::begun(xid, reply);
     let mut entries = Vec::new();
     while walk.follows("whether an entry follows") {
         let fileid = walk.long();
         let name = walk.opaque("a name", 1..=255);
         let cookie = walk.long();
+        let (mut attributes, mut handle) = (None, None);
+        if plus {
+            attributes = walk.attributes("an entry's attributes");
+            if walk.follows("whether a handle follows") {
+                handle = Some(walk.opaque("a handle", 1..=64));
+            }
+        }
         entries.push(Raw {
             fileid,
             name,
             cookie,
+            attributes,
+            handle,
         });
     }
     (entries, walk.ended())

@@ -13,6 +13,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use super::handle::{HandleError, Unusable};
+use super::listing::{Entry, Look, Taken};
 use super::name::{EntryName, LookupName};
 use super::{
     Caller, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle,
@@ -88,11 +89,32 @@ enum Fault {
     Handle(Unusable),
 }
 
+/// What to do with each entry of a listing, before the sink has it.
+type AsListed = Box<dyn FnMut(&Entry<'_>) + Send>;
+
+/// The sink of a listing, with something done as each entry is offered.
+struct Watched {
+    sink: Box<dyn DirSink>,
+    then: AsListed,
+}
+
+impl DirSink for Watched {
+    fn room(&self) -> usize {
+        self.sink.room()
+    }
+
+    fn entry(&mut self, entry: &Entry<'_>, look: &mut Look<'_>) -> Taken {
+        (self.then)(entry);
+        self.sink.entry(entry, look)
+    }
+}
+
 /// `inner`, with failures on demand.
 pub struct FaultyBackend<B> {
     inner: B,
     faults: Mutex<HashMap<Op, Fault>>,
     after: Mutex<Option<After>>,
+    as_listed: Mutex<Option<AsListed>>,
 }
 
 impl<B> FaultyBackend<B> {
@@ -101,7 +123,16 @@ impl<B> FaultyBackend<B> {
             inner,
             faults: Mutex::new(HashMap::new()),
             after: Mutex::new(None),
+            as_listed: Mutex::new(None),
         }
+    }
+
+    /// From now on, do `then` with each entry of a listing (READDIR) once
+    /// the backend has read it out of the directory and before the sink
+    /// is offered it: to change the directory between the reading of an
+    /// entry and the look at it.
+    pub fn as_listed(&self, then: impl FnMut(&Entry<'_>) + Send + 'static) {
+        *self.as_listed.lock().unwrap() = Some(Box::new(then));
     }
 
     /// Once the next call of `op` (GETATTR or LOOKUP) has answered, do
@@ -222,7 +253,15 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         sink: Box<dyn DirSink>,
     ) -> Result<Listing> {
         self.check(Op::Readdir)?;
-        self.inner.readdir(dir_handle, from, sink).await
+        let Some(then) = self.as_listed.lock().unwrap().take() else {
+            return self.inner.readdir(dir_handle, from, sink).await;
+        };
+        let watched = Box::new(Watched { sink, then });
+        let listing = self.inner.readdir(dir_handle, from, watched).await?;
+        let sink: Box<dyn std::any::Any + Send> = listing.sink;
+        let Watched { sink, then } = *sink.downcast::<Watched>().ok().unwrap();
+        *self.as_listed.lock().unwrap() = Some(then);
+        Ok(Listing { sink, ..listing })
     }
 
     async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written> {

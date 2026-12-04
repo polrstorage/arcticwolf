@@ -15,49 +15,13 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::listing::{self, DirCookie, DirSink, Entry, Look, Taken, Which};
+use crate::fsal::listing::{self, DirCookie};
 use crate::fsal::{NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::rpc::auth::Credentials;
 
 use super::access_check::ReadOnly;
 use super::dir_reply::{self, DirReply};
-
-/// Up to `count` entries of a listing, `.` and `..` left out, each with
-/// its number, its name and the position after it: what READDIRPLUS
-/// sends until it bounds a reply by its bytes, which is the next change
-/// to it.
-pub(super) struct Counted {
-    count: usize,
-    pub(super) entries: Vec<(u64, String, DirCookie)>,
-}
-
-impl Counted {
-    pub(super) fn up_to(count: u32) -> Self {
-        Self {
-            count: count as usize,
-            entries: Vec::new(),
-        }
-    }
-}
-
-impl DirSink for Counted {
-    fn room(&self) -> usize {
-        (self.count - self.entries.len()).saturating_mul(64)
-    }
-
-    fn entry(&mut self, entry: &Entry<'_>, _: &mut Look<'_>) -> Taken {
-        if entry.which != Which::Entry {
-            return Taken::Yes;
-        }
-        if self.entries.len() >= self.count {
-            return Taken::NoRoom;
-        }
-        let name = String::from_utf8_lossy(entry.name).into_owned();
-        self.entries.push((entry.fileid, name, entry.next));
-        Taken::Yes
-    }
-}
 
 /// Handle NFS READDIR request
 ///
@@ -122,7 +86,7 @@ pub async fn handle_readdir(
 
     // One line for the request, whatever the directory holds: a
     // directory full of names that cannot be sent must not fill the log.
-    let (entries, left_out) = listing.sink.counts();
+    let (entries, left_out, _) = listing.sink.counts();
     debug!(
         "READDIR: {} entries, {} left out for their names, {:?}",
         entries, left_out, listing.ended
