@@ -667,6 +667,74 @@ pub fn budget_from(
     budget_keeping(limit, open, 0, memory, configured)
 }
 
+/// Threads for blocking calls beside those requests make: the admin
+/// connections' commands, the audit log, the sweep of the files kept
+/// open, and a few to spare.
+pub const OTHER_BLOCKING_THREADS: usize = ADMIN_CONNECTIONS + 4;
+
+/// How many threads the runtime may have for blocking calls, which is
+/// where the backend makes its system calls: one for each request that
+/// may be in flight at once, and [`OTHER_BLOCKING_THREADS`]. A request
+/// in flight makes one such call at a time, and holds a permit: each
+/// connection's own, `connections` of them and those of the spare
+/// connections beside (`rpc::connections::SPARE_CONNECTIONS`: a
+/// connection told to close for the budget still executes the request
+/// it had begun, while the newcomer in its place executes its own), and
+/// the `shared` ones. So no request with a permit waits for a thread.
+///
+/// Requests that wait for one another do so each on the thread it
+/// holds: the stable writers of one file wait for the sync that covers
+/// them on their blocking threads, and that sync is made on the thread
+/// of one of them (`fsal::local::handles::open_files`, "One sync for
+/// those who wait"). Waiting so takes no thread beyond these. A change
+/// that gave such a sync, or anything else a request waits for, a
+/// thread of the pool to itself would have to count it here: with
+/// every thread held by a request that waits, it would never run.
+///
+/// It is also what bounds the threads: the runtime starts a thread
+/// whenever none is idle at that instant and keeps it while it is used,
+/// so that under load there come to be far more threads than requests in
+/// flight (247 for 16, measured 2026-12-04), up to the most it may have,
+/// which is 512 unless set (tokio, `Builder::max_blocking_threads`). Set
+/// from the budget, the most is what the requests permitted can use: 140
+/// in a pod limited to 512 MiB, fewer than tokio's own; with more memory
+/// it passes 512 (thousands on a host of 12 GiB), where the bound is of
+/// no use and the first point is all it is for.
+pub fn blocking_threads(connections: usize, shared: usize) -> usize {
+    connections
+        .saturating_add(crate::rpc::connections::SPARE_CONNECTIONS)
+        .saturating_add(shared)
+        .saturating_add(OTHER_BLOCKING_THREADS)
+}
+
+/// [`blocking_threads`] for the most connections and shared requests
+/// this process could be given, worked out before anything is open: the
+/// runtime is built before the listeners and the exports are, and takes
+/// its number then. The budget set later ([`connection_budget`]) reads
+/// the same limits and counts more as taken (what startup opened, the
+/// files kept open), so it is never more than this. Where no budget can
+/// be worked out at all, startup stops there and says why; the threads
+/// are then those of no connection.
+pub fn blocking_threads_at_most(configured: Configured) -> usize {
+    // A refusal is warned of where the budget is worked out.
+    let _warned_of_later = raise_descriptor_limit();
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    blocking_threads_within(limit, memory_limit(), configured)
+}
+
+/// [`blocking_threads_at_most`] from what it reads: a descriptor limit
+/// and the memory the process may use.
+pub fn blocking_threads_within(
+    limit: Option<u64>,
+    memory: Option<u64>,
+    configured: Configured,
+) -> usize {
+    match budget_from(limit, 0, memory, configured) {
+        Ok(budget) => blocking_threads(budget.connections, budget.shared),
+        Err(_) => blocking_threads(0, 0),
+    }
+}
+
 /// [`connection_budget`] from its readings.
 pub fn budget_keeping(
     limit: Option<u64>,
@@ -869,6 +937,57 @@ mod tests {
         connections: None,
         shared: None,
     };
+
+    /// The runtime may have a thread for every request that can be in
+    /// flight at once, and eight more: one for each connection, the
+    /// spare ones with them, and one for each shared request. It is
+    /// never fewer than the budget set later permits, which counts more
+    /// as taken; it is fewer than tokio's 512 in a small pod, and more
+    /// with much memory.
+    #[test]
+    fn the_runtime_has_a_blocking_thread_for_each_request_permitted() {
+        use crate::rpc::connections::SPARE_CONNECTIONS;
+        assert_eq!((OTHER_BLOCKING_THREADS, SPARE_CONNECTIONS), (8, 8));
+        // The most requests that hold a permit at once: one for each
+        // connection open, of which there are at most the budget's and
+        // the spare ones, and the shared ones.
+        for (connections, shared) in [(0, 0), (3, 3), (77, 77), (20, 3), (140, 0)] {
+            let in_flight_at_most = (connections + SPARE_CONNECTIONS) + shared;
+            assert_eq!(
+                blocking_threads(connections, shared),
+                in_flight_at_most + OTHER_BLOCKING_THREADS
+            );
+        }
+        assert_eq!(blocking_threads(0, 0), 16);
+        assert_eq!(blocking_threads(usize::MAX, 5), usize::MAX);
+        assert_eq!(blocking_threads(5, usize::MAX), usize::MAX);
+        // A small pod: the memory binds before anything is open and
+        // after, and the threads are those of the budget set later.
+        let (pod, descriptors) = (Some(512 << 20), Some(1_048_576));
+        let threads = blocking_threads_within(descriptors, pod, DEFAULT);
+        assert_eq!(threads, 2 * SMALL_POD_ALLOWS + 16);
+        assert_eq!(threads, 140);
+        let later = budget_from(descriptors, 20, pod, DEFAULT).unwrap();
+        assert_eq!(blocking_threads(later.connections, later.shared), threads);
+        // 1024 descriptors: (1024 - 8 - 40) / 9 of each with nothing
+        // open, and fewer once what is open and kept open is counted.
+        let plenty = Some(64 << 30);
+        let threads = blocking_threads_within(Some(1024), plenty, DEFAULT);
+        assert_eq!(threads, 108 + 8 + 108 + 8);
+        let later = budget_keeping(Some(1024), 20, 256, plenty, DEFAULT).unwrap();
+        assert_eq!((later.connections, later.shared), (77, 77));
+        assert!(blocking_threads(later.connections, later.shared) < threads);
+        let both_set = set(20, Some(3));
+        assert_eq!(
+            blocking_threads_within(Some(1024), plenty, both_set),
+            20 + 8 + 3 + 8
+        );
+        // With much memory, more than tokio's own 512.
+        let host = blocking_threads_within(descriptors, Some(12 << 30), DEFAULT);
+        assert_eq!(host, 2 * 1614 + 16);
+        // No budget at all: startup stops where it is worked out.
+        assert_eq!(blocking_threads_within(Some(50), plenty, DEFAULT), 16);
+    }
 
     /// The files kept open are a quarter of the descriptor limit, at most
     /// 4096, and are counted out of what the connections may take: every
@@ -1485,6 +1604,17 @@ mod tests {
         let (budget, warnings) = connection_budget(Configured::default(), 0, 0).unwrap();
         assert_eq!(budget.limit, hard);
         assert!(warnings.is_empty(), "{warnings:?}");
+
+        // The threads are worked out from the limit raised as well, and
+        // are no fewer than the budget set later permits.
+        limit.current = Some(256);
+        setrlimit(Resource::Nofile, limit).unwrap();
+        let threads = blocking_threads_at_most(Configured::default());
+        assert_eq!(getrlimit(Resource::Nofile).current, hard);
+        assert!(
+            threads >= blocking_threads(budget.connections, budget.shared),
+            "{threads} threads for {budget}"
+        );
     }
     }
     use crate::config::{ExportConfig, Handles, ServerConfig};

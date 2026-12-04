@@ -111,8 +111,15 @@ fn build_admin_future(
     )))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// What the configuration sets of the connection budget.
+fn configured(config: &Config) -> arcticwolf::startup::Configured {
+    arcticwolf::startup::Configured {
+        connections: config.server.max_connections,
+        shared: config.server.max_shared_requests,
+    }
+}
+
+fn main() -> Result<()> {
     // No umask, before anything is created or served, and never set again:
     // see `startup::clear_umask`.
     arcticwolf::startup::clear_umask();
@@ -131,6 +138,22 @@ async fn main() -> Result<()> {
     // so it can be shared with the admin context without a deep copy.
     let config = Arc::new(Config::load()?);
 
+    // The runtime, as `#[tokio::main]` makes it but for the threads it
+    // may have for blocking calls: a thread for every request the budget
+    // can permit (`startup::blocking_threads`), in place of tokio's 512
+    // whatever the budget.
+    let threads = arcticwolf::startup::blocking_threads_at_most(configured(&config));
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(threads)
+        .build()
+        .context("starting the runtime")?
+        .block_on(serve(config, process_start_instant))
+}
+
+/// Everything the daemon does once its configuration is loaded and its
+/// runtime runs: startup, serving, and the drain at shutdown.
+async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -> Result<()> {
     // Every object made through NFS is made as the caller that asked for
     // it, and an owner a client sets is set with chown(2): both take root
     // (CAP_SETUID and CAP_SETGID for the first, CAP_CHOWN for the second).
@@ -439,10 +462,7 @@ async fn main() -> Result<()> {
     // is open (listeners, exports, audit log, admin socket). Too few
     // stops the server here, saying why.
     let (budget, warnings) = arcticwolf::startup::connection_budget(
-        arcticwolf::startup::Configured {
-            connections: config.server.max_connections,
-            shared: config.server.max_shared_requests,
-        },
+        configured(&config),
         multi_export.descriptors_to_come(),
         multi_export.open_files(),
     )?;
