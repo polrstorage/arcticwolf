@@ -109,12 +109,16 @@ impl DirSink for Watched {
     }
 }
 
+/// What to change in what the backend says of its filesystem.
+type StatsAs = Box<dyn Fn(&mut FsStats) + Send>;
+
 /// `inner`, with failures on demand.
 pub struct FaultyBackend<B> {
     inner: B,
     faults: Mutex<HashMap<Op, Fault>>,
     after: Mutex<Option<After>>,
     as_listed: Mutex<Option<AsListed>>,
+    stats_as: Mutex<Option<StatsAs>>,
 }
 
 impl<B> FaultyBackend<B> {
@@ -124,7 +128,15 @@ impl<B> FaultyBackend<B> {
             faults: Mutex::new(HashMap::new()),
             after: Mutex::new(None),
             as_listed: Mutex::new(None),
+            stats_as: Mutex::new(None),
         }
+    }
+
+    /// From now on, what the backend says of its filesystem (`fs_stats`)
+    /// is changed by `change` before it is answered: to be a filesystem
+    /// whose limits are not those of the one the test runs on.
+    pub fn stats_as(&self, change: impl Fn(&mut FsStats) + Send + 'static) {
+        *self.stats_as.lock().unwrap() = Some(Box::new(change));
     }
 
     /// From now on, do `then` with each entry of a listing (READDIR) once
@@ -385,7 +397,11 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
 
     async fn fs_stats(&self, handle: &FileHandle) -> Result<FsStats> {
         self.check(Op::FsStats)?;
-        self.inner.fs_stats(handle).await
+        let mut stats = self.inner.fs_stats(handle).await?;
+        if let Some(change) = self.stats_as.lock().unwrap().as_ref() {
+            change(&mut stats);
+        }
+        Ok(stats)
     }
 }
 

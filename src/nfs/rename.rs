@@ -38,17 +38,16 @@ pub async fn handle_rename(
     debug!(
         "  from: dir {} bytes, name {}",
         args.from_dir.0.len(),
-        args.from_name.0
+        args.from_name
     );
     debug!(
         "  to: dir {} bytes, name {}",
         args.to_dir.0.len(),
-        args.to_name.0
+        args.to_name
     );
 
     // The name first, before the handle is looked at.
-    let from_name = match super::error::entry_name(&args.from_name.0, super::error::NameIn::Rename)
-    {
+    let from_name = match super::error::entry_name(&args.from_name, super::error::NameIn::Rename) {
         Ok(name) => name,
         Err(status) => {
             debug!("RENAME refused the name: {:?}", status);
@@ -57,7 +56,7 @@ pub async fn handle_rename(
     };
 
     // The name first, before the handle is looked at.
-    let to_name = match super::error::entry_name(&args.to_name.0, super::error::NameIn::Rename) {
+    let to_name = match super::error::entry_name(&args.to_name, super::error::NameIn::Rename) {
         Ok(name) => name,
         Err(status) => {
             debug!("RENAME refused the name: {:?}", status);
@@ -168,7 +167,7 @@ pub async fn handle_rename(
         .await
     {
         Ok(done) => {
-            debug!("RENAME OK: '{}' -> '{}'", args.from_name.0, args.to_name.0);
+            debug!("RENAME OK: {} -> {}", args.from_name, args.to_name);
 
             // Get source directory attributes after operation
             let fromdir_after = match filesystem.getattr(&args.from_dir.0).await {
@@ -195,7 +194,7 @@ pub async fn handle_rename(
             create_rename_response(xid, super::durable_ok(&done), fromdir_after, todir_after)
         }
         Err(e) => {
-            warn!("RENAME failed for '{}': {}", args.from_name.0, e);
+            warn!("RENAME failed for {}: {}", args.from_name, e);
 
             // Determine appropriate error code
             let error_string = e.to_string();
@@ -354,14 +353,14 @@ mod tests {
         fhandle.pack(&mut args_buf).unwrap();
 
         // from_name (filename3)
-        let from_name = crate::protocol::v3::nfs::filename3("oldname.txt".to_string());
+        let from_name = crate::protocol::v3::nfs::filename3::new("oldname.txt");
         from_name.pack(&mut args_buf).unwrap();
 
         // to_dir (fhandle3) - same directory
         fhandle.pack(&mut args_buf).unwrap();
 
         // to_name (filename3)
-        let to_name = crate::protocol::v3::nfs::filename3("newname.txt".to_string());
+        let to_name = crate::protocol::v3::nfs::filename3::new("newname.txt");
         to_name.pack(&mut args_buf).unwrap();
 
         // Call RENAME
@@ -405,12 +404,12 @@ mod tests {
         let fhandle = crate::protocol::v3::nfs::fhandle3(root_handle.clone());
         fhandle.pack(&mut args_buf).unwrap();
 
-        let from_name = crate::protocol::v3::nfs::filename3("olddir".to_string());
+        let from_name = crate::protocol::v3::nfs::filename3::new("olddir");
         from_name.pack(&mut args_buf).unwrap();
 
         fhandle.pack(&mut args_buf).unwrap();
 
-        let to_name = crate::protocol::v3::nfs::filename3("newdir".to_string());
+        let to_name = crate::protocol::v3::nfs::filename3::new("newdir");
         to_name.pack(&mut args_buf).unwrap();
 
         // Call RENAME
@@ -437,15 +436,88 @@ mod tests {
         use xdr_codec::Pack;
         let mut buf = Vec::new();
         fhandle3(dir.clone()).pack(&mut buf).unwrap();
-        filename3(from.to_string()).pack(&mut buf).unwrap();
+        filename3::new(from).pack(&mut buf).unwrap();
         fhandle3(dir.clone()).pack(&mut buf).unwrap();
-        filename3(to.to_string()).pack(&mut buf).unwrap();
+        filename3::new(to).pack(&mut buf).unwrap();
         buf
     }
 
     /// NFS status of a reply: it follows the 24-byte accepted RPC header.
     fn status_of(reply: &[u8]) -> i32 {
         i32::from_be_bytes(reply[24..28].try_into().unwrap())
+    }
+
+    /// A name within the bound that the filesystem finds too long (an
+    /// export whose limit is under 255 bytes: `ENAMETOOLONG` from the
+    /// backend) is NFS3ERR_NAMETOOLONG too, as the filesystem says it.
+    #[tokio::test]
+    async fn a_name_the_filesystem_finds_too_long_is_nametoolong() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        let temp = tempfile::TempDir::new().unwrap();
+        fs::write(temp.path().join("file"), b"x").unwrap();
+        let local =
+            LocalFilesystem::new(temp.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let backend = FaultyBackend::new(local);
+        backend.fail_with(Op::Rename, libc::ENAMETOOLONG);
+        let args = rename_args(
+            &backend.inner().root_file_handle(),
+            "file",
+            &"t".repeat(200),
+        );
+        let reply = handle_rename(1, &args, &backend, &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_NAMETOOLONG as i32);
+        assert!(temp.path().join("file").exists());
+    }
+
+    /// Either name of 255 bytes is renamed from or to; either of 256
+    /// bytes, or of a mebibyte, is NFS3ERR_NAMETOOLONG with both
+    /// `wcc_data` empty and nothing after them, and nothing is renamed:
+    /// refused from the length the request claims
+    /// (`crate::protocol::v3::filename`).
+    #[tokio::test]
+    async fn either_name_of_256_bytes_is_nametoolong() {
+        let temp = tempfile::TempDir::new().unwrap();
+        fs::write(temp.path().join("file"), b"x").unwrap();
+        let fs = LocalFilesystem::new(temp.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let dir = fs.root_file_handle();
+        let args = |from: &[u8], to: &[u8]| {
+            let mut buf = Vec::new();
+            for name in [from, to] {
+                xdr_codec::pack_opaque_flex(&dir, None, &mut buf).unwrap();
+                xdr_codec::pack_opaque_flex(name, None, &mut buf).unwrap();
+            }
+            buf
+        };
+        let rename = |args: Vec<u8>| {
+            let fs = &fs;
+            async move {
+                handle_rename(1, &args, fs, &Credentials::root())
+                    .await
+                    .unwrap()
+            }
+        };
+        let longest = vec![b'l'; 255];
+        let reply = rename(args(b"file", &longest)).await;
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        let reply = rename(args(&longest, b"file")).await;
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        for length in [256, 1 << 20] {
+            let long = vec![b'm'; length];
+            for (from, to) in [(&long[..], &b"other"[..]), (&b"file"[..], &long[..])] {
+                let reply = rename(args(from, to)).await;
+                let what = format!("{} to {} bytes", from.len(), to.len());
+                assert_eq!(
+                    status_of(&reply),
+                    nfsstat3::NFS3ERR_NAMETOOLONG as i32,
+                    "{what}"
+                );
+                assert_eq!(&reply[28..], &[0; 16], "{what}");
+            }
+        }
+        assert!(temp.path().join("file").exists());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
@@ -497,9 +569,9 @@ mod tests {
         use xdr_codec::Pack;
         let mut buf = Vec::new();
         fhandle3(from.clone()).pack(&mut buf).unwrap();
-        filename3(f.to_string()).pack(&mut buf).unwrap();
+        filename3::new(f).pack(&mut buf).unwrap();
         fhandle3(to.clone()).pack(&mut buf).unwrap();
-        filename3(t.to_string()).pack(&mut buf).unwrap();
+        filename3::new(t).pack(&mut buf).unwrap();
         buf
     }
 

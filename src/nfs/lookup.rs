@@ -36,8 +36,7 @@ pub async fn handle_lookup(
     // Deserialize arguments (directory handle + filename)
     let args = NfsMessage::deserialize_lookup3args(args_data)?;
 
-    // filename3 is a newtype wrapper around String
-    let name = &args.name.0;
+    let name = &args.name;
 
     debug!(
         "LOOKUP: dir_handle={} bytes, name={}",
@@ -187,6 +186,110 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    /// A name of 255 bytes is looked up; one of 256 bytes, or of a
+    /// mebibyte, is NFS3ERR_NAMETOOLONG with no directory attributes and
+    /// nothing after them, refused from the length the request claims
+    /// (`crate::protocol::v3::filename`).
+    #[tokio::test]
+    async fn a_name_of_256_bytes_is_nametoolong() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("l".repeat(255)), b"x").unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let root = fs.root_file_handle();
+        for (length, wanted) in [
+            (255, nfsstat3::NFS3_OK),
+            (256, nfsstat3::NFS3ERR_NAMETOOLONG),
+            (1 << 20, nfsstat3::NFS3ERR_NAMETOOLONG),
+        ] {
+            let mut args = Vec::new();
+            xdr_codec::pack_opaque_flex(&root, None, &mut args).unwrap();
+            let name = "l".repeat(length);
+            xdr_codec::pack_opaque_flex(name.as_bytes(), None, &mut args).unwrap();
+            let reply = handle_lookup(1, &args, fs.as_ref(), &Credentials::root())
+                .await
+                .unwrap();
+            let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+            assert_eq!(status, wanted as i32, "{length}");
+            if wanted != nfsstat3::NFS3_OK {
+                assert_eq!(&reply[28..], &[0, 0, 0, 0], "{length}");
+            }
+        }
+    }
+
+    /// A name of 256 bytes that is no UTF-8, or holds a `/` or a NUL, is
+    /// NFS3ERR_NAMETOOLONG all the same: its length is told first, and
+    /// its bytes are not looked at (`crate::protocol::v3::filename`).
+    /// Within the bound those were GARBAGE_ARGS, ACCES and ACCES, and
+    /// still are.
+    #[tokio::test]
+    async fn a_long_name_of_any_bytes_is_nametoolong() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let root = fs.root_file_handle();
+        let sent = |name: &[u8]| {
+            let mut args = Vec::new();
+            xdr_codec::pack_opaque_flex(&root, None, &mut args).unwrap();
+            xdr_codec::pack_opaque_flex(name, None, &mut args).unwrap();
+            args
+        };
+        let status_of = |reply: &[u8]| i32::from_be_bytes(reply[24..28].try_into().unwrap());
+        for byte in [0xFF, b'/', 0] {
+            let reply = handle_lookup(1, &sent(&[byte; 256]), fs.as_ref(), &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(
+                status_of(&reply),
+                nfsstat3::NFS3ERR_NAMETOOLONG as i32,
+                "{byte}"
+            );
+        }
+        let refused = handle_lookup(1, &sent(&[0xFF; 4]), fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap_err();
+        assert!(
+            refused.is::<crate::protocol::v3::rpc::GarbageArgs>(),
+            "{refused:#}"
+        );
+        for name in [&b"a/b"[..], &b"a\0b"[..]] {
+            let reply = handle_lookup(1, &sent(name), fs.as_ref(), &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(
+                status_of(&reply),
+                nfsstat3::NFS3ERR_ACCES as i32,
+                "{name:?}"
+            );
+        }
+    }
+
+    /// A name within the bound that the filesystem finds too long (an
+    /// export whose limit is under 255 bytes: `ENAMETOOLONG` from the
+    /// backend) is NFS3ERR_NAMETOOLONG too, as the filesystem says it.
+    #[tokio::test]
+    async fn a_name_the_filesystem_finds_too_long_is_nametoolong() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let backend = FaultyBackend::new(*config.create_filesystem(1).unwrap());
+        backend.fail_with(Op::Lookup, libc::ENAMETOOLONG);
+        let mut args = Vec::new();
+        xdr_codec::pack_opaque_flex(&backend.inner().root_file_handle(), None, &mut args).unwrap();
+        xdr_codec::pack_opaque_flex(&[b'l'; 200], None, &mut args).unwrap();
+        let reply = handle_lookup(1, &args, &backend, &Credentials::root())
+            .await
+            .unwrap();
+        let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+        assert_eq!(status, nfsstat3::NFS3ERR_NAMETOOLONG as i32);
+    }
+
     #[tokio::test]
     async fn test_lookup_existing_file() {
         // Create temp filesystem with a test file
@@ -208,7 +311,7 @@ mod tests {
 
         let args = LOOKUP3args {
             what_dir: fhandle3(root_handle.clone()),
-            name: filename3("testfile.txt".to_string()),
+            name: filename3::new("testfile.txt"),
         };
 
         let mut args_buf = Vec::new();
@@ -241,7 +344,7 @@ mod tests {
 
         let args = LOOKUP3args {
             what_dir: fhandle3(root_handle.clone()),
-            name: filename3("nonexistent.txt".to_string()),
+            name: filename3::new("nonexistent.txt"),
         };
 
         let mut args_buf = Vec::new();
@@ -314,7 +417,7 @@ mod tests {
         use xdr_codec::{Pack, Unpack};
         let args = LOOKUP3args {
             what_dir: fhandle3(closed),
-            name: filename3("entry".to_string()),
+            name: filename3::new("entry"),
         };
         let mut args_buf = Vec::new();
         args.pack(&mut args_buf).unwrap();
@@ -334,7 +437,7 @@ mod tests {
         use xdr_codec::{Pack, Unpack};
         let args = LOOKUP3args {
             what_dir: fhandle3(dir.to_vec()),
-            name: filename3(name.to_string()),
+            name: filename3::new(name),
         };
         let mut args_buf = Vec::new();
         args.pack(&mut args_buf).unwrap();
@@ -380,7 +483,7 @@ mod tests {
             use xdr_codec::Pack;
             let args = LOOKUP3args {
                 what_dir: fhandle3(root.clone()),
-                name: filename3("..".to_string()),
+                name: filename3::new(".."),
             };
             let mut args_buf = Vec::new();
             args.pack(&mut args_buf).unwrap();
@@ -428,7 +531,7 @@ mod tests {
         let mut args = Vec::new();
         LOOKUP3args {
             what_dir: fhandle3(dir),
-            name: filename3("entry".to_string()),
+            name: filename3::new("entry"),
         }
         .pack(&mut args)
         .unwrap();

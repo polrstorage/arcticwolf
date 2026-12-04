@@ -123,7 +123,7 @@ pub(crate) fn plus(result: &READDIRPLUS3resok) -> Vec<Plus> {
     while let Some(entry) = next {
         entries.push(Plus {
             fileid: entry.fileid,
-            name: entry.name.0.clone(),
+            name: entry.name.name().unwrap().to_string(),
             cookie: entry.cookie,
             attributes: match entry.name_attributes {
                 post_op_attr::ATTRIBUTES_FOLLOW(attributes) => Some(attributes),
@@ -144,8 +144,8 @@ pub(crate) fn plus(result: &READDIRPLUS3resok) -> Vec<Plus> {
 /// that is neither 0 nor 1, padding that is not zero, a length out of
 /// its bounds, an end too early or too late. It is laxer than the
 /// generated decoder in one place, knowingly: a name may be any bytes,
-/// where the generated `filename3` is a `String` and refuses what is
-/// not UTF-8.
+/// where `filename3` (`super::v3::filename`) holds a `String` and
+/// refuses what is not UTF-8.
 struct Walk<'a>(&'a [u8]);
 
 impl<'a> Walk<'a> {
@@ -272,7 +272,11 @@ pub(crate) fn names(result: &READDIR3resok) -> Vec<(u64, String, u64)> {
     let mut entries = Vec::new();
     let mut next: &Option<Box<entry3>> = &result.reply.entries;
     while let Some(entry) = next {
-        entries.push((entry.fileid, entry.name.0.clone(), entry.cookie));
+        entries.push((
+            entry.fileid,
+            entry.name.name().unwrap().to_string(),
+            entry.cookie,
+        ));
         next = &entry.nextentry;
     }
     entries

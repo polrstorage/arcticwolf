@@ -23,11 +23,11 @@ pub async fn handle_rmdir(
     debug!(
         "NFS RMDIR: parent dir handle: {} bytes, dirname: {}",
         args.dir.0.len(),
-        args.name.0
+        args.name
     );
 
     // The name first, before the handle is looked at.
-    let name = match super::error::entry_name(&args.name.0, super::error::NameIn::Rmdir) {
+    let name = match super::error::entry_name(&args.name, super::error::NameIn::Rmdir) {
         Ok(name) => name,
         Err(status) => {
             debug!("RMDIR refused the name: {:?}", status);
@@ -64,7 +64,7 @@ pub async fn handle_rmdir(
     // Perform rmdir operation
     match filesystem.rmdir(&args.dir.0, &name).await {
         Ok(done) => {
-            debug!("RMDIR OK: removed directory '{}'", args.name.0);
+            debug!("RMDIR OK: removed directory {}", args.name);
 
             // Get parent directory attributes after removal
             let dir_after = match filesystem.getattr(&args.dir.0).await {
@@ -79,7 +79,7 @@ pub async fn handle_rmdir(
             reply(super::durable_ok(&done), Some(dir_after))
         }
         Err(e) => {
-            warn!("RMDIR failed for '{}': {}", args.name.0, e);
+            warn!("RMDIR failed for {}: {}", args.name, e);
 
             let status = super::error::too_long(&e)
                 .unwrap_or_else(|| super::error::backend_error_status(&e));
@@ -134,7 +134,7 @@ mod tests {
     fn rmdir_args(dir: Vec<u8>, name: &str) -> RMDIR3args {
         RMDIR3args {
             dir: fhandle3(dir),
-            name: filename3(name.to_string()),
+            name: filename3::new(name),
         }
     }
 
@@ -222,13 +222,34 @@ mod tests {
         assert!(root.path().join("empty").exists());
     }
 
+    /// RMDIR3args as a client sends them, with a name of `length` bytes,
+    /// decoded as the dispatcher decodes them.
+    fn sent_args(dir: Vec<u8>, length: usize) -> RMDIR3args {
+        let mut wire = Vec::new();
+        xdr_codec::pack_opaque_flex(&dir, None, &mut wire).unwrap();
+        xdr_codec::pack_opaque_flex(&vec![b'x'; length], None, &mut wire).unwrap();
+        NfsMessage::deserialize_rmdir3args(&wire).unwrap()
+    }
+
+    /// A directory with a name of 255 bytes is removed; a name of 256
+    /// bytes, or of a mebibyte, is NFS3ERR_NAMETOOLONG with an empty
+    /// `dir_wcc`, refused from the length the request claims before the
+    /// handle is looked at (`crate::protocol::v3::filename`).
     #[tokio::test]
-    async fn a_name_longer_than_the_filesystem_allows_is_nametoolong() {
-        let (_root, fs) = export();
+    async fn a_name_of_256_bytes_is_nametoolong() {
+        let (root, fs) = export();
+        fs::create_dir(root.path().join("x".repeat(255))).unwrap();
+        let args = sent_args(fs.root_file_handle(), 255);
+        let reply = handle_rmdir(&args, &fs, &Credentials::root()).await;
+        assert_eq!(reply.status, nfsstat3::NFS3_OK);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 
-        let reply = rmdir_in_root(&fs, &"x".repeat(256)).await;
-
-        assert_eq!(reply.status, nfsstat3::NFS3ERR_NAMETOOLONG);
+        for length in [256, 1 << 20] {
+            let args = sent_args(fs.root_file_handle(), length);
+            let reply = handle_rmdir(&args, &fs, &Credentials::root()).await;
+            assert_eq!(reply.status, nfsstat3::NFS3ERR_NAMETOOLONG, "{length}");
+            assert_eq!((reply.dir_wcc.before, reply.dir_wcc.after), (None, None));
+        }
     }
 
     /// RMDIR of the empty directory `empty`, with the backend failing the

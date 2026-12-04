@@ -315,7 +315,8 @@ mod tests {
                 | Name::UpOne
                 | Name::UpTwo
                 | Name::Absolute
-                | Name::Nul => true,
+                | Name::Nul
+                | Name::TooLong => true,
                 Name::Dot | Name::DotDot => procedure != Proc::Lookup,
                 _ => false,
             }
@@ -447,8 +448,9 @@ mod tests {
             Name::Empty | Name::Down | Name::UpOne | Name::UpTwo | Name::Absolute | Name::Nul => {
                 status(NFS3ERR_ACCES)
             }
-            // RFC 3.2, item 4, with no_trunc TRUE. (nfsd refuses a name of
-            // more than 255 bytes while decoding.)
+            // RFC 3.2, item 4, with no_trunc TRUE, from the length the
+            // request claims (`crate::limits::MAX_NAME`). (nfsd refuses a
+            // name of more than 255 bytes while decoding.)
             Name::TooLong => status(NFS3ERR_NAMETOOLONG),
             Name::Dot | Name::DotDot => match (row.procedure, name == Name::Dot) {
                 // RFC 3.2, items 2 and 3, and 3.3.3. nfsd:
@@ -1384,6 +1386,156 @@ mod tests {
         assert_eq!(dir.mode() & 0o7777, 0o1777);
         let writer = fixture.owner.0 + 2;
         assert_ne!(dir.uid(), writer);
+    }
+
+    // ===== The bound on a name =====
+
+    /// The words of the failure body of `procedure`'s result when it
+    /// carries no attributes: each `post_op_attr` one, each `wcc_data`
+    /// two (RFC 1813: LOOKUP3resfail, the `dir_wcc` of CREATE, MKDIR,
+    /// SYMLINK, MKNOD, REMOVE and RMDIR, RENAME's two, LINK's attributes
+    /// and `linkdir_wcc`).
+    fn absent_body(procedure: Proc) -> Vec<u8> {
+        let words = match procedure {
+            Proc::Lookup => 1,
+            Proc::Link => 3,
+            Proc::Rename => 4,
+            _ => 2,
+        };
+        vec![0; 4 * words]
+    }
+
+    /// For every procedure and each of its names, the longest name a
+    /// request may give, 255 bytes, is served: the owner's request works
+    /// on that entry.
+    #[tokio::test]
+    async fn a_name_of_255_bytes_is_served() {
+        let longest = "l".repeat(crate::limits::MAX_NAME);
+        for row in &ROWS {
+            let fixture = Fixture::new(row, Caller::Owner).await;
+            let base = fixture.base.path();
+            let at = base.join(row.under.path()).join(&longest);
+            match row.does {
+                Finds | TakesFile => fs::write(&at, b"the longest name").unwrap(),
+                TakesDirectory => fs::create_dir(&at).unwrap(),
+                Makes | Puts => {}
+            }
+            if row.does != Makes && row.does != Puts {
+                settle(&at, fixture.owner);
+            }
+            let reply = dispatch(
+                &call(row.procedure),
+                &request(row, &fixture, &longest),
+                &fixture.backend,
+                &Metrics::new(),
+                &fixture.credentials(Caller::Owner),
+            )
+            .await
+            .unwrap();
+            let what = format!("{} {}", row.procedure.name(), row.argument);
+            assert_eq!(status(&reply), Some(nfsstat3::NFS3_OK), "{what}");
+            let there = fs::symlink_metadata(&at).is_ok();
+            let wanted = !matches!(row.does, TakesFile | TakesDirectory);
+            assert_eq!(there, wanted, "{what}");
+        }
+    }
+
+    /// For every procedure and each of its names, a name of 256 bytes, or
+    /// of a mebibyte, is NFS3ERR_NAMETOOLONG with the failure body of the
+    /// procedure's result and nothing more, whoever asks (the name is
+    /// refused before the handle or a permission is looked at:
+    /// `crate::nfs::error::entry_name`), and changes nothing. Refusing it
+    /// allocates nothing of the name's size: the arguments are a share of
+    /// the record, as the server hands them over (`dispatch_record`), and
+    /// the largest allocation the request makes is measured.
+    #[test]
+    fn a_name_of_256_bytes_or_more_is_refused_before_it_is_kept() {
+        use crate::test_allocations::largest_allocation_in;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut largest = Vec::new();
+        for row in &ROWS {
+            for length in [crate::limits::MAX_NAME + 1, 1 << 20] {
+                for caller in CALLERS {
+                    let fixture = runtime.block_on(Fixture::new(row, caller));
+                    let base = fixture.base.path();
+                    let (before, _) = Snapshot::of(base);
+                    let record = bytes::Bytes::from(request(row, &fixture, &"n".repeat(length)));
+                    let (reply, most) = largest_allocation_in(|| {
+                        runtime.block_on(crate::nfs::dispatch_record(
+                            &call(row.procedure),
+                            &record,
+                            &fixture.backend,
+                            &Metrics::new(),
+                            &fixture.credentials(caller),
+                        ))
+                    });
+                    let what = format!(
+                        "{} {} of {length} bytes, {}",
+                        row.procedure.name(),
+                        row.argument,
+                        caller.name()
+                    );
+                    let wanted =
+                        reply_of(nfsstat3::NFS3ERR_NAMETOOLONG, &absent_body(row.procedure));
+                    assert_eq!(reply.unwrap().to_vec(), wanted, "{what}");
+                    let (after, _) = Snapshot::of(base);
+                    assert!(before.changed(&after).is_empty(), "{what}");
+                    largest.push((most, what));
+                }
+            }
+        }
+        let (most, what) = largest.iter().max().unwrap();
+        println!("the largest allocation of a refusal: {most} bytes ({what})");
+        assert!(*most < 16 * 1024, "{most} bytes: {what}");
+    }
+
+    /// A name over the bound in arguments that are not whole is
+    /// GARBAGE_ARGS, as arguments cut short always are: the name cut in
+    /// any procedure, and the arguments cut after it where they go on.
+    /// So is a name that claims 4 GiB, or more than a record holds with a
+    /// mebibyte sent, refused without allocating anything of that size.
+    #[tokio::test]
+    async fn a_name_too_long_in_arguments_cut_short_is_garbage_args() {
+        use crate::protocol::v3::rpc::GarbageArgs;
+        use crate::test_allocations::largest_allocation_in;
+        for row in &ROWS {
+            let fixture = Fixture::new(row, Caller::Owner).await;
+            let whole = request(row, &fixture, &"n".repeat(crate::limits::MAX_NAME + 1));
+            for cut in [whole.len() - 1, whole.len() - 300] {
+                let refused = dispatch(
+                    &call(row.procedure),
+                    &whole[..cut],
+                    &fixture.backend,
+                    &Metrics::new(),
+                    &fixture.credentials(Caller::Owner),
+                )
+                .await
+                .unwrap_err();
+                let what = format!("{} {} cut at {cut}", row.procedure.name(), row.argument);
+                assert!(refused.is::<GarbageArgs>(), "{what}: {refused:#}");
+            }
+        }
+        let row = &ROWS[0];
+        let fixture = Fixture::new(row, Caller::Owner).await;
+        let record = crate::limits::MAX_RECORD;
+        let claims = [
+            (u32::MAX, b"abcd".to_vec()),
+            ((record + 1) as u32, vec![b'n'; 1 << 20]),
+        ];
+        for (claimed, sent) in claims {
+            let mut arguments = Wire::default().bytes(&fixture.under).0;
+            arguments.extend_from_slice(&claimed.to_be_bytes());
+            arguments.extend_from_slice(&sent);
+            let (refused, most) = largest_allocation_in(|| {
+                crate::protocol::v3::nfs::NfsMessage::deserialize_lookup3args(&arguments)
+            });
+            let refused = refused.unwrap_err();
+            assert!(refused.is::<GarbageArgs>(), "{claimed}: {refused:#}");
+            assert!(most < 1024, "{most} bytes for a name claiming {claimed}");
+        }
     }
 
     /// The bytes of an accepted reply with `status` and `body`.

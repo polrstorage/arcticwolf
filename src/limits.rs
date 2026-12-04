@@ -5,14 +5,16 @@
 //! The rule for each: RFC 1813 (NFSv3) or RFC 5531 (RPC) where it says;
 //! where it is silent, what Linux nfsd does (v6.12 sources cited). The
 //! wire maxima live in the XDR specifications (`xdr/v3/*.x`), because the
-//! generated decoder is what enforces them, before it allocates; the
+//! decoder is what enforces them, before it allocates (a name's by
+//! reading past one longer, `protocol::v3::filename`); the
 //! constants below are read from the generated code, so a change there is
 //! a change here.
 //!
 //! | Kind | Value | When a request exceeds it |
 //! |------|-------|---------------------------|
 //! | record | [`MAX_RECORD`] | the connection is closed |
-//! | a name, WRITE's data | [`MAX_RECORD`] | decode failure |
+//! | WRITE's data | [`MAX_RECORD`] | decode failure |
+//! | a name | [`MAX_NAME`] | NFS3ERR_NAMETOOLONG |
 //! | a SYMLINK's target | [`MAX_PATH`] | NFS3ERR_NAMETOOLONG |
 //! | READ count | [`MAX_DATA`] | a short read |
 //! | WRITE data | [`MAX_DATA`] | a short write |
@@ -127,16 +129,12 @@ use crate::protocol::v3::{nfs, rpc};
 /// the record would have to be read to find the next one.
 ///
 /// It is also the maximum of every variable-length request field RFC 1813
-/// gives none of its own but a link's text, which has [`MAX_PATH`]
-/// (`filename3`, WRITE's data): no field is longer than the record that
-/// carries it. nfsd checks each claimed
+/// gives none of its own but a link's text, which has [`MAX_PATH`], and a
+/// name, which has [`MAX_NAME`]: WRITE's data. No field is longer than
+/// the record that carries it. nfsd checks each claimed
 /// length against the bytes of the record it holds (`xdr_inline_decode`);
 /// the generated decoder here reserves a claimed length before reading
-/// it, so it is the claim that is bounded. A name or path within it that
-/// the filesystem will not take is NFS3ERR_NAMETOOLONG from the
-/// filesystem (RFC 1813 section 3.2, item 4); nfsd refuses a name longer
-/// than 255 bytes as garbage (`svcxdr_decode_filename3`), which this
-/// server answers only past this maximum.
+/// it, so it is the claim that is bounded.
 pub const MAX_RECORD: usize = rpc::RPC_MAXRECORD as usize;
 
 /// The most bytes one READ returns and one WRITE writes, 1 MiB: FSINFO's
@@ -167,6 +165,21 @@ pub const MAX_DATA: u32 = nfs::NFS3_MAXDATA as u32;
 /// length is one byte more than Linux stores (`PATH_MAX` counts the
 /// terminating NUL): the filesystem answers it, NFS3ERR_NAMETOOLONG too.
 pub const MAX_PATH: u32 = nfs::NFS3_MAXPATHLEN as u32;
+
+/// The longest name of an entry a request may give, in bytes: 255,
+/// nfsd's `NFS3_MAXNAMLEN` (`NAME_MAX`, include/uapi/linux/nfs3.h), the
+/// most ext4, XFS and btrfs take, and the most PATHCONF's `name_max`
+/// says.
+///
+/// RFC 1813 gives `filename3` no maximum, and every procedure that takes
+/// a name the status NFS3ERR_NAMETOOLONG (section 3.2, item 4). A name
+/// that claims more is read past without being kept, and the procedure
+/// answers NFS3ERR_NAMETOOLONG with its failure body
+/// (`protocol::v3::filename`); nfsd refuses it while decoding, as
+/// garbage (fs/nfsd/nfs3xdr.c, `svcxdr_decode_filename3`). A name within
+/// it that the filesystem will not take is NFS3ERR_NAMETOOLONG from the
+/// filesystem.
+pub const MAX_NAME: usize = nfs::NFS3_MAXNAMLEN as usize;
 
 /// The largest offset the server reads or writes to, and FSINFO's
 /// `maxfilesize`: `i64::MAX`, the largest file offset (`off_t`) the
@@ -200,6 +213,7 @@ const _: () = assert!(nfs::RPC_MAXRECORD == rpc::RPC_MAXRECORD);
 const _: () = assert!(MAX_RECORD as i64 == rpc::RPC_MAXRECORD);
 const _: () = assert!(MAX_DATA as i64 == nfs::NFS3_MAXDATA);
 const _: () = assert!(MAX_PATH as i64 == nfs::NFS3_MAXPATHLEN);
+const _: () = assert!(MAX_NAME as i64 == nfs::NFS3_MAXNAMLEN);
 
 /// The longest a WRITE call can be before its data: the RPC call header
 /// (six words), a credential and a verifier of the largest body
@@ -234,7 +248,8 @@ mod tests {
     /// A request of some forty bytes whose one variable-length field, of
     /// each kind there is, claims 4 GiB (2^32 - 1 bytes) is refused by
     /// the decoder before it allocates more than a record: the claim is
-    /// checked against the field's maximum first.
+    /// checked against the field's maximum first, and a name's, being
+    /// over it, is read past until the request ends.
     #[test]
     fn a_field_claiming_4_gib_is_refused_before_it_is_allocated() {
         let claim = word(u32::MAX);
@@ -314,6 +329,8 @@ mod tests {
         assert_eq!(MAX_DATA, 1024 * 1024);
         // PATH_MAX.
         assert_eq!(MAX_PATH, 4096);
+        // NAME_MAX.
+        assert_eq!(MAX_NAME, 255);
         assert_eq!(MAX_FILE_SIZE, 0x7fff_ffff_ffff_ffff);
         assert_eq!(LONGEST_WRITE_HEADER, 928);
     }

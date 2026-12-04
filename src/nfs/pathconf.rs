@@ -64,7 +64,7 @@ pub async fn handle_pathconf(
     let response = create_pathconf_ok(
         obj_attrs,
         stats.link_max,
-        stats.max_name_len,
+        name_max(stats.max_name_len),
         stats.no_truncate,
         true,
         stats.case_insensitive,
@@ -75,6 +75,16 @@ pub async fn handle_pathconf(
 
     // Wrap in RPC reply
     RpcMessage::create_success_reply_with_data(xid, response)
+}
+
+/// The `name_max` PATHCONF answers, from what the filesystem says
+/// (`_PC_NAME_MAX`): that, and never more than the longest name a request
+/// may give (`crate::limits::MAX_NAME`, 255). A client told more would
+/// send names that are answered NFS3ERR_NAMETOOLONG before the filesystem
+/// sees them (`crate::protocol::v3::filename`). ext4, XFS and btrfs say
+/// 255; a filesystem that says less is told as it says.
+fn name_max(filesystem_says: u32) -> u32 {
+    filesystem_says.min(crate::limits::MAX_NAME as u32)
 }
 
 /// Create PATHCONF OK response
@@ -120,4 +130,56 @@ fn create_pathconf_error(xid: u32, status: nfsstat3) -> Result<BytesMut> {
 
     let res_data = BytesMut::from(&buf[..]);
     RpcMessage::create_success_reply_with_data(xid, res_data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the filesystem says, up to the longest name a request may
+    /// give, and no more.
+    #[test]
+    fn name_max_is_the_filesystems_up_to_the_bound() {
+        assert_eq!(name_max(143), 143);
+        assert_eq!(name_max(255), 255);
+        assert_eq!(name_max(256), 255);
+        assert_eq!(name_max(1024), 255);
+    }
+
+    /// The `name_max` of a PATHCONF reply, from a filesystem that says
+    /// `says`: what it says up to 255, and 255 beyond.
+    #[tokio::test]
+    async fn a_reply_says_the_filesystems_name_max_up_to_the_bound() {
+        use crate::fsal::faulty::FaultyBackend;
+        use crate::fsal::local::LocalFilesystem;
+        use xdr_codec::Unpack;
+        let temp = tempfile::TempDir::new().unwrap();
+        let local =
+            LocalFilesystem::new(temp.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let mut args = Vec::new();
+        crate::protocol::v3::nfs::fhandle3(local.root_file_handle())
+            .pack(&mut args)
+            .unwrap();
+        let backend = FaultyBackend::new(local);
+        for (says, told) in [(143, 143), (255, 255), (256, 255), (1024, 255)] {
+            backend.stats_as(move |stats| stats.max_name_len = says);
+            let reply = handle_pathconf(1, &args, &backend, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(reply[24..28], [0, 0, 0, 0], "NFS3_OK");
+            // As RFC 1813 has it: a post_op_attr (xdr/v3/nfs.x has an
+            // fattr3 there, which is not what is sent), linkmax,
+            // name_max and four booleans.
+            let mut body = std::io::Cursor::new(&reply[28..]);
+            assert_eq!(u32::unpack(&mut body).unwrap().0, 1, "attributes follow");
+            fattr3::unpack(&mut body).unwrap();
+            let _linkmax = u32::unpack(&mut body).unwrap().0;
+            let name_max = u32::unpack(&mut body).unwrap().0;
+            for _ in 0..4 {
+                bool::unpack(&mut body).unwrap();
+            }
+            assert_eq!(body.position() as usize, reply.len() - 28);
+            assert_eq!(name_max, told, "{says}");
+        }
+    }
 }

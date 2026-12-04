@@ -48,11 +48,11 @@ pub async fn handle_mkdir(
     debug!(
         "  parent dir handle: {} bytes, dirname: {}",
         args.where_dir.0.len(),
-        args.name.0
+        args.name
     );
 
     // The name first, before the handle is looked at.
-    let name = match super::error::entry_name(&args.name.0, super::error::NameIn::Mkdir) {
+    let name = match super::error::entry_name(&args.name, super::error::NameIn::Mkdir) {
         Ok(name) => name,
         Err(status) => {
             debug!("MKDIR refused the name: {:?}", status);
@@ -91,7 +91,7 @@ pub async fn handle_mkdir(
         .await
     {
         Ok(made) => {
-            debug!("MKDIR OK: created directory '{}'", args.name.0);
+            debug!("MKDIR OK: created directory {}", args.name);
 
             // The rest of what it was sent, as nfsd sets it
             // (`access_check::set_on_new`), but any size: nfsd drops it
@@ -144,7 +144,7 @@ pub async fn handle_mkdir(
             )
         }
         Err(e) => {
-            warn!("MKDIR failed for '{}': {}", args.name.0, e);
+            warn!("MKDIR failed for {}: {}", args.name, e);
 
             // Determine appropriate error code
             let error_string = e.to_string();
@@ -287,7 +287,7 @@ mod tests {
         fhandle.pack(&mut args_buf).unwrap();
 
         // name (filename3)
-        let dirname = crate::protocol::v3::nfs::filename3("testdir".to_string());
+        let dirname = crate::protocol::v3::nfs::filename3::new("testdir");
         dirname.pack(&mut args_buf).unwrap();
 
         // attributes (sattr3)
@@ -347,7 +347,7 @@ mod tests {
         let fhandle = crate::protocol::v3::nfs::fhandle3(root_handle.clone());
         fhandle.pack(&mut args_buf).unwrap();
 
-        let dirname = crate::protocol::v3::nfs::filename3("existingdir".to_string());
+        let dirname = crate::protocol::v3::nfs::filename3::new("existingdir");
         dirname.pack(&mut args_buf).unwrap();
 
         let sattr = crate::protocol::v3::nfs::sattr3 {

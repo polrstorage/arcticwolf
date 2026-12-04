@@ -318,7 +318,7 @@ mod tests {
             fhandle3(backend.root_handle_for("/data").unwrap())
                 .pack(&mut args)
                 .unwrap();
-            filename3(name.to_string()).pack(&mut args).unwrap();
+            filename3::new(name).pack(&mut args).unwrap();
             for word in between.iter().chain(nothing.iter()) {
                 word.pack(&mut args).unwrap();
             }
@@ -354,7 +354,7 @@ mod tests {
         let mut args = Vec::new();
         REMOVE3args {
             dir: fhandle3(backend.root_handle_for("/data").unwrap()),
-            name: filename3("file".to_string()),
+            name: filename3::new("file"),
         }
         .pack(&mut args)
         .unwrap();
@@ -398,7 +398,7 @@ mod tests {
         let mut args = Vec::new();
         RMDIR3args {
             dir: fhandle3(backend.root_handle_for("/data").unwrap()),
-            name: filename3("empty".to_string()),
+            name: filename3::new("empty"),
         }
         .pack(&mut args)
         .unwrap();

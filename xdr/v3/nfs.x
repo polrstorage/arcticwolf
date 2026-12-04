@@ -28,10 +28,16 @@ const WRITEVERFSIZE = 8;
  * NFS3_MAXPATHLEN: the longest text of a symbolic link (nfsd:
  * NFS3_MAXPATHLEN, PATH_MAX). A SYMLINK that claims more is answered
  * NFS3ERR_NAMETOOLONG before this decoder is asked (src/nfs/symlink.rs).
+ * NFS3_MAXNAMLEN: the longest name of an entry (nfsd: NFS3_MAXNAMLEN,
+ * NAME_MAX). build.rs puts the hand-written filename3 of
+ * src/protocol/v3/filename.rs in place of the generated one: a name
+ * that claims more is read past, not kept, and answered
+ * NFS3ERR_NAMETOOLONG.
  */
 const NFS3_MAXDATA = 1048576;
 const RPC_MAXRECORD = 1052672;
 const NFS3_MAXPATHLEN = 4096;
+const NFS3_MAXNAMLEN = 255;
 
 /* ===== Common Types ===== */
 
@@ -40,7 +46,7 @@ typedef unsigned hyper uint64;
 typedef hyper int64;
 typedef unsigned int uint32;
 typedef int int32;
-typedef string filename3<RPC_MAXRECORD>;
+typedef string filename3<NFS3_MAXNAMLEN>;
 typedef string nfspath3<NFS3_MAXPATHLEN>;
 typedef unsigned hyper fileid3;
 typedef unsigned hyper cookie3;

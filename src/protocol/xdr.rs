@@ -92,6 +92,15 @@ pub fn unpack_opaque_flex<In: Read>(
     if let Some(max) = maxsz.filter(|max| length > *max) {
         return Err(Error::invalidlen(max));
     }
+    let bytes = read_flex(input, length)?;
+    let padding = padding(length);
+    skip(input, padding)?;
+    Ok((bytes, word + length + padding))
+}
+
+/// The `length` bytes of a variable-length field whose length word is
+/// read, grown into as they arrive ([`unpack_opaque_flex`] says how).
+fn read_flex<In: Read>(input: &mut In, length: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     // Doubling from FIRST_READ, a length of u32::MAX is read in 27 steps;
     // the bound only keeps a loop that makes no progress from spinning.
@@ -107,9 +116,7 @@ pub fn unpack_opaque_flex<In: Read>(
             input.read_exact(into)?;
         }
     }
-    let padding = padding(length);
-    skip(input, padding)?;
-    Ok((bytes, word + length + padding))
+    Ok(bytes)
 }
 
 /// A string of at most `maxsz` bytes, as [`unpack_opaque_flex`] reads
@@ -118,6 +125,36 @@ pub fn unpack_opaque_flex<In: Read>(
 pub fn unpack_string<In: Read>(input: &mut In, maxsz: Option<usize>) -> Result<(String, usize)> {
     let (bytes, read) = unpack_opaque_flex(input, maxsz)?;
     Ok((String::from_utf8(bytes)?, read))
+}
+
+/// A string of at most `maxsz` bytes, which must be UTF-8, as
+/// [`unpack_string`] reads it; or, for one that claims more, `Err` with
+/// the length it claims: its bytes and padding are then read past and
+/// kept nowhere, so a claim of any length costs nothing, and what is
+/// claimed must still be there whole (a field cut short fails, as every
+/// field does). What the hand-written `filename3` decodes with
+/// (`super::v3::filename`), which a name over its maximum leaves a
+/// request to answer, not undecodable.
+pub fn unpack_string_or_length<In: Read>(
+    input: &mut In,
+    maxsz: usize,
+) -> Result<(std::result::Result<String, u32>, usize)> {
+    let (claimed, word) = u32::unpack(input)?;
+    let length = claimed as usize;
+    let padding = padding(length);
+    if length > maxsz {
+        // The bytes, then the padding: no sum of the two to wrap where
+        // `usize` is 32 bits and the claim is near 2^32.
+        skip(input, length)?;
+        skip(input, padding)?;
+        return Ok((
+            Err(claimed),
+            word.saturating_add(length).saturating_add(padding),
+        ));
+    }
+    let text = String::from_utf8(read_flex(input, length)?)?;
+    skip(input, padding)?;
+    Ok((Ok(text), word + length + padding))
 }
 
 #[cfg(test)]

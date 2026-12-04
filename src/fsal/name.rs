@@ -73,9 +73,12 @@ impl std::error::Error for NameRefused {}
 
 /// The name of an entry of a directory: not empty, no `/`, no NUL byte,
 /// neither `.` nor `..`. Any other name is one, dots and all (`a..b`,
-/// `...`, `..x`). How long a name may be is the filesystem's to say: a
-/// name too long for it is refused by the call that uses it
-/// (`ENAMETOOLONG`, NFS3ERR_NAMETOOLONG, RFC 1813 section 3.2, item 4).
+/// `...`, `..x`). A name of more than 255 bytes from a client never
+/// comes this far: the NFS layer refuses it from the length the request
+/// claims (`crate::protocol::v3::filename`). Within that, how long a name
+/// may be is the filesystem's to say: a name too long for it is refused
+/// by the call that uses it (`ENAMETOOLONG`, NFS3ERR_NAMETOOLONG, RFC
+/// 1813 section 3.2, item 4).
 ///
 /// Being one name and never a path, it reaches no further than the
 /// directory it is looked up in, whatever that directory's path is.

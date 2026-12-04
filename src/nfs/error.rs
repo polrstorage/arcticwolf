@@ -9,6 +9,7 @@
 use std::io::ErrorKind;
 
 use crate::fsal::{EntryName, HandleError, LookupName, NameRefused, Refusal, Unusable};
+use crate::protocol::v3::filename::filename3;
 use crate::protocol::v3::nfs::nfsstat3;
 
 /// The status for an operation the backend could not carry out.
@@ -321,6 +322,15 @@ pub(crate) enum NameIn {
 /// What a refused name is answered, with its basis. The project's rule is
 /// RFC 1813 first, and Linux nfsd (v6.12) where the RFC is silent.
 ///
+/// - Longer than `crate::limits::MAX_NAME`, 255 bytes:
+///   `NFS3ERR_NAMETOOLONG` in every procedure, whatever its bytes, before
+///   the handle, the export and the caller's permission are looked at
+///   ([`too_long_name`]); checks of the other arguments keep their place
+///   (MKNOD's type, CREATE's attributes, SYMLINK's target). RFC 1813
+///   section 3.2, item 4; nfsd refuses it while decoding, before it
+///   looks at the bytes (`svcxdr_decode_filename3`, a GARBAGE_ARGS
+///   reply). The decoder keeps none of its bytes
+///   (`protocol::v3::filename`).
 /// - Empty, `/` or a NUL byte: `NFS3ERR_ACCES` in every procedure. RFC
 ///   1813 section 3.2, item 1 for the empty name ("The server should
 ///   return the error, NFS3ERR_ACCES"), item 5 for "characters that it can
@@ -347,26 +357,37 @@ pub(crate) enum NameIn {
 ///   target name applies as well", those of RENAME. nfsd: `nfsd_link`
 ///   answers `nfserr_exist`.
 ///
-/// A name too long for the filesystem is not refused here: the call that
-/// uses it fails with `ENAMETOOLONG`, and [`too_long`] answers that.
-pub(crate) fn entry_name(name: &str, procedure: NameIn) -> Result<EntryName, nfsstat3> {
-    EntryName::new(name).map_err(|NameRefused(refusal)| match (refusal, procedure) {
-        (Refusal::Empty | Refusal::Slash | Refusal::Nul, _) => nfsstat3::NFS3ERR_ACCES,
-        (_, NameIn::Create | NameIn::Mkdir | NameIn::Symlink | NameIn::Mknod) => {
-            nfsstat3::NFS3ERR_EXIST
+/// A name within the bound that is too long for the filesystem is not
+/// refused here: the call that uses it fails with `ENAMETOOLONG`, and
+/// [`too_long`] answers that.
+pub(crate) fn entry_name(name: &filename3, procedure: NameIn) -> Result<EntryName, nfsstat3> {
+    EntryName::new(too_long_name(name)?).map_err(|NameRefused(refusal)| {
+        match (refusal, procedure) {
+            (Refusal::Empty | Refusal::Slash | Refusal::Nul, _) => nfsstat3::NFS3ERR_ACCES,
+            (_, NameIn::Create | NameIn::Mkdir | NameIn::Symlink | NameIn::Mknod) => {
+                nfsstat3::NFS3ERR_EXIST
+            }
+            (_, NameIn::Remove) => nfsstat3::NFS3ERR_ACCES,
+            (Refusal::Dot, NameIn::Rmdir) => nfsstat3::NFS3ERR_INVAL,
+            (Refusal::DotDot, NameIn::Rmdir) => nfsstat3::NFS3ERR_EXIST,
+            (_, NameIn::Rename | NameIn::Link) => nfsstat3::NFS3ERR_INVAL,
         }
-        (_, NameIn::Remove) => nfsstat3::NFS3ERR_ACCES,
-        (Refusal::Dot, NameIn::Rmdir) => nfsstat3::NFS3ERR_INVAL,
-        (Refusal::DotDot, NameIn::Rmdir) => nfsstat3::NFS3ERR_EXIST,
-        (_, NameIn::Rename | NameIn::Link) => nfsstat3::NFS3ERR_INVAL,
     })
 }
 
-/// What LOOKUP is asked for, checked; or `NFS3ERR_ACCES` for a name that
-/// is empty or holds a `/` or a NUL byte, as [`entry_name`] says. LOOKUP
-/// takes `.` and `..` (RFC 1813 sections 3.2 and 3.3.3).
-pub(crate) fn lookup_name(name: &str) -> Result<LookupName, nfsstat3> {
-    LookupName::new(name).map_err(|_| nfsstat3::NFS3ERR_ACCES)
+/// What LOOKUP is asked for, checked; or, as [`entry_name`] says,
+/// `NFS3ERR_NAMETOOLONG` for a name longer than any name is and
+/// `NFS3ERR_ACCES` for one that is empty or holds a `/` or a NUL byte.
+/// LOOKUP takes `.` and `..` (RFC 1813 sections 3.2 and 3.3.3).
+pub(crate) fn lookup_name(name: &filename3) -> Result<LookupName, nfsstat3> {
+    LookupName::new(too_long_name(name)?).map_err(|_| nfsstat3::NFS3ERR_ACCES)
+}
+
+/// The text of `name`; `NFS3ERR_NAMETOOLONG` for a name the request gave
+/// longer than `crate::limits::MAX_NAME`, which has none: the one way
+/// from a request's name to its text.
+fn too_long_name(name: &filename3) -> Result<&str, nfsstat3> {
+    name.name().map_err(|_| nfsstat3::NFS3ERR_NAMETOOLONG)
 }
 
 /// `NFS3ERR_NAMETOOLONG` when the backend failed because a name was too
