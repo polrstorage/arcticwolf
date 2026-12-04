@@ -15,6 +15,11 @@
 //!   against every WRITE sent UNSTABLE and one COMMIT at the end;
 //! - a WRITE of 4 KiB, sent UNSTABLE and sent FILE_SYNC, and a READ of
 //!   4 KiB, each many times over: the time one takes;
+//! - one file written by several at once, on a filesystem of its own,
+//!   each writer sending its WRITEs FILE_SYNC one after another: by 1, 4
+//!   and 16 with WRITEs of 4 KiB, by 1, 8 and 16 with WRITEs of 1 MiB.
+//!   The WRITEs answered a second, and the syncs made for each
+//!   (`crate::fsal::durable::record::syncs_made`);
 //! - a directory of 100,000 entries, on a filesystem of its own, listed
 //!   whole by READDIR and by READDIRPLUS, in replies of 8 KiB and of the
 //!   most a reply may be (`crate::limits::MAX_DIR_REPLY`, which FSINFO
@@ -42,7 +47,8 @@
 //! system call the server would not make. What the tests' build still
 //! adds to a request, none of it a system call: for a WRITE one atomic
 //! read and one uncontended lock (the hook a test may set); for a sync
-//! two atomic reads, two such locks and a look at which thread it is on;
+//! two atomic reads, one atomic add (the count of syncs), two such locks
+//! and a look at which thread it is on;
 //! for each handle a request uses, one such lock.
 //!
 //! The times of a virtual machine's disk vary several-fold between runs:
@@ -84,6 +90,9 @@ mod tests {
         /// sent FILE_SYNC, each of which waits for the disk.
         small: usize,
         small_synced: usize,
+        /// How many 1 MiB requests each of several writers of one file
+        /// sends FILE_SYNC.
+        large_synced: usize,
         /// The entries of the directory listed.
         entries: usize,
         runs: usize,
@@ -94,6 +103,7 @@ mod tests {
         megabytes: 256,
         small: 2_000,
         small_synced: 200,
+        large_synced: 16,
         entries: 100_000,
         runs: 3,
     };
@@ -103,6 +113,7 @@ mod tests {
         megabytes: 2,
         small: 8,
         small_synced: 2,
+        large_synced: 1,
         entries: 300,
         runs: 1,
     };
@@ -140,8 +151,10 @@ mod tests {
             if reply[24..28] != [0, 0, 0, 0] {
                 let room = rustix::fs::statvfs(&self.root).map(|at| at.f_bavail * at.f_frsize);
                 panic!(
-                    "procedure {procedure} was answered status {:?}, with {room:?} bytes free",
-                    &reply[24..28]
+                    "procedure {procedure} was answered status {:?}, with {room:?} bytes free \
+                     in {}",
+                    &reply[24..28],
+                    self.root.display()
                 );
             }
             reply
@@ -178,6 +191,38 @@ mod tests {
             }
         }
 
+        /// `writers` writers of `file` at once, each sending `each`
+        /// WRITEs of `length` bytes FILE_SYNC, one after another, to
+        /// parts of the file of its own within the first `within` bytes:
+        /// how long they all took, and how many syncs were made
+        /// meanwhile. The requests of one writer wait for each other;
+        /// those of different writers are in the backend together, as the
+        /// requests of as many connections are.
+        async fn together(
+            &self,
+            file: &[u8],
+            writers: usize,
+            each: usize,
+            length: usize,
+            within: usize,
+        ) -> (Duration, u64) {
+            use crate::fsal::durable::record::syncs_made;
+            let written = |_| Stage::write_of(file, length, FILE_SYNC);
+            let prepared: Vec<_> = (0..writers).map(written).collect();
+            let syncs = syncs_made();
+            let started = Instant::now();
+            let all = prepared.into_iter().enumerate();
+            let all = all.map(|(writer, (mut arguments, at))| async move {
+                for number in 0..each {
+                    let offset = ((number * writers + writer) * length % within) as u64;
+                    arguments[at..at + 8].copy_from_slice(&offset.to_be_bytes());
+                    self.request(7, &arguments).await;
+                }
+            });
+            futures_util::future::join_all(all).await;
+            (started.elapsed(), syncs_made() - syncs)
+        }
+
         async fn commit(&self, file: &[u8]) {
             self.request(21, &[file, &words(&[0, 0, 0])[..]].concat())
                 .await;
@@ -202,6 +247,13 @@ mod tests {
         let least = times.iter().map(each).fold(f64::INFINITY, f64::min);
         let most = times.iter().map(each).fold(0.0, f64::max);
         format!("{least:.2} to {most:.2} {}", unit.0)
+    }
+
+    /// The least and the most of `values`, to `places` decimal places.
+    fn least_and_most(values: &[f64], places: usize) -> String {
+        let least = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let most = values.iter().copied().fold(0.0, f64::max);
+        format!("{least:.places$} to {most:.places$}")
     }
 
     /// The measurements of `sizes` on the export `stage`, of a `kind`
@@ -277,6 +329,41 @@ mod tests {
             sizes.small,
             range(&times, sizes.small, ("us each", 1e6))
         ));
+        lines
+    }
+
+    /// One file of the export `stage`, of a `kind` filesystem, written by
+    /// several at once, every WRITE sent FILE_SYNC: by 1, 4 and 16 with
+    /// WRITEs of 4 KiB, and by 1, 8 and 16 with WRITEs of 1 MiB, where
+    /// what a writer waits for is the device taking its data and not the
+    /// sync as such. One line each: the WRITEs answered a second and the
+    /// syncs made for each WRITE.
+    async fn writers_of_one_file(stage: &Stage, kind: &str, sizes: &Sizes) -> Vec<String> {
+        // Each writer's WRITEs go to parts of the file no other writes.
+        const WITHIN: usize = 16 * MEGABYTE;
+        let file = stage.file("written-together", WITHIN).await;
+        let mut lines = Vec::new();
+        for (size, length, each, all) in [
+            ("4 KiB", 4096, sizes.small_synced, [1, 4, 16]),
+            ("1 MiB", MEGABYTE, sizes.large_synced, [1, 8, 16]),
+        ] {
+            for writers in all {
+                let (mut rates, mut syncs) = (Vec::new(), Vec::new());
+                for _ in 0..sizes.runs {
+                    let together = stage.together(&file, writers, each, length, WITHIN);
+                    let (took, made) = together.await;
+                    let writes = (writers * each) as f64;
+                    rates.push(writes / took.as_secs_f64());
+                    syncs.push(made as f64 / writes);
+                }
+                lines.push(format!(
+                    "{kind}: one file written by {writers} at once, {each} WRITEs of {size} \
+                     sent FILE_SYNC each: {} writes a second, {} syncs a write",
+                    least_and_most(&rates, 0),
+                    least_and_most(&syncs, 2)
+                ));
+            }
+        }
         lines
     }
 
@@ -381,14 +468,15 @@ mod tests {
         }
     }
 
-    /// An export on a new `kind` filesystem under `images`, of room for
-    /// `megabytes` of files: the volume, to outlive the export.
-    fn stage(kind: &'static str, images: &Path, megabytes: usize) -> (Volume, Stage) {
+    /// An export on a new `kind` filesystem under `images`, its image
+    /// `name`, of room for `megabytes` of files: the volume, to outlive
+    /// the export.
+    fn stage(kind: &'static str, images: &Path, name: &str, megabytes: usize) -> (Volume, Stage) {
         // Room for the file written in order twice over, the small one,
         // and what a filesystem keeps for itself (XFS makes none under
         // 300 MiB).
         let room = (megabytes as u64 * 2 + 192).max(320);
-        let volume = Volume::make_of(kind, images, kind, room);
+        let volume = Volume::make_of(kind, images, name, room);
         let root = volume.at.join("export");
         std::fs::create_dir(&root).unwrap();
         let fs = LocalFilesystem::new(&root, 1, HandleKey::for_test()).unwrap();
@@ -438,7 +526,8 @@ mod tests {
             .unwrap();
         let mut lines = Vec::new();
         for kind in sizes.kinds {
-            let (volume, stage) = stage(kind, images.path(), sizes.megabytes);
+            let staged = |name: &str, megabytes| stage(kind, images.path(), name, megabytes);
+            let (volume, stage) = staged(kind, sizes.megabytes);
             runtime.block_on(async {
                 match counted.as_deref().and_then(|counted| counted.split_once(':')) {
                     Some((kind, count)) => only(&stage, kind, count.parse().unwrap()).await,
@@ -451,6 +540,15 @@ mod tests {
             if counted.is_some() {
                 break;
             }
+            // On a filesystem of their own, so that what they are
+            // answered does not depend on what was written before: on
+            // the one the files written in order had taken the room of
+            // and given it back, one of these WRITEs was answered
+            // NFS3ERR_NOSPC with 600 MiB free (Linux 7.0, 2026-12-04).
+            let (volume, stage) = staged(&format!("{kind}-writers"), sizes.megabytes);
+            lines.extend(runtime.block_on(writers_of_one_file(&stage, kind, &sizes)));
+            drop(stage);
+            drop(volume);
             let (volume, stage, dir) =
                 runtime.block_on(listed(kind, images.path(), sizes.entries));
             lines.extend(runtime.block_on(listings(&stage, kind, &dir, &sizes)));
