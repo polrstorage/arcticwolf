@@ -200,11 +200,17 @@ pub const SPARE_CONNECTIONS: usize = 8;
 ///   bytes. The handler refuses a target past NFS3_MAXPATHLEN by the
 ///   length it claims, NAMETOOLONG, before anything is decoded, as nfsd
 ///   refuses it before copying anything (`limits::MAX_PATH`);
+/// - READDIR or READDIRPLUS with the largest counts, whatever the
+///   directory holds: the reply, which the entries are written into as
+///   they are read (`nfs::dir_reply`), a buffer of
+///   `limits::MAX_DIR_REPLY` bytes, with at most 64 KiB of the directory
+///   read ahead: 1,249,892 to 1,250,280 bytes, of a directory of 20,000
+///   entries;
 /// - a record waiting (1,057,384 bytes), or a reply waiting on its peer
 ///   (1,053,791), one.
 ///
 /// `rpc::server`'s tests `what_one_executing_request_holds_at_most` and
-/// `what_one_connection_holds_at_most` measure each, hold the first three
+/// `what_one_connection_holds_at_most` measure each, hold the first four
 /// to one record and 256 KiB, whatever the length is modulo four, and
 /// fail when anything is more than this.
 ///
@@ -221,14 +227,11 @@ pub const SPARE_CONNECTIONS: usize = 8;
 ///   (xdr/v3/nfs.x), and a request with a name of 1,000,000 bytes peaks
 ///   about 5 MB beside its record (LOOKUP, CREATE, MKDIR, SYMLINK,
 ///   REMOVE, RMDIR, RENAME) and holds 2 to 4 MB while the backend has
-///   the handle;
-/// - READDIR and READDIRPLUS, which take `count` as a number of entries
-///   (polrstorage/arcticwolf#56): READDIRPLUS of a directory of 20,000
-///   entries peaks at 5.5 to 13.1 MB.
+///   the handle.
 ///
-/// To lower it: bound `filename3` as nfsd does, bound READDIR, set and
-/// count the socket buffers, then measure `memory.current` of a limited
-/// cgroup with real sockets at the full budget.
+/// To lower it: bound `filename3` as nfsd does, set and count the socket
+/// buffers, then measure `memory.current` of a limited cgroup with real
+/// sockets at the full budget.
 pub const CONNECTION_MEMORY: usize = 4 * crate::limits::MAX_RECORD + 256 * 1024;
 
 /// What became of a connection that asked for a place.

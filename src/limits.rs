@@ -81,10 +81,24 @@
 //! limit per address, or lists of clients, would stop the first; neither
 //! is here.
 //!
-//! Known, and not bounded by this: a request executing in the backend
-//! keeps its connection's place until the backend returns, and READDIR or
-//! READDIRPLUS with a huge count on a large directory is the long case a
-//! client can cause; the change to READDIR will bound it.
+//! A request executing in the backend keeps its connection's place until
+//! the backend returns. READDIR and READDIRPLUS, whatever count they ask
+//! for and however large the directory, read no more of it than one reply
+//! holds ([`MAX_DIR_REPLY`]) and one read ahead (64 KiB of entries): at
+//! most 37,445 entries a READDIR (28 bytes each at the least), and at
+//! most 29,124 a READDIRPLUS (36 bytes at the least), each of which it
+//! looks at once, at four system calls a look. One kind of entry is
+//! outside that count: a name that cannot be sent (longer than 255 bytes
+//! once what is not UTF-8 in it is replaced, `crate::nfs::dir_reply`) is
+//! left out and takes no room in the reply, so a run of such names is
+//! read through by the one request that comes to it, however long the
+//! run. Its time grows with the run and its memory does not (nothing is
+//! kept of an entry left out), and such names are made by someone on the
+//! server: a name that comes through NFS is text. The reply is written
+//! into one buffer of the size the request allows, at most
+//! [`MAX_DIR_REPLY`] bytes and the reply's header
+//! (`crate::nfs::dir_reply`), measured with the rest
+//! (`what_one_executing_request_holds_at_most`).
 //!
 //! NFSv4: the rule of the bounds test (`tests/test_xdr_bounds.rs`, every
 //! variable-length field bounded by a record) is not enough for an array
