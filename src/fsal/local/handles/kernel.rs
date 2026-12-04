@@ -171,7 +171,13 @@ pub(in crate::fsal::local) const MAX_STEPS_UP: usize = 2048;
 /// own documentation discourages it. What a client cannot do with such a
 /// handle is climb: `..` of a directory that is not under the export root
 /// is refused (see [`HandleScheme::parent`] below), where nfsd without
-/// `subtree_check` gives the real parent, outside the export.
+/// `subtree_check` gives the real parent, outside the export. What it
+/// still learns is a number: a listing of such a directory gives its `..`
+/// the fileid the filesystem has for it, which is that of the directory
+/// outside the export it is in by then (only the export root's `..` is
+/// answered otherwise, `crate::fsal::listing`). nfsd tells the same
+/// number, moving a directory out takes someone on the server, and a
+/// fileid opens nothing.
 ///
 /// # NFSv4
 ///
@@ -509,6 +515,10 @@ impl HandleScheme for KernelHandles {
             walking = Some(above);
         }
         Err(at(Boundary::TooDeep))
+    }
+
+    fn is_root(&self, dir: &Pinned) -> bool {
+        dir.id() == self.root_id
     }
 
     fn handle(&self, object: &Pinned) -> io::Result<FileHandle> {

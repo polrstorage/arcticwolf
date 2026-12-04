@@ -68,7 +68,7 @@ impl Metrics {
     /// {
     ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .. },
     ///   "nfs_ops": { "getattr": .., "read": .., ... },
-    ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .. } ],
+    ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .., "listing_looks_failed": .. } ],
     ///   "admin":   { "commands_total": .., "by_command": { "status": .., ... } }
     /// }
     /// ```
@@ -277,6 +277,13 @@ pub struct ExportMetrics {
     pub bytes_written: AtomicU64,
     /// Operations that returned an error from the backend.
     pub errors: AtomicU64,
+    /// Entries a READDIRPLUS sent with neither handle nor attributes
+    /// because the backend failed to look at them
+    /// ([`crate::fsal::Listing::looks_failed`]): the listing itself
+    /// succeeded, so `errors` does not show it. Other than zero, the
+    /// server is short of something (descriptors, say), and clients are
+    /// paying a LOOKUP an entry.
+    pub listing_looks_failed: AtomicU64,
 }
 
 impl ExportMetrics {
@@ -301,6 +308,7 @@ pub struct ExportMetricsSnapshot {
     pub bytes_read: u64,
     pub bytes_written: u64,
     pub errors: u64,
+    pub listing_looks_failed: u64,
 }
 
 /// Admin-command counters.
@@ -472,6 +480,7 @@ mod tests {
             bytes_read: 100,
             bytes_written: 50,
             errors: 1,
+            listing_looks_failed: 4,
         }];
         let snap = m.snapshot_json(42, exports);
 
@@ -487,6 +496,7 @@ mod tests {
         assert_eq!(snap["exports"][0]["bytes_read"], 100);
         assert_eq!(snap["exports"][0]["bytes_written"], 50);
         assert_eq!(snap["exports"][0]["errors"], 1);
+        assert_eq!(snap["exports"][0]["listing_looks_failed"], 4);
     }
 
     #[test]
@@ -585,6 +595,7 @@ mod tests {
             bytes_read: 0,
             bytes_written: 0,
             errors: 0,
+            listing_looks_failed: 0,
         };
         assert_eq!(
             serde_json::to_value(&snap).unwrap(),
@@ -594,7 +605,8 @@ mod tests {
                 "requests": 0,
                 "bytes_read": 0,
                 "bytes_written": 0,
-                "errors": 0
+                "errors": 0,
+                "listing_looks_failed": 0
             })
         );
     }

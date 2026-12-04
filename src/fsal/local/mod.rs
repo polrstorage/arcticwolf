@@ -4,11 +4,12 @@
 // this backend at once, read from the code: an operation pins at most
 // two objects (RENAME's and LINK's two directories), each one descriptor
 // (`handles::Pinned`), and an operation on one pinned object opens at most
-// one more for its call (READDIR the directory, CREATE the new file, a
-// SETATTR of the size the file); LOOKUP of `..` holds the most: the
-// directory, its parent, and the two of the walk up to the export root
-// that overlap (`handles::kernel`, `parent`: `walking` and `above`). Four.
-// The server keeps this many per connection out of its connection budget
+// one more for its call (CREATE the new file, a SETATTR of the size the
+// file; READDIR two, the directory opened to be read and the entry a look
+// holds, one at a time); LOOKUP of `..` holds the most: the directory, its
+// parent, and the two of the walk up to the export root that overlap
+// (`handles::kernel`, `parent`: `walking` and `above`). Four. The server
+// keeps this many per connection out of its connection budget
 // (`crate::startup::connection_budget`), so that a request finds them.
 //
 // The files READ, WRITE and COMMIT go through are kept open from one
@@ -49,9 +50,12 @@ use rustix::fs::AtFlags;
 use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
-    Applied, Caller, DirEntry, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats,
+    Applied, Boundary, Caller, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats,
     ReadRange, Requires, SetAttributes, Stability, Synced, Verifier, WriteAt, Written,
     durable::{self, Canary, NotSynced, WriteVerifier, WriteVerifiers},
+    listing::{
+        CookieRefused, DirCookie, DirSink, Ended, Entry, Listing, Looked, NotLooked, Taken, Which,
+    },
 };
 
 /// The most descriptors one request holds open at once; the basis is at
@@ -621,26 +625,49 @@ impl Filesystem for LocalFilesystem {
     async fn readdir(
         &self,
         dir_handle: &FileHandle,
-        cookie: u64,
-        count: u32,
-    ) -> Result<(Vec<DirEntry>, bool)> {
+        from: DirCookie,
+        mut sink: Box<dyn DirSink>,
+    ) -> Result<Listing> {
         let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let id = dir.id();
+        let handles = self.scheme();
 
-        let (entries, eof) = blocking(move || calls::list(&dir, cookie, count))
-            .await?
-            .context(format!("Failed to read directory: {id}"))?;
-
-        debug!(
-            "READDIR: {} cookie={} count={} -> {} entries (eof={})",
-            id,
-            cookie,
-            count,
-            entries.len(),
-            eof
-        );
-
-        Ok((entries, eof))
+        // The directory held is read out to the sink from the position,
+        // on this one thread, with nothing kept of it but the read in
+        // hand.
+        blocking(move || {
+            let id = dir.id();
+            let mut offer = Offer {
+                handles: handles.as_ref(),
+                dir: &dir,
+                at_root: handles.is_root(&dir),
+                sink: sink.as_mut(),
+                looks_failed: 0,
+            };
+            let listed = calls::list(&dir, from.to_wire(), &mut offer).map_err(|unlisted| {
+                not_listed(unlisted, from).context(format!("Failed to read directory: {id}"))
+            })?;
+            let looks_failed = offer.looks_failed;
+            debug!(
+                "READDIR: {} from {:#x}: {} reads of {} bytes in all (the end: {})",
+                id,
+                from.to_wire(),
+                listed.reads,
+                listed.asked,
+                listed.ended
+            );
+            let ended = if listed.ended {
+                Ended::EndOfDirectory
+            } else {
+                Ended::NoRoom
+            };
+            Ok(Listing {
+                ended,
+                reads: listed.reads,
+                looks_failed,
+                sink,
+            })
+        })
+        .await?
     }
 
     async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written> {
@@ -1189,6 +1216,126 @@ impl Filesystem for LocalFilesystem {
     }
 }
 
+/// Why a directory was not listed from `from`, as the FSAL says it: a
+/// position the kernel refuses, as that ([`CookieRefused`]); a directory
+/// removed since it was held (`ENOENT`), as a handle whose object is gone
+/// ([`HandleError`]); any other failure, as the OS error it is.
+fn not_listed(unlisted: calls::Unlisted, from: DirCookie) -> anyhow::Error {
+    match unlisted {
+        calls::Unlisted::Position => anyhow::Error::new(CookieRefused(from)),
+        calls::Unlisted::Os(error) if error.kind() == io::ErrorKind::NotFound => {
+            anyhow::Error::new(HandleError::gone(error))
+        }
+        calls::Unlisted::Os(error) => anyhow::Error::from(error),
+    }
+}
+
+/// A directory being read out to a sink: each entry the kernel gives
+/// becomes the entry the sink is offered, with a look at it for the
+/// asking.
+struct Offer<'a> {
+    handles: &'a dyn HandleScheme,
+    dir: &'a Pinned,
+    /// Whether `dir` is the export root, whose `..` is not told.
+    at_root: bool,
+    sink: &'a mut dyn DirSink,
+    /// The looks that failed ([`NotLooked::Failed`]).
+    looks_failed: usize,
+}
+
+impl calls::Reader for Offer<'_> {
+    fn room(&self) -> usize {
+        self.sink.room()
+    }
+
+    fn entry(&mut self, listed: &calls::Listed<'_>) -> bool {
+        let which = match listed.name() {
+            b"." => Which::Itself,
+            b".." => Which::Parent,
+            _ => Which::Entry,
+        };
+        // Above the export root is not the export's to tell of: its `..`
+        // has the root's own number, as LOOKUP of `..` answers the root
+        // there (`Boundary::ExportRoot`).
+        let fileid = if self.at_root && which == Which::Parent {
+            self.dir.meta().ino()
+        } else {
+            listed.ino
+        };
+        let entry = Entry {
+            which,
+            name: listed.name(),
+            fileid,
+            next: DirCookie::from_wire(listed.next),
+        };
+        let (handles, dir) = (self.handles, self.dir);
+        let failed = &mut self.looks_failed;
+        let mut look = || {
+            let looked = look(handles, dir, which, listed);
+            *failed += usize::from(matches!(looked, Err(NotLooked::Failed(_))));
+            looked
+        };
+        self.sink.entry(&entry, &mut look) == Taken::Yes
+    }
+}
+
+/// A look at `listed`, an entry of `dir` read out as `which`: its handle
+/// and its attributes, both of the one object held for it; or why not
+/// ([`NotLooked`]).
+///
+/// An entry is held as LOOKUP holds it, itself and through the directory
+/// held, and has to be the object the directory listed, by its number:
+/// a name given to another object since the directory was read is given
+/// neither handle nor attributes, which would be those of something the
+/// listing did not name. That is nfsd's check (fs/nfsd/nfs3xdr.c,
+/// `compose_entry_fh`: `dchild->d_inode->i_ino != ino`), and it also
+/// refuses what is mounted on the entry, whose number is not the one the
+/// directory has for the name; the scheme refuses that by its mount
+/// first ([`Boundary::OtherFilesystem`]). The directory itself is the
+/// object already held; its parent is not looked at
+/// ([`NotLooked::Parent`] says why).
+fn look(
+    handles: &dyn HandleScheme,
+    dir: &Pinned,
+    which: Which,
+    listed: &calls::Listed<'_>,
+) -> Result<Looked, NotLooked> {
+    let held;
+    let object = match which {
+        Which::Parent => return Err(NotLooked::Parent),
+        Which::Itself => dir,
+        Which::Entry => {
+            held = listed
+                .hold(dir)
+                .and_then(|reached| handles.reached(reached))
+                .map_err(not_looked)?;
+            &held
+        }
+    };
+    let handle = handles.handle(object).map_err(not_looked)?;
+    if object.meta().ino() != listed.ino {
+        return Err(NotLooked::Another);
+    }
+    Ok(Looked {
+        handle,
+        attributes: LocalFilesystem::metadata_to_attr(object.meta()),
+    })
+}
+
+/// Why a look that failed with `error` gave nothing.
+fn not_looked(error: io::Error) -> NotLooked {
+    let boundary = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Boundary>());
+    if error.kind() == io::ErrorKind::NotFound {
+        NotLooked::Gone
+    } else if boundary == Some(&Boundary::OtherFilesystem) {
+        NotLooked::Elsewhere
+    } else {
+        NotLooked::Failed(error.kind())
+    }
+}
+
 /// Run `work` on the blocking pool, where every call on a descriptor and
 /// every call of the handle scheme but `root` is made. Whatever `work`
 /// holds stays open for every call it makes.
@@ -1534,6 +1681,8 @@ impl ExportRegistry for LocalFilesystem {
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
+mod listing_tests;
+#[cfg(test)]
 mod sync_tests;
 #[cfg(test)]
 mod test_environment;
@@ -1541,6 +1690,7 @@ mod test_environment;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsal::listing::{self, collect};
     use crate::fsal::name::{checked_entry, checked_lookup};
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
@@ -2394,8 +2544,7 @@ mod tests {
         );
         let parent = root.clone();
         assert_eq!(fs.getattr(&parent).await.unwrap().fileid, held);
-        let (listed, _) = fs.readdir(&parent, 0, 100).await.unwrap();
-        let names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
+        let names = collect::names(&fs, &parent).await.unwrap();
         assert_eq!(names, ["inside"]);
         assert!(fs.lookup(&parent, &checked_lookup("secret")).await.is_err());
         fs.create(
@@ -2866,7 +3015,7 @@ mod tests {
                     "lookup",
                     fs.lookup(handle, &checked_lookup("entry")).await.err(),
                 ),
-                ("readdir", fs.readdir(handle, 0, 100).await.err()),
+                ("readdir", collect::whole(fs, handle, 100).await.err()),
                 (
                     "create",
                     fs.create(
@@ -3389,62 +3538,7 @@ mod tests {
         .unwrap();
         assert!(export.join("moved-dir/new").exists());
         assert!(!trees.outside.path().join("dir/new").exists());
-        let (entries, eof) = calls::list(&held, 0, 100).unwrap();
-        let mut names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        names.sort();
-        assert_eq!(names, ["entry", "new", "sub"]);
-        assert!(eof);
-    }
-
-    #[tokio::test]
-    async fn a_listing_is_cut_at_the_count_and_taken_up_after_the_cookie() {
-        let (fs, temp_dir) = create_test_fs();
-        let root = fs.root_file_handle();
-        for name in ["a", "b", "c", "d", "e"] {
-            std::fs::write(temp_dir.path().join(name), b"").unwrap();
-        }
-        let names = |entries: &[DirEntry]| -> Vec<String> {
-            entries.iter().map(|entry| entry.name.clone()).collect()
-        };
-
-        let (all, eof) = fs.readdir(&root, 0, 100).await.unwrap();
-        assert!(eof);
-        let mut sorted = names(&all);
-        sorted.sort();
-        assert_eq!(sorted, ["a", "b", "c", "d", "e"]);
-
-        // Cut at the count: there is more.
-        let (first, eof) = fs.readdir(&root, 0, 2).await.unwrap();
-        assert!(!eof);
-        assert_eq!(first.len(), 2);
-
-        // Taken up after the two already seen: the rest, in the order of
-        // the whole listing, and none of them twice.
-        let (rest, eof) = fs.readdir(&root, 2, 100).await.unwrap();
-        assert!(eof);
-        let mut together = names(&first);
-        together.extend(names(&rest));
-        assert_eq!(together, names(&all));
-
-        // After the last one: nothing, and the end.
-        let (none, eof) = fs.readdir(&root, 5, 100).await.unwrap();
-        assert!(none.is_empty());
-        assert!(eof);
-    }
-
-    #[tokio::test]
-    async fn a_link_among_the_entries_is_listed_as_a_link() {
-        let trees = Trees::new();
-        trees.link("to-dir", "dir").await;
-
-        let (entries, _) = trees.fs.readdir(&trees.root, 0, 100).await.unwrap();
-
-        let listed = |name: &str| entries.iter().find(|entry| entry.name == name).unwrap();
-        assert_eq!(listed("to-dir").file_type, FileType::SymbolicLink);
-        assert_eq!(listed("dir").file_type, FileType::Directory);
-        assert_eq!(listed("file").file_type, FileType::RegularFile);
-        let link = std::fs::symlink_metadata(trees.export.path().join("to-dir")).unwrap();
-        assert_eq!(listed("to-dir").fileid, link.ino());
+        assert_eq!(calls::names(&held), ["entry", "new", "sub"]);
     }
 
     // ===== The modes of new objects =====
@@ -3952,22 +4046,27 @@ mod tests {
             let mut walked = std::collections::BTreeSet::new();
             while let Some((dir, path)) = pending.pop() {
                 assert!(walked.insert(dir.clone()), "{path:?} walked twice");
-                let (entries, _) = self.fs.readdir(&dir, 0, 1000).await.unwrap();
-                for entry in entries {
-                    // A listing has no `.` or `..`, which LOOKUP takes,
-                    // and which would walk this in circles.
-                    assert!(!matches!(entry.name.as_str(), "." | ".."), "{path:?}");
+                let looking = collect::Collector::looking(1000);
+                let listing = listing::list(&self.fs, &dir, DirCookie::START, looking);
+                for entry in listing.await.unwrap().sink.seen {
+                    // `.` and `..`, which LOOKUP takes, would walk this
+                    // in circles.
+                    if entry.which != Which::Entry {
+                        continue;
+                    }
                     // Every entry has one, a link out of the export too.
                     let found = self
                         .fs
-                        .lookup(&dir, &checked_lookup(&entry.name))
+                        .lookup(&dir, &checked_lookup(&entry.name()))
                         .await
                         .unwrap();
-                    let name = path.join(&entry.name);
+                    let name = path.join(entry.name());
                     if found == *handle {
                         names.push(name.clone());
                     }
-                    if entry.file_type == FileType::Directory {
+                    let looked = entry.looked.unwrap().unwrap();
+                    assert_eq!(looked.handle, found, "{name:?}");
+                    if looked.attributes.ftype == FileType::Directory {
                         pending.push((found, name));
                     }
                 }
@@ -4015,14 +4114,11 @@ mod tests {
                         .map(|read| read.0)
                         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
                 ),
-                Op::Readdir => said(fs.readdir(dir, 0, 100).await.map(|(entries, eof)| {
-                    let mut names: Vec<String> = entries
-                        .iter()
-                        .map(|entry| format!("{} {:?}", entry.name, entry.file_type))
-                        .collect();
-                    names.sort();
-                    format!("{names:?}, the end: {eof}")
-                })),
+                Op::Readdir => said(
+                    collect::names(fs, dir)
+                        .await
+                        .map(|names| format!("{names:?}")),
+                ),
                 Op::Write => said(
                     fs.write(file, WriteAt::new(4, b"WRITTEN").unwrap())
                         .await
@@ -4313,6 +4409,9 @@ mod tests {
         fn parent(&self, dir: &Pinned) -> io::Result<Pinned> {
             self.0.parent(dir)
         }
+        fn is_root(&self, dir: &Pinned) -> bool {
+            self.0.is_root(dir)
+        }
         fn handle(&self, object: &Pinned) -> io::Result<FileHandle> {
             self.0.handle(object)
         }
@@ -4376,6 +4475,9 @@ mod tests {
         fn parent(&self, dir: &Pinned) -> io::Result<Pinned> {
             self.0.parent(dir)
         }
+        fn is_root(&self, dir: &Pinned) -> bool {
+            self.0.is_root(dir)
+        }
         fn handle(&self, object: &Pinned) -> io::Result<FileHandle> {
             self.0.handle(object)
         }
@@ -4431,7 +4533,7 @@ mod tests {
 /// catch-all, so an operation added to the backend is one this test does
 /// not compile without; a change that makes one hold more fails here.
 #[cfg(test)]
-mod descriptors_per_request {
+pub(crate) mod descriptors_per_request {
     use super::*;
     use crate::fsal::SetTime;
     use crate::fsal::faulty::{Op, operation_after};
@@ -4439,7 +4541,7 @@ mod descriptors_per_request {
 
     /// Lowers this process's soft descriptor limit so that exactly `free`
     /// more descriptors can be opened; the limit as it was.
-    fn leave_free(free: usize) -> libc::rlimit {
+    pub(crate) fn leave_free(free: usize) -> libc::rlimit {
         // SAFETY: F_GETFD only asks whether a descriptor is open.
         let is_open = |fd: i32| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
         let mut numbers = (0..).filter(|fd| !is_open(*fd));
@@ -4460,7 +4562,7 @@ mod descriptors_per_request {
         was
     }
 
-    fn restore(was: libc::rlimit) {
+    pub(crate) fn restore(was: libc::rlimit) {
         // SAFETY: the limit as it was.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &was) }, 0);
     }
@@ -4530,7 +4632,24 @@ mod descriptors_per_request {
                         .map(|read| read.0)?;
                 }
                 Op::Readdir => {
-                    fs.readdir(dir, 0, 100).await?;
+                    // Every entry looked at: the directory held, opened
+                    // to be read, and the entry held, three at once.
+                    let looked = looking(fs, dir).await?;
+                    anyhow::ensure!(
+                        looked.looks_failed == 0 && looked.sink.seen.len() > 2,
+                        "READDIR: {} looks failed of {} entries",
+                        looked.looks_failed,
+                        looked.sink.seen.len()
+                    );
+                    for entry in &looked.sink.seen {
+                        let given = matches!(entry.looked, Some(Ok(_)));
+                        anyhow::ensure!(
+                            given == (entry.which != Which::Parent),
+                            "READDIR: the look at {} gave {:?}",
+                            entry.name(),
+                            entry.looked
+                        );
+                    }
                 }
                 Op::Write => {
                     fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await?;
@@ -4632,6 +4751,66 @@ mod descriptors_per_request {
         assert_eq!(count() - before, DESCRIPTORS_PER_EXPORT);
         drop(fs);
         assert_eq!(count(), before);
+    }
+    }
+
+    /// The directory `dir` listed whole, every entry looked at.
+    async fn looking(
+        fs: &LocalFilesystem,
+        dir: &FileHandle,
+    ) -> Result<Listing<crate::fsal::listing::collect::Collector>> {
+        use crate::fsal::listing::collect::Collector;
+        crate::fsal::listing::list(fs, dir, DirCookie::START, Collector::looking(100)).await
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// A listing whose looks fail goes on, each entry given without what
+    /// the look was for, and says how many failed: with the two
+    /// descriptors a listing takes for the directory and none for an
+    /// entry, every look at an entry fails, and is counted; `.` needs
+    /// none, and `..` is not looked at. With a third, none fails. With
+    /// one, the directory cannot be read at all.
+    fn a_look_that_fails_is_counted_and_the_listing_goes_on(_alone) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let stage = Stage::new().await;
+            let with = |free: usize| {
+                let stage = &stage;
+                async move {
+                    let was = leave_free(free);
+                    let looked = looking(&stage.fs, &stage.dir).await;
+                    restore(was);
+                    looked
+                }
+            };
+            assert!(with(1).await.is_err());
+
+            let short = with(2).await.unwrap();
+            assert_eq!(short.ended, Ended::EndOfDirectory);
+            assert_eq!(short.sink.seen.len(), 6);
+            assert_eq!(short.looks_failed, 4);
+            for entry in &short.sink.seen {
+                let looked = entry.looked.as_ref().unwrap();
+                match entry.which {
+                    Which::Itself => assert!(looked.is_ok()),
+                    Which::Parent => assert!(matches!(looked, Err(NotLooked::Parent))),
+                    Which::Entry => {
+                        assert!(matches!(looked, Err(NotLooked::Failed(_))), "{looked:?}");
+                    }
+                }
+            }
+
+            let enough = with(3).await.unwrap();
+            assert_eq!(enough.looks_failed, 0);
+            let given = |entry: &crate::fsal::listing::collect::Seen| {
+                matches!(entry.looked, Some(Ok(_)))
+            };
+            assert_eq!(enough.sink.seen.iter().filter(|entry| given(entry)).count(), 5);
+        });
     }
     }
 

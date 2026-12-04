@@ -7,6 +7,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
+use crate::fsal::listing::{self, DirCookie, Ended};
 use crate::fsal::{EntryName, LookupName, NfsBackend, Requires};
 use crate::protocol::v3::nfs::{COOKIEVERFSIZE, NfsMessage, cookieverf3, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
@@ -77,11 +78,11 @@ pub async fn handle_readdirplus(
 
     // Read directory entries
     // Use dircount as the count parameter (RFC 1813 says dircount is for entry names)
-    let (entries, eof) = match filesystem
-        .readdir(&args.dir.0, args.cookie, args.dircount)
-        .await
-    {
-        Ok(result) => result,
+    let from = DirCookie::from_wire(args.cookie);
+    let counted = super::readdir::Counted::up_to(args.dircount);
+    let listed = listing::list(filesystem, &args.dir.0, from, counted);
+    let (entries, eof) = match listed.await {
+        Ok(listing) => (listing.sink.entries, listing.ended == Ended::EndOfDirectory),
         Err(e) => {
             warn!("READDIRPLUS failed: {}", e);
             let res_data = NfsMessage::create_readdirplus_error_response(nfsstat3::NFS3ERR_IO)?;
@@ -112,21 +113,18 @@ pub async fn handle_readdirplus(
     // For each entry: true + entryplus3 data
     // entryplus3 = fileid + name + cookie + post_op_attr + post_op_fh3
     // End of list: false
-    let mut cookie_counter = args.cookie;
-    for dir_entry in entries.iter() {
-        cookie_counter += 1;
-
+    for (fileid, entry_name, next) in &entries {
         // Boolean discriminator: true = entry follows
         true.pack(&mut buf)?;
 
         // Serialize entryplus3 fields
-        let fileid = dir_entry.fileid;
         fileid.pack(&mut buf)?;
 
-        let name = crate::protocol::v3::nfs::filename3(dir_entry.name.clone());
+        let name = crate::protocol::v3::nfs::filename3(entry_name.clone());
         name.pack(&mut buf)?;
 
-        cookie_counter.pack(&mut buf)?;
+        // The position after the entry, as the backend gave it.
+        next.to_wire().pack(&mut buf)?;
 
         if !with_handles {
             false.pack(&mut buf)?; // post_op_attr: no attributes
@@ -142,7 +140,7 @@ pub async fn handle_readdirplus(
         // names would refuse can only have been put there from outside
         // the server; it is listed, with no attributes and no handle, as
         // an entry whose lookup fails is.
-        let found = match EntryName::new(&dir_entry.name) {
+        let found = match EntryName::new(entry_name) {
             Ok(name) => {
                 let entry = LookupName::Entry(name);
                 filesystem.lookup(&args.dir.0, &entry).await
@@ -168,7 +166,7 @@ pub async fn handle_readdirplus(
                         // Failed to get attributes - return empty post_op_attr and post_op_fh3
                         warn!(
                             "READDIRPLUS: failed to get attributes for {}: {}",
-                            dir_entry.name, e
+                            entry_name, e
                         );
                         false.pack(&mut buf)?; // post_op_attr: no attributes
                         false.pack(&mut buf)?; // post_op_fh3: no handle
@@ -177,7 +175,7 @@ pub async fn handle_readdirplus(
             }
             Err(e) => {
                 // Failed to lookup - return empty post_op_attr and post_op_fh3
-                warn!("READDIRPLUS: failed to lookup {}: {}", dir_entry.name, e);
+                warn!("READDIRPLUS: failed to lookup {}: {}", entry_name, e);
                 false.pack(&mut buf)?; // post_op_attr: no attributes
                 false.pack(&mut buf)?; // post_op_fh3: no handle
             }

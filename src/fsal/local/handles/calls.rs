@@ -24,12 +24,12 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, SystemTime};
 
-use rustix::fs::{AtFlags, Dev, Dir, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
+use rustix::fs::{AtFlags, Dev, Gid, Mode, OFlags, RawDir, SeekFrom, Timespec, Timestamps, Uid};
 
 use super::{HOLD, HandleScheme, ObjectId, Pinned, Reached, as_caller, ftype_of, proc_fd};
 use crate::fsal::durable::{Canary, Synced, WriteVerifier};
 use crate::fsal::name::EntryName;
-use crate::fsal::{Caller, DirEntry, FileType, FsStats, Requires, SetTime};
+use crate::fsal::{Caller, FileType, FsStats, Requires, SetTime};
 
 pub(in crate::fsal::local) use super::proc_fd::Access;
 
@@ -401,81 +401,181 @@ pub(in crate::fsal::local) fn link(
     Ok(())
 }
 
-/// Up to `count` entries of the directory `dir`, starting after the first
-/// `cookie` of them, and whether that reaches the end of the directory.
+// Reading a directory
+//
+// A directory is read with `getdents64(2)` from a position `lseek(2)` put
+// it at, through a descriptor opened for the one listing: what Linux nfsd
+// does (fs/nfsd/vfs.c, `nfsd_readdir`: `nfsd_open`, `vfs_llseek`,
+// `iterate_dir`, close). The position after each entry is the `d_off` the
+// kernel gives with it (fs/readdir.c, `filldir64`: each entry is given
+// the position of the one after it, the last one the position the
+// directory is left at), so a listing is taken up after any entry it gave,
+// by that entry's own position, and nothing is counted. What a position
+// is made of, and what it promises, is each filesystem's
+// (`crate::fsal::listing` says it for the four the server exports).
+//
+// The descriptor is not kept between listings. Kept, it would save four
+// of the seven or so calls a listing makes and none of those made for
+// each entry; a position belongs to the open directory, so a kept one
+// would serve one listing at a time; and every one kept would have to be
+// reserved (`crate::startup`). nfsd keeps none either: its cache of open
+// files takes regular files (fs/nfsd/filecache.c).
+
+/// The fewest bytes one read of a directory asks the kernel for: room for
+/// the longest entry there is (a name of 255 bytes; `getdents64` answers
+/// `EINVAL` to a buffer the next entry does not fit) and a few more.
+const READ_LEAST: usize = 1024;
+
+/// The most bytes one read of a directory asks for, and so the most a
+/// listing holds of the directory at once.
+const READ_MOST: usize = 64 * 1024;
+
+/// One entry of a directory, as the kernel read it out: its name, the
+/// number the directory has for it (`d_ino`) and the position after it
+/// (`d_off`). Only [`list`] makes one, from what the directory holds: so
+/// its name is one name of that directory, whatever its bytes are.
+pub(in crate::fsal::local) struct Listed<'a> {
+    name: &'a CStr,
+    pub(in crate::fsal::local) ino: u64,
+    pub(in crate::fsal::local) next: u64,
+}
+
+impl Listed<'_> {
+    /// The name, as the directory has it, which need not be UTF-8.
+    pub(in crate::fsal::local) fn name(&self) -> &[u8] {
+        self.name.to_bytes()
+    }
+
+    /// The entry of `dir` this is, held itself, a link as the link it is:
+    /// as [`hold`] holds an entry by a name a client gave. `.` and `..`
+    /// are no entries, and are refused (`InvalidInput`): the directory is
+    /// held already, and the way to its parent is the scheme's.
+    pub(in crate::fsal::local) fn hold(&self, dir: &Pinned) -> io::Result<Reached> {
+        if matches!(self.name(), b"." | b"..") {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let fd = rustix::fs::openat(dir.fd(), self.name, HOLD, Mode::empty())?;
+        Ok(Reached(fd))
+    }
+}
+
+/// Who a listing is read out to.
+pub(in crate::fsal::local) trait Reader {
+    /// About how many bytes of entries it has room for: what the next
+    /// read of the directory asks for, between [`READ_LEAST`] and
+    /// [`READ_MOST`].
+    fn room(&self) -> usize;
+
+    /// The next entry; `false` when it is not taken, which ends the
+    /// listing before it.
+    fn entry(&mut self, entry: &Listed<'_>) -> bool;
+}
+
+/// How a listing ended, and what it asked of the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::fsal::local) struct Listing {
+    /// Whether the directory ended: every entry after the position was
+    /// taken, and a read after the last one gave nothing.
+    pub(in crate::fsal::local) ended: bool,
+    /// How many times the directory was read (`getdents64`).
+    pub(in crate::fsal::local) reads: usize,
+    /// The bytes those reads asked for, all together: the most the
+    /// listing can have read of the directory.
+    pub(in crate::fsal::local) asked: usize,
+}
+
+/// Why a directory was not listed.
+#[derive(Debug)]
+pub(in crate::fsal::local) enum Unlisted {
+    /// The kernel refuses to seek to the position (`EINVAL`: one past the
+    /// largest `off_t`, or past what the filesystem takes).
+    Position,
+    /// Any other failure: `ENOENT` for a directory removed since it was
+    /// held (fs/readdir.c, `iterate_dir`: `IS_DEADDIR`).
+    Os(io::Error),
+}
+
+/// Read the directory `dir` out to `reader`, from the position `from` (0:
+/// its start), until `reader` takes no more or the directory ends.
 ///
-/// The directory held is opened through its descriptor to be read: the
-/// one descriptor a listing takes. Each entry is described as it is
-/// itself, a link as a link, by `fstatat(2)` relative to the directory,
-/// which takes no descriptor of its own.
+/// `dir` is opened through its own descriptor to be read: with the entry
+/// a look holds, the three descriptors a listing has at most. `.` and
+/// `..` are read out with the rest, where the directory has them.
 pub(in crate::fsal::local) fn list(
     dir: &Pinned,
-    cookie: u64,
-    count: u32,
-) -> io::Result<(Vec<DirEntry>, bool)> {
-    let fd = std::os::fd::OwnedFd::from(open_itself(dir)?);
-    let mut entries = Vec::new();
-    let mut index: u64 = 0;
-    for entry in Dir::new(fd)? {
-        let entry = entry?;
-        // The directory itself and its parent are no entries to list.
-        let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b"..") {
-            continue;
-        }
-
-        // Skip the entries already listed: the cookie of an entry is its
-        // place in the listing, counted from one.
-        index += 1;
-        if index <= cookie {
-            continue;
-        }
-
-        // An entry taken away since the directory was read is not listed.
-        let Some(described) = describe(dir, name)? else {
-            continue;
-        };
-        entries.push(described);
-
-        // Check if we've reached the requested count
-        if entries.len() >= count as usize {
-            return Ok((entries, false)); // Not EOF, more entries available
+    from: u64,
+    reader: &mut dyn Reader,
+) -> Result<Listing, Unlisted> {
+    let file = open_itself(dir).map_err(Unlisted::Os)?;
+    if from != 0 {
+        match rustix::fs::seek(&file, SeekFrom::Start(from)) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INVAL) => return Err(Unlisted::Position),
+            Err(error) => return Err(Unlisted::Os(error.into())),
         }
     }
-    Ok((entries, true)) // EOF reached
+    let most = reader.room().clamp(READ_LEAST, READ_MOST);
+    let mut space: Vec<u8> = Vec::with_capacity(most);
+    let mut listing = Listing {
+        ended: false,
+        reads: 0,
+        asked: 0,
+    };
+    loop {
+        let space = space.spare_capacity_mut();
+        let ask = reader.room().clamp(READ_LEAST, most).min(space.len());
+        let (space, _) = space.split_at_mut(ask);
+        let mut entries = RawDir::new(&file, space);
+        listing.reads += 1;
+        listing.asked += ask;
+        // The first entry asked for reads the directory (`getdents64`);
+        // those after are what that read holds, and none is asked for
+        // once it is spent: the next read is sized anew.
+        loop {
+            let entry = match entries.next() {
+                None => {
+                    listing.ended = true;
+                    return Ok(listing);
+                }
+                Some(Err(error)) => return Err(Unlisted::Os(error.into())),
+                Some(Ok(entry)) => entry,
+            };
+            let listed = Listed {
+                name: entry.file_name(),
+                ino: entry.ino(),
+                next: entry.next_entry_cookie(),
+            };
+            if !reader.entry(&listed) {
+                return Ok(listing);
+            }
+            if entries.is_buffer_empty() {
+                break;
+            }
+        }
+    }
 }
 
-/// The entry `name` of `dir` as a listing gives it, itself (a link as a
-/// link), by `fstatat(2)` relative to the directory, which takes no
-/// descriptor; `None` when there is no such entry by now. The name is as
-/// the directory has it, which need not be UTF-8: it comes from the
-/// directory, not from a client.
-fn describe(dir: &Pinned, name: &CStr) -> io::Result<Option<DirEntry>> {
-    match rustix::fs::statat(dir.fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => Ok(Some(DirEntry {
-            fileid: stat.st_ino,
-            name: name.to_string_lossy().into_owned(),
-            file_type: ftype_of_mode(stat.st_mode),
-        })),
-        Err(rustix::io::Errno::NOENT) => Ok(None),
-        Err(error) => Err(error.into()),
+/// For tests: the names of the entries of `dir`, `.` and `..` left out,
+/// sorted.
+#[cfg(test)]
+pub(in crate::fsal::local) fn names(dir: &Pinned) -> Vec<String> {
+    struct Names(Vec<String>);
+    impl Reader for Names {
+        fn room(&self) -> usize {
+            READ_MOST
+        }
+        fn entry(&mut self, entry: &Listed<'_>) -> bool {
+            if !matches!(entry.name(), b"." | b"..") {
+                self.0
+                    .push(String::from_utf8_lossy(entry.name()).into_owned());
+            }
+            true
+        }
     }
-}
-
-/// The FSAL's file type for the `st_mode` of a `stat(2)`, as [`ftype_of`]
-/// maps the standard library's: what it does not know is a regular file.
-fn ftype_of_mode(mode: u32) -> FileType {
-    use rustix::fs::FileType as Raw;
-    match Raw::from_raw_mode(mode) {
-        Raw::Directory => FileType::Directory,
-        Raw::RegularFile => FileType::RegularFile,
-        Raw::Symlink => FileType::SymbolicLink,
-        Raw::Fifo => FileType::NamedPipe,
-        Raw::CharacterDevice => FileType::CharDevice,
-        Raw::BlockDevice => FileType::BlockDevice,
-        Raw::Socket => FileType::Socket,
-        Raw::Unknown => FileType::RegularFile,
-    }
+    let mut names = Names(Vec::new());
+    assert!(list(dir, 0, &mut names).unwrap().ended);
+    names.0.sort();
+    names.0
 }
 
 /// The text stored in the symbolic link `link` holds: `readlinkat(2)`
@@ -998,33 +1098,242 @@ mod tests {
         }
     }
 
-    /// A listing describes each entry as it is itself: a link as a link,
-    /// with its own number.
+    /// A reader that takes up to `take` entries.
+    struct Take {
+        take: usize,
+        /// Name, number and position after, of each entry taken.
+        got: Vec<(Vec<u8>, u64, u64)>,
+    }
+
+    impl Take {
+        fn of(take: usize) -> Self {
+            Self {
+                take,
+                got: Vec::new(),
+            }
+        }
+    }
+
+    impl Reader for Take {
+        fn room(&self) -> usize {
+            READ_MOST
+        }
+
+        fn entry(&mut self, entry: &Listed<'_>) -> bool {
+            if self.got.len() >= self.take {
+                return false;
+            }
+            self.got
+                .push((entry.name().to_vec(), entry.ino, entry.next));
+            true
+        }
+    }
+
+    /// A directory is read out whole: `.` and `..` with the rest, each
+    /// entry with the number of the entry itself (a link's own, not what
+    /// it points at) and a position after it that no other entry has.
     #[test]
-    fn a_listing_describes_each_entry_itself() {
+    fn a_directory_is_read_out_with_its_numbers_and_positions() {
         let tree = tree();
         let dir = root_held(&tree);
-        let (entries, end) = list(&dir, 0, 100).unwrap();
-        assert!(end);
-        let kind = |entry: &str| {
-            entries
-                .iter()
-                .find(|listed| listed.name == entry)
-                .map(|listed| (listed.file_type, listed.fileid))
-        };
-        for (entry, wanted) in [
-            ("file", FileType::RegularFile),
-            ("dir", FileType::Directory),
-            ("to-file", FileType::SymbolicLink),
-            ("to-dir", FileType::SymbolicLink),
-            ("dangling", FileType::SymbolicLink),
-        ] {
-            let ino = std::fs::symlink_metadata(tree.path().join(entry))
-                .unwrap()
-                .ino();
-            assert_eq!(kind(entry), Some((wanted, ino)), "{entry}");
+        let mut all = Take::of(100);
+        let listing = list(&dir, 0, &mut all).unwrap();
+        // One read that gave the seven, and one that gave nothing.
+        assert_eq!(
+            listing,
+            Listing {
+                ended: true,
+                reads: 2,
+                asked: 2 * READ_MOST
+            }
+        );
+        let name = |(name, _, _): &(Vec<u8>, u64, u64)| String::from_utf8(name.clone()).unwrap();
+        let mut names: Vec<String> = all.got.iter().map(name).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [".", "..", "dangling", "dir", "file", "to-dir", "to-file"]
+        );
+        for entry in &all.got {
+            let name = name(entry);
+            let held = std::fs::symlink_metadata(tree.path().join(&name)).unwrap();
+            assert_eq!(entry.1, held.ino(), "{name}");
+            assert_ne!(entry.2, 0, "{name}");
         }
-        assert_eq!(entries.len(), 5);
+        let mut positions: Vec<u64> = all.got.iter().map(|(_, _, next)| *next).collect();
+        positions.sort_unstable();
+        positions.dedup();
+        assert_eq!(positions.len(), 7);
+    }
+
+    /// A listing that ended after any entry is taken up at that entry's
+    /// position with exactly the entries that followed it, and one that
+    /// took the last entry is not at the end until a read gives nothing.
+    #[test]
+    fn a_listing_is_taken_up_after_any_entry() {
+        let tree = tree();
+        let dir = root_held(&tree);
+        let mut all = Take::of(100);
+        list(&dir, 0, &mut all).unwrap();
+        for taken in 1..=all.got.len() {
+            let mut first = Take::of(taken);
+            let listing = list(&dir, 0, &mut first).unwrap();
+            assert_eq!(first.got, all.got[..taken], "{taken}");
+            // With an entry left the directory has not ended; with none
+            // it has, once a second read gave nothing.
+            let more = taken < all.got.len();
+            assert_eq!(listing.ended, !more, "{taken}");
+            assert_eq!(listing.reads, if more { 1 } else { 2 }, "{taken}");
+            let mut rest = Take::of(100);
+            let listing = list(&dir, first.got[taken - 1].2, &mut rest).unwrap();
+            assert_eq!(rest.got, all.got[taken..], "{taken}");
+            assert!(listing.ended, "{taken}");
+        }
+        // Nothing taken: nothing is at an end.
+        let mut none = Take::of(0);
+        let listing = list(&dir, 0, &mut none).unwrap();
+        assert!(!listing.ended);
+        assert!(none.got.is_empty());
+    }
+
+    /// A position the kernel will not seek to is told as that, and
+    /// nothing is read; a directory removed since it was held is not
+    /// found.
+    #[test]
+    fn a_position_the_kernel_refuses_is_refused() {
+        let tree = tree();
+        let dir = root_held(&tree);
+        for position in [u64::MAX, 1 << 63] {
+            let mut all = Take::of(100);
+            let refused = list(&dir, position, &mut all);
+            assert!(matches!(refused, Err(Unlisted::Position)), "{refused:?}");
+            assert!(all.got.is_empty());
+        }
+        let gone = tree.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        let held = Pinned::open_for_test(&gone, crate::fsal::Requires::Directory).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let failed = list(&held, 0, &mut Take::of(100));
+        assert!(
+            matches!(&failed, Err(Unlisted::Os(error)) if error.kind() == io::ErrorKind::NotFound),
+            "{failed:?}"
+        );
+    }
+
+    /// The directory is read as far ahead as the reader says it has room
+    /// for, never less than one entry needs nor more than a listing may
+    /// hold, and each read is sized anew: a reader with little room is
+    /// read little ahead, whatever the directory holds.
+    #[test]
+    fn a_directory_is_read_no_further_ahead_than_the_reader_has_room() {
+        struct Sized {
+            /// The room to say, by how many entries were taken so far.
+            room: fn(usize) -> usize,
+            take: usize,
+            taken: usize,
+        }
+        impl Reader for Sized {
+            fn room(&self) -> usize {
+                (self.room)(self.taken)
+            }
+            fn entry(&mut self, _: &Listed<'_>) -> bool {
+                if self.taken >= self.take {
+                    return false;
+                }
+                self.taken += 1;
+                true
+            }
+        }
+        let tree = TempDir::new().unwrap();
+        for at in 0..3000 {
+            std::fs::write(tree.path().join(format!("entry-{at:04}")), b"").unwrap();
+        }
+        let dir = root_held(&tree);
+        let read = |room: fn(usize) -> usize, take: usize| {
+            let mut reader = Sized {
+                room,
+                take,
+                taken: 0,
+            };
+            let listing = list(&dir, 0, &mut reader).unwrap();
+            assert_eq!(reader.taken, take.min(3002));
+            assert_eq!(listing.ended, take >= 3002);
+            listing
+        };
+        // No room said: the least, which the longest name fits.
+        let least = read(|_| 0, 1);
+        assert_eq!((least.reads, least.asked), (1, READ_LEAST));
+        // All the room there is: the most, and no more.
+        let most = read(|_| usize::MAX, 1);
+        assert_eq!((most.reads, most.asked), (1, READ_MOST));
+        // Room for about a hundred entries.
+        let some = read(|_| 3200, 1);
+        assert_eq!((some.reads, some.asked), (1, 3200));
+        // The least again for every read: a hundred entries, each some 32
+        // bytes of what the kernel gives, take a few reads of it.
+        let small = read(|_| 0, 100);
+        assert!((3..=6).contains(&small.reads), "{small:?}");
+        assert_eq!(small.asked, small.reads * READ_LEAST);
+        // Room that shrinks is followed down ...
+        let shrinking = read(|taken| if taken == 0 { 4096 } else { 0 }, 300);
+        assert!((4..=12).contains(&shrinking.reads), "{shrinking:?}");
+        assert_eq!(shrinking.asked, 4096 + (shrinking.reads - 1) * READ_LEAST);
+        // ... and room that grows is not followed past the first read's:
+        // that is all the listing has to read into.
+        let growing = read(|taken| if taken == 0 { 2000 } else { usize::MAX }, 300);
+        assert!(growing.reads >= 2, "{growing:?}");
+        assert_eq!(growing.asked, growing.reads * 2000);
+        // The whole directory: two reads of the most hold it, and a third
+        // finds its end.
+        let whole = read(|_| usize::MAX, 4000);
+        assert_eq!((whole.reads, whole.asked), (3, 3 * READ_MOST));
+    }
+
+    /// An entry read out is held as itself, by its name as the directory
+    /// has it, UTF-8 or not: a link as the link. `.` and `..` are no
+    /// entries to hold.
+    #[test]
+    fn a_listed_entry_is_held_as_itself() {
+        use std::os::unix::ffi::OsStrExt;
+        struct Hold<'a> {
+            dir: &'a Pinned,
+            held: Vec<(Vec<u8>, io::Result<fs::Metadata>)>,
+        }
+        impl Reader for Hold<'_> {
+            fn room(&self) -> usize {
+                READ_MOST
+            }
+            fn entry(&mut self, entry: &Listed<'_>) -> bool {
+                let held = entry
+                    .hold(self.dir)
+                    .and_then(|Reached(fd)| fs::File::from(fd).metadata());
+                self.held.push((entry.name().to_vec(), held));
+                true
+            }
+        }
+        let tree = tree();
+        let odd: &[u8] = b"not-\xff-utf8";
+        std::fs::write(tree.path().join(std::ffi::OsStr::from_bytes(odd)), b"").unwrap();
+        let dir = root_held(&tree);
+        let mut hold = Hold {
+            dir: &dir,
+            held: Vec::new(),
+        };
+        list(&dir, 0, &mut hold).unwrap();
+        assert_eq!(hold.held.len(), 8);
+        assert!(hold.held.iter().any(|(name, _)| name == odd));
+        for (name, held) in hold.held {
+            let shown = String::from_utf8_lossy(&name).into_owned();
+            if matches!(name.as_slice(), b"." | b"..") {
+                assert_eq!(held.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+                continue;
+            }
+            let path = tree.path().join(std::ffi::OsStr::from_bytes(&name));
+            let own = std::fs::symlink_metadata(path).unwrap();
+            let held = held.unwrap();
+            assert_eq!(held.ino(), own.ino(), "{shown}");
+            assert_eq!(held.file_type(), own.file_type(), "{shown}");
+        }
     }
 
     /// What `fstatvfs` gave, with `frsize`, `bsize` and the counts.
@@ -1140,38 +1449,5 @@ mod tests {
         let file = open_regular(&held, Access::Write).unwrap();
         file.set_len(5).unwrap();
         assert_eq!(std::fs::read(t.join("file")).unwrap(), b"conte");
-    }
-
-    /// An entry is described as itself; one that is gone by now is no
-    /// entry, and no failure of the listing it was in.
-    #[test]
-    fn an_entry_gone_since_the_listing_is_left_out() {
-        let tree = tree();
-        let dir = root_held(&tree);
-        let link = describe(&dir, c"to-dir").unwrap().unwrap();
-        assert_eq!(link.file_type, FileType::SymbolicLink);
-        assert_eq!(link.name, "to-dir");
-        assert!(describe(&dir, c"gone").unwrap().is_none());
-        let error = describe(&dir, c"file/below").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
-    }
-
-    /// Every kind of `st_mode` maps as `ftype_of` maps the standard
-    /// library's.
-    #[test]
-    fn a_raw_mode_maps_as_a_file_type_does() {
-        let modes = [
-            (0o040755, FileType::Directory),
-            (0o100644, FileType::RegularFile),
-            (0o120777, FileType::SymbolicLink),
-            (0o010644, FileType::NamedPipe),
-            (0o020644, FileType::CharDevice),
-            (0o060644, FileType::BlockDevice),
-            (0o140755, FileType::Socket),
-            (0o000644, FileType::RegularFile),
-        ];
-        for (mode, wanted) in modes {
-            assert_eq!(ftype_of_mode(mode), wanted, "{mode:o}");
-        }
     }
 }
