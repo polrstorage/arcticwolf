@@ -956,6 +956,17 @@ pub(crate) mod record {
     /// Whether the record is switched off ([`quiet`]).
     static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+    /// How many syncs have worked in this process ([`syncs_made`]).
+    static SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// How many syncs have worked in this process, of any object, counted
+    /// whether or not the record is switched off: for what measures how
+    /// many syncs its requests take (`crate::measure`), which runs in a
+    /// process of its own. One atomic add a sync.
+    pub(crate) fn syncs_made() -> u64 {
+        SYNCS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// From now on, in this process, nothing is recorded and no sync is
     /// made to fail: no object is asked for its identity, which is a
     /// `statx(2)` for each change and two for each sync. For what
@@ -982,6 +993,7 @@ pub(crate) mod record {
 
     /// Note a sync of `file` that worked.
     pub(super) fn synced(file: &fs::File, how: How) {
+        SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(id) = identity(file) {
             push(id, Event::Synced(how));
         }
