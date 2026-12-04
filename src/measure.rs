@@ -17,8 +17,8 @@
 //!   4 KiB, each many times over: the time one takes;
 //! - a directory of 100,000 entries, on a filesystem of its own, listed
 //!   whole by READDIR and by READDIRPLUS, in replies of 8 KiB and of the
-//!   most a reply may be (`crate::limits::MAX_DIR_REPLY`): the replies
-//!   it takes and the time of them all,
+//!   most a reply may be (`crate::limits::MAX_DIR_REPLY`, which FSINFO
+//!   says as `dtpref`): the replies it takes and the time of them all,
 //!   each request sent from the cookie the one before ended with, as a
 //!   client lists.
 //!
