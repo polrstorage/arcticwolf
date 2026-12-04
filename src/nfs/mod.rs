@@ -7,6 +7,7 @@ mod access;
 mod access_check;
 mod commit;
 mod create;
+mod dir_reply;
 pub mod dispatcher;
 mod error;
 mod fsinfo;
