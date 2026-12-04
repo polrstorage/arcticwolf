@@ -1343,6 +1343,15 @@ fn not_looked(error: io::Error) -> NotLooked {
 /// It is a thread that may wait for a disk (`durable::waiting`): where
 /// the syncs of a change are made, and where a file kept open is let go,
 /// synced first when it has to be.
+///
+/// `work` runs to its end whether or not its request still waits for the
+/// answer: a request that goes away (its future dropped, as when its
+/// connection closes) drops the handle of the task, which leaves the
+/// task where it is, and one that has started cannot be stopped
+/// (`tokio::task::spawn_blocking`, 1.52: "cannot be aborted", and the
+/// runtime waits for those started as it shuts down). So a change begun
+/// is made and synced, and a sync of a file that other requests wait for
+/// ends and answers them (`handles::open_files`, `Turns`).
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(move || durable::waiting(work))
         .await
@@ -2025,6 +2034,149 @@ mod tests {
             0,
             "nothing is left"
         );
+    }
+
+    /// Which of two requests that share a sync of their file goes away
+    /// while it is being made.
+    #[derive(Clone, Copy, Debug)]
+    enum Dropped {
+        TheOneSyncing,
+        TheOneWaiting,
+        Both,
+    }
+
+    /// `found`, asked again and again until it is something, and not for
+    /// ever: the tasks and the blocking pool go on meanwhile.
+    async fn within_a_while<T>(mut found: impl FnMut() -> Option<T>) -> T {
+        let waited = std::time::Instant::now();
+        loop {
+            if let Some(found) = found() {
+                return found;
+            }
+            assert!(waited.elapsed() < std::time::Duration::from_secs(20));
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Two WRITEs asked to be stable whose data went in while their file
+    /// was being synced share the next sync, which the blocking pool's
+    /// thread of one of them makes. `dropped` of the two requests go away
+    /// while it is being made: their futures are dropped, as a
+    /// connection that closes drops what it was serving.
+    async fn requests_dropped_while_their_file_is_synced(dropped: Dropped) {
+        use crate::fsal::durable::record;
+        use std::sync::{Mutex, mpsc};
+        let a_while = std::time::Duration::from_secs(20);
+        let export = TempDir::new().unwrap();
+        let path = export.path().join("file");
+        std::fs::write(&path, [b'.'; 24]).unwrap();
+        let fs = LocalFilesystem::new(export.path(), 1, crate::fsal::HandleKey::for_test());
+        let fs = Arc::new(fs.unwrap());
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        let regular = crate::fsal::Requires::RegularFile;
+        let object = handles::Pinned::open_for_test(&path, regular).unwrap().id();
+        let (id, mark) = (record::at(&path), record::mark());
+
+        // The thread each WRITE's data goes in on, in the order they go
+        // in; and each sync held inside, its `fsync` answered and nobody
+        // answered yet, until it is let go on.
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&threads);
+        fs.export
+            .after_each_write(move || noted.lock().unwrap().push(std::thread::current().id()));
+        let (is_inside, inside) = mpsc::channel();
+        let (go_on, gone_on) = mpsc::channel::<()>();
+        let gone_on = Mutex::new(gone_on);
+        fs.export.in_each_sync(move || {
+            if is_inside.send(std::thread::current().id()).is_ok() {
+                let _ = gone_on.lock().unwrap().recv_timeout(a_while);
+            }
+        });
+        let write = |data: &'static [u8], offset: u64| {
+            let (fs, file) = (Arc::clone(&fs), file.clone());
+            tokio::spawn(async move { fs.write(&file, WriteAt::new(offset, data).unwrap()).await })
+        };
+        let waiting = |so_many: usize| {
+            let waiting = fs.open_files.waiting_for_the_next_sync(object);
+            (waiting == Some(so_many)).then_some(())
+        };
+
+        let first = write(b"first---", 0);
+        within_a_while(|| inside.try_recv().ok()).await;
+        let second = write(b"second--", 8);
+        within_a_while(|| waiting(1)).await;
+        let third = write(b"third---", 16);
+        within_a_while(|| waiting(2)).await;
+        go_on.send(()).unwrap();
+        let answered = tokio::time::timeout(a_while, first).await;
+        let written = answered.unwrap().unwrap().unwrap();
+        assert_eq!(written.committed(), Stability::FileSync);
+
+        // The sync of the two is being made, on the thread of one.
+        let syncing = within_a_while(|| inside.try_recv().ok()).await;
+        let threads = threads.lock().unwrap().clone();
+        assert_eq!(threads.len(), 3);
+        assert!(syncing == threads[1] || syncing == threads[2]);
+        let (the_one_syncing, the_one_waiting) = if syncing == threads[1] {
+            (second, third)
+        } else {
+            (third, second)
+        };
+        let (gone, left) = match dropped {
+            Dropped::TheOneSyncing => (vec![the_one_syncing], vec![the_one_waiting]),
+            Dropped::TheOneWaiting => (vec![the_one_waiting], vec![the_one_syncing]),
+            Dropped::Both => (vec![the_one_syncing, the_one_waiting], vec![]),
+        };
+        for request in gone {
+            request.abort();
+            let ended = tokio::time::timeout(a_while, request).await.unwrap();
+            assert!(ended.unwrap_err().is_cancelled(), "{dropped:?}");
+        }
+        go_on.send(()).unwrap();
+        for request in left {
+            let answered = tokio::time::timeout(a_while, request).await;
+            let written = answered.expect("answered").unwrap().unwrap();
+            assert_eq!(written.committed(), Stability::FileSync, "{dropped:?}");
+        }
+
+        // The sync ended, whoever was left to answer: the next WRITE is
+        // served, by a sync of its own, and nobody waits for one.
+        fs.export.in_each_sync(|| {});
+        let after = tokio::time::timeout(a_while, write(b"after---", 0)).await;
+        let written = after.expect("served").unwrap().unwrap();
+        assert_eq!(written.committed(), Stability::FileSync, "{dropped:?}");
+        assert_eq!(
+            fs.open_files.waiting_for_the_next_sync(object),
+            Some(0),
+            "{dropped:?}"
+        );
+        assert_eq!(fs.open_files.unsynced(object), Some(false), "{dropped:?}");
+        let syncs = record::synced_on(mark, &[id]).len();
+        assert_eq!(
+            syncs, 3,
+            "{dropped:?}: the first's, the one shared, the last"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"after---second--third---");
+    }
+
+    /// A request that goes away while its file is synced takes nobody's
+    /// answer with it, and leaves nobody waiting: the sync it had
+    /// started goes on to its end on the blocking pool, the request that
+    /// shared it is answered FILE_SYNC, the data of both is synced, and
+    /// the next WRITE is served. Whether the one that goes is the one
+    /// whose thread makes the sync, the one that waits for it, or both.
+    #[tokio::test]
+    async fn a_request_dropped_while_its_file_is_synced_takes_no_answer_with_it() {
+        for dropped in [
+            Dropped::TheOneSyncing,
+            Dropped::TheOneWaiting,
+            Dropped::Both,
+        ] {
+            requests_dropped_while_their_file_is_synced(dropped).await;
+        }
     }
 
     /// The sweep runs as a task for as long as the server does, each

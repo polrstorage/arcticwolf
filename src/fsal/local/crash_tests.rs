@@ -1223,6 +1223,177 @@ fn a_stable_write_is_not_answered_from_a_sync_another_was_told_the_failure_of() 
 }
 }
 
+/// The device under the WRITEs that one sync covers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Device {
+    /// Alive until they are answered; then the power is cut.
+    Alive,
+    /// Failing every write from when their data is in the file, before
+    /// the sync that covers them starts.
+    DeadBeforeTheirSync,
+}
+
+/// `found`, asked again and again until it is something, the requests
+/// going on meanwhile; not for ever.
+async fn before_long<T>(mut found: impl FnMut() -> Option<T>) -> T {
+    let waited = std::time::Instant::now();
+    loop {
+        if let Some(found) = found() {
+            return found;
+        }
+        assert!(waited.elapsed() < std::time::Duration::from_secs(60));
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// Three WRITEs of a megabyte each to one file, each asked to be stable.
+/// The sync of the first is being made when the data of the two others
+/// goes in, so they wait for it to end, and one sync, which the request of
+/// one of them makes, covers both (`handles::open_files`, "One sync for
+/// those who wait"): two syncs for three WRITEs. Then the power is cut.
+/// The megabyte of every WRITE answered FILE_SYNC is there after the cut,
+/// that of the request that made the sync and that of the one that only
+/// waited for it. With the device dead from before that sync, each WRITE
+/// is to fail, or its data to be there. What is not so.
+fn covered_by_a_sync_another_started(kind: &'static str, device: Device) -> Vec<String> {
+    use crate::fsal::durable::record;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    let base = tempfile::TempDir::with_prefix("crash-").unwrap();
+    let mut volume = Flakey::make(kind, base.path(), kind);
+    let export = volume.at.join("export");
+    fs::create_dir(&export).unwrap();
+    let path = export.join("a");
+    fs::write(&path, vec![b'o'; 3 * MEGABYTE]).unwrap();
+    volume.settle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut wrong = Vec::new();
+    let (fs, answers, syncs) = runtime.block_on(async {
+        let fs = Arc::new(LocalFilesystem::new(&export, 1, HandleKey::for_test()).unwrap());
+        let a = handle(&fs, "a").await;
+        let regular = crate::fsal::Requires::RegularFile;
+        let held = super::handles::Pinned::open_for_test(&path, regular).unwrap();
+        let (object, id) = (held.id(), record::at(&path));
+        drop(held);
+        volume.settle();
+        let mark = record::mark();
+        // The first sync of the file is held inside, its `fsync` answered
+        // and nobody answered yet, until it is let go on.
+        let (is_inside, inside) = mpsc::channel::<()>();
+        let (go_on, gone_on) = mpsc::channel::<()>();
+        let (gone_on, first_sync) = (Mutex::new(gone_on), AtomicBool::new(true));
+        fs.export.in_each_sync(move || {
+            if first_sync.swap(false, Ordering::SeqCst) {
+                let _ = is_inside.send(());
+                let _ = gone_on
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(60));
+            }
+        });
+        let write = |byte: u8, megabyte: usize| {
+            let (fs, a) = (Arc::clone(&fs), a.clone());
+            tokio::spawn(async move {
+                let data = vec![byte; MEGABYTE];
+                let at = WriteAt::new((megabyte * MEGABYTE) as u64, &data).unwrap();
+                fs.write(&a, at).await
+            })
+        };
+        // What the test waits on is that the data of all three is in the
+        // file, which says nothing of who covers whom. The two are then
+        // given a moment to be waiting for the next sync, which is the
+        // schedule this test is for (two syncs for three WRITEs, looked
+        // at below). If they are not by then, because a sync answers
+        // whom it should not, the test goes on to the power cut all the
+        // same, and to what the cut leaves of what was answered.
+        let gone_in = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&gone_in);
+        fs.export.after_each_write(move || {
+            counting.fetch_add(1, Ordering::SeqCst);
+        });
+        let first = write(b'1', 0);
+        before_long(|| inside.try_recv().ok()).await;
+        let others = [write(b'2', 1), write(b'3', 2)];
+        before_long(|| (gone_in.load(Ordering::SeqCst) == 3).then_some(())).await;
+        let a_moment = std::time::Instant::now();
+        while fs.open_files.waiting_for_the_next_sync(object) != Some(2)
+            && a_moment.elapsed() < std::time::Duration::from_secs(5)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        fs.export.after_each_write(|| {});
+        if device == Device::DeadBeforeTheirSync {
+            volume.fail_writes();
+        }
+        go_on.send(()).unwrap();
+        let mut answers = Vec::new();
+        for request in [first].into_iter().chain(others) {
+            answers.push(request.await.unwrap());
+        }
+        fs.export.in_each_sync(|| {});
+        (fs, answers, record::synced_on(mark, &[id]).len())
+    });
+    // The cut: nothing reaches the device any more, and the server is
+    // gone.
+    volume.fail_writes();
+    let fs = Arc::try_unwrap(fs).ok().expect("no request is left");
+    crate::fsal::durable::waiting(|| drop(fs));
+    volume.crash();
+    let after = fs::read(&path).unwrap();
+    for (megabyte, answered) in answers.iter().enumerate() {
+        let (number, byte) = (megabyte + 1, b'1' + megabyte as u8);
+        let its_own = &after[megabyte * MEGABYTE..(megabyte + 1) * MEGABYTE];
+        let there = its_own.iter().all(|found| *found == byte);
+        match answered {
+            Ok(written) if written.committed() != Stability::FileSync => {
+                wrong.push(format!(
+                    "WRITE {number} was answered {:?}",
+                    written.committed()
+                ));
+            }
+            Ok(_) if !there => wrong.push(format!(
+                "WRITE {number} was answered FILE_SYNC, and its data is not there after the cut"
+            )),
+            Err(error) if device == Device::Alive => {
+                wrong.push(format!("WRITE {number} failed: {error:#}"));
+            }
+            // On a dead device any of the three may fail: the two for
+            // their sync, and the first, whose sync had worked, for the
+            // attributes its answer carries (XFS, once shut down, answers
+            // EIO to `fstat`).
+            Ok(_) | Err(_) => {}
+        }
+    }
+    // The first's, and one for the two others: one of them was answered
+    // by a sync it did not make. On a dead device that one cannot work.
+    let expected = if device == Device::Alive { 2 } else { 1 };
+    if syncs != expected {
+        wrong.push(format!(
+            "{syncs} syncs of the file worked, where {expected} were to"
+        ));
+    }
+    wrong
+}
+
+volume_test! {
+/// [`covered_by_a_sync_another_started`], the device alive and dead, on
+/// ext4, XFS and btrfs.
+fn data_answered_stable_by_a_sync_another_request_started_survives_a_crash() {
+    let mut wrong = Vec::new();
+    for kind in ["ext4", "xfs", "btrfs"] {
+        for device in [Device::Alive, Device::DeadBeforeTheirSync] {
+            for what in covered_by_a_sync_another_started(kind, device) {
+                wrong.push(format!("{kind}, {device:?}: {what}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+}
+
 /// How the file whose writeback failed is next synced.
 #[derive(Clone, Copy, Debug)]
 enum Next {

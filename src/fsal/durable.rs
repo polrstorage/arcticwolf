@@ -253,37 +253,45 @@ impl WriteVerifiers {
 
 /// A sync that worked: an `fsync(2)` or a `syncfs(2)` that returned 0, on
 /// a filesystem that can still commit, with the write verifier read once
-/// it had. Only [`Canary::confirm`] makes one.
+/// it had. Only [`Canary::confirm`] makes one, and [`Covering::synced`]
+/// one more of it for each request the same sync covers.
 #[derive(Debug)]
 #[must_use = "a sync made is what a change is answered from"]
 pub struct Synced(Verifier);
 
 /// How many syncs of one descriptor have failed: what a write that is to
-/// be answered as on stable storage holds its own sync against.
+/// be answered as on stable storage holds the sync that covers it against.
 ///
 /// The kernel tells a descriptor of a failed writeback once
 /// (`file_check_and_advance_wb_err`, mm/filemap.c), and a descriptor kept
 /// open is synced by more than one request. So a write W whose data went
 /// in through it can have that data written out and lost in a sync that
-/// is not its own, which is told of the failure in its place: another
-/// request's (a COMMIT, a second write asked to be stable), or one the
-/// server makes of a descriptor it keeps (`local::handles::open_files`
-/// says when). W's own `fsync` then answers 0, for pages that are clean
-/// and not on the device. The write verifier has changed by then, which
-/// is what a client compares for what it wrote UNSTABLE; a write
-/// answered FILE_SYNC is compared with nothing.
+/// does not cover it, which is told of the failure in its place: one that
+/// was being made as W's data went in, or one made between that and the
+/// sync W waits for; another request's (a COMMIT, an earlier write asked
+/// to be stable), or one the server makes of a descriptor it keeps
+/// (`local::handles::open_files` says when). The sync that covers W then
+/// answers 0, for pages that are clean and not on the device. The write
+/// verifier has changed by then, which is what a client compares for what
+/// it wrote UNSTABLE; a write answered FILE_SYNC is compared with nothing.
 ///
 /// The rule: the count is read before the data goes in
-/// ([`before_write`](Self::before_write)) and again once the write's own
-/// sync has worked, with the descriptor's syncs still held apart
-/// ([`none_since`](Self::none_since)); if a sync of the descriptor failed
-/// between the two, the write is not answered as synced. Only that
-/// comparison makes a [`WriteSynced`], which is what
-/// [`Written::synced`] takes: a write cannot be answered FILE_SYNC from
-/// its sync's 0 alone. It is nfsd's `since` in user space (`nfsd_vfs_write`
-/// reads `f_wb_err` before the write and asks `filemap_check_wb_err` after
-/// it, fs/nfsd/vfs.c v6.12), which reads the kernel's own cursor; a
-/// process has no way to that, so it counts what its syncs were told.
+/// ([`before_write`](Self::before_write)), and a sync that fails is
+/// counted before the next sync of the descriptor can start
+/// ([`counting`](Self::counting)), which keeps the count as it is then in
+/// what the sync came to ([`Covering`]). A write is answered as synced
+/// only from a sync that covers it, that worked, and that ended with the
+/// count the write read ([`Covering::write_synced`]): if a sync of the
+/// descriptor failed between the two, the covering one or one before it,
+/// the write is not answered as synced. Only that comparison makes a
+/// [`WriteSynced`], which is what [`Written::synced`] takes: a write
+/// cannot be answered FILE_SYNC from a sync's 0 alone. It is nfsd's
+/// `since` in user space (`nfsd_vfs_write` reads `f_wb_err` before the
+/// write and asks `filemap_check_wb_err` after it, fs/nfsd/vfs.c v6.12
+/// and v7.0; that compares and does not consume, `errseq_check`, so every
+/// thread that wrote before a failure is told of it), which reads the
+/// kernel's own cursor; a process has no way to that, so it counts what
+/// its syncs were told.
 ///
 /// What such a write is answered: its data went in and its sync could not
 /// be trusted, which is a change made and not synced ([`NotSynced`]), an
@@ -308,8 +316,9 @@ pub struct Synced(Verifier);
 /// while another of the same file is opened.
 ///
 /// COMMIT needs none of this: its answer is the write verifier read after
-/// its sync, and whichever sync was told of the failure changed the
-/// verifier before it let the next sync of the descriptor start.
+/// the sync that covers it, and whichever sync was told of the failure
+/// changed the verifier before it let the next sync of the descriptor
+/// start.
 ///
 /// Not compared as well: the filesystem's write verifier before and after
 /// the write. It changes for a failed sync of any file of the filesystem,
@@ -326,29 +335,19 @@ impl SyncsFailed {
         FailedBefore(self.0.load(Ordering::SeqCst))
     }
 
-    /// A sync of the descriptor has failed. Said before the next sync of
-    /// the descriptor can start.
-    pub(super) fn one_more(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// `synced`, the sync a write made of the descriptor once its data
-    /// was in, as what the write is answered from: refused when a sync of
-    /// the descriptor has failed since `before`, which was read before
-    /// the data went in. Asked while no other sync of the descriptor can
-    /// run.
-    pub(super) fn none_since(
-        &self,
-        before: FailedBefore,
-        synced: Synced,
-    ) -> io::Result<WriteSynced> {
-        if self.0.load(Ordering::SeqCst) != before.0 {
-            return Err(io::Error::other(
-                "another sync of the descriptor failed after the data went in, \
-                 and may have been told of its loss",
-            ));
+    /// `synced`, what a sync of the descriptor came to, as what every
+    /// request it covers is answered from: counted first, when it failed,
+    /// and carrying the count as it is then. Called before the next sync
+    /// of the descriptor can start: no sync is counted late, and the
+    /// count kept is the one this sync ended with.
+    pub(super) fn counting(&self, synced: io::Result<Synced>) -> Covering {
+        if synced.is_err() {
+            self.0.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(WriteSynced(synced.0))
+        Covering {
+            synced: synced.map(|Synced(verifier)| verifier),
+            failed: self.0.load(Ordering::SeqCst),
+        }
     }
 }
 
@@ -358,9 +357,79 @@ impl SyncsFailed {
 #[must_use = "read before a write, for its sync to be held against"]
 pub struct FailedBefore(u64);
 
+/// What one sync of a descriptor came to, kept for every request the sync
+/// covers: those whose data was in the file before the sync started, which
+/// is for whoever shares a sync out to make sure of: the files kept open
+/// (`local::handles::open_files`), where [`SyncsFailed::counting`] is
+/// called and nowhere else (`tests/test_architecture.rs` holds it there).
+/// Each is answered as if the sync were its own: from a [`Synced`] with
+/// the verifier read after this sync, or with this sync's error, the same
+/// kind and OS error number for each, so that a front end answers them
+/// alike. One `fsync(2)` and one confirmation ([`Canary::confirm`]) stand
+/// behind all of them; the confirmation is made after the `fsync` that
+/// wrote their data out, as it would be after each one's own.
+///
+/// NFSv4 carries it over: WRITE4 asks for the same three levels and
+/// answers the same verifier, and so does COMMIT4 (RFC 8881 18.32, 18.3),
+/// so each is covered by a sync as its NFSv3 counterpart is. What a
+/// COMPOUND adds is several WRITEs of one file in one request, which one
+/// sync after the last of them would cover.
+#[derive(Debug)]
+pub struct Covering {
+    /// The verifier read once the sync had worked, or why it did not.
+    synced: Result<Verifier, io::Error>,
+    /// How many syncs of the descriptor had failed once this one ended,
+    /// itself counted.
+    failed: u64,
+}
+
+impl Covering {
+    /// The sync, for a request it covers that wrote nothing of its own (a
+    /// COMMIT, the server's own syncs of a file it keeps): one `Synced`
+    /// for each, or a copy of the sync's error.
+    ///
+    /// This is the one place that says what the requests of a sync that
+    /// failed are answered: its error, every one of them, as nfsd answers
+    /// every thread that was there before a failure the mapping's error
+    /// (`filemap_check_wb_err`, which `nfsd_vfs_write` asks after its
+    /// write and `nfsd_commit` after an `fsync` that answered 0,
+    /// fs/nfsd/vfs.c v6.12). What follows for COMMIT: every COMMIT a
+    /// failed sync covers is answered the error. When each made an
+    /// `fsync` of its own, only the one whose `fsync` was told of the
+    /// failure was; one that came behind it was answered by its own
+    /// `fsync`'s 0, with the verifier as the failure had changed it, and
+    /// its client wrote again what it had not committed. To answer the
+    /// others of a round as that one was (the write verifier now, and no
+    /// error), it is this arm that would say so.
+    pub(super) fn synced(&self) -> io::Result<Synced> {
+        match &self.synced {
+            Ok(verifier) => Ok(Synced(*verifier)),
+            Err(failed) => Err(match failed.raw_os_error() {
+                Some(errno) => io::Error::from_raw_os_error(errno),
+                None => io::Error::new(failed.kind(), failed.to_string()),
+            }),
+        }
+    }
+
+    /// The sync, as what a write it covers is answered from: refused with
+    /// the sync's own error when it failed, and refused when another sync
+    /// of the descriptor failed between `before`, which was read before
+    /// the write's data went in, and the end of this one.
+    pub(super) fn write_synced(&self, before: FailedBefore) -> io::Result<WriteSynced> {
+        let Synced(verifier) = self.synced()?;
+        if self.failed != before.0 {
+            return Err(io::Error::other(
+                "another sync of the descriptor failed after the data went in, \
+                 and may have been told of its loss",
+            ));
+        }
+        Ok(WriteSynced(verifier))
+    }
+}
+
 /// The sync of a write, which no failed sync of its descriptor came
 /// before: what a write is answered as on stable storage from. Only
-/// [`SyncsFailed::none_since`] makes one.
+/// [`Covering::write_synced`] makes one.
 #[derive(Debug)]
 #[must_use = "what a write asked to be stable is answered from"]
 pub struct WriteSynced(Verifier);
@@ -574,12 +643,12 @@ pub(super) fn may_wait() -> bool {
     MAY_WAIT.get()
 }
 
-/// For tests: fail the test when a sync is made on a thread that runs a
-/// runtime's tasks. Such a thread is in a runtime and not inside
-/// [`waiting`]; a thread that is in no runtime (a test's own, one started
-/// to sync) may wait as it likes.
+/// For tests: fail the test when a sync is made, or waited for, on a
+/// thread that runs a runtime's tasks. Such a thread is in a runtime and
+/// not inside [`waiting`]; a thread that is in no runtime (a test's own,
+/// one started to sync) may wait as it likes.
 #[cfg(test)]
-fn never_on_a_worker() {
+pub(super) fn never_on_a_worker() {
     assert!(
         may_wait() || tokio::runtime::Handle::try_current().is_err(),
         "a sync on a thread that runs the runtime's tasks"
@@ -702,9 +771,10 @@ fn syncfs(file: &fs::File) -> io::Result<Answered> {
 ///
 /// Every sync is made through it ([`fsync`](Self::fsync),
 /// [`syncfs`](Self::syncfs)) and confirmed by it, and it holds the write
-/// verifier of its filesystem: a sync, or its confirmation, that fails
-/// changes the verifier before the failure is answered to anyone (see the
-/// top of this file).
+/// verifier of its filesystem: a sync, or its confirmation, that fails,
+/// and a sync that does not end ([`unended`](Self::unended)), changes the
+/// verifier before the failure is answered to anyone (see the top of this
+/// file).
 pub struct Canary {
     /// The export root, to make the canary in and to ask the witness of:
     /// the descriptor the handle scheme holds it by, shared.
@@ -758,6 +828,14 @@ impl Canary {
     /// that fails changes the write verifier.
     pub(super) fn syncfs(&self, file: &fs::File) -> io::Result<Answered> {
         self.seen(syncfs(file))
+    }
+
+    /// A sync that was begun and did not end (its thread went, between
+    /// the call and the answer): what it came to, which is a failure like
+    /// any other, and changes the write verifier. Nobody knows what such
+    /// a sync wrote out, or was told.
+    pub(super) fn unended(&self) -> io::Result<Synced> {
+        self.seen(Err(io::Error::other("the sync did not end")))
     }
 
     /// The write verifier as it is now, for a write that is about to put
