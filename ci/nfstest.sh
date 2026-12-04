@@ -111,6 +111,103 @@ cmd_deploy() {
   echo "NFS server available at $(node_ip) (hostNetwork)"
 }
 
+# READDIR and READDIRPLUS as a Linux client sees them (issue #56), through
+# three mounts of /data: the one cmd_verify made, which may list with
+# READDIRPLUS; one with nordirplus, which lists with READDIR alone; and one
+# whose rsize is the least there is, so that a listing takes many small
+# replies (the client asks for min(dtpref, rsize) bytes of a directory at
+# a time, fs/nfs/client.c, `nfs_server_set_fsinfo`). A client that may use
+# READDIRPLUS does so for the first getdents of a listing and, after that,
+# only while what it lists is also looked at, as `ls -l` does
+# (fs/nfs/dir.c, `nfs_use_readdirplus`): a plain listing goes on with
+# READDIR.
+#
+# What these catch, each tried against a server made to do it: a cookie
+# that is an entry's index (entries skipped once those before them are
+# gone), an end of directory said too early, `.` and `..` not sent. What
+# they do not: the byte limits. Against a server that takes `count` and
+# `maxcount` for numbers of entries, and so sends replies far longer than
+# asked for, every check here passes: the unit tests of src/nfs hold the
+# limits, to the byte.
+verify_listing() {
+  local ip="$1"
+  local d=/mnt/nfs_data/listing plain=/mnt/nfs_data2 small=/mnt/nfs_data3
+  local mounts=(/mnt/nfs_data "${plain}" "${small}")
+  log "Verify directories are listed whole, and while they change"
+  sudo rm -rf "${d}"
+  sudo mkdir -p "${d}/dots/sub" "${d}/many" "${d}/loop" "${d}/loop-plain"
+  sudo mkdir -p "${plain}" "${small}"
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache,nordirplus "${ip}:/data" "${plain}"
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache,rsize=1024 "${ip}:/data" "${small}"
+
+  # `.` and `..` are the server's to send: the NFSv3 client makes up
+  # neither. The directory is read as the kernel gives it, which `ls -a`
+  # does not show: the one of uutils (Ubuntu 26.04) prints both whatever
+  # came, and this check passed with it against a server that sent
+  # neither. (python's os.listdir leaves both out.)
+  local mount shown
+  for mount in "${mounts[@]}"; do
+    shown="$(perl -e 'opendir(D, shift) or die "$!\n"; print join(" ", sort readdir D)' \
+      "${mount}/listing/dots")"
+    if [ "${shown}" != ". .. sub" ]; then
+      echo "FAILURE: ${mount}/listing/dots lists: ${shown}" >&2
+      exit 1
+    fi
+  done
+
+  # A directory of several thousand entries, listed through each mount:
+  # every entry once, 1024 bytes of them at a time through the last. A
+  # plain listing: READDIR for most of it, on every mount.
+  local names
+  names="$(mktemp)"
+  seq -f 'file-%05g' 1 3000 > "${names}"
+  sudo bash -c "cd ${d}/many && xargs touch < ${names}"
+  for mount in "${mounts[@]}"; do
+    if ! ls -f "${mount}/listing/many" | grep -vxE '\.\.?' | LC_ALL=C sort | cmp -s - "${names}"; then
+      echo "FAILURE: ${mount}/listing/many does not list its 3000 entries, each once:" \
+        "$(ls -f "${mount}/listing/many" | wc -l) lines" >&2
+      exit 1
+    fi
+  done
+  # With their attributes, which makes the client list with READDIRPLUS
+  # throughout: every one a file.
+  if [ "$(ls -l "${small}/listing/many" | grep -c '^-')" != 3000 ]; then
+    echo "FAILURE: ls -l ${small}/listing/many does not show 3000 files" >&2
+    exit 1
+  fi
+
+  # One pass of "read some entries, remove them" leaves none: an entry is
+  # not skipped because those listed before it are gone. Through a mount
+  # that may use READDIRPLUS, and through the one that has READDIR alone.
+  head -n 2000 "${names}" | sudo bash -c "cd ${d}/loop && xargs touch"
+  head -n 2000 "${names}" | sudo bash -c "cd ${d}/loop-plain && xargs touch"
+  local dir left
+  for dir in "/mnt/nfs_data/listing/loop" "${plain}/listing/loop-plain"; do
+    left="$(sudo python3 -c '
+import os, sys
+for entry in os.scandir(sys.argv[1]):
+    os.unlink(entry.path)
+print(len(os.listdir(sys.argv[1])))' "${dir}")"
+    if [ "${left}" != 0 ]; then
+      echo "FAILURE: one pass of readdir and unlink left ${left} entries in ${dir}" >&2
+      exit 1
+    fi
+  done
+
+  # And so `rm -rf` of the large directory removes it: it lists, removes
+  # what it listed, and lists again from where it was.
+  sudo rm -rf "${d}/many"
+  if sudo test -e "${d}/many"; then
+    echo "FAILURE: rm -rf left ${d}/many" >&2
+    exit 1
+  fi
+
+  rm -f "${names}"
+  sudo umount "${plain}" "${small}"
+  sudo rm -rf "${d}"
+  echo "directories are listed whole: with . and .., in small replies, and while entries go"
+}
+
 cmd_verify() {
   local ip
   ip="$(node_ip)"
@@ -549,6 +646,8 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   as_user chmod 600 /mnt/nfs_scratch/byuser
   must_fail sudo cat /mnt/nfs_scratch/byuser
   echo "root squash behaves as expected on /scratch"
+
+  verify_listing "${ip}"
 
   # The server's file handles are the kernel's: what the client holds
   # names the same objects after the server restarts, and after the
