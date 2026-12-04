@@ -18,6 +18,7 @@
 //! | WRITE data | [`MAX_DATA`] | a short write |
 //! | WRITE `count` other than the data's length | - | decode failure |
 //! | offset + length | [`MAX_FILE_SIZE`] | WRITE: NFS3ERR_FBIG; READ: a short read |
+//! | READDIR `count`, READDIRPLUS `maxcount` | [`MAX_DIR_REPLY`] | a shorter reply |
 //!
 //! "Decode failure" is GARBAGE_ARGS, what the server answers for
 //! arguments it cannot decode (`protocol::v3::rpc::GarbageArgs`), and
@@ -163,6 +164,20 @@ pub const MAX_PATH: u32 = nfs::NFS3_MAXPATHLEN as u32;
 /// `nfsd3_proc_read`).
 pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 
+/// The most bytes of a READDIR's or a READDIRPLUS's result the server
+/// sends, whatever `count` or `maxcount` asks for: 1 MiB, as much as a
+/// READ returns.
+///
+/// RFC 1813 sections 3.3.16 and 3.3.17: the two are "the maximum size of
+/// the READDIR3resok structure, in bytes" (and of the READDIRPLUS3resok),
+/// and "the server is free to return less than count bytes of data". nfsd
+/// clamps them to the largest payload of the transport, `svc_max_payload`,
+/// which is `NFSSVC_MAXBLKSIZE` at most (fs/nfsd/nfs3proc.c,
+/// `nfsd3_init_dirlist_pages`). The reply is written into one buffer of
+/// at most this size (`crate::nfs::dir_reply`), so it is also the most a
+/// listing makes the server allocate for its reply.
+pub const MAX_DIR_REPLY: u32 = MAX_DATA;
+
 // The XDR specifications hold the record maximum twice, once in each file
 // that needs it (xdrgen has no shared constants): they must agree, and the
 // casts above must not have changed a value.
@@ -177,6 +192,10 @@ const _: () = assert!(MAX_PATH as i64 == nfs::NFS3_MAXPATHLEN);
 /// up to the data (a handle of 64 bytes with its length, offset, count,
 /// stable, and the data's length).
 const LONGEST_WRITE_HEADER: usize = 6 * 4 + 2 * (4 + 4 + 400) + (4 + 64) + 8 + 4 + 4 + 4;
+
+// A listing's result of MAX_DIR_REPLY bytes, after the RPC reply header
+// (six words) and its status, fits in one record.
+const _: () = assert!(6 * 4 + 4 + MAX_DIR_REPLY as usize <= MAX_RECORD);
 
 // A WRITE of MAX_DATA bytes, padded, fits in one record: the record limit
 // never refuses a WRITE that FSINFO says the server takes.

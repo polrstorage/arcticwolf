@@ -651,34 +651,6 @@ impl NfsMessage {
         decode_args(data)
     }
 
-    /// Serialize READDIR response
-    pub fn serialize_readdir3res(res: &READDIR3res) -> Result<BytesMut> {
-        let mut buf = Vec::new();
-        res.pack(&mut buf)?;
-        Ok(BytesMut::from(&buf[..]))
-    }
-
-    /// Create a successful READDIR response
-    pub fn create_readdir_ok(
-        dir_attributes: fattr3,
-        cookieverf: cookieverf3,
-        entries: Option<Box<entry3>>,
-        eof: bool,
-    ) -> READDIR3res {
-        READDIR3res::NFS3_OK(READDIR3resok {
-            dir_attributes,
-            cookieverf,
-            reply: dirlist3 { entries, eof },
-        })
-    }
-
-    /// Create a READDIR error response
-    pub fn create_readdir_error_response(status: nfsstat3) -> Result<BytesMut> {
-        let mut buf = Vec::new();
-        (status as i32).pack(&mut buf)?;
-        Ok(BytesMut::from(&buf[..]))
-    }
-
     /// Deserialize READDIRPLUS3args from XDR bytes
     pub fn deserialize_readdirplus3args(data: &[u8]) -> Result<READDIRPLUS3args> {
         decode_args(data)

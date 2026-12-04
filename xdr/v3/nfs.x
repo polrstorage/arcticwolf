@@ -119,6 +119,38 @@ struct fattr3 {
     nfstime3 ctime;
 };
 
+/* Attributes and a handle a result may leave out (RFC 1813 2.6,
+ * post_op_attr and post_op_fh3). The RFC switches both on a bool; here
+ * each is switched on an enum of the two values a bool has, as the
+ * set_*3 unions below are and for the reason said there. The results of
+ * READDIR and READDIRPLUS are written with them; those of the other
+ * procedures still carry a bare fattr3 or fhandle3 where the RFC has one
+ * of these, and their handlers write the discriminant by hand. */
+
+enum attributes_follow3 {
+    NO_ATTRIBUTES = 0,
+    ATTRIBUTES_FOLLOW = 1
+};
+
+union post_op_attr switch (attributes_follow3 attributes_follow) {
+    case ATTRIBUTES_FOLLOW:
+        fattr3 attributes;
+    case NO_ATTRIBUTES:
+        void;
+};
+
+enum handle_follows3 {
+    NO_HANDLE = 0,
+    HANDLE_FOLLOWS = 1
+};
+
+union post_op_fh3 switch (handle_follows3 handle_follows) {
+    case HANDLE_FOLLOWS:
+        fhandle3 handle;
+    case NO_HANDLE:
+        void;
+};
+
 /* ===== GETATTR Procedure (1) ===== */
 
 struct GETATTR3args {
@@ -705,13 +737,13 @@ struct dirlist3 {
 };
 
 struct READDIR3resok {
-    fattr3 dir_attributes;
+    post_op_attr dir_attributes;
     cookieverf3 cookieverf;
     dirlist3 reply;
 };
 
 struct READDIR3resfail {
-    fattr3 dir_attributes;
+    post_op_attr dir_attributes;
 };
 
 union READDIR3res switch (nfsstat3 status) {
@@ -735,8 +767,8 @@ struct entryplus3 {
     fileid3 fileid;
     filename3 name;
     cookie3 cookie;
-    fattr3 name_attributes;        /* post_op_attr - handled manually */
-    fhandle3 name_handle;          /* post_op_fh3 - handled manually */
+    post_op_attr name_attributes;
+    post_op_fh3 name_handle;
     entryplus3 *nextentry;
 };
 
@@ -746,13 +778,13 @@ struct dirlistplus3 {
 };
 
 struct READDIRPLUS3resok {
-    fattr3 dir_attributes;         /* post_op_attr - handled manually */
+    post_op_attr dir_attributes;
     cookieverf3 cookieverf;
     dirlistplus3 reply;
 };
 
 struct READDIRPLUS3resfail {
-    fattr3 dir_attributes;         /* post_op_attr - handled manually */
+    post_op_attr dir_attributes;
 };
 
 union READDIRPLUS3res switch (nfsstat3 status) {
