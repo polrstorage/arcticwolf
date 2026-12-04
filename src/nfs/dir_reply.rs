@@ -131,9 +131,10 @@ const EMPTY: usize = ATTRIBUTES + COOKIEVERFSIZE as usize + CLOSING;
 /// entry follows, the fileid, the length of the name and the cookie.
 const ENTRY: usize = 4 + 8 + 4 + 8;
 
-/// The longest name a reply carries, in bytes: `NFS3_MAXNAMLEN`, the
-/// longest the Linux client takes (the top of this file).
-const MAX_NAME: usize = 255;
+// The longest name a reply carries, in bytes: `NFS3_MAXNAMLEN`, the
+// longest the Linux client takes (the top of this file), and the longest
+// a request may give.
+use crate::limits::MAX_NAME;
 
 /// `length` bytes, as XDR sends them: to a multiple of four.
 fn padded(length: usize) -> usize {

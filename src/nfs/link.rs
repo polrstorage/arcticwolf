@@ -44,11 +44,11 @@ pub async fn handle_link(
         "  file: {} bytes, link_dir: {} bytes, name: {}",
         args.file.0.len(),
         args.link_dir.0.len(),
-        args.name.0
+        args.name
     );
 
     // The name first, before the handle is looked at.
-    let name = match super::error::entry_name(&args.name.0, super::error::NameIn::Link) {
+    let name = match super::error::entry_name(&args.name, super::error::NameIn::Link) {
         Ok(name) => name,
         Err(status) => {
             debug!("LINK refused the name: {:?}", status);
@@ -102,7 +102,7 @@ pub async fn handle_link(
     // Perform link operation
     match filesystem.link(&args.file.0, &args.link_dir.0, &name).await {
         Ok(done) => {
-            debug!("LINK OK: created hard link '{}'", args.name.0);
+            debug!("LINK OK: created hard link {}", args.name);
 
             // Get source file attributes after operation (link count should increase)
             let file_after = match filesystem.getattr(&args.file.0).await {
@@ -316,6 +316,34 @@ mod tests {
             let said = link_status(&fs, &link_args(&file, &top, name)).await;
             assert_eq!(said, status as i32, "{name:?}");
         }
+    }
+
+    /// A second name of 255 bytes is made; one of 256 bytes, or of a
+    /// mebibyte, is NFS3ERR_NAMETOOLONG with no file attributes, an empty
+    /// `linkdir_wcc` and nothing after them, and nothing is made: refused
+    /// from the length the request claims
+    /// (`crate::protocol::v3::filename`).
+    #[tokio::test]
+    async fn a_name_of_256_bytes_is_nametoolong() {
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("file"), b"data").unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let top = fs.root_file_handle();
+        let file = fs.lookup(&top, &checked_lookup("file")).await.unwrap();
+
+        let longest = "l".repeat(255);
+        let said = link_status(&fs, &link_args(&file, &top, &longest)).await;
+        assert_eq!(said, nfsstat3::NFS3_OK as i32);
+        for length in [256, 1 << 20] {
+            let args = link_args(&file, &top, &"m".repeat(length));
+            let reply = handle_link(1, &args, &fs, &Credentials::root())
+                .await
+                .unwrap();
+            let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+            assert_eq!(status, nfsstat3::NFS3ERR_NAMETOOLONG as i32, "{length}");
+            assert_eq!(&reply[28..], &[0; 12], "{length}");
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
     }
 
     /// A file of one export and a directory of another: the router's

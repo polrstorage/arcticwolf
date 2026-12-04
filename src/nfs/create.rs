@@ -53,7 +53,7 @@ pub async fn handle_create(
         }
     };
 
-    let filename = &args.name.0;
+    let filename = &args.name;
     debug!(
         "CREATE: dir_handle={} bytes, filename={}",
         args.where_dir.0.len(),
@@ -403,7 +403,7 @@ mod tests {
     fn unchecked_without_size_args(dir: &FileHandle, name: &str, mode: u32) -> Vec<u8> {
         let mut buf = Vec::new();
         fhandle3(dir.clone()).pack(&mut buf).unwrap();
-        filename3(name.to_string()).pack(&mut buf).unwrap();
+        filename3::new(name).pack(&mut buf).unwrap();
         0i32.pack(&mut buf).unwrap(); // createhow3: UNCHECKED
         set_mode3::SET_MODE(mode).pack(&mut buf).unwrap();
         set_uid3::SET_UID(0).pack(&mut buf).unwrap();
@@ -423,7 +423,7 @@ mod tests {
     fn create_args(dir: &FileHandle, name: &str, how: createhow3) -> Vec<u8> {
         let args = CREATE3args {
             where_dir: fhandle3(dir.clone()),
-            name: filename3(name.to_string()),
+            name: filename3::new(name),
             how,
         };
         let mut buf = Vec::new();
@@ -678,7 +678,7 @@ mod tests {
     fn create_with(dir: &FileHandle, name: &str, mode: u32, sattr: sattr3) -> Vec<u8> {
         let mut buf = Vec::new();
         fhandle3(dir.clone()).pack(&mut buf).unwrap();
-        filename3(name.to_string()).pack(&mut buf).unwrap();
+        filename3::new(name).pack(&mut buf).unwrap();
         mode.pack(&mut buf).unwrap();
         sattr.pack(&mut buf).unwrap();
         buf

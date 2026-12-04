@@ -83,10 +83,41 @@ fn padded_handle() -> fhandle3 {
 
 /// A name of a whole number of words, and one that is padded.
 fn name() -> filename3 {
-    filename3("file".to_string())
+    filename3::new("file")
 }
 fn padded_name() -> filename3 {
-    filename3("a.txt".to_string())
+    filename3::new("a.txt")
+}
+
+/// Arguments with a name longer than any name is, which only the decoder
+/// makes (`super::v3::filename`), so they are written by hand: the
+/// encoded fields `before` it, the name of `length` bytes, the encoded
+/// fields `after` it.
+fn with_long_name(before: &[u8], length: usize, after: &[u8]) -> Vec<u8> {
+    let mut wire = before.to_vec();
+    xdr_codec::pack_opaque_flex(&vec![b'n'; length], None, &mut wire).unwrap();
+    wire.extend_from_slice(after);
+    wire
+}
+
+/// A case of arguments with a name longer than any name is: it decodes
+/// whole (the procedure answers it NFS3ERR_NAMETOOLONG), and cut short
+/// anywhere, the long name included, is refused like any other.
+fn long_name_case(
+    decoder: &'static str,
+    what: &'static str,
+    wire: Vec<u8>,
+    shown: String,
+    decodes: Decodes,
+) -> Case {
+    Case {
+        decoder,
+        what,
+        wire,
+        shown,
+        decodes,
+        garbage: true,
+    }
 }
 
 fn time() -> nfstime3 {
@@ -210,6 +241,24 @@ fn nfs_cases() -> Vec<Case> {
                 name: padded_name(),
             },
             |d| NfsMessage::deserialize_lookup3args(d).map(drop),
+        ),
+        long_name_case(
+            "deserialize_lookup3args",
+            "LOOKUP, a name of 256 bytes",
+            with_long_name(&xdr(&handle()), 256, &[]),
+            String::new(),
+            |d| NfsMessage::deserialize_lookup3args(d).map(drop),
+        ),
+        long_name_case(
+            "deserialize_create3args",
+            "CREATE, a padded name of 257 bytes, then attributes",
+            with_long_name(
+                &xdr(&padded_handle()),
+                257,
+                &xdr(&createhow3::GUARDED(every_attribute())),
+            ),
+            format!("{:?}", createhow3::GUARDED(every_attribute())),
+            |d| NfsMessage::deserialize_create3args(d).map(drop),
         ),
         case(
             "deserialize_access3args",
@@ -713,7 +762,8 @@ fn every_arm_has_a_case() {
 /// The modules of `src/protocol/v3/`, by name, and their source. A
 /// module `v3/mod.rs` declares that is not here fails
 /// [`every_decoder_has_a_case`].
-const V3: [(&str, &str); 5] = [
+const V3: [(&str, &str); 6] = [
+    ("filename", include_str!("v3/filename.rs")),
     ("mount", include_str!("v3/mount.rs")),
     ("nfs", include_str!("v3/nfs.rs")),
     ("portmap", include_str!("v3/portmap.rs")),

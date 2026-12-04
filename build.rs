@@ -135,6 +135,8 @@ fn generate_xdr_types() -> Result<(), Box<dyn std::error::Error>> {
                 "#[derive( Copy , Clone , Debug , Eq , PartialEq )] pub enum MKNOD3res",
                 "#[derive( Clone , Debug , Eq , PartialEq )] pub enum MKNOD3res",
             );
+            generated_code = with_bounded_names(&generated_code)
+                .map_err(|e| format!("code generated from {spec_file}: {e}"))?;
         }
 
         let generated_code = with_strict_reads(&generated_code)
@@ -146,6 +148,41 @@ fn generate_xdr_types() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:warning=Generated {} from {}", output_file, spec_file);
     }
     Ok(())
+}
+
+/// What xdrgen generates for `typedef string filename3<NFS3_MAXNAMLEN>`
+/// (xdr/v3/nfs.x): the type, a `String` anyone can make of any length,
+/// its encoder and its decoder, which refuses a name over the maximum as
+/// it refuses a name cut short, GARBAGE_ARGS.
+const GENERATED_FILENAME3: [&str; 3] = [
+    "#[derive( Clone , Debug , Eq , PartialEq )] pub struct filename3 ( pub String ) ;",
+    "impl < Out : xdr_codec :: Write > xdr_codec :: Pack < Out > for filename3 { fn pack ( & self , out : & mut Out ) -> xdr_codec :: Result < usize > { Ok ( xdr_codec :: pack_string ( & self . 0 , Some ( NFS3_MAXNAMLEN as usize ) , out ) ? ) } }",
+    "impl < In : xdr_codec :: Read > xdr_codec :: Unpack < In > for filename3 { fn unpack ( input : & mut In ) -> xdr_codec :: Result < ( filename3 , usize ) > { let mut sz = 0 ; Ok ( ( { let ( v , usz ) = xdr_codec :: unpack_string ( input , Some ( NFS3_MAXNAMLEN as usize ) ) ? ; sz = usz ; filename3 ( v ) } , sz ) ) } }",
+];
+
+/// `code`, with the generated `filename3` taken out and the hand-written
+/// one of `src/protocol/v3/filename.rs` put in its place: a name that
+/// holds at most `NFS3_MAXNAMLEN` bytes, or says that the request's was
+/// longer, made only by its decoder, so that every procedure that takes
+/// a name answers a long one NFS3ERR_NAMETOOLONG without keeping its
+/// bytes. An error if xdrgen generated it another way: the replacement
+/// is then to be redone, not skipped.
+fn with_bounded_names(code: &str) -> Result<String, String> {
+    let mut code = code.to_string();
+    for (at, item) in GENERATED_FILENAME3.iter().enumerate() {
+        if code.matches(item).count() != 1 {
+            return Err(format!(
+                "filename3 is generated in a form build.rs does not replace: {item}"
+            ));
+        }
+        let instead = if at == 0 {
+            "pub use crate :: protocol :: v3 :: filename :: filename3 ;"
+        } else {
+            ""
+        };
+        code = code.replace(item, instead);
+    }
+    Ok(code)
 }
 
 /// The functions of xdr-codec (0.4.4) that read the bytes of an opaque

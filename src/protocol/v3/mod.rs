@@ -5,6 +5,7 @@
 // - Conversion between XDR types and domain types
 // - Error handling
 
+pub mod filename;
 pub mod mount;
 pub mod nfs;
 pub mod portmap;

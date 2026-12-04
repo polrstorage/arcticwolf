@@ -65,12 +65,12 @@ pub async fn handle_symlink(
     debug!(
         "  dir: {} bytes, name: {}, target: {}",
         args.where_dir.0.len(),
-        args.name.0,
+        args.name,
         args.symlink.symlink_data.0
     );
 
     // The name first, before the handle is looked at.
-    let name = match super::error::entry_name(&args.name.0, super::error::NameIn::Symlink) {
+    let name = match super::error::entry_name(&args.name, super::error::NameIn::Symlink) {
         Ok(name) => name,
         Err(status) => {
             debug!("SYMLINK refused the name: {:?}", status);
@@ -110,7 +110,7 @@ pub async fn handle_symlink(
         .await
     {
         Ok(made) => {
-            debug!("SYMLINK OK: created symlink '{}'", args.name.0);
+            debug!("SYMLINK OK: created symlink {}", args.name);
 
             // The rest of what it was sent, as nfsd sets it
             // (`access_check::set_on_new`): its times, and an owner the

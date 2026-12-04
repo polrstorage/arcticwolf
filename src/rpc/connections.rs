@@ -223,15 +223,15 @@ pub const SPARE_CONNECTIONS: usize = 8;
 ///   `tcp_wmem` (16 connections put 128 MB in the cgroup's `sock`). The
 ///   three records beyond the one a request takes are what has covered
 ///   them;
-/// - a name of the longest: `filename3` is bounded by the record alone
-///   (xdr/v3/nfs.x), and a request with a name of 1,000,000 bytes peaks
-///   about 5 MB beside its record (LOOKUP, CREATE, MKDIR, SYMLINK,
-///   REMOVE, RMDIR, RENAME) and holds 2 to 4 MB while the backend has
-///   the handle.
+/// - a request with a name, which `nfs::entry_names` measures instead,
+///   at the dispatcher: a name of more than `limits::MAX_NAME` bytes
+///   (255, nfsd's bound) is read past and kept nowhere, and refused
+///   NAMETOOLONG, so one of a mebibyte allocates nothing of its size
+///   beside its record (`protocol::v3::filename`).
 ///
-/// To lower it: bound `filename3` as nfsd does, set and count the socket
-/// buffers, then measure `memory.current` of a limited cgroup with real
-/// sockets at the full budget.
+/// To lower it: set and count the socket buffers, then measure
+/// `memory.current` of a limited cgroup with real sockets at the full
+/// budget.
 pub const CONNECTION_MEMORY: usize = 4 * crate::limits::MAX_RECORD + 256 * 1024;
 
 /// What became of a connection that asked for a place.

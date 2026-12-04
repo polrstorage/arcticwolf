@@ -73,12 +73,12 @@ pub async fn handle_mknod(
     debug!(
         "  dir: {} bytes, name: {}, type: {:?}",
         args.where_dir.0.len(),
-        args.name.0,
+        args.name,
         args.what
     );
 
     // The name first, before the handle is looked at.
-    let checked = match super::error::entry_name(&args.name.0, super::error::NameIn::Mknod) {
+    let checked = match super::error::entry_name(&args.name, super::error::NameIn::Mknod) {
         Ok(name) => name,
         Err(status) => {
             debug!("MKNOD refused the name: {:?}", status);

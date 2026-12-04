@@ -23,11 +23,11 @@ pub async fn handle_remove(
     debug!(
         "NFS REMOVE: dir handle: {} bytes, filename: {}",
         args.dir.0.len(),
-        args.name.0
+        args.name
     );
 
     // The name first, before the handle is looked at.
-    let name = match super::error::entry_name(&args.name.0, super::error::NameIn::Remove) {
+    let name = match super::error::entry_name(&args.name, super::error::NameIn::Remove) {
         Ok(name) => name,
         Err(status) => {
             debug!("REMOVE refused the name: {:?}", status);
@@ -64,7 +64,7 @@ pub async fn handle_remove(
     // Perform remove operation
     match filesystem.remove(&args.dir.0, &name).await {
         Ok(done) => {
-            debug!("REMOVE OK: removed file '{}'", args.name.0);
+            debug!("REMOVE OK: removed file {}", args.name);
 
             // Get directory attributes after removal
             let dir_after = match filesystem.getattr(&args.dir.0).await {
@@ -79,7 +79,7 @@ pub async fn handle_remove(
             reply(super::durable_ok(&done), Some(dir_after))
         }
         Err(e) => {
-            warn!("REMOVE failed for '{}': {}", args.name.0, e);
+            warn!("REMOVE failed for {}: {}", args.name, e);
 
             // The kind of OS error decides, not what the message says. A
             // directory comes out as NFS3ERR_ISDIR, the answer of unlink(2),
@@ -141,7 +141,7 @@ mod tests {
     fn remove_args(dir: Vec<u8>, name: &str) -> REMOVE3args {
         REMOVE3args {
             dir: fhandle3(dir),
-            name: filename3(name.to_string()),
+            name: filename3::new(name),
         }
     }
 
@@ -251,16 +251,36 @@ mod tests {
         assert_eq!(entries(&root), ["dir", "not found"]);
     }
 
+    /// REMOVE3args as a client sends them, with a name of `length` bytes,
+    /// decoded as the dispatcher decodes them.
+    fn sent_args(dir: Vec<u8>, length: usize) -> REMOVE3args {
+        let mut wire = Vec::new();
+        xdr_codec::pack_opaque_flex(&dir, None, &mut wire).unwrap();
+        xdr_codec::pack_opaque_flex(&vec![b'x'; length], None, &mut wire).unwrap();
+        NfsMessage::deserialize_remove3args(&wire).unwrap()
+    }
+
+    /// A file with a name of 255 bytes is removed; a name of 256 bytes,
+    /// or of a mebibyte, is NFS3ERR_NAMETOOLONG with an empty `dir_wcc`,
+    /// refused from the length the request claims before the handle is
+    /// looked at (`crate::protocol::v3::filename`). (Before the bound the
+    /// filesystem refused it, and the reply carried the directory's
+    /// attributes.)
     #[tokio::test]
-    async fn a_name_longer_than_the_filesystem_allows_is_nametoolong() {
+    async fn a_name_of_256_bytes_is_nametoolong() {
         let (root, fs) = export();
-        let parent = root_attributes(&fs).await;
-
-        let reply = remove_in_root(&fs, &"x".repeat(256)).await;
-
-        assert_eq!(reply.status, nfsstat3::NFS3ERR_NAMETOOLONG);
-        assert_eq!(reply.dir_wcc.after, Some(parent));
+        fs::write(root.path().join("x".repeat(255)), b"x").unwrap();
+        let args = sent_args(fs.root_file_handle(), 255);
+        let reply = handle_remove(&args, &fs, &Credentials::root()).await;
+        assert_eq!(reply.status, nfsstat3::NFS3_OK);
         assert!(entries(&root).is_empty());
+
+        for length in [256, 1 << 20] {
+            let args = sent_args(fs.root_file_handle(), length);
+            let reply = handle_remove(&args, &fs, &Credentials::root()).await;
+            assert_eq!(reply.status, nfsstat3::NFS3ERR_NAMETOOLONG, "{length}");
+            assert_eq!((reply.dir_wcc.before, reply.dir_wcc.after), (None, None));
+        }
     }
 
     /// A parent that is not a directory is NFS3ERR_NOTDIR whatever its mode
