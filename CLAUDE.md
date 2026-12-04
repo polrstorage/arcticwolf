@@ -26,7 +26,7 @@ make lint     # Run clippy + rustfmt (Earthly)
 make verify   # lint + test + ci/nfstest.sh on a Linux host: one verdict per stage
 make guards   # what the current change does to the checks themselves
 make mutants  # changes to the code that no unit test would notice
-make measure  # what READ, WRITE and COMMIT cost (a measurement, not a check)
+make measure  # what READ, WRITE, COMMIT and a large listing cost (a measurement, not a check)
 make nfstest  # DEPRECATED: NFS integration test on Apple `container`
 ```
 

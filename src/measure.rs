@@ -1,17 +1,26 @@
-//! What READ, WRITE and COMMIT cost, measured through the NFS handlers:
-//! for `make measure` (ci/measure.sh), which runs it whole and prints what
-//! it found.
+//! What READ, WRITE and COMMIT cost, and what listing a large directory
+//! does, measured through the NFS handlers: for `make measure`
+//! (ci/measure.sh), which runs it whole and prints what it found.
 //!
 //! `make test` runs it too, small and on one filesystem, so that it keeps
-//! working: it checks nothing but that every request it sends is answered
-//! NFS3_OK. What it measures, on a filesystem of its own of each kind
-//! (ext4, XFS, btrfs: an image on a loop device, in the directory
-//! `ARCTICWOLF_MEASURE_DIR` names, which decides what disk is measured):
+//! working: it checks that every request it sends is answered NFS3_OK,
+//! and that a listing ends, in no more replies than the directory has
+//! entries, with as many entries as it has, each reply held to its wire
+//! form and to the xid sent (`crate::protocol::dir_reply_check`). What it
+//! measures, on a filesystem of its own of each kind (ext4, XFS, btrfs:
+//! an image on a loop device, in the directory `ARCTICWOLF_MEASURE_DIR`
+//! names, which decides what disk is measured):
 //!
 //! - a file written in order, 1 MiB a WRITE: every WRITE sent FILE_SYNC,
 //!   against every WRITE sent UNSTABLE and one COMMIT at the end;
 //! - a WRITE of 4 KiB, sent UNSTABLE and sent FILE_SYNC, and a READ of
-//!   4 KiB, each many times over: the time one takes.
+//!   4 KiB, each many times over: the time one takes;
+//! - a directory of 100,000 entries, on a filesystem of its own, listed
+//!   whole by READDIR and by READDIRPLUS, in replies of 8 KiB and of the
+//!   most a reply may be (`crate::limits::MAX_DIR_REPLY`): the replies
+//!   it takes and the time of them all,
+//!   each request sent from the cookie the one before ended with, as a
+//!   client lists.
 //!
 //! Every request goes through `crate::nfs::dispatch`, as one does once its
 //! record is read: its arguments decoded, the caller checked, the backend
@@ -75,6 +84,8 @@ mod tests {
         /// sent FILE_SYNC, each of which waits for the disk.
         small: usize,
         small_synced: usize,
+        /// The entries of the directory listed.
+        entries: usize,
         runs: usize,
     }
 
@@ -83,6 +94,7 @@ mod tests {
         megabytes: 256,
         small: 2_000,
         small_synced: 200,
+        entries: 100_000,
         runs: 3,
     };
 
@@ -91,6 +103,7 @@ mod tests {
         megabytes: 2,
         small: 8,
         small_synced: 2,
+        entries: 300,
         runs: 1,
     };
 
@@ -115,8 +128,8 @@ mod tests {
 
     impl Stage {
         /// One request of `procedure` with `arguments`, sent as root and
-        /// answered NFS3_OK.
-        async fn request(&self, procedure: u32, arguments: &[u8]) {
+        /// answered NFS3_OK: the reply.
+        async fn request(&self, procedure: u32, arguments: &[u8]) -> bytes::BytesMut {
             let header = words(&[1, 0, 2, 100_003, 3, procedure, 0, 0, 0, 0]);
             let call = RpcMessage::deserialize_call(&header).unwrap();
             let credentials = Credentials::root();
@@ -131,6 +144,7 @@ mod tests {
                     &reply[24..28]
                 );
             }
+            reply
         }
 
         /// A new file `name` of `size` zero bytes, synced: its handle, as
@@ -266,6 +280,60 @@ mod tests {
         lines
     }
 
+    /// The directory `dir` of `stage`, of `entries` entries, listed whole
+    /// by READDIR and by READDIRPLUS in replies of two sizes: one line
+    /// each. What is timed is the requests; each reply is then read for
+    /// the cookie to go on from, by what the handlers' tests read replies
+    /// with (`crate::protocol::dir_reply_check`), which is not timed.
+    async fn listings(stage: &Stage, kind: &str, dir: &[u8], sizes: &Sizes) -> Vec<String> {
+        use crate::protocol::dir_reply_check::raw;
+        let mut lines = Vec::new();
+        for (name, procedure) in [("READDIR", 16), ("READDIRPLUS", 17)] {
+            for count in [8192, crate::limits::MAX_DIR_REPLY] {
+                // After the directory: the cookie, a verifier, and
+                // `count`, or `dircount` and `maxcount`, sent alike as
+                // the Linux client sends them from 5.18.
+                let counts = if procedure == 17 {
+                    words(&[count, count])
+                } else {
+                    words(&[count])
+                };
+                let mut arguments = [dir, &[0; 16][..], &counts[..]].concat();
+                let mut times = Vec::new();
+                let mut replies = 0;
+                for _ in 0..sizes.runs {
+                    let (mut cookie, mut entries, mut took) = (0u64, 0, Duration::ZERO);
+                    replies = 0;
+                    loop {
+                        arguments[dir.len()..dir.len() + 8].copy_from_slice(&cookie.to_be_bytes());
+                        let started = Instant::now();
+                        let reply = stage.request(procedure, &arguments).await;
+                        took += started.elapsed();
+                        replies += 1;
+                        let (listed, eof) = raw(1, &reply, procedure == 17);
+                        entries += listed.len();
+                        if eof {
+                            break;
+                        }
+                        // A reply that is no end has an entry: a listing
+                        // of more replies than entries is one that goes
+                        // round, which must fail and not go on for ever.
+                        assert!(replies <= sizes.entries + 2, "{kind}: {name} does not end");
+                        cookie = listed.last().expect("no end, and no entry").cookie;
+                    }
+                    assert_eq!(entries, sizes.entries + 2, "{kind}: {name}");
+                    times.push(took);
+                }
+                lines.push(format!(
+                    "{kind}: {} entries by {name}, {count} bytes a reply, {replies} replies: {}",
+                    sizes.entries,
+                    range(&times, 1, ("ms", 1e3))
+                ));
+            }
+        }
+        lines
+    }
+
     /// `count` requests of `kind` and nothing else, for their system
     /// calls to be counted.
     async fn only(stage: &Stage, kind: &str, count: usize) {
@@ -328,6 +396,29 @@ mod tests {
         (volume, Stage { fs, metrics, root })
     }
 
+    /// An export on a new `kind` filesystem under `images`, and in it a
+    /// directory of `entries` empty files, made behind the server: the
+    /// volume, the export, and the directory's handle as a request
+    /// carries it. A filesystem of its own, of the size a test's is: ext4
+    /// is told how many inodes to have, which it would otherwise count by
+    /// the megabytes.
+    async fn listed(kind: &'static str, images: &Path, entries: usize) -> (Volume, Stage, Vec<u8>) {
+        let inodes = (entries + 1000).to_string();
+        let asked = ["-N", inodes.as_str()];
+        let mkfs: &[&str] = if kind == "ext4" { &asked } else { &[] };
+        let volume = Volume::make_with(kind, images, &format!("{kind}-listed"), mkfs);
+        let root = volume.at.join("export");
+        std::fs::create_dir_all(root.join("many")).unwrap();
+        for at in 0..entries {
+            std::fs::write(root.join(format!("many/entry-{at:06}")), b"").unwrap();
+        }
+        let fs = LocalFilesystem::new(&root, 1, HandleKey::for_test()).unwrap();
+        let many = checked_lookup("many");
+        let dir = fs.lookup(&fs.root_file_handle(), &many).await.unwrap();
+        let metrics = Metrics::new();
+        (volume, Stage { fs, metrics, root }, opaque(&dir))
+    }
+
     volume_test! {
     /// The measurement: whole when ci/measure.sh asks for it, small
     /// otherwise.
@@ -360,6 +451,11 @@ mod tests {
             if counted.is_some() {
                 break;
             }
+            let (volume, stage, dir) =
+                runtime.block_on(listed(kind, images.path(), sizes.entries));
+            lines.extend(runtime.block_on(listings(&stage, kind, &dir, &sizes)));
+            drop(stage);
+            drop(volume);
         }
         if let Some(results) = results.filter(|_| counted.is_none()) {
             let mut file = std::fs::OpenOptions::new()
