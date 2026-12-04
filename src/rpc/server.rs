@@ -227,6 +227,9 @@ struct Requests {
     of_connection: Arc<watch::Sender<usize>>,
     /// The requests in flight of every connection, for the drain to say.
     of_all: Arc<InFlight>,
+    /// Where they are counted for `arcticwolfctl metrics`, with the most
+    /// there have been at once.
+    metrics: Arc<Metrics>,
 }
 
 /// One request in flight, from its permit until its reply is written or
@@ -236,18 +239,24 @@ struct Requests {
 struct Running(Requests);
 
 impl Requests {
-    fn new(of_all: Arc<InFlight>) -> Self {
+    fn new(of_all: Arc<InFlight>, metrics: Arc<Metrics>) -> Self {
         Self {
             of_connection: Arc::new(watch::Sender::new(0)),
             of_all,
+            metrics,
         }
     }
 
     /// Counts one more request in flight, until the [`Running`] is
     /// dropped.
     fn begin(&self) -> Running {
-        self.of_connection.send_modify(|running| *running += 1);
+        let mut of_connection = 0;
+        self.of_connection.send_modify(|running| {
+            *running += 1;
+            of_connection = *running;
+        });
         self.of_all.request_begins();
+        self.metrics.server.request_begins(of_connection);
         Running(self.clone())
     }
 
@@ -271,6 +280,7 @@ impl Drop for Running {
             .of_connection
             .send_modify(|running| *running = running.saturating_sub(1));
         self.0.of_all.request_ends();
+        self.0.metrics.server.request_ends();
     }
 }
 
@@ -320,7 +330,10 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // whole, and by a request that panics: the reader then reads no
     // more, and the writer does with each reply what a close has it do.
     let close = connection.close.child_token();
-    let requests = Requests::new(Arc::clone(&connection.in_flight));
+    let requests = Requests::new(
+        Arc::clone(&connection.in_flight),
+        Arc::clone(&serving.metrics),
+    );
     // Shared with each request, which notes on it what its reply proves.
     let connection = Arc::new(connection);
     let link = Link {
@@ -507,12 +520,16 @@ async fn read_requests<R: AsyncRead + Unpin>(
             Seen::First(original) => Some(original),
             // Its reply, still to come, answers the copy.
             Seen::Copy(CopyOf::InFlight) => {
+                let dropped = &counters.duplicates_dropped_in_flight_total;
+                dropped.fetch_add(1, Relaxed);
                 debug!("A retransmission of a request in flight: dropped");
                 continue;
             }
             // Nothing more comes for this one: nfsd would send the reply
             // it kept (`duplicates`, "What a copy dropped costs").
             Seen::Copy(CopyOf::Answered) => {
+                let dropped = &counters.duplicates_dropped_answered_total;
+                dropped.fetch_add(1, Relaxed);
                 debug!("A retransmission of a request just answered: dropped, unanswered");
                 continue;
             }
@@ -2539,12 +2556,16 @@ mod tests {
         }
 
         /// How many of two GETATTRs, sent one behind the other on one
-        /// connection, are in the backend before either is answered. The
+        /// connection, are in the backend before either is answered, and
+        /// the most the server says a connection has had in flight. The
         /// backend holds each until the test lets it go, which it does
         /// once both are there, or once the second has not come within
         /// the ceiling (in paused time: at once, when nothing is left to
         /// run). Both are answered in the end.
-        async fn in_the_backend_at_once(limits: ConnectionLimits, proven_first: bool) -> usize {
+        async fn in_the_backend_at_once(
+            limits: ConnectionLimits,
+            proven_first: bool,
+        ) -> (usize, u64) {
             let (server, faulty) = faulty_served(limits).await;
             let mut client = if proven_first {
                 proven(&server, 4096).await
@@ -2560,8 +2581,10 @@ mod tests {
             let at_once = held.arrived_now();
             held.let_all_go();
             assert_eq!(xids_of(&mut client, 2).await, [2, 3]);
+            let most = &server.metrics.server.connection_requests_in_flight_most;
+            let most = most.load(std::sync::atomic::Ordering::Relaxed);
             server.stop().await;
-            at_once
+            (at_once, most)
         }
 
         /// Two requests of one proven connection overlap: the backend,
@@ -2571,12 +2594,12 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn requests_of_a_proven_connection_are_executed_at_once() {
             assert_eq!(LIMITS.most_in_flight, 16);
-            assert_eq!(in_the_backend_at_once(LIMITS, true).await, 2);
+            assert_eq!(in_the_backend_at_once(LIMITS, true).await, (2, 2));
             let one_at_a_time = ConnectionLimits {
                 most_in_flight: 1,
                 ..LIMITS
             };
-            assert_eq!(in_the_backend_at_once(one_at_a_time, true).await, 1);
+            assert_eq!(in_the_backend_at_once(one_at_a_time, true).await, (1, 1));
         }
 
         /// A connection whose peer has proven nothing has one request at
@@ -2584,7 +2607,7 @@ mod tests {
         /// answered, whatever a proven connection may have in flight.
         #[tokio::test(start_paused = true)]
         async fn an_unproven_connection_has_one_request_at_a_time() {
-            assert_eq!(in_the_backend_at_once(LIMITS, false).await, 1);
+            assert_eq!(in_the_backend_at_once(LIMITS, false).await, (1, 1));
         }
 
         /// The replies of requests executed at once arrive whole, each
@@ -2666,10 +2689,12 @@ mod tests {
                 client
             });
             let executed = &server.metrics.nfs_ops.read;
-            let stalled = &server.metrics.server.connections_write_timeout_total;
+            let counters = &server.metrics.server;
+            let stalled = &counters.connections_write_timeout_total;
             for after in [Duration::from_secs(1), REPLY_STALL - Duration::from_secs(2)] {
                 tokio::time::sleep(after).await;
                 assert_eq!(server.in_flight.requests(), MOST_IN_FLIGHT);
+                assert_eq!(counters.requests_in_flight.load(Relaxed), 16);
                 assert_eq!(executed.load(Relaxed), MOST_IN_FLIGHT as u64);
                 let free = SHARED - (MOST_IN_FLIGHT - 1);
                 assert_eq!(budget.shared_free(), (free, SHARED), "its own, and shared");
@@ -2684,6 +2709,12 @@ mod tests {
                 (SHARED, SHARED),
                 "every permit is back"
             );
+            let most = (
+                counters.requests_in_flight.load(Relaxed),
+                counters.requests_in_flight_most.load(Relaxed),
+                counters.connection_requests_in_flight_most.load(Relaxed),
+            );
+            assert_eq!(most, (0, 16, 16), "in flight now, and the most");
             assert_eq!(
                 executed.load(Relaxed),
                 MOST_IN_FLIGHT as u64,
@@ -2983,6 +3014,14 @@ mod tests {
             within(client.write_all(&getattr(10))).await.unwrap();
             assert_eq!(xids_of(&mut client, 1).await, [10]);
             assert_eq!(executed.load(Relaxed), 2);
+            // Each copy dropped is counted, by what it was the copy of:
+            // one of the request in flight, two of requests answered.
+            let counters = &server.metrics.server;
+            let dropped = (
+                counters.duplicates_dropped_in_flight_total.load(Relaxed),
+                counters.duplicates_dropped_answered_total.load(Relaxed),
+            );
+            assert_eq!(dropped, (1, 2), "in flight, and answered");
 
             // An idempotent call sent twice is executed twice.
             let held = faulty.hold(Op::Getattr);
