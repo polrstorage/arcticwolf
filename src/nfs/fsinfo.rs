@@ -91,7 +91,22 @@ pub async fn handle_fsinfo(
     let wtmax = crate::limits::MAX_DATA;
     let wtpref = crate::limits::MAX_DATA;
     let wtmult = 4096; // 4 KB - suggested write multiple
-    let dtpref = 8192; // 8 KB - preferred READDIR size
+    // dtpref, "the preferred size of a READDIR request" (RFC 1813
+    // 3.3.19), is the most a listing's reply may be. nfsd answers its
+    // largest payload here too (`nfsd3_proc_fsinfo`). A Linux client asks
+    // for min(dtpref, rsize) bytes of a directory at a time at most
+    // (fs/nfs/client.c, `nfs_server_set_fsinfo`), growing to that as a
+    // listing goes on (fs/nfs/dir.c, `nfs_grow_dtsize`) from where it
+    // starts, `NFS_INIT_DTSIZE`: a page in v6.8, 64 KiB in v7.0. With
+    // 8192, which this was, `ls -l` of a directory of 100,000 entries
+    // took a default mount 2,084 READDIRPLUS calls; it takes 21 (the
+    // client's own counters, Linux 7.0 client and server in one VM, the
+    // same in two runs made apart). The calls are the fact. The time was
+    // 1.15 s with 2,084 and, with 21, 0.53 s in one run and 0.98 s in
+    // another: about a second either way. A reply is one buffer of what
+    // the request allows (`crate::nfs::dir_reply`), which a connection's
+    // memory is budgeted for (`rpc::connections::CONNECTION_MEMORY`).
+    let dtpref = crate::limits::MAX_DIR_REPLY;
     let maxfilesize = crate::limits::MAX_FILE_SIZE;
 
     // The times SETATTR sets are kept to a second: `time_delta` is what
@@ -181,7 +196,8 @@ mod tests {
     }
 
     /// rtmax, wtmax and maxfilesize are the limits READ and WRITE enforce,
-    /// and the preferred sizes are those maxima.
+    /// and the preferred sizes are those maxima; dtpref is the most a
+    /// READDIR's reply may be.
     #[tokio::test]
     async fn it_advertises_the_limits_the_server_enforces() {
         use crate::protocol::v3::nfs::FSINFO3args;
@@ -211,6 +227,7 @@ mod tests {
         assert_eq!(word(120), crate::limits::MAX_DATA, "rtpref");
         assert_eq!(word(128), crate::limits::MAX_DATA, "wtmax");
         assert_eq!(word(132), crate::limits::MAX_DATA, "wtpref");
+        assert_eq!(word(140), crate::limits::MAX_DIR_REPLY, "dtpref");
         let maxfilesize = u64::from_be_bytes(reply[144..152].try_into().unwrap());
         assert_eq!(maxfilesize, crate::limits::MAX_FILE_SIZE);
     }

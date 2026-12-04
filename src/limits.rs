@@ -180,7 +180,7 @@ pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 
 /// The most bytes of a READDIR's or a READDIRPLUS's result the server
 /// sends, whatever `count` or `maxcount` asks for: 1 MiB, as much as a
-/// READ returns.
+/// READ returns, and FSINFO's `dtpref`.
 ///
 /// RFC 1813 sections 3.3.16 and 3.3.17: the two are "the maximum size of
 /// the READDIR3resok structure, in bytes" (and of the READDIRPLUS3resok),
