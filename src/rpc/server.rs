@@ -1346,10 +1346,13 @@ mod tests {
         /// of the longest is executed, measured as the process's peak:
         /// WRITE of the most, sent whole and in fragments, READ of the
         /// most, each also at the three lengths below the most that are no
-        /// multiple of four, and SYMLINK with a target of the most, which
-        /// is refused by its claimed length before anything is made of
-        /// it. Each holds its data once: the record, or the reply a READ's
-        /// data is read into. The client streams what it sends and reads,
+        /// multiple of four, SYMLINK with a target of the most, which is
+        /// refused by its claimed length before anything is made of it,
+        /// and a READDIR and a READDIRPLUS of a directory of 20,000
+        /// entries with the largest counts. Each holds its data once: the
+        /// record, the reply a READ's data is read into, or the reply a
+        /// listing's entries are written into, with what is read ahead of
+        /// the directory. The client streams what it sends and reads,
         /// so that what is measured is the server's. None is more than one
         /// record and 256 KiB: a copy made of a request's data anywhere on
         /// its way fails this. `CONNECTION_MEMORY`, which the memory
@@ -1483,6 +1486,24 @@ mod tests {
             symlink.extend_from_slice(b"s\0\0\0");
             symlink.extend_from_slice(&[0u8; 24]);
             symlink.extend_from_slice(&MAX_DATA.to_be_bytes());
+            // A directory of 20,000 entries, listed with the largest
+            // counts there are: from its start, with no verifier.
+            let many = export.join("many");
+            std::fs::create_dir(&many).unwrap();
+            for at in 0..20_000 {
+                std::fs::write(many.join(format!("entry-{at:05}")), b"").unwrap();
+            }
+            let mut finder = server.connect();
+            let many = lookup_in(&mut finder, &server.root, "many").await;
+            drop(finder);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut readdir = call_head(16, &many);
+            readdir.extend_from_slice(&[0u8; 16]);
+            readdir.extend_from_slice(&u32::MAX.to_be_bytes());
+            let mut readdirplus = call_head(17, &many);
+            readdirplus.extend_from_slice(&[0u8; 16]);
+            readdirplus.extend_from_slice(&u32::MAX.to_be_bytes());
+            readdirplus.extend_from_slice(&u32::MAX.to_be_bytes());
 
             let mut cases = vec![
                 ("WRITE".to_string(), write_of(MAX_DATA), data),
@@ -1500,6 +1521,9 @@ mod tests {
                 cases.push((format!("READ of {length}"), read_of(length), 0));
             }
             let mut held = Vec::new();
+            cases.push(("READDIR".to_string(), readdir, 0));
+            cases.push(("READDIRPLUS".to_string(), readdirplus, 0));
+            let mut replies = Vec::new();
             for (name, head, zeros) in &cases {
                 let (name, zeros) = (name.as_str(), *zeros);
                 let base = live_bytes();
@@ -1515,6 +1539,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 println!("{name}: {peak} bytes at most, a reply of {reply}");
                 held.push((name, peak));
+                replies.push((name, reply));
             }
             server.stop().await;
             for (name, peak) in &held {
@@ -1526,12 +1551,15 @@ mod tests {
             // Each holds its data once, and no less: the record a WRITE or
             // a SYMLINK came in (a SYMLINK's target is refused by its
             // length, before anything is made of it), sent whole or in
-            // fragments, and the reply a READ's data is read into,
-            // whatever the length is modulo four. (Before: a WRITE three
-            // times, a READ four.) What is beside it: the connection's own
-            // buffers, and a reply's few bytes. `CONNECTION_MEMORY` counts
-            // four records all the same, for what this does not measure
-            // (it says what).
+            // fragments, the reply a READ's data is read into, whatever
+            // the length is modulo four, and the reply a listing is
+            // written into, of the most a reply may be whatever the
+            // directory holds, with the 64 KiB read ahead of the
+            // directory. (Before: a WRITE three times, a READ four, a
+            // listing every entry of the directory.) What is beside it:
+            // the connection's own buffers, and a reply's few bytes.
+            // `CONNECTION_MEMORY` counts four records all the same, for
+            // what this does not measure (it says what).
             let once = crate::limits::MAX_RECORD + 256 * 1024;
             for (name, peak) in &held {
                 assert!(
@@ -1539,6 +1567,14 @@ mod tests {
                     "{name}: {peak} bytes: {held:?}"
                 );
             }
+            // The READDIR's reply holds the whole directory (36 bytes an
+            // entry), the READDIRPLUS's as much as a reply may.
+            let limit = crate::limits::MAX_DIR_REPLY as usize;
+            let reply =
+                |listing: &str| replies.iter().find(|(name, _)| *name == listing).unwrap().1;
+            assert_eq!(reply("READDIR"), 28 + 104 + 2 * 28 + 20_000 * 36);
+            let plus = reply("READDIRPLUS");
+            assert!(plus <= 28 + limit && plus > 28 + limit - 440, "{plus}");
         }
 
         /// A LOOKUP of `name` in `dir` on a duplex client: the handle.
