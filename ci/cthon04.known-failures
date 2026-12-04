@@ -9,9 +9,6 @@
 # and on a run that did not finish or timed out. Its docstring has the
 # format.
 
-# READDIR does not return `.` and `..`, which nfsd does (issue #56).
-basic/test6
-
 # What a whole run runs (nfstest/client/cthon04-run.sh): each of these
 # programs once, and no other, until these lines change with the reason.
 ran basic/test1

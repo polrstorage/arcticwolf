@@ -1,4 +1,5 @@
-// The reply of READDIR, written as the directory is listed
+// The reply of READDIR and of READDIRPLUS, written as the directory is
+// listed
 //
 // A listing is offered entry by entry (`crate::fsal::listing`), and each
 // entry taken is written straight into the one buffer the reply is sent
@@ -17,6 +18,38 @@
 // the entries `count` bytes of pages, fs/nfs/nfs3xdr.c,
 // `nfs3_xdr_enc_readdir3args`, so both fit it.) Whatever is asked, a reply
 // holds no more than `limits::MAX_DIR_REPLY`.
+//
+// READDIRPLUS has two limits (RFC 1813 3.3.17). `maxcount` is `count`
+// under another name, "The maximum size of the READDIRPLUS3resok
+// structure, in bytes", and is counted the same way. `dircount` is "The
+// maximum number of bytes of directory information returned. This number
+// should not include the size of the attributes and file handle portions
+// of the result", and is not looked at: a reply is bounded by `maxcount`
+// and the server's own limit alone. That is nfsd's reading ("dircount is
+// ignored", fs/nfsd/nfs3xdr.c, `nfs3svc_decode_readdirplusargs`), chosen
+// over the RFC's wording for what clients send. The Linux client has one
+// buffer for a reply and sends its size as `maxcount`; as `dircount` it
+// sends an eighth of that from v4.18 to v5.17 (`args->count >> 3`; v4.18
+// is the oldest read, and the kernel RHEL 8 is built from, as v5.4 and
+// v5.15 are those of Ubuntu 20.04 and 22.04) and the same number from
+// v5.18 (fs/nfs/nfs3xdr.c, `encode_readdirplus3args`). A server that held
+// the entries' names and numbers to an eighth of the buffer would send
+// those clients replies part full: by the sizes in this file and a handle
+// of 36 bytes, 58% for names of 12 bytes and 18% for names of 255, so
+// from under twice to over five times the calls nfsd answers the same
+// listing in. To a client from v5.18 it makes no difference, for what the
+// names take is always less than the whole.
+//
+// An entry of a READDIRPLUS is looked at (its handle and attributes
+// had, which costs the backend what a LOOKUP does) only once it is known
+// to fit without them; when it does not fit with them, the listing ends
+// before it, and that one look is the only one a reply throws away. An
+// entry the look gives nothing for is sent with neither, as the two
+// optional arms allow and nfsd does (fs/nfsd/nfs3xdr.c,
+// `svcxdr_encode_entry3_plus`, `out_noattrs`): one that is gone by then,
+// one whose name leads to another object by then, a mount point, and
+// `..`, which a listing does not look at (`listing::NotLooked` has each).
+// What has attributes has those of the very object its handle names.
 //
 // When not even the first entry fits, the answer is NFS3ERR_TOOSMALL
 // ("Buffer or request is too small", RFC 1813 2.6), which the RFC lists
@@ -59,7 +92,9 @@
 // can pass 255 bytes, and the Linux client refuses the whole reply a
 // longer name is in (fs/nfs/nfs3xdr.c, `decode_inline_filename3`:
 // `NFS3_MAXNAMLEN`), so such an entry is left out, and the listing goes
-// on.
+// on. In a READDIRPLUS a name that was replaced is sent with no handle
+// and no attributes: they would be of an object the name sent does not
+// lead to.
 //
 // The reply is written by hand, not through the types generated from
 // `xdr/v3/nfs.x`, which would have every entry built and boxed before
@@ -74,7 +109,7 @@
 use bytes::{BufMut, BytesMut};
 
 use crate::fsal::FileAttributes;
-use crate::fsal::listing::{self, DirSink, Ended, Entry, Look, Taken};
+use crate::fsal::listing::{self, DirSink, Ended, Entry, Look, Looked, Taken, Which};
 use crate::limits::MAX_DIR_REPLY;
 use crate::protocol::v3::nfs::{COOKIEVERFSIZE, NfsMessage, fattr3, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
@@ -105,7 +140,26 @@ fn padded(length: usize) -> usize {
     length.next_multiple_of(4)
 }
 
-/// The reply of a READDIR, being written: a [`DirSink`].
+/// The bytes of a `post_op_attr` or a `post_op_fh3` that carries
+/// nothing: its discriminant.
+const ABSENT: usize = 4;
+
+/// About how many bytes an entry takes in a READDIRPLUS reply for each
+/// byte it takes in the directory, when it has a handle and attributes
+/// (some 160 bytes more than its name and numbers): what the reading of
+/// the directory is sized by.
+const PLUS_FOR_ONE: usize = 5;
+
+/// What READDIRPLUS has beyond READDIR.
+struct Plus {
+    /// Whether the entries are looked at: whether the caller may search
+    /// the directory, without which only `.` is.
+    looks: bool,
+    /// The looks asked for.
+    looked: usize,
+}
+
+/// The reply of a READDIR or a READDIRPLUS, being written: a [`DirSink`].
 pub(super) struct DirReply {
     /// The whole reply: the RPC header, NFS3_OK, and the result so far.
     reply: BytesMut,
@@ -117,6 +171,8 @@ pub(super) struct DirReply {
     entries: usize,
     /// The entries left out for their names.
     left_out: usize,
+    /// What a READDIRPLUS has; `None` for a READDIR.
+    plus: Option<Plus>,
 }
 
 impl DirReply {
@@ -127,6 +183,35 @@ impl DirReply {
         xid: u32,
         count: u32,
         dir: &FileAttributes,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::begin(xid, count, dir, None)
+    }
+
+    /// The reply to the READDIRPLUS `xid` of the directory whose
+    /// attributes are `dir`, whose result may have `maxcount` bytes;
+    /// `None` when that is less than a result with no entry has. The
+    /// request's `dircount` is not asked for: it bounds nothing (the top
+    /// of this file). `looks` says whether the caller may search the
+    /// directory: only then do the entries get handles and attributes, as
+    /// with nfsd, whose lookup of each entry checks that permission
+    /// (fs/namei.c, `lookup_one_common`: `inode_permission(...,
+    /// MAY_EXEC)`, from `compose_entry_fh`), but for `.`, which it does
+    /// not look up.
+    pub(super) fn plus(
+        xid: u32,
+        maxcount: u32,
+        dir: &FileAttributes,
+        looks: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        let plus = Plus { looks, looked: 0 };
+        Self::begin(xid, maxcount, dir, Some(plus))
+    }
+
+    fn begin(
+        xid: u32,
+        count: u32,
+        dir: &FileAttributes,
+        plus: Option<Plus>,
     ) -> anyhow::Result<Option<Self>> {
         let limit = count.min(MAX_DIR_REPLY) as usize;
         if limit < EMPTY {
@@ -147,6 +232,7 @@ impl DirReply {
             limit,
             entries: 0,
             left_out: 0,
+            plus,
         }))
     }
 
@@ -157,10 +243,11 @@ impl DirReply {
         self.limit.saturating_sub(used + CLOSING)
     }
 
-    /// How many entries were written, and how many left out for their
-    /// names.
-    pub(super) fn counts(&self) -> (usize, usize) {
-        (self.entries, self.left_out)
+    /// How many entries were written, how many left out for their names,
+    /// and how many looked at.
+    pub(super) fn counts(&self) -> (usize, usize, usize) {
+        let looked = self.plus.as_ref().map_or(0, |plus| plus.looked);
+        (self.entries, self.left_out, looked)
     }
 
     /// The reply, closed, for a listing that ended as `ended` says; or
@@ -178,18 +265,50 @@ impl DirReply {
 
 impl DirSink for DirReply {
     fn room(&self) -> usize {
-        self.left()
+        match &self.plus {
+            Some(plus) if plus.looks => self.left() / PLUS_FOR_ONE,
+            _ => self.left(),
+        }
     }
 
-    fn entry(&mut self, entry: &Entry<'_>, _: &mut Look<'_>) -> Taken {
+    fn entry(&mut self, entry: &Entry<'_>, look: &mut Look<'_>) -> Taken {
         let name = String::from_utf8_lossy(entry.name);
         if name.len() > MAX_NAME {
             self.left_out += 1;
             return Taken::Yes;
         }
-        if ENTRY + padded(name.len()) > self.left() {
-            return Taken::NoRoom;
-        }
+        let named = ENTRY + padded(name.len());
+        let left = self.left();
+        let looked = match &mut self.plus {
+            None if named > left => return Taken::NoRoom,
+            None => None,
+            Some(plus) => {
+                // Whether the entry fits with nothing but its name: only
+                // then is it looked at.
+                if named + 2 * ABSENT > left {
+                    return Taken::NoRoom;
+                }
+                let is_its_name = matches!(name, std::borrow::Cow::Borrowed(_));
+                let looked = if is_its_name && (plus.looks || entry.which == Which::Itself) {
+                    plus.looked += 1;
+                    // Why a look gave nothing is the backend's to count
+                    // (`Listing::looks_failed`): the entry is sent bare
+                    // whichever it was.
+                    look().ok()
+                } else {
+                    None
+                };
+                // What a look gave has to fit too: the attributes, and
+                // the handle with its discriminant and its length.
+                if let Some(looked) = &looked {
+                    let given = ATTRIBUTES + 4 + 4 + padded(looked.handle.len());
+                    if named + given > left {
+                        return Taken::NoRoom;
+                    }
+                }
+                Some(looked)
+            }
+        };
         self.reply.put_u32(1);
         self.reply.put_u64(entry.fileid);
         // A name is at most `MAX_NAME` bytes here.
@@ -197,9 +316,28 @@ impl DirSink for DirReply {
         self.reply.put_slice(name.as_bytes());
         self.reply.put_bytes(0, padded(name.len()) - name.len());
         self.reply.put_u64(entry.next.to_wire());
+        if let Some(looked) = looked {
+            put_looked(&mut self.reply, looked.as_ref());
+        }
         self.entries += 1;
         Taken::Yes
     }
+}
+
+/// The `post_op_attr` and the `post_op_fh3` of a READDIRPLUS entry: the
+/// attributes and the handle a look gave, or the two words that say there
+/// are neither.
+fn put_looked(to: &mut BytesMut, looked: Option<&Looked>) {
+    put_attributes(to, looked.map(|looked| &looked.attributes));
+    let Some(Looked { handle, .. }) = looked else {
+        to.put_u32(0);
+        return;
+    };
+    to.put_u32(1);
+    // A handle is at most 64 bytes.
+    to.put_u32(handle.len() as u32);
+    to.put_slice(handle);
+    to.put_bytes(0, padded(handle.len()) - handle.len());
 }
 
 /// A `post_op_attr` (RFC 1813 2.6): the attributes `of`, or the word that
@@ -240,9 +378,10 @@ fn put_attributes(to: &mut BytesMut, of: Option<&FileAttributes>) {
     }
 }
 
-/// The reply to the READDIR `xid` that failed with `status`: the status
-/// and the directory's attributes, when the request got as far as having
-/// them (`READDIR3resfail`).
+/// The reply to the READDIR or READDIRPLUS `xid` that failed with
+/// `status`: the status and the directory's attributes, when the request
+/// got as far as having them (`READDIR3resfail`, and
+/// `READDIRPLUS3resfail`, which is the same).
 pub(super) fn failed(
     xid: u32,
     status: nfsstat3,
@@ -255,7 +394,7 @@ pub(super) fn failed(
 }
 
 /// The status of a listing the backend failed, by the error itself: of
-/// those RFC 1813 lists for READDIR.
+/// those RFC 1813 lists for READDIR and for READDIRPLUS.
 ///
 /// - A position the backend cannot take: NFS3ERR_BAD_COOKIE, "READDIR or
 ///   READDIRPLUS cookie is stale" (RFC 1813 2.6). For the local backend
@@ -291,7 +430,7 @@ pub(super) fn status_of(error: &anyhow::Error) -> nfsstat3 {
 mod tests {
     use super::*;
     use crate::fsal::FileType;
-    use crate::fsal::listing::{DirCookie, Looked, NotLooked, Which};
+    use crate::fsal::listing::{DirCookie, NotLooked};
     use crate::protocol::dir_reply_check as check;
 
     #[test]
@@ -356,6 +495,12 @@ mod tests {
         sink.entry(&entry, &mut look)
     }
 
+    /// A READDIRPLUS reply of `maxcount` bytes at most.
+    fn plus(maxcount: u32, looks: bool) -> DirReply {
+        let reply = DirReply::plus(1, maxcount, &attributes(8), looks);
+        reply.unwrap().unwrap()
+    }
+
     /// `reply` with the byte at `at` made `to`.
     fn with(reply: &[u8], at: usize, to: u8) -> Vec<u8> {
         let mut changed = reply.to_vec();
@@ -365,9 +510,9 @@ mod tests {
     }
 
     /// Whether the reading by hand refuses `reply`.
-    fn refused(reply: &[u8]) -> bool {
+    fn refused(reply: &[u8], plus: bool) -> bool {
         let reply = reply.to_vec();
-        std::panic::catch_unwind(move || check::raw_names(1, &reply)).is_err()
+        std::panic::catch_unwind(move || check::raw(1, &reply, plus)).is_err()
     }
 
     /// The reading by hand, which the replies too long for the generated
@@ -419,13 +564,194 @@ mod tests {
             (187, 2, "a discriminant of 2 for the end of the list"),
             (191, 2, "an eof of 2"),
         ] {
-            assert!(refused(&with(&reply, at, to)), "{what}");
+            assert!(refused(&with(&reply, at, to), false), "{what}");
         }
-        assert!(refused(&reply[..reply.len() - 1]), "a byte short");
-        assert!(refused(&reply[..reply.len() - 4]), "no eof");
-        assert!(refused(&[&reply[..], &[0]].concat()), "a byte more");
-        assert!(refused(&[&reply[..], &[0; 4]].concat()), "a word more");
-        assert!(!refused(&reply));
+        assert!(refused(&reply[..reply.len() - 1], false), "a byte short");
+        assert!(refused(&reply[..reply.len() - 4], false), "no eof");
+        assert!(refused(&[&reply[..], &[0]].concat(), false), "a byte more");
+        assert!(
+            refused(&[&reply[..], &[0; 4]].concat(), false),
+            "a word more"
+        );
+        assert!(!refused(&reply, false));
+    }
+
+    /// The same of a READDIRPLUS's reply, with what it has more: an
+    /// entry's attributes and its handle, each there or not, a handle of
+    /// 1 to 64 bytes.
+    #[test]
+    fn the_reading_by_hand_refuses_what_is_no_readdirplus_reply() {
+        let mut sink = plus(4096, true);
+        let mut looks = 0;
+        let taken = offer(&mut sink, Which::Entry, b"abcde", Some(33), &mut looks);
+        assert_eq!(taken, Taken::Yes);
+        let taken = offer(&mut sink, Which::Entry, b"x", None, &mut looks);
+        assert_eq!(taken, Taken::Yes);
+        let reply = sink.finish(Ended::NoRoom).unwrap().to_vec();
+        // The first entry: 32 bytes as in a READDIR's reply, attributes
+        // (4 + 84) and a handle (4 + 4 + 36); the second, 28 and two
+        // words.
+        assert_eq!(reply.len(), 124 + (32 + 88 + 44) + (28 + 8) + 8);
+
+        let (entries, eof) = check::raw(1, &reply, true);
+        assert!(!eof);
+        let read: Vec<check::Plus> = entries
+            .iter()
+            .map(|entry| check::Plus {
+                fileid: entry.fileid,
+                name: String::from_utf8(entry.name.clone()).unwrap(),
+                cookie: entry.cookie,
+                attributes: entry.attributes,
+                handle: entry.handle.clone(),
+            })
+            .collect();
+        assert_eq!(read, check::plus(&check::readdirplus_ok(1, &reply)));
+        assert_eq!(read[0].handle, Some(vec![0xab; 33]));
+        assert_eq!(read[0].attributes.unwrap().fileid, 9);
+        assert_eq!((read[1].attributes, read[1].handle.clone()), (None, None));
+
+        for (at, to, what) in [
+            (3, 2, "a reply to another xid"),
+            (127, 2, "a discriminant of 2 for an entry"),
+            (147, 1, "padding of a name that is not zero"),
+            (159, 2, "a discriminant of 2 for an entry's attributes"),
+            (163, 9, "an entry's attributes of no type"),
+            (247, 2, "a discriminant of 2 for a handle"),
+            (251, 0, "a handle of no byte"),
+            (251, 65, "a handle of 65 bytes"),
+            (287, 1, "padding of a handle that is not zero"),
+            (291, 2, "a discriminant of 2 for the second entry"),
+            (319, 2, "a discriminant of 2 where it has no attributes"),
+            (323, 2, "a discriminant of 2 where it has no handle"),
+            (327, 2, "a discriminant of 2 for the end of the list"),
+            (331, 2, "an eof of 2"),
+        ] {
+            assert!(refused(&with(&reply, at, to), true), "{what}");
+        }
+        assert!(refused(&reply[..reply.len() - 1], true), "a byte short");
+        assert!(refused(&[&reply[..], &[0]].concat(), true), "a byte more");
+        // Read as a READDIR's reply it is none, nor a READDIR's as this.
+        assert!(refused(&reply, false));
+        assert!(!refused(&reply, true));
+    }
+
+    /// An entry of a READDIRPLUS is looked at only when it fits with
+    /// nothing but its name, and is taken only when it fits with what the
+    /// look gave: so a reply looks at the entries it holds and at most one
+    /// more, and none at all once nothing can fit.
+    #[test]
+    fn an_entry_is_looked_at_only_when_it_can_fit() {
+        // Named "abcd": 28 bytes; with neither handle nor attributes 36;
+        // with attributes and a handle of 32 bytes, 28 + 88 + 40 = 156.
+        let (bare, full) = (36, 156);
+        for (maxcount, taken, looked) in [
+            // Not even the name: not looked at.
+            (EMPTY + bare - 1, 0, 0),
+            // The name, but not what the look gives: looked at, left.
+            (EMPTY + bare, 0, 1),
+            (EMPTY + full - 1, 0, 1),
+            // All of it.
+            (EMPTY + full, 1, 1),
+            (EMPTY + full + bare - 1, 1, 1),
+            (EMPTY + full + bare, 1, 2),
+            (EMPTY + 2 * full - 1, 1, 2),
+            (EMPTY + 2 * full, 2, 2),
+        ] {
+            let mut sink = plus(maxcount as u32, true);
+            let mut looks = 0;
+            let mut entries = 0;
+            while entries < 10
+                && offer(&mut sink, Which::Entry, b"abcd", Some(32), &mut looks) == Taken::Yes
+            {
+                entries += 1;
+            }
+            assert_eq!((entries, looks), (taken, looked), "{maxcount}");
+            assert_eq!(sink.counts(), (taken, 0, looked), "{maxcount}");
+            let ended = sink.finish(Ended::NoRoom);
+            match taken {
+                0 => assert_eq!(ended.unwrap_err(), nfsstat3::NFS3ERR_TOOSMALL),
+                _ => assert_eq!(ended.unwrap().len(), 28 + EMPTY + taken * full),
+            }
+        }
+        // What a look gives nothing for takes its name and two words.
+        let mut sink = plus((EMPTY + 2 * bare) as u32, true);
+        let mut looks = 0;
+        for wanted in [Taken::Yes, Taken::Yes, Taken::NoRoom] {
+            let taken = offer(&mut sink, Which::Entry, b"abcd", None, &mut looks);
+            assert_eq!(taken, wanted);
+        }
+        assert_eq!(looks, 2);
+        let reply = sink.finish(Ended::NoRoom).unwrap();
+        assert_eq!(reply.len(), 28 + EMPTY + 2 * bare);
+    }
+
+    /// Who is looked at: every entry when the caller may search the
+    /// directory; without that, the directory itself and nothing else. A
+    /// name that is not UTF-8 never is: what is sent is not its name.
+    #[test]
+    fn only_what_may_be_looked_at_is() {
+        let cases: [(bool, Which, &[u8], usize); 7] = [
+            (true, Which::Entry, b"name", 1),
+            (true, Which::Itself, b".", 1),
+            (true, Which::Parent, b"..", 1),
+            (false, Which::Entry, b"name", 0),
+            (false, Which::Itself, b".", 1),
+            (false, Which::Parent, b"..", 0),
+            (true, Which::Entry, b"na\xffme", 0),
+        ];
+        for (looks, which, name, wanted) in cases {
+            let mut sink = plus(4096, looks);
+            let mut looked = 0;
+            let taken = offer(&mut sink, which, name, Some(32), &mut looked);
+            assert_eq!(taken, Taken::Yes);
+            assert_eq!(looked, wanted, "{looks} {which:?}");
+            let handle = if wanted == 1 { 88 + 40 } else { 8 };
+            let reply = sink.finish(Ended::EndOfDirectory).unwrap();
+            let name = String::from_utf8_lossy(name).len();
+            assert_eq!(reply.len(), 28 + EMPTY + 24 + padded(name) + handle);
+        }
+    }
+
+    /// An entry whose name cannot be sent (longer than 255 bytes once
+    /// what is not UTF-8 in it is replaced) is left out, counted, and
+    /// takes no room; the listing goes on past it.
+    #[test]
+    fn a_name_too_long_to_send_is_left_out_and_counted() {
+        let count = (EMPTY + 28) as u32;
+        let mut names = DirReply::names(1, count, &attributes(8)).unwrap().unwrap();
+        let mut looks = 0;
+        for left_out in 1..=3 {
+            let taken = offer(&mut names, Which::Entry, &[0xff; 86], None, &mut looks);
+            assert_eq!(taken, Taken::Yes);
+            assert_eq!(names.counts(), (0, left_out, 0));
+        }
+        // The room is all there for the entry that can be sent.
+        let taken = offer(&mut names, Which::Entry, b"abcd", None, &mut looks);
+        assert_eq!(taken, Taken::Yes);
+        assert_eq!(names.counts(), (1, 3, 0));
+        let reply = names.finish(Ended::EndOfDirectory).unwrap();
+        assert_eq!(reply.len(), 28 + EMPTY + 28);
+    }
+
+    /// How far ahead the directory is read: by the room left for a
+    /// READDIR; for a READDIRPLUS whose entries are looked at, a fifth of
+    /// it.
+    #[test]
+    fn the_room_said_is_what_the_entries_to_come_take_in_the_directory() {
+        let mut names = DirReply::names(1, 1000, &attributes(8)).unwrap().unwrap();
+        assert_eq!(names.room(), 1000 - EMPTY);
+        let mut looks = 0;
+        offer(&mut names, Which::Entry, b"abcd", None, &mut looks);
+        assert_eq!((names.room(), looks), (1000 - EMPTY - 28, 0));
+
+        let mut looked = plus(1000, true);
+        assert_eq!(looked.room(), (1000 - EMPTY) / 5);
+        offer(&mut looked, Which::Entry, b"abcd", Some(32), &mut looks);
+        assert_eq!(looked.room(), (1000 - EMPTY - 156) / 5);
+        let mut bare = plus(1000, false);
+        assert_eq!(bare.room(), 1000 - EMPTY);
+        offer(&mut bare, Which::Entry, b"abcd", Some(32), &mut looks);
+        assert_eq!((bare.room(), looks), (1000 - EMPTY - 36, 1));
     }
 
     /// A listing's failure is answered by the OS error it failed with,

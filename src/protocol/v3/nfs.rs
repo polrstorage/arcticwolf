@@ -656,13 +656,6 @@ impl NfsMessage {
         decode_args(data)
     }
 
-    /// Create a READDIRPLUS error response
-    pub fn create_readdirplus_error_response(status: nfsstat3) -> Result<BytesMut> {
-        let mut buf = Vec::new();
-        (status as i32).pack(&mut buf)?;
-        Ok(BytesMut::from(&buf[..]))
-    }
-
     /// Deserialize REMOVE3args from XDR bytes
     pub fn deserialize_remove3args(data: &[u8]) -> Result<REMOVE3args> {
         decode_args(data)
