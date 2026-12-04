@@ -408,7 +408,8 @@ mod tests {
     /// in as many replies as its bytes fill and no more. What a listing
     /// reads of the directory for each reply is held to that reply's size
     /// where the directory is read (`fsal::local::handles::calls`), so
-    /// the time grows with the entries and not with their square.
+    /// the time grows with the entries and not with their square; what
+    /// the time is, `make measure` says (`crate::measure`).
     #[tokio::test]
     async fn a_large_directory_is_listed_in_as_many_replies_as_its_bytes_fill() {
         const ENTRIES: usize = 100_000;

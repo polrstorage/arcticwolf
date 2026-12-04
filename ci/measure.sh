@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# What READ, WRITE and COMMIT cost: the measurement of src/measure.rs, run
-# whole, and the system calls one READ and one WRITE of 4 KiB, one REMOVE
-# and one RENAME make.
+# What READ, WRITE and COMMIT cost, and what listing a directory of
+# 100,000 entries takes: the measurement of src/measure.rs, run whole, and
+# the system calls one READ and one WRITE of 4 KiB, one REMOVE and one
+# RENAME make.
 #
 # Run through `make measure`, which runs this in the test environment
 # (Earthfile, +measure: privileged, the tests' binary built optimized, as
