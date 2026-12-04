@@ -46,9 +46,9 @@
 //! (`crate::fsal::durable::record::quiet`), so that no request makes a
 //! system call the server would not make. What the tests' build still
 //! adds to a request, none of it a system call: for a WRITE one atomic
-//! read and one uncontended lock (the hook a test may set); for a sync
-//! two atomic reads, one atomic add (the count of syncs), two such locks
-//! and a look at which thread it is on;
+//! read and two uncontended locks (the hooks a test may set); for a sync
+//! two atomic reads, one atomic add (the count of syncs), three such
+//! locks and two looks at which thread it is on;
 //! for each handle a request uses, one such lock.
 //!
 //! The times of a virtual machine's disk vary several-fold between runs:

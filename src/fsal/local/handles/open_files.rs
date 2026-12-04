@@ -109,10 +109,48 @@
 // held across a system call; all requests share it, for some tens of
 // nanoseconds); a WRITE answered unsynced adds one atomic read (the
 // verifier) and one atomic add (what makes its file unsynced), and takes
-// no lock of the file's own. Only syncs of one file wait for each other:
-// a WRITE asked to be stable holds the file's syncs apart across its
-// `fsync`, so the stable writers of one file are synced one after
-// another, each with an fsync of its own.
+// no lock of the file's own. Only syncs of one file wait for each other,
+// and one sync answers all who waited for it: the next section.
+//
+// One sync for those who wait
+//
+// One sync of a descriptor at a time, as the kernel's once-only report of
+// a failed writeback asks ([`OpenFile::sync`]). But a sync is of the
+// whole file, so it puts on stable storage the data of every write that
+// was in the file when it started, whoever asked for it: the stable
+// writers of one file, and its COMMITs, need not each make their own
+// ([`Turns`] has the rule and why it is safe).
+//
+// What it is worth, through the NFS handlers, with sixteen writers of
+// one file and every WRITE sent FILE_SYNC. At 4 KiB a WRITE: about 2,000
+// WRITEs a second on ext4 and 2,100 on XFS while each had an `fsync` of
+// its own, one at a time; about 12,200 and 13,800 with one sync for
+// those who wait, a sync to eight WRITEs. At 1 MiB a WRITE, where a
+// writer waits for the device to take its data whoever syncs it: about
+// as many on ext4, where two rounds of the same code differed by more
+// than the two rules did, and 1.2 to 1.4 times as many on XFS. One
+// writer alone makes the calls on its file that it did, one `fsync` a
+// WRITE, and one `futex(2)` more a sync: the wake of whoever waits,
+// made whether or not anyone does. (Medians of 60 runs each way, taken
+// in turn in twelve rounds, on loop devices in the Linux 7.0 VM,
+// 2026-12-04, of this change as it was first proposed, `fa211ae`: what
+// came after is in what a sync that does not end does, in the tests and
+// what they hook into, and in comments. `make measure` prints the same
+// cells, "one file written by several at once".)
+//
+// What the others do. Linux nfsd syncs inside each thread's write, as
+// many at once as there are threads writing the file, and holds each to
+// the kernel's own record of failures since before its write
+// (`nfsd_vfs_write`, fs/nfsd/vfs.c, v6.12 and v7.0: `RWF_SYNC`, then
+// `filemap_check_wb_err(file->f_mapping, since)`, which does not consume
+// the error); for NFSv2 alone it can wait 10 ms for other writers of the
+// file before one sync (`wait_for_concurrent_writes`, where the export
+// asks for it, `EX_WGATHER`). NFS-Ganesha calls `fsync` on the object's
+// shared descriptor from every thread, with nothing between them
+// (`vfs_write2`, src/FSAL/FSAL_VFS/file.c, V15.13): of two that overlap,
+// only one is told of a failure. Here nobody waits to gather: a request
+// that finds no sync being made starts one at once, so one writer alone
+// makes one `fsync` a WRITE, as it did.
 //
 // What nobody uses any more is seen to by a sweep ([`OpenFiles::sweep`],
 // every [`SWEEP_EVERY`]), for a file unused for [`UNUSED_SWEEPS`] of them:
@@ -165,13 +203,13 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tracing::error;
 
 use super::proc_fd::{self, Access};
 use super::{ObjectId, Pinned, ftype_of};
-use crate::fsal::durable::{self, Canary, Synced, SyncsFailed, WriteSynced};
+use crate::fsal::durable::{self, Canary, Covering, Synced, SyncsFailed, WriteSynced};
 use crate::fsal::{FileAttributes, Requires, Written};
 
 /// How often the files kept open are swept ([`OpenFiles::sweep`]): the
@@ -196,9 +234,15 @@ pub(in crate::fsal::local) struct Export {
     /// Set once the export is removed ([`OpenFiles::retire`]): no file of
     /// it is kept from then on.
     retired: AtomicBool,
+    /// For tests: what to do before the data of a write goes in.
+    #[cfg(test)]
+    before_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// For tests: what to do between a write and its answer.
     #[cfg(test)]
     after_write: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// For tests: what to do right before each `fsync` of a file.
+    #[cfg(test)]
+    before_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// For tests: what to do inside each sync of a file.
     #[cfg(test)]
     in_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -211,10 +255,33 @@ impl Export {
             canary,
             retired: AtomicBool::new(false),
             #[cfg(test)]
+            before_write: Mutex::new(None),
+            #[cfg(test)]
             after_write: Mutex::new(None),
+            #[cfg(test)]
+            before_sync: Mutex::new(None),
             #[cfg(test)]
             in_sync: Mutex::new(None),
         }
+    }
+
+    /// For tests: from now on, do `hook` when a write of a file of this
+    /// export has been asked for and none of its data is in the file yet:
+    /// right before its `pwrite`, on the thread that makes it.
+    #[cfg(test)]
+    pub(in crate::fsal::local) fn before_each_write(
+        &self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) {
+        *self.before_write.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    /// For tests: from now on, do `hook` right before each `fsync` of a
+    /// file of this export, once the sync has started (whoever comes from
+    /// then on is not answered by it), on the thread that makes it.
+    #[cfg(test)]
+    pub(in crate::fsal::local) fn before_each_sync(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.before_sync.lock().unwrap() = Some(Arc::new(hook));
     }
 
     /// For tests: from now on, do `hook` right after each write of a file
@@ -226,7 +293,9 @@ impl Export {
 
     /// For tests: from now on, do `hook` inside each sync of a file of
     /// this export: once its `fsync` has answered and been confirmed,
-    /// before the sync lets the next one of the descriptor start.
+    /// before anyone it covers is answered and before the sync lets the
+    /// next one of the descriptor start. On the thread that makes the
+    /// sync.
     #[cfg(test)]
     pub(in crate::fsal::local) fn in_each_sync(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.in_sync.lock().unwrap() = Some(Arc::new(hook));
@@ -247,11 +316,11 @@ pub(in crate::fsal::local) struct OpenFile {
     export: Arc<Export>,
     /// The clock's mark: used since the hand last passed.
     used: AtomicBool,
-    /// Held from a sync to the verifier its answer carries
-    /// ([`sync`](Self::sync)).
-    syncing: Mutex<()>,
+    /// Whose turn it is to sync this descriptor, and whom the next sync
+    /// answers ([`sync`](Self::sync)).
+    turns: Turns,
     /// How many syncs of this descriptor have failed: what a write asked
-    /// to be stable holds its own sync against
+    /// to be stable holds the sync that covers it against
     /// ([`write_synced`](Self::write_synced)).
     failed: SyncsFailed,
     /// How many writes have gone in through this descriptor: counted once
@@ -278,7 +347,7 @@ impl OpenFile {
             writable: matches!(access, Access::Write),
             export: Arc::clone(export),
             used: AtomicBool::new(false),
-            syncing: Mutex::new(()),
+            turns: Turns::default(),
             failed: SyncsFailed::default(),
             written: AtomicU64::new(0),
             synced: AtomicU64::new(0),
@@ -339,6 +408,13 @@ impl OpenFile {
     /// the file's cache: unsynced from here on, until a sync.
     fn put(&self, data: &[u8], offset: u64) -> io::Result<usize> {
         let file = self.file()?;
+        #[cfg(test)]
+        {
+            let hook = self.export.before_write.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let written = file.write_at(data, offset)?;
         self.written.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
@@ -352,8 +428,10 @@ impl OpenFile {
     }
 
     /// `data` written at `offset` and synced: how many bytes one
-    /// `pwrite(2)` took, and what the sync of the file after it came to,
-    /// which is what a write asked to be stable is answered from. A write
+    /// `pwrite(2)` took, and what the sync that covers it came to (its
+    /// own, or one another request started after this data was in:
+    /// [`Turns`]), which is what a write asked to be stable is answered
+    /// from. A write
     /// that fails changes nothing a client was told, and leaves the write
     /// verifier as it is (nfsd changes its own for any failed write but
     /// EAGAIN and ESTALE, `commit_reset_write_verifier`, fs/nfsd/vfs.c: on
@@ -364,16 +442,18 @@ impl OpenFile {
     /// the one call answers one error for both, and a write that failed
     /// could not be told from a sync that failed.
     ///
-    /// The sync's 0 is not enough to answer from. Between the `pwrite`
-    /// and it, another sync of this descriptor may have written the data
-    /// out, lost it, and been told so in this write's place: another
-    /// request's (a COMMIT, a write asked to be stable), the sweep's, or
-    /// that of a request that wants this file's place. So the count of
-    /// this descriptor's failed syncs is read before the data goes in and
-    /// compared once the sync has worked, with the next sync of the
-    /// descriptor still held off (`crate::fsal::durable::SyncsFailed`
-    /// says the rest: what the write is answered then, and why a second
-    /// descriptor of the file changes nothing).
+    /// That sync's 0 is not enough to answer from. Before it started,
+    /// another sync of this descriptor may have written the data out,
+    /// lost it, and been told so in this write's place: the one that was
+    /// running as the data went in, or one between; another request's (a
+    /// COMMIT, a write asked to be stable), the sweep's, or that of a
+    /// request that wants this file's place. So the count of this
+    /// descriptor's failed syncs is read before the data goes in and
+    /// compared with the count the covering sync ended with, which was
+    /// read before the next sync of the descriptor could start
+    /// (`crate::fsal::durable::SyncsFailed` says the rest: what the write
+    /// is answered then, and why a second descriptor of the file changes
+    /// nothing).
     pub(in crate::fsal::local) fn write_synced(
         &self,
         data: &[u8],
@@ -381,10 +461,7 @@ impl OpenFile {
     ) -> io::Result<(usize, io::Result<WriteSynced>)> {
         let before = self.failed.before_write();
         let written = self.put(data, offset)?;
-        let one_at_a_time = self.one_sync_at_a_time();
-        let synced = self
-            .sync_held(&one_at_a_time)
-            .and_then(|synced| self.failed.none_since(before, synced));
+        let synced = self.covered(|covering| covering.write_synced(before));
         Ok((written, synced))
     }
 
@@ -414,8 +491,10 @@ impl OpenFile {
     }
 
     /// Its data and attributes to stable storage: `fsync(2)` of this
-    /// descriptor, confirmed by the export's canary. What a WRITE asked
-    /// to be stable, and COMMIT, answer from.
+    /// descriptor, confirmed by the export's canary. What COMMIT answers
+    /// from, and what the server syncs a file it keeps with: a sync of
+    /// everything written to the file before this was called, made here
+    /// or by another request after this one came ([`Turns`]).
     ///
     /// One sync of a descriptor at a time, from the `fsync` to the
     /// verifier the answer carries: the kernel reports a failed writeback
@@ -426,27 +505,70 @@ impl OpenFile {
     /// after `vfs_fsync_range` with nothing held (`nfsd_commit`,
     /// fs/nfsd/vfs.c), which leaves that window open.
     pub(in crate::fsal::local) fn sync(&self) -> io::Result<Synced> {
-        let one_at_a_time = self.one_sync_at_a_time();
-        self.sync_held(&one_at_a_time)
+        self.covered(Covering::synced)
     }
 
-    /// What holds the syncs of this descriptor apart.
-    fn one_sync_at_a_time(&self) -> MutexGuard<'_, ()> {
-        self.syncing.lock().unwrap_or_else(PoisonError::into_inner)
+    /// `answer`, of the sync that covers what is in the file as this is
+    /// called: the first to start from now on, which is this request's
+    /// own when none is being made and its round has not been synced by
+    /// another meanwhile ([`Turns`]). The request waits, on this thread,
+    /// for the sync being made to end and for its own round's.
+    fn covered<T>(&self, answer: impl FnOnce(&Covering) -> T) -> T {
+        // Whoever comes here may wait for a sync as long as whoever
+        // makes one.
+        #[cfg(test)]
+        durable::never_on_a_worker();
+        let mut turn = self.turns.now();
+        // In: whatever this request wrote has returned from its `pwrite`.
+        let mine = Arc::clone(&turn.next);
+        loop {
+            if let Some(covering) = mine.0.get() {
+                drop(turn);
+                return answer(covering);
+            }
+            if turn.running {
+                let ended = self.turns.ended.wait(turn);
+                turn = ended.unwrap_or_else(PoisonError::into_inner);
+            } else {
+                break;
+            }
+        }
+        // Started: no sync is being made and this round has not been
+        // synced, so it is the one `next` holds. Whoever comes from here
+        // on holds another, and is not answered by this sync.
+        debug_assert!(Arc::ptr_eq(&mine, &turn.next));
+        turn.running = true;
+        turn.next = Arc::default();
+        drop(turn);
+        let covering = {
+            let _syncing = Syncing {
+                file: self,
+                round: &mine,
+            };
+            self.ended(&mine, self.sync_now())
+        };
+        answer(covering)
     }
 
-    /// [`sync`](Self::sync), by whoever holds the syncs of this
-    /// descriptor apart: one that fails is counted before the next can
-    /// start ([`write_synced`](Self::write_synced)).
-    fn sync_held(&self, _one_at_a_time: &MutexGuard<'_, ()>) -> io::Result<Synced> {
+    /// The `fsync` of this descriptor and its confirmation, by the thread
+    /// whose turn it is ([`covered`](Self::covered)).
+    fn sync_now(&self) -> io::Result<Synced> {
         let canary = &self.export.canary;
         // Every write counted here has returned, so its data is in what
         // the sync writes out; one that returns later leaves the file
         // unsynced again.
         let written = self.written.load(Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            let hook = self.export.before_sync.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         // With the daemon's own credentials (`calls::sync`).
-        let synced = canary
-            .fsync(self.file()?)
+        let synced = self
+            .file()
+            .and_then(|file| canary.fsync(file))
             .and_then(|answered| canary.confirm(answered));
         #[cfg(test)]
         {
@@ -456,10 +578,161 @@ impl OpenFile {
             }
         }
         self.synced.store(written, Ordering::SeqCst);
-        if synced.is_err() {
-            self.failed.one_more();
-        }
         synced
+    }
+
+    /// The sync of `round` has ended, and came to `synced`: that is kept
+    /// in the round for everyone it covers, a failure counted, and the
+    /// turn given up, in one step under the lock, so before the next sync
+    /// of the descriptor can start; then everyone waiting is told. What
+    /// the round holds from now on, which is what the thread that made
+    /// the sync answers from too.
+    fn ended<'r>(&self, round: &'r Round, synced: io::Result<Synced>) -> &'r Covering {
+        let mut turn = self.turns.now();
+        let covering = round.0.get_or_init(|| self.failed.counting(synced));
+        turn.running = false;
+        drop(turn);
+        self.turns.ended.notify_all();
+        covering
+    }
+
+    /// For tests: how many requests are in for the next sync of this
+    /// descriptor to start: their data is in the file, and the sync being
+    /// made started before they came.
+    #[cfg(test)]
+    fn waiting_for_the_next_sync(&self) -> usize {
+        Arc::strong_count(&self.turns.now().next) - 1
+    }
+}
+
+/// Whose turn it is to sync a descriptor, and whom each sync answers.
+///
+/// One sync of the descriptor at a time (`running`), and each sync
+/// answers a round: everyone who took the round ([`Turn::next`]) before
+/// the sync started. Two instants, both under the one lock, so that any
+/// two of them are in an order:
+///
+/// - a request is *in* when it takes the round, which it does once its
+///   `pwrite(2)` has returned (a COMMIT, and the server's own syncs, have
+///   no write of their own: what they are to cover was written before
+///   they were called);
+/// - a sync *starts* when its thread takes the round for itself and puts
+///   an empty one in its place. It calls `fsync(2)` after that, the lock
+///   let go.
+///
+/// What holds, each with the test that holds it:
+///
+/// 1. A request is answered only from the sync that started with the
+///    round it holds. So its `pwrite` returned, then it was in, then
+///    that sync started, then `fsync` was called; and an `fsync` writes
+///    out and waits for what is in the file's cache when it is called.
+///    A write that returns while a sync is being entered is in before
+///    the start, and covered, or after it, and then holds the next
+///    round though its data may in truth have been in before the
+///    `fsync` call: what cannot be told is taken as not covered.
+///    (`a_write_in_after_a_sync_started_is_not_answered_by_that_sync`,
+///    `a_write_asked_for_before_a_sync_and_in_after_it_is_synced_again`)
+/// 2. A round that has not been synced, while no sync is being made, is
+///    the one `next` holds: a round leaves `next` only to the sync that
+///    starts with it, and that sync's end and the round's answer are one
+///    step under the lock. So whoever finds no sync being made and its
+///    own round unanswered starts the sync of that round, at once:
+///    nobody waits to gather others, and a request alone makes one sync
+///    of its own, as it always did. And the sync that starts after the
+///    one being made is that of the round handed out meanwhile: a
+///    request waits for the end of the sync it found and for one more,
+///    however many come after it, since they hold later rounds, which
+///    are not synced before its own.
+///    (`requests_in_before_a_sync_starts_are_all_answered_by_it`)
+/// 3. What a sync came to is in its round, and a failure counted,
+///    before the next sync can start ([`SyncsFailed::counting`], called
+///    under the lock). Everyone it covers is answered its error. And a
+///    write whose data went in before a sync that failed is refused
+///    whatever the sync that covers it comes to, by the count it read
+///    before its `pwrite`: the failed sync may have been told of the
+///    loss of its data, and a later one answers 0. A COMMIT is answered
+///    the verifier read after the sync that covers it, which a failure
+///    before that has changed.
+///    (`a_sync_that_fails_fails_everyone_it_covers`,
+///    `a_write_in_before_a_failed_sync_ended_is_refused_whatever_covers_it`,
+///    `a_write_is_not_answered_synced_once_another_sync_of_its_descriptor_failed`)
+/// 4. A sync that has started ends, on the thread that started it,
+///    whatever becomes of the request it was started for: that thread is
+///    the blocking pool's, whose work runs to its end when the request's
+///    future is dropped (`crate::fsal::local`, `blocking`), and it waits
+///    for nothing but the device. So a request that goes away takes
+///    nobody's answer with it, and one that waited and went away leaves
+///    with the others. Were the thread to unwind inside the sync, the
+///    sync ends as one that failed all the same ([`Syncing`]): the
+///    verifier changes, the round is answered an error, the failure is
+///    counted and the turn given up, so nobody is left waiting for a
+///    sync that will not end, and nobody is answered from it.
+///    (`a_sync_that_does_not_end_fails_its_round_and_gives_up_its_turn`,
+///    `a_write_in_during_a_sync_that_does_not_end_is_refused`;
+///    `crate::fsal::local`'s
+///    `a_request_dropped_while_its_file_is_synced_takes_no_answer_with_it`)
+///
+/// And all four at once, whatever the order things happen in: threads
+/// that write stable, write unsynced and commit, against syncs that fail
+/// at random, every event on one clock and every answer held to it
+/// (`every_answer_has_a_sync_behind_it_whatever_the_schedule`).
+///
+/// Whoever waits here holds the file (a [`Lease`], or a reference of the
+/// server's own beside the table's), so a file with a sync being made or
+/// waited for is in somebody's hands: it keeps its place in the table
+/// and is passed by the sweep, as any file in use is
+/// (`a_file_being_synced_or_waited_for_keeps_its_place`). And every sync
+/// is of the one descriptor the file has: sharing adds none.
+#[derive(Default)]
+struct Turns {
+    now: Mutex<Turn>,
+    /// Told each time a sync ends.
+    ended: Condvar,
+}
+
+impl Turns {
+    /// Never held across a system call.
+    fn now(&self) -> MutexGuard<'_, Turn> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The turn as it is now ([`Turns`]).
+#[derive(Default)]
+struct Turn {
+    /// Whether a sync of the descriptor is being made.
+    running: bool,
+    /// The round of the next sync to start: held by everyone who is in
+    /// and whom no sync has started for.
+    next: Arc<Round>,
+}
+
+/// Whom one sync answers: what it came to, once it has ended.
+#[derive(Default)]
+struct Round(OnceLock<Covering>);
+
+/// A sync being made, on the thread whose turn it is, from its start to
+/// its end ([`OpenFile::ended`]). One that goes with its round unanswered
+/// (its thread unwinds in between) ends as a sync that failed, in every
+/// way one that the kernel failed does (`Canary::unended`): the write
+/// verifier changes; those it covers are answered an error, having no
+/// sync that worked behind them; it is counted, so that a write whose
+/// data went in while it was being made is refused whatever covers it
+/// (nobody knows what that sync wrote out, or was told); and the next
+/// sync can start.
+struct Syncing<'a> {
+    file: &'a OpenFile,
+    round: &'a Round,
+}
+
+impl Drop for Syncing<'_> {
+    fn drop(&mut self) {
+        // Unanswered, the round is still this sync's, and the turn with
+        // it.
+        if self.round.0.get().is_none() {
+            let unended = self.file.export.canary.unended();
+            self.file.ended(self.round, unended);
+        }
     }
 }
 
@@ -1051,6 +1324,14 @@ impl OpenFiles {
         self.table().get(id).map(|file| file.unsynced())
     }
 
+    /// For tests: how many requests of the file kept for `id` have their
+    /// data in and wait for the next sync of it to start.
+    #[cfg(test)]
+    pub(in crate::fsal::local) fn waiting_for_the_next_sync(&self, id: ObjectId) -> Option<usize> {
+        let file = self.table().get(id).map(Arc::clone)?;
+        Some(file.waiting_for_the_next_sync())
+    }
+
     /// For tests: how many files are kept.
     #[cfg(test)]
     pub(in crate::fsal::local) fn kept_now(&self) -> usize {
@@ -1088,12 +1369,15 @@ impl Drop for OpenFiles {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
 
-    use super::{Access, Export, Lease, OpenFiles};
+    use super::{Access, Export, Lease, OpenFile, OpenFiles};
     use crate::fsal::durable::record::{self, Identity};
     use crate::fsal::durable::{self, Canary, Event, How, WriteVerifier};
     use crate::fsal::local::handles::Pinned;
@@ -2083,6 +2367,902 @@ mod tests {
         assert_eq!(count, 4);
         assert!(synced.is_ok());
         of.after_each_write(|| {});
+    }
+
+    /// How long a test waits for what is to happen, before it fails.
+    const A_WHILE: Duration = Duration::from_secs(20);
+
+    /// How long a test waits to see that something does not happen.
+    const A_MOMENT: Duration = Duration::from_millis(300);
+
+    /// The syncs of the files of an export, each held inside
+    /// (`Export::in_each_sync`: its `fsync` answered, nobody answered
+    /// yet, the next sync not started) until the test lets it go on.
+    /// Once this is dropped they go on by themselves.
+    struct Held {
+        inside: mpsc::Receiver<ThreadId>,
+        go_on: mpsc::Sender<()>,
+    }
+
+    impl Held {
+        fn syncs_of(export: &Export) -> Self {
+            let (is_inside, inside) = mpsc::channel();
+            let (go_on, gone_on) = mpsc::channel::<()>();
+            let gone_on = Mutex::new(gone_on);
+            export.in_each_sync(move || {
+                if is_inside.send(std::thread::current().id()).is_ok() {
+                    let _ = gone_on.lock().unwrap().recv_timeout(A_WHILE);
+                }
+            });
+            Self { inside, go_on }
+        }
+
+        /// The next sync to be inside: the thread that makes it.
+        fn next(&self) -> ThreadId {
+            self.inside.recv_timeout(A_WHILE).expect("a sync is made")
+        }
+
+        /// The sync that is inside goes on to its end.
+        fn let_go(&self) {
+            self.go_on.send(()).unwrap();
+        }
+    }
+
+    /// A request on a thread of its own, as each is on one of the
+    /// blocking pool's: what it is answered, waited for with a deadline.
+    struct Asked<T> {
+        answer: mpsc::Receiver<T>,
+        on: ThreadId,
+    }
+
+    fn ask<T: Send + 'static>(request: impl FnOnce() -> T + Send + 'static) -> Asked<T> {
+        let (answered, answer) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = answered.send(durable::waiting(request));
+        });
+        Asked {
+            answer,
+            on: thread.thread().id(),
+        }
+    }
+
+    impl<T> Asked<T> {
+        /// The answer, or `None` when the request's thread went without
+        /// one.
+        fn answered(&self) -> Option<T> {
+            match self.answer.recv_timeout(A_WHILE) {
+                Ok(answer) => Some(answer),
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("a request is left waiting"),
+            }
+        }
+
+        fn answer(&self) -> T {
+            self.answered().expect("the request is answered")
+        }
+
+        /// Whether a moment passes with no answer.
+        fn waits(&self) -> bool {
+            self.answer.recv_timeout(A_MOMENT).is_err()
+        }
+    }
+
+    /// Wait until `so`, and not for ever.
+    fn until(so: impl Fn() -> bool) {
+        let waited = Instant::now();
+        while !so() {
+            assert!(waited.elapsed() < A_WHILE, "waited for too long");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A WRITE of `data` at `offset` asked to be stable, as a request of
+    /// its own: the verifier it is answered FILE_SYNC with, or why it is
+    /// not answered as synced.
+    fn stable(
+        file: &Arc<OpenFile>,
+        data: &'static [u8],
+        offset: u64,
+    ) -> Asked<io::Result<[u8; 8]>> {
+        let file = Arc::clone(file);
+        ask(move || {
+            let (count, synced) = file.write_synced(data, offset).unwrap();
+            let after = file.attributes().unwrap();
+            let written = synced.map(|synced| Written::synced(count as u32, after, synced));
+            written.map(|written| {
+                assert_eq!(written.committed(), Stability::FileSync);
+                written.verifier().bytes()
+            })
+        })
+    }
+
+    /// A COMMIT, as a request of its own: the verifier it answers.
+    fn commit(file: &Arc<OpenFile>) -> Asked<io::Result<[u8; 8]>> {
+        let file = Arc::clone(file);
+        ask(move || {
+            let synced = file.sync();
+            synced.map(|synced| Durable::committed(synced).bytes())
+        })
+    }
+
+    /// The file `0` of a new directory, open for writing and kept, its
+    /// export's verifier at 1.
+    struct OneFile {
+        dir: TempDir,
+        of: Arc<Export>,
+        canary: Arc<Canary>,
+        file: Arc<OpenFile>,
+        /// Its identity in the record of syncs.
+        id: Identity,
+        _table: OpenFiles,
+    }
+
+    fn one_file() -> OneFile {
+        let dir = files(1);
+        let (of, canary) = export_and_canary(dir.path());
+        let table = OpenFiles::holding(4);
+        let file = Arc::clone(&open(&table, dir.path(), "0", Access::Write, &of).file);
+        let id = identity(dir.path(), "0");
+        OneFile {
+            dir,
+            of,
+            canary,
+            file,
+            id,
+            _table: table,
+        }
+    }
+
+    const ONE: [u8; 8] = 1u64.to_be_bytes();
+    const TWO: [u8; 8] = 2u64.to_be_bytes();
+
+    /// A write alone makes one sync, its own, at once. Requests whose
+    /// data is in before a sync starts are all answered by that one sync,
+    /// which one of them makes with nobody waiting to gather more: seven
+    /// writes asked to be stable and a COMMIT that come while a sync is
+    /// being made take one sync between them, the next.
+    #[test]
+    fn requests_in_before_a_sync_starts_are_all_answered_by_it() {
+        let OneFile {
+            of,
+            file,
+            id,
+            dir: _dir,
+            _table,
+            ..
+        } = one_file();
+        let syncs = |mark: usize| record::synced_on(mark, &[id]).len();
+        let mark = record::mark();
+        assert_eq!(stable(&file, b"alone", 0).answer().unwrap(), ONE);
+        assert_eq!(syncs(mark), 1, "one writer: one sync");
+
+        let (held, mark) = (Held::syncs_of(&of), record::mark());
+        let first = stable(&file, b"first", 0);
+        assert_eq!(
+            held.next(),
+            first.on,
+            "nothing to wait for: its own, at once"
+        );
+        let mut later: Vec<_> = (1..=7).map(|n| stable(&file, b"later", 8 * n)).collect();
+        later.push(commit(&file));
+        until(|| file.waiting_for_the_next_sync() == 8);
+        assert!(later[0].waits() && later[7].waits(), "not by that sync");
+        held.let_go();
+        assert_eq!(first.answer().unwrap(), ONE);
+        // The next sync starts as soon as the first has ended, on the
+        // thread of one of the eight.
+        let made_by = held.next();
+        assert!(later.iter().any(|asked| asked.on == made_by));
+        assert_eq!(file.waiting_for_the_next_sync(), 0, "all eight are in it");
+        held.let_go();
+        for asked in &later {
+            assert_eq!(asked.answer().unwrap(), ONE);
+        }
+        assert_eq!(syncs(mark), 2, "nine requests, two syncs");
+        assert!(!file.unsynced());
+    }
+
+    /// A write whose data goes in after a sync has started is not
+    /// answered by that sync, whatever it comes to: it waits for it to
+    /// end, and is answered by another, made after its data was in.
+    #[test]
+    fn a_write_in_after_a_sync_started_is_not_answered_by_that_sync() {
+        let OneFile {
+            of,
+            file,
+            dir,
+            _table,
+            ..
+        } = one_file();
+        let (held, mark) = (Held::syncs_of(&of), record::mark());
+        let first = stable(&file, b"first", 0);
+        held.next();
+        let second = stable(&file, b"second", 8);
+        until(|| file.waiting_for_the_next_sync() == 1);
+        assert!(
+            second.waits(),
+            "its data is in, and that sync started before"
+        );
+        held.let_go();
+        assert_eq!(first.answer().unwrap(), ONE);
+        assert_eq!(held.next(), second.on, "a sync of its own");
+        assert!(second.waits(), "not before that one has ended");
+        held.let_go();
+        assert_eq!(second.answer().unwrap(), ONE);
+        assert_eq!(
+            done_since(mark, dir.path(), &["0"]),
+            [
+                ("0", Event::Changed),
+                ("0", SYNCED),
+                ("0", Event::Changed),
+                ("0", SYNCED)
+            ]
+        );
+    }
+
+    /// A sync that fails fails everyone it covers, each with its error
+    /// (here ENOSPC, which a front end answers as such), a COMMIT among
+    /// them, and changes the write verifier once. A write that went in
+    /// while that sync was being made is covered by the next, which
+    /// works, and is refused all the same: the failed one may have been
+    /// told of the loss of its data. A write that comes after is
+    /// answered as synced, with the verifier as the failure left it.
+    #[test]
+    fn a_sync_that_fails_fails_everyone_it_covers() {
+        let OneFile {
+            of,
+            canary,
+            file,
+            id,
+            dir: _dir,
+            _table,
+        } = one_file();
+        let (held, mark) = (Held::syncs_of(&of), record::mark());
+        let first = stable(&file, b"first", 0);
+        held.next();
+        let mut covered: Vec<_> = (1..=3).map(|n| stable(&file, b"covered", 8 * n)).collect();
+        covered.push(commit(&file));
+        until(|| file.waiting_for_the_next_sync() == 4);
+        let failing = record::fail_syncs_with(id, libc::ENOSPC);
+        held.let_go();
+        assert_eq!(first.answer().unwrap(), ONE, "its sync had worked");
+        // The sync of the four is inside: it has failed, and not ended.
+        held.next();
+        let during = stable(&file, b"during", 64);
+        until(|| file.waiting_for_the_next_sync() == 1);
+        drop(failing);
+        held.let_go();
+        for asked in &covered {
+            let failed = asked.answer().unwrap_err();
+            assert_eq!(failed.raw_os_error(), Some(libc::ENOSPC));
+        }
+        assert_eq!(canary.verifier_now().bytes(), TWO, "one sync failed");
+        assert_eq!(held.next(), during.on);
+        held.let_go();
+        let refused = during.answer().unwrap_err();
+        assert_eq!(
+            (refused.kind(), refused.raw_os_error()),
+            (io::ErrorKind::Other, None),
+            "its own sync worked: {refused}"
+        );
+        drop(held);
+        assert_eq!(stable(&file, b"after", 0).answer().unwrap(), TWO);
+        assert_eq!(commit(&file).answer().unwrap(), TWO);
+        assert_eq!(canary.verifier_now().bytes(), TWO);
+        assert_eq!(
+            record::synced_on(mark, &[id]).len(),
+            4,
+            "the first's, the one that refused, the write's after, the COMMIT's"
+        );
+    }
+
+    /// Writes whose data went in before a sync that failed had ended
+    /// (here a COMMIT's, being made as they came) are refused, the one
+    /// that makes the sync covering them and the one that waits for it
+    /// alike, though that sync works: one sync, and nobody answered from
+    /// it. The next write is answered as synced.
+    #[test]
+    fn a_write_in_before_a_failed_sync_ended_is_refused_whatever_covers_it() {
+        let OneFile {
+            of,
+            file,
+            id,
+            dir: _dir,
+            _table,
+            ..
+        } = one_file();
+        let (held, mark) = (Held::syncs_of(&of), record::mark());
+        let failing = record::fail_syncs_of(id);
+        let committing = commit(&file);
+        held.next();
+        let writes = [stable(&file, b"one", 0), stable(&file, b"two", 8)];
+        until(|| file.waiting_for_the_next_sync() == 2);
+        drop(failing);
+        held.let_go();
+        let failed = committing.answer().unwrap_err();
+        assert_eq!(failed.raw_os_error(), Some(libc::EIO));
+        let made_by = held.next();
+        assert!(writes.iter().any(|asked| asked.on == made_by));
+        held.let_go();
+        for asked in &writes {
+            assert_eq!(asked.answer().unwrap_err().kind(), io::ErrorKind::Other);
+        }
+        assert_eq!(record::synced_on(mark, &[id]).len(), 1, "which worked");
+        drop(held);
+        assert_eq!(stable(&file, b"kept", 0).answer().unwrap(), TWO);
+    }
+
+    /// A sync whose thread unwinds before it has ended (here inside the
+    /// sync, once its `fsync` has answered) leaves nobody waiting, and is
+    /// a sync that failed: the write verifier changes, those it covers
+    /// are answered an error, the turn is given up, and the next write is
+    /// served, with the verifier as that sync left it.
+    #[test]
+    fn a_sync_that_does_not_end_fails_its_round_and_gives_up_its_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let OneFile {
+            of,
+            canary,
+            file,
+            dir: _dir,
+            _table,
+            ..
+        } = one_file();
+        let (is_inside, inside) = mpsc::channel::<()>();
+        let (go_on, gone_on) = mpsc::channel::<()>();
+        let (gone_on, syncs) = (Mutex::new(gone_on), AtomicUsize::new(0));
+        of.in_each_sync(move || {
+            let sync = syncs.fetch_add(1, Ordering::SeqCst);
+            if sync < 2 {
+                is_inside.send(()).unwrap();
+                gone_on.lock().unwrap().recv_timeout(A_WHILE).unwrap();
+            }
+            if sync == 1 {
+                std::panic::resume_unwind(Box::new("the thread of the sync unwinds"));
+            }
+        });
+        let first = stable(&file, b"first", 0);
+        inside.recv_timeout(A_WHILE).unwrap();
+        let covered = [1, 2, 3].map(|n| stable(&file, b"covered", 8 * n));
+        until(|| file.waiting_for_the_next_sync() == 3);
+        go_on.send(()).unwrap();
+        assert_eq!(first.answer().unwrap(), ONE);
+        inside.recv_timeout(A_WHILE).unwrap();
+        go_on.send(()).unwrap();
+        let answered: Vec<_> = covered
+            .iter()
+            .filter_map(|asked| asked.answered())
+            .collect();
+        assert_eq!(answered.len(), 2, "all but the one whose thread unwound");
+        for answer in answered {
+            let unended = answer.unwrap_err();
+            assert_eq!(unended.kind(), io::ErrorKind::Other);
+            assert!(unended.to_string().contains("did not end"), "{unended}");
+        }
+        assert_eq!(canary.verifier_now().bytes(), TWO, "as any failed sync");
+        assert_eq!(stable(&file, b"after", 0).answer().unwrap(), TWO);
+    }
+
+    /// A write whose data goes in while a sync is being made whose thread
+    /// then unwinds is refused, though the sync that covers it works: the
+    /// sync that did not end is counted as one that failed, since nobody
+    /// knows what it wrote out or was told. (The reviewer's test of this
+    /// change, taken as it was but for the verifier.)
+    #[test]
+    fn a_write_in_during_a_sync_that_does_not_end_is_refused() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let OneFile {
+            of,
+            file,
+            dir: _dir,
+            _table,
+            ..
+        } = one_file();
+        let (is_inside, inside) = mpsc::channel::<()>();
+        let (go_on, gone_on) = mpsc::channel::<()>();
+        let (gone_on, first) = (Mutex::new(gone_on), AtomicBool::new(true));
+        of.in_each_sync(move || {
+            if first.swap(false, Ordering::SeqCst) {
+                is_inside.send(()).unwrap();
+                gone_on.lock().unwrap().recv_timeout(A_WHILE).unwrap();
+                std::panic::resume_unwind(Box::new("the thread of the sync unwinds"));
+            }
+        });
+        let committing = commit(&file);
+        inside.recv_timeout(A_WHILE).unwrap();
+        let during = stable(&file, b"during", 0);
+        until(|| file.waiting_for_the_next_sync() == 1);
+        go_on.send(()).unwrap();
+        assert!(committing.answered().is_none(), "its thread unwound");
+        let refused = during.answer().unwrap_err();
+        assert_eq!(
+            (refused.kind(), refused.raw_os_error()),
+            (io::ErrorKind::Other, None)
+        );
+        assert!(!refused.to_string().contains("did not end"), "{refused}");
+        assert_eq!(stable(&file, b"after", 0).answer().unwrap(), TWO);
+    }
+
+    /// A write that was asked for before a sync started, and whose data
+    /// went in after that sync had ended, is not answered by it: being
+    /// asked for is not being in. The write is held right before its
+    /// `pwrite` while a COMMIT's sync is made from start to end; then its
+    /// data goes in, and a second sync is made for it.
+    #[test]
+    fn a_write_asked_for_before_a_sync_and_in_after_it_is_synced_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let OneFile {
+            of,
+            file,
+            dir,
+            _table,
+            ..
+        } = one_file();
+        let (is_asked, asked) = mpsc::channel::<()>();
+        let (go_on, gone_on) = mpsc::channel::<()>();
+        let (gone_on, first) = (Mutex::new(gone_on), AtomicBool::new(true));
+        of.before_each_write(move || {
+            if first.swap(false, Ordering::SeqCst) {
+                is_asked.send(()).unwrap();
+                gone_on.lock().unwrap().recv_timeout(A_WHILE).unwrap();
+            }
+        });
+        let mark = record::mark();
+        let write = stable(&file, b"late", 0);
+        asked.recv_timeout(A_WHILE).unwrap();
+        assert_eq!(commit(&file).answer().unwrap(), ONE);
+        assert!(write.waits(), "nothing of it is in the file");
+        go_on.send(()).unwrap();
+        assert_eq!(write.answer().unwrap(), ONE);
+        assert_eq!(
+            done_since(mark, dir.path(), &["0"]),
+            [("0", SYNCED), ("0", Event::Changed), ("0", SYNCED)],
+            "a sync after its data went in"
+        );
+    }
+
+    /// A file with a sync being made, or waited for, is in a request's
+    /// hands: it keeps its place when another file wants one, and the
+    /// sweep passes it, however long it takes. Once the requests are
+    /// answered it gives its place like any other.
+    #[test]
+    fn a_file_being_synced_or_waited_for_keeps_its_place() {
+        use super::UNUSED_SWEEPS;
+        let dir = files(2);
+        let (of, _canary) = export_and_canary(dir.path());
+        let table = Arc::new(OpenFiles::holding(1));
+        let id = held(dir.path(), "0").id();
+        let kept = |name: &str| table.table().get(held(dir.path(), name).id()).is_some();
+        let request = || {
+            let (files, export, path) =
+                (Arc::clone(&table), Arc::clone(&of), dir.path().to_owned());
+            ask(move || {
+                let file = open(&files, &path, "0", Access::Write, &export);
+                let (_, synced) = file.write_synced(b"stable", 0).unwrap();
+                synced.is_ok()
+            })
+        };
+        let held_syncs = Held::syncs_of(&of);
+        let first = request();
+        held_syncs.next();
+        let second = request();
+        until(|| table.waiting_for_the_next_sync(id) == Some(1));
+        let passed_over = || {
+            durable::waiting(|| {
+                let newcomer = open(&table, dir.path(), "1", Access::Read, &of);
+                let passed = !newcomer.kept() && kept("0") && !kept("1");
+                drop(newcomer);
+                for _ in 0..=UNUSED_SWEEPS {
+                    table.sweep();
+                }
+                passed && kept("0")
+            })
+        };
+        assert!(passed_over(), "one syncing it, one waiting");
+        held_syncs.let_go();
+        assert!(first.answer());
+        held_syncs.next();
+        assert!(passed_over(), "the one that waited, syncing it");
+        held_syncs.let_go();
+        assert!(second.answer());
+        until(|| Arc::strong_count(table.table().get(id).unwrap()) == 1);
+        durable::waiting(|| {
+            assert!(open(&table, dir.path(), "1", Access::Read, &of).kept());
+        });
+        assert!(kept("1") && !kept("0"));
+    }
+
+    /// Every answer held against one clock of events, whatever the order
+    /// the threads run in: the reviewer's model of one sync for those who
+    /// wait, taken with fewer schedules.
+    mod schedules {
+        use std::cell::Cell;
+        use std::io;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        use super::{OneFile, one_file};
+        use crate::fsal::durable::{self, record};
+        use crate::fsal::{Durable, Written};
+
+        thread_local! {
+            /// When this thread's last write had gone in.
+            static WRITTEN_AT: Cell<u64> = const { Cell::new(0) };
+        }
+
+        /// A number from `state`, which it moves on (splitmix64).
+        fn roll(state: &AtomicU64) -> u64 {
+            let mut x = state.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        }
+
+        /// Sometimes let another thread run, or sleep a little.
+        fn pause(state: &AtomicU64) {
+            match roll(state) % 16 {
+                0..=2 => std::thread::yield_now(),
+                3 => std::thread::sleep(Duration::from_micros(roll(state) % 200)),
+                _ => {}
+            }
+        }
+
+        /// One `fsync` of the file, on the clock.
+        #[derive(Clone, Copy, Debug)]
+        struct OneSync {
+            /// Right before the call, the sync started.
+            call: u64,
+            /// When it had answered: for one that failed, before the
+            /// write verifier changed; for one that worked, once it was
+            /// confirmed, before anyone was answered.
+            ret: u64,
+            ok: bool,
+        }
+
+        #[derive(Clone, Debug)]
+        enum Request {
+            Stable {
+                called: u64,
+                written: u64,
+                answered: u64,
+                /// The verifier, or the OS error number of the refusal.
+                answer: Result<u64, Option<i32>>,
+            },
+            Unstable {
+                written: u64,
+                answered: u64,
+                verifier: u64,
+            },
+            Commit {
+                called: u64,
+                answered: u64,
+                answer: Result<u64, Option<i32>>,
+            },
+        }
+
+        /// What one schedule came to.
+        #[derive(Default, Debug)]
+        struct Counted {
+            failed: usize,
+            stable_ok: usize,
+            stable_refused_by_count: usize,
+            pairs: usize,
+        }
+
+        /// `threads` threads against one file whose syncs fail
+        /// `fail_in_100` times in a hundred, each making `each` requests
+        /// the dice choose: stable WRITEs, UNSTABLE WRITEs and COMMITs,
+        /// every event on one clock. Then, for every answer: a WRITE
+        /// answered as synced has behind it the first `fsync` called
+        /// after its data was in, which worked and had answered before
+        /// the WRITE was, and no `fsync` that failed was being made as its
+        /// data went in; a COMMIT answered has a sync called after it
+        /// came, and the verifier as the failures before that sync left
+        /// it; and a COMMIT that answers the verifier of an UNSTABLE WRITE
+        /// answered before it was sent has that WRITE's data behind a
+        /// sync that worked.
+        fn schedule(seed: u64, threads: usize, each: usize, fail_in_100: u64) -> Counted {
+            let OneFile {
+                of,
+                canary,
+                file,
+                id,
+                dir: _dir,
+                _table,
+            } = one_file();
+            let clock = Arc::new(AtomicU64::new(1));
+            let dice = Arc::new(AtomicU64::new(seed));
+            let syncs = Arc::new(Mutex::new(Vec::<OneSync>::new()));
+            let overlapped = Arc::new(AtomicBool::new(false));
+            // The sync being made: when it was called, and what makes it
+            // fail.
+            let now: Arc<Mutex<Option<(u64, Option<record::Failing>)>>> = Arc::default();
+            let failed_at = Arc::new(AtomicU64::new(0));
+
+            let ticking = Arc::clone(&clock);
+            of.after_each_write(move || {
+                WRITTEN_AT.set(ticking.fetch_add(1, Ordering::SeqCst));
+            });
+            let (ticking, rolling, making, over, at, telling) = (
+                Arc::clone(&clock),
+                Arc::clone(&dice),
+                Arc::clone(&now),
+                Arc::clone(&overlapped),
+                Arc::clone(&failed_at),
+                Arc::clone(&canary),
+            );
+            of.before_each_sync(move || {
+                pause(&rolling);
+                let fails = roll(&rolling) % 100 < fail_in_100;
+                let failing = fails.then(|| {
+                    let (ticking, at) = (Arc::clone(&ticking), Arc::clone(&at));
+                    telling.before_the_next_change(move || {
+                        at.store(ticking.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
+                    });
+                    let errno = if roll(&rolling) % 2 == 0 {
+                        libc::EIO
+                    } else {
+                        libc::ENOSPC
+                    };
+                    record::fail_syncs_with(id, errno)
+                });
+                let mut making = making.lock().unwrap();
+                if making.is_some() {
+                    over.store(true, Ordering::SeqCst);
+                }
+                *making = Some((ticking.fetch_add(1, Ordering::SeqCst), failing));
+            });
+            let (ticking, rolling, making, made, over, at) = (
+                Arc::clone(&clock),
+                Arc::clone(&dice),
+                Arc::clone(&now),
+                Arc::clone(&syncs),
+                Arc::clone(&overlapped),
+                Arc::clone(&failed_at),
+            );
+            of.in_each_sync(move || {
+                let Some((call, failing)) = making.lock().unwrap().take() else {
+                    over.store(true, Ordering::SeqCst);
+                    return;
+                };
+                let ok = failing.is_none();
+                drop(failing);
+                let ret = if ok {
+                    ticking.fetch_add(1, Ordering::SeqCst)
+                } else {
+                    at.load(Ordering::SeqCst)
+                };
+                made.lock().unwrap().push(OneSync { call, ret, ok });
+                pause(&rolling);
+            });
+
+            let (done, all_done) = mpsc::channel::<Vec<Request>>();
+            for thread in 0..threads {
+                let (file, clock, dice, done) = (
+                    Arc::clone(&file),
+                    Arc::clone(&clock),
+                    Arc::clone(&dice),
+                    done.clone(),
+                );
+                std::thread::spawn(move || {
+                    let tick = || clock.fetch_add(1, Ordering::SeqCst);
+                    let errno = |refused: io::Error| refused.raw_os_error();
+                    let u = |bytes: [u8; 8]| u64::from_be_bytes(bytes);
+                    let requests = durable::waiting(|| {
+                        let mut requests = Vec::new();
+                        for number in 0..each {
+                            pause(&dice);
+                            let offset = (8 * (thread * each + number)) as u64;
+                            match roll(&dice) % 10 {
+                                0..=5 => {
+                                    let called = tick();
+                                    let (count, synced) =
+                                        file.write_synced(b"modelled", offset).unwrap();
+                                    let written = WRITTEN_AT.get();
+                                    let after = file.attributes().unwrap();
+                                    let answer = synced
+                                        .map(|synced| {
+                                            let written =
+                                                Written::synced(count as u32, after, synced);
+                                            u(written.verifier().bytes())
+                                        })
+                                        .map_err(errno);
+                                    let answered = tick();
+                                    requests.push(Request::Stable {
+                                        called,
+                                        written,
+                                        answered,
+                                        answer,
+                                    });
+                                }
+                                6..=7 => {
+                                    let unsynced = file.write_unsynced(b"modelled", offset);
+                                    let unsynced = unsynced.unwrap();
+                                    let written = WRITTEN_AT.get();
+                                    requests.push(Request::Unstable {
+                                        written,
+                                        answered: tick(),
+                                        verifier: u(unsynced.verifier().bytes()),
+                                    });
+                                }
+                                _ => {
+                                    let called = tick();
+                                    let answer = file
+                                        .sync()
+                                        .map(|synced| u(Durable::committed(synced).bytes()))
+                                        .map_err(errno);
+                                    requests.push(Request::Commit {
+                                        called,
+                                        answered: tick(),
+                                        answer,
+                                    });
+                                }
+                            }
+                        }
+                        requests
+                    });
+                    let _ = done.send(requests);
+                });
+            }
+            drop(done);
+            // Not for ever: a schedule that has not ended in a minute has
+            // left someone waiting.
+            let until = Instant::now() + Duration::from_secs(60);
+            let mut requests = Vec::new();
+            for _ in 0..threads {
+                let left = until.saturating_duration_since(Instant::now());
+                let of_one = all_done.recv_timeout(left);
+                requests.extend(of_one.expect("every request is answered, and no thread dies"));
+            }
+            of.before_each_sync(|| {});
+            of.in_each_sync(|| {});
+            of.after_each_write(|| {});
+            assert!(!overlapped.load(Ordering::SeqCst), "two syncs at once");
+
+            let mut syncs = syncs.lock().unwrap().clone();
+            syncs.sort_by_key(|sync| sync.call);
+            for pair in syncs.windows(2) {
+                assert!(pair[0].ret < pair[1].call, "two syncs at once: {pair:?}");
+            }
+            // The first sync called after `at`, and how many failed
+            // before each.
+            let first_after = |at: u64| syncs.partition_point(|sync| sync.call < at);
+            let mut failed_before = vec![0u64; syncs.len() + 1];
+            for (index, sync) in syncs.iter().enumerate() {
+                failed_before[index + 1] = failed_before[index] + u64::from(!sync.ok);
+            }
+            // Whether a sync that failed was being made at `at`.
+            let lost_at = |at: u64| {
+                let before = first_after(at);
+                before > 0 && !syncs[before - 1].ok && syncs[before - 1].ret > at
+            };
+            // Whether what was in the file at `at` is behind a sync that
+            // worked and had answered by `by`.
+            let safe = |at: u64, by: u64| {
+                let first = syncs.get(first_after(at));
+                first.is_some_and(|sync| sync.ok && sync.ret < by) && !lost_at(at)
+            };
+            let mut counted = Counted {
+                failed: syncs.iter().filter(|sync| !sync.ok).count(),
+                ..Counted::default()
+            };
+            for request in &requests {
+                match request {
+                    Request::Stable {
+                        called,
+                        written,
+                        answered,
+                        answer: Ok(verifier),
+                    } => {
+                        assert!(called < written && written < answered);
+                        assert!(
+                            safe(*written, *answered),
+                            "a WRITE answered as synced with no sync behind it: {request:?}, \
+                             syncs about it: {:?}",
+                            &syncs[first_after(*written).saturating_sub(1)
+                                ..(first_after(*written) + 2).min(syncs.len())]
+                        );
+                        assert_eq!(*verifier, 1 + failed_before[first_after(*written)]);
+                        counted.stable_ok += 1;
+                    }
+                    Request::Stable {
+                        called,
+                        answered,
+                        answer: Err(errno),
+                        ..
+                    } => {
+                        // Refused for a reason: a sync that failed, not
+                        // ended before the WRITE came, called before it
+                        // was answered.
+                        let reason = syncs.iter().enumerate().any(|(index, sync)| {
+                            let until = syncs.get(index + 1).map_or(u64::MAX, |next| next.call);
+                            !sync.ok && sync.call < *answered && until > *called
+                        });
+                        assert!(reason, "a WRITE refused for nothing: {request:?}");
+                        if errno.is_none() {
+                            counted.stable_refused_by_count += 1;
+                        }
+                    }
+                    Request::Commit {
+                        called,
+                        answered,
+                        answer,
+                    } => {
+                        // The sync that covers it: called after it came,
+                        // answered before it was.
+                        let from = first_after(*called);
+                        let covering = syncs.iter().enumerate().skip(from).find(|(index, sync)| {
+                            sync.call < *answered
+                                && match answer {
+                                    Ok(verifier) => {
+                                        sync.ok
+                                            && sync.ret < *answered
+                                            && *verifier == 1 + failed_before[*index]
+                                    }
+                                    Err(_) => !sync.ok,
+                                }
+                        });
+                        assert!(
+                            covering.is_some(),
+                            "a COMMIT answered from no sync called after it came: {request:?}"
+                        );
+                    }
+                    Request::Unstable { .. } => {}
+                }
+            }
+            // A COMMIT that answers the verifier of an UNSTABLE WRITE
+            // which was answered before the COMMIT was sent says that
+            // WRITE's data is on stable storage.
+            for commit in &requests {
+                let Request::Commit {
+                    called,
+                    answered: committed,
+                    answer: Ok(answer),
+                } = commit
+                else {
+                    continue;
+                };
+                for write in &requests {
+                    let Request::Unstable {
+                        written,
+                        answered,
+                        verifier,
+                    } = write
+                    else {
+                        continue;
+                    };
+                    if answered < called && verifier == answer {
+                        assert!(
+                            safe(*written, *committed),
+                            "a COMMIT answered the verifier of a WRITE whose data is behind \
+                             no sync that worked: {write:?}, {commit:?}"
+                        );
+                        counted.pairs += 1;
+                    }
+                }
+            }
+            counted
+        }
+
+        /// [`schedule`], four times with dice and mixes of their own:
+        /// 7,200 requests, from 2 to 24 threads, 3 to 30 syncs in a
+        /// hundred failing. The dice are fixed; the order the threads run
+        /// in is the machine's, so no two runs are the same schedule,
+        /// and each is held to the same rule.
+        #[test]
+        fn every_answer_has_a_sync_behind_it_whatever_the_schedule() {
+            let mut all = Vec::new();
+            for (seed, threads, fail_in_100) in [(1, 16, 10), (2, 8, 25), (3, 24, 3), (4, 2, 30)] {
+                all.push(schedule(seed * 7919, threads, 1800 / threads, fail_in_100));
+            }
+            let total = |of: fn(&Counted) -> usize| all.iter().map(of).sum::<usize>();
+            // The schedules did meet what they are for.
+            assert!(total(|c| c.failed) > 50, "{all:?}");
+            assert!(total(|c| c.stable_refused_by_count) > 0, "{all:?}");
+            assert!(total(|c| c.stable_ok) > 1000, "{all:?}");
+            assert!(total(|c| c.pairs) > 0, "{all:?}");
+        }
     }
 
     crate::test_children::alone_test! {

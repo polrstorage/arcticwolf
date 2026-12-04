@@ -1013,6 +1013,31 @@ fn an_unsynced_write_is_answered_in_one_place() {
     assert!(found.is_empty(), "\n{}\n", found.join("\n"));
 }
 
+/// One sync answers several requests in one place: what a sync came to is
+/// made into what its requests are answered from (`SyncsFailed::counting`,
+/// which makes a `Covering`) only by the files kept open, where a request
+/// is covered only by a sync that started after its data was in. No other
+/// code can hand a sync that worked to a request it did not cover.
+#[test]
+fn a_sync_is_shared_out_in_one_place() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        let code = code_of(&fs::read_to_string(&file).unwrap());
+        for (number, line) in production_lines(&code) {
+            if line.contains(".counting(") {
+                found.push(format!("{shown}:{number}"));
+            }
+        }
+    }
+    // Once, where a sync of a file kept open ends.
+    assert_eq!(found.len(), 1, "`counting` is called in {found:?}");
+    assert!(found[0].starts_with("src/fsal/local/handles/open_files.rs:"));
+}
+
 /// `Durable::unchanged` (an answer that no sync made, for a request that
 /// changed nothing) is named in one place: CREATE UNCHECKED of a name taken
 /// by what is no regular file, which nfsd does not sync either.
