@@ -15,8 +15,9 @@ use async_trait::async_trait;
 use super::handle::{HandleError, Unusable};
 use super::name::{EntryName, LookupName};
 use super::{
-    Caller, DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType,
-    Filesystem, FsStats, ReadRange, SetAttributes, SquashPolicy, Verifier, WriteAt, Written,
+    Caller, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle,
+    FileType, Filesystem, FsStats, Listing, ReadRange, SetAttributes, SquashPolicy, Verifier,
+    WriteAt, Written,
 };
 
 /// One operation of [`Filesystem`].
@@ -217,11 +218,11 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     async fn readdir(
         &self,
         dir_handle: &FileHandle,
-        cookie: u64,
-        count: u32,
-    ) -> Result<(Vec<DirEntry>, bool)> {
+        from: DirCookie,
+        sink: Box<dyn DirSink>,
+    ) -> Result<Listing> {
         self.check(Op::Readdir)?;
-        self.inner.readdir(dir_handle, cookie, count).await
+        self.inner.readdir(dir_handle, from, sink).await
     }
 
     async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written> {

@@ -123,6 +123,7 @@ async fn metrics_counts_admin_commands_and_per_export_io() {
     assert_eq!(data_export["bytes_written"], 11);
     assert_eq!(data_export["bytes_read"], 11);
     assert_eq!(data_export["errors"], 0);
+    assert_eq!(data_export["listing_looks_failed"], 0);
 
     // Server-wide RPC counters are present and zero on this admin-only path
     // (no NFS/portmap/mount RPCs were issued through the RPC server).

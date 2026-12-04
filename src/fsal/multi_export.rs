@@ -29,8 +29,8 @@ use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem, Shared};
 use super::name::{EntryName, LookupName};
 use super::{
-    DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem, FsStats,
-    ReadRange, SetAttributes, SquashPolicy, Verifier, WriteAt, Written,
+    DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem,
+    FsStats, Listing, ReadRange, SetAttributes, SquashPolicy, Verifier, WriteAt, Written,
 };
 
 /// Normalize and validate an export name.
@@ -764,6 +764,7 @@ impl MultiExportFilesystem {
                     bytes_read: m.bytes_read.load(Relaxed),
                     bytes_written: m.bytes_written.load(Relaxed),
                     errors: m.errors.load(Relaxed),
+                    listing_looks_failed: m.listing_looks_failed.load(Relaxed),
                 }
             })
             .collect()
@@ -878,12 +879,19 @@ impl Filesystem for MultiExportFilesystem {
     async fn readdir(
         &self,
         dir_handle: &FileHandle,
-        cookie: u64,
-        count: u32,
-    ) -> Result<(Vec<DirEntry>, bool)> {
+        from: DirCookie,
+        sink: Box<dyn DirSink>,
+    ) -> Result<Listing> {
+        use std::sync::atomic::Ordering::Relaxed;
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
-        let r = inner.readdir(dir_handle, cookie, count).await;
+        let r = inner.readdir(dir_handle, from, sink).await;
         metrics.record_result(&r);
+        // A listing whose looks failed is no error of its own: counted
+        // apart, or nothing would show a READDIRPLUS gone names only.
+        if let Ok(listing) = &r {
+            let failed = listing.looks_failed as u64;
+            metrics.listing_looks_failed.fetch_add(failed, Relaxed);
+        }
         r
     }
 
@@ -1247,7 +1255,9 @@ mod tests {
             attributes.fileid,
             std::os::unix::fs::MetadataExt::ino(&held)
         );
-        let (listed, _) = router.readdir(&parent, 0, 100).await.unwrap();
+        let listed = crate::fsal::listing::collect::names(&router, &parent)
+            .await
+            .unwrap();
         assert!(listed.is_empty(), "{listed:?}");
         let kept = router.lookup(&parent, &checked_lookup("kept")).await;
         assert!(kept.is_err());
@@ -1961,6 +1971,53 @@ mod tests {
         assert_eq!(one.bytes_read, 100);
         assert_eq!(one.bytes_written, 40);
         assert_eq!(one.errors, 1);
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// The entries a listing could not look at are counted for its
+    /// export, apart from its errors: the listing succeeded. Here the
+    /// looks fail for want of a descriptor.
+    fn the_looks_a_listing_failed_are_counted_for_its_export(_alone) {
+        use crate::fsal::listing::collect::Collector;
+        use crate::fsal::local::descriptors_per_request::{leave_free, restore};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (router, data, _backup) = build_two_export_router();
+            for name in ["a", "b", "c"] {
+                std::fs::write(data.path().join(name), b"").unwrap();
+            }
+            let root = router.root_handle_for("/data").unwrap();
+            let list = || {
+                let looking = Collector::looking(100);
+                crate::fsal::listing::list(&router, &root, DirCookie::START, looking)
+            };
+            let counted = || {
+                let of = router.export_metrics();
+                assert_eq!((of[0].uid, of[1].uid), (1, 2));
+                (of[0].errors, of[0].listing_looks_failed, of[1].listing_looks_failed)
+            };
+            // The blocking pool's thread is started here, before any limit.
+            assert_eq!(list().await.unwrap().looks_failed, 0);
+            assert_eq!(counted(), (0, 0, 0));
+
+            // Descriptors for the directory, and none for an entry.
+            let was = leave_free(2);
+            let listed = list().await;
+            restore(was);
+            assert_eq!(listed.unwrap().looks_failed, 3);
+            assert_eq!(counted(), (0, 3, 0));
+
+            let was = leave_free(2);
+            let listed = list().await;
+            restore(was);
+            assert_eq!(listed.unwrap().looks_failed, 3);
+            assert_eq!(counted(), (0, 6, 0));
+        });
+    }
     }
 
     /// Removing an export drops its metrics; re-adding under the same name

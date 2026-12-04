@@ -25,6 +25,7 @@ use crate::fsal::durable::Event;
 use crate::fsal::durable::How::{self, Fsync, Syncfs};
 use crate::fsal::durable::record::{self, Identity};
 use crate::fsal::faulty::{Op, operation_after};
+use crate::fsal::listing::collect;
 use crate::fsal::name::{checked_entry, checked_lookup};
 use crate::fsal::{
     FileHandle, FileTime, FileType, Filesystem, HandleKey, LocalFilesystem, ReadRange,
@@ -246,7 +247,7 @@ async fn every_change_is_synced_before_it_is_answered() {
                 )
                 .await
             }
-            Op::Readdir => holds(s, "READDIR", &[], fs.readdir(root, 0, 10)).await,
+            Op::Readdir => holds(s, "READDIR", &[], collect::whole(fs, root, 10)).await,
             Op::Readlink => holds(s, "READLINK", &[], fs.readlink(&s.handle("link").await)).await,
             Op::FsStats => holds(s, "FSSTAT", &[], fs.fs_stats(root)).await,
             Op::Write => {

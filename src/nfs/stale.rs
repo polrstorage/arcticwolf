@@ -48,9 +48,9 @@ use std::sync::OnceLock;
 
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
-    Caller, DirEntry, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle, FileType,
-    Filesystem, FsStats, NfsBackend, ReadRange, SetAttributes, SquashPolicy, Verifier, WriteAt,
-    Written,
+    Caller, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle,
+    FileType, Filesystem, FsStats, Listing, NfsBackend, ReadRange, SetAttributes, SquashPolicy,
+    Verifier, WriteAt, Written,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -166,11 +166,11 @@ impl Filesystem for Watched<'_> {
     async fn readdir(
         &self,
         dir_handle: &FileHandle,
-        cookie: u64,
-        count: u32,
-    ) -> Result<(Vec<DirEntry>, bool)> {
+        from: DirCookie,
+        sink: Box<dyn DirSink>,
+    ) -> Result<Listing> {
         self.note(
-            self.backend.readdir(dir_handle, cookie, count).await,
+            self.backend.readdir(dir_handle, from, sink).await,
             &[dir_handle],
         )
     }

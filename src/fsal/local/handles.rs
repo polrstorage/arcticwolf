@@ -387,6 +387,13 @@ pub(super) trait HandleScheme: Send + Sync {
     /// operation's.
     fn parent(&self, dir: &Pinned) -> io::Result<Pinned>;
 
+    /// Whether `dir` is the export root: the one the scheme holds,
+    /// whatever stands at its path now, as [`parent`](Self::parent) tells
+    /// it. For a listing of the root, whose `..` is given the root's own
+    /// number: the number of the directory above an export's root is not
+    /// told.
+    fn is_root(&self, dir: &Pinned) -> bool;
+
     /// The handle of `object`, an object the backend holds; refused as
     /// [`crate::fsal::Boundary::OtherFilesystem`] for one across a mount
     /// point.
@@ -462,6 +469,7 @@ mod tests {
     use super::super::tests::{exchange, operation_after};
     use super::super::{LocalFilesystem, identity_at};
     use crate::fsal::faulty::Op;
+    use crate::fsal::listing::collect;
     use crate::fsal::{FileType, Filesystem, ReadRange, WriteAt};
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
@@ -768,6 +776,40 @@ mod tests {
                 .handle(&entry(&scheme, &root, "mnt").unwrap())
                 .is_ok()
         );
+    }
+
+    /// A mount point among the entries of a directory that is listed: it
+    /// is listed by the number of the directory mounted on, and a look at
+    /// it gives nothing of what is mounted there.
+    #[tokio::test]
+    async fn a_mount_point_is_listed_by_what_it_is_mounted_on_and_not_looked_into() {
+        use crate::fsal::listing::{self, DirCookie, NotLooked, Which, collect::Collector};
+        let export = TempDir::new().unwrap();
+        let mount_point = export.path().join("mnt");
+        std::fs::create_dir(&mount_point).unwrap();
+        std::fs::write(export.path().join("file"), b"").unwrap();
+        let under = std::fs::metadata(&mount_point).unwrap().ino();
+        let mounted = Mounted::tmpfs(&mount_point);
+        assert_ne!(std::fs::metadata(&mount_point).unwrap().ino(), under);
+        let fs = LocalFilesystem::new(export.path(), 7, HandleKey::for_test()).unwrap();
+        let root = fs.root_file_handle();
+        let listing = listing::list(&fs, &root, DirCookie::START, Collector::looking(100))
+            .await
+            .unwrap();
+        let looked = |name: &str| {
+            let entry = listing
+                .sink
+                .seen
+                .iter()
+                .find(|entry| entry.which == Which::Entry && entry.name() == name)
+                .unwrap();
+            let looked = entry.looked.clone().unwrap();
+            (entry.fileid, looked.map(|looked| looked.attributes.fileid))
+        };
+        assert_eq!(looked("mnt"), (under, Err(NotLooked::Elsewhere)));
+        let file = std::fs::metadata(export.path().join("file")).unwrap().ino();
+        assert_eq!(looked("file"), (file, Ok(file)));
+        drop(mounted);
     }
 
     /// A tmpfs mounted at a path, unmounted when this is dropped.
@@ -1245,6 +1287,10 @@ mod tests {
             self.inner.parent(dir)
         }
 
+        fn is_root(&self, dir: &Pinned) -> bool {
+            self.inner.is_root(dir)
+        }
+
         fn handle(&self, object: &Pinned) -> io::Result<FileHandle> {
             self.inner.handle(object)
         }
@@ -1414,8 +1460,8 @@ mod tests {
             ),
             Op::Readdir => (
                 nothing,
-                t.worked(fs.readdir(root, 0, 100).await)?,
-                t.failed(fs.readdir(file, 0, 100).await)?,
+                t.worked(collect::whole(fs, root, 100).await)?,
+                t.failed(collect::whole(fs, file, 100).await)?,
             ),
             Op::Write => (
                 nothing,
@@ -1967,6 +2013,10 @@ mod tests {
 
         fn parent(&self, dir: &Pinned) -> io::Result<Pinned> {
             self.0.parent(dir)
+        }
+
+        fn is_root(&self, dir: &Pinned) -> bool {
+            self.0.is_root(dir)
         }
 
         fn handle(&self, object: &Pinned) -> io::Result<FileHandle> {

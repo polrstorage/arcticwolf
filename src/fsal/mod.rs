@@ -7,6 +7,7 @@ pub mod durable;
 #[cfg(test)]
 pub mod faulty;
 pub mod handle;
+pub mod listing;
 pub mod local;
 pub mod multi_export;
 pub mod name;
@@ -28,6 +29,7 @@ use crate::config::{AnonId, DEFAULT_ANON_ID, Squash};
 
 pub use durable::{Durable, NotSynced, Stability, Synced, Verifier, Written, not_synced};
 pub use handle::{FileHandle, FileHandleExt, Format, HandleError, Unusable};
+pub use listing::{CookieRefused, DirCookie, DirSink, Listing};
 pub use local::{HandleKey, LocalFilesystem};
 pub use multi_export::MultiExportFilesystem;
 pub use name::{EntryName, LookupName, NameRefused, Refusal};
@@ -422,19 +424,6 @@ impl SetAttributes {
     }
 }
 
-/// Directory entry
-///
-/// Represents a single entry in a directory listing.
-#[derive(Debug, Clone)]
-pub struct DirEntry {
-    /// File ID (inode number)
-    pub fileid: u64,
-    /// Entry name
-    pub name: String,
-    /// File type
-    pub file_type: FileType,
-}
-
 /// Filesystem trait
 ///
 /// This trait defines the interface that all filesystem backends must implement.
@@ -502,21 +491,29 @@ pub trait Filesystem: Send + Sync {
         into: Vec<u8>,
     ) -> Result<(Vec<u8>, FileAttributes)>;
 
-    /// Read directory entries
+    /// List a directory from a position, into a sink.
     ///
-    /// # Arguments
-    /// * `dir_handle` - Directory handle
-    /// * `cookie` - Starting position (0 = from beginning)
-    /// * `count` - Maximum number of entries to return
+    /// The directory `dir_handle` names is held, and `sink` is offered
+    /// each entry after `from`, in the directory's own order, until it
+    /// takes no more or the directory ends (`listing` has the whole of
+    /// it: what a position is and what it promises, `.` and `..`, a look
+    /// at an entry). The sink comes back in the answer, with how the
+    /// listing ended; [`listing::list`] gives it back as the type it was.
     ///
-    /// # Returns
-    /// Tuple of (entries, eof) where eof indicates if all entries were returned
+    /// No number of entries and no size is passed: what a reply may hold
+    /// is the sink's to know, and it ends the listing by refusing an
+    /// entry. A backend reads the directory as far as the sink takes it,
+    /// and little further ([`DirSink::room`]); it builds no list.
+    ///
+    /// A position the backend cannot take is refused with
+    /// [`CookieRefused`]; a directory removed while it is listed is a
+    /// handle whose object is gone ([`HandleError`]).
     async fn readdir(
         &self,
         dir_handle: &FileHandle,
-        cookie: u64,
-        count: u32,
-    ) -> Result<(Vec<DirEntry>, bool)>;
+        from: DirCookie,
+        sink: Box<dyn DirSink>,
+    ) -> Result<Listing>;
 
     /// Write data to a file
     ///
