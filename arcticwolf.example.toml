@@ -19,27 +19,47 @@ mount_port = 0
 #   client has not yet made an NFS call answered OK, closing the oldest
 #   of them past that; a connection with no whole request for six minutes
 #   is closed.
-# All listeners together hold at most max_connections connections. Without
-# it the server works the number out at startup and prints it with its
-# arithmetic: the smaller of
+# All listeners together hold at most max_connections connections, each of
+# which may always have one request in flight, and have at most
+# max_shared_requests requests in flight beyond those, whichever
+# connections they are of. Without them the server works the numbers out
+# at startup and prints them with their arithmetic: as many shared
+# requests as connections, and for the connections the smaller of
 #   (descriptor limit - descriptors open at startup - files kept open -
-#   8 kept aside) / 5 descriptors a connection - 8 spare, the files kept
-#   open (what READ, WRITE and COMMIT go through) being a quarter of the
-#   descriptor limit, at most 4096,
+#   8 kept aside - 40 for 8 spare connections) / (5 descriptors a
+#   connection + 4 a shared request), the files kept open (what READ,
+#   WRITE and COMMIT go through) being a quarter of the descriptor limit,
+#   at most 4096,
 # the descriptor limit raised to its hard value first (warned of, and the
 # soft one used, when it cannot be), and
 #   the memory the process may use (its own cgroup's limit, else the
-#   machine's; a lower limit on a cgroup above it is not seen) / 2 /
-#   4472832 bytes a connection (what one request of the most can make the
-#   server hold: four copies of 1 MiB + 4 KiB, and 256 KiB).
-# At 1024 descriptors with plenty of memory that is 140; in a pod limited
-# to 512 MiB, 60. An export added at run time (the admin "exports add")
-# holds a descriptor and lowers the number to what the descriptors then
-# allow; it is refused only when that would leave fewer than the
-# connections open. max_connections replaces the number: at least 3; the
-# server refuses to start with more than the descriptors allow, and warns
-# when it is more than the memory allows.
+#   machine's; a lower limit on a cgroup above it is not seen) / 2,
+#   less 18939904 bytes for the 8 spare connections, /
+#   (2367488 bytes a connection + 1314816 a shared request). A request is
+#   counted at the most it can make the server hold: 1 MiB + 4 KiB and
+#   256 KiB; a connection at its one request and 1 MiB + 4 KiB for the
+#   request it is reading. What the kernel keeps in a connection's socket
+#   buffers is not counted, and nothing here bounds it: the server sets
+#   them no size, and the kernel sizes them by the traffic (megabytes for
+#   a busy connection, up to the maxima of net.ipv4.tcp_rmem and
+#   tcp_wmem) and charges them to the same cgroup. Leave room for them
+#   in a pod's memory limit: startup prints, after the budget, what they
+#   could come to at it ("Socket buffers:"), and warns when that and
+#   what the server counts for itself are more than the memory
+#   (src/limits.rs, "What the budget does not count").
+# At 1024 descriptors with plenty of memory that is 77 connections and 77
+# shared requests; in a pod limited to 512 MiB, 67 and 67. An export added
+# at run time (the admin "exports add") holds two descriptors and lowers
+# the connections to what the descriptors then allow; it is refused only
+# when that would leave fewer than the connections open. max_connections
+# replaces the number of connections: at least 3; the server refuses to
+# start with more than the descriptors allow, and warns when it is more
+# than the memory allows. max_shared_requests replaces the number of
+# shared requests, and the connections are worked out beside it; with 0
+# every connection is served one request at a time (140 connections at
+# 1024 descriptors, 105 in that pod).
 #   max_connections = 60
+#   max_shared_requests = 0
 # At the limit a new connection takes the place of the oldest one whose
 # client has proven nothing, which closes at once; it is refused when every
 # one is proven. So a host that proves nothing can make the server hold

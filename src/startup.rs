@@ -167,7 +167,38 @@ pub const FEWEST_CONNECTIONS: usize = 3;
 /// request's passing copies.
 pub const MEMORY_SHARE_DIVISOR: u64 = 2;
 
-/// The connection budget, and what it was worked out from.
+/// How many requests may be in flight beyond the one each connection has
+/// of its own: the shared permits (`rpc::connections::Permits`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shared {
+    /// As many as there are connections, whatever that comes to: the
+    /// default. Basis: measured (2026-12-04, Linux 6.8 VM, 4 CPUs, a
+    /// Linux client and fio), a connection with 16 requests in flight did
+    /// 4 to 8 times the small reads of one with a single request, and one
+    /// shared permit a connection leaves every connection its own and as
+    /// many again for the busy ones, at about half the connections.
+    AsConnections,
+    /// This many: `[server] max_shared_requests`.
+    Fixed(usize),
+}
+
+/// What the configuration says of the budget: `[server] max_connections`
+/// and `[server] max_shared_requests`, each in place of the number worked
+/// out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Configured {
+    pub connections: Option<usize>,
+    pub shared: Option<usize>,
+}
+
+impl Configured {
+    fn shared_rule(&self) -> Shared {
+        self.shared.map_or(Shared::AsConnections, Shared::Fixed)
+    }
+}
+
+/// The budget of connections and of requests in flight, and what it was
+/// worked out from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     /// The descriptor limit (`RLIMIT_NOFILE`), raised to its hard value;
@@ -182,50 +213,81 @@ pub struct Budget {
     /// (`fsal::local::handles::open_files`): taken from the start, open
     /// or not.
     pub open_files: usize,
-    /// The connections the descriptors allow.
+    /// The connections the descriptors allow, with their shared requests.
     pub by_descriptors: usize,
     /// The memory the process may use, in bytes, when known.
     pub memory: Option<u64>,
-    /// The connections the memory allows.
+    /// The connections the memory allows, with their shared requests.
     pub by_memory: usize,
-    /// `[server] max_connections`, when set.
-    pub configured: Option<usize>,
-    /// How many connections the server may hold at once.
+    /// What the configuration set in place of the numbers worked out.
+    pub configured: Configured,
+    /// How many connections the server may hold at once, each with one
+    /// request in flight.
     pub connections: usize,
+    /// How many requests more may be in flight at once, all connections
+    /// together.
+    pub shared: usize,
 }
 
 impl std::fmt::Display for Budget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let per_connection = 1 + crate::fsal::local::DESCRIPTORS_PER_REQUEST;
-        let spare = crate::rpc::connections::SPARE_CONNECTIONS;
-        let bytes = crate::rpc::connections::CONNECTION_MEMORY;
+        let per_request = crate::fsal::local::DESCRIPTORS_PER_REQUEST;
+        let per_connection = 1 + per_request;
+        let spare = crate::rpc::connections::SPARE_CONNECTIONS * per_connection;
+        let connection = crate::rpc::connections::CONNECTION_MEMORY;
+        let request = crate::rpc::connections::REQUEST_MEMORY;
+        let spare_memory = crate::rpc::connections::SPARE_CONNECTIONS * connection;
+        let (connections, shared) = (self.connections, self.shared);
         write!(
             f,
-            "at most {} at once, all listeners together",
-            self.connections
+            "at most {connections} at once, all listeners together, each with one request \
+             in flight"
         )?;
-        match self.configured {
+        match self.configured.connections {
             Some(_) => write!(f, " ([server] max_connections)")?,
-            None => write!(f, ", the smaller of")?,
+            None => write!(f, " (the smaller of what descriptors and memory allow)")?,
         }
-        match self.limit {
-            Some(limit) => write!(
+        write!(
+            f,
+            ", and {shared} requests more in flight shared among them"
+        )?;
+        match self.configured.shared {
+            Some(_) => write!(f, " ([server] max_shared_requests)")?,
+            None => write!(f, " (as many as connections)")?,
+        }
+        match (self.limit, self.configured.shared) {
+            (Some(limit), None) => write!(
                 f,
                 "; descriptors allow {}: (limit {limit} - {} open - {} for files kept open - \
-                 {DESCRIPTOR_HEADROOM} kept aside) / {per_connection} a connection - {spare} \
-                 spare",
+                 {DESCRIPTOR_HEADROOM} kept aside - {spare} for spare connections) / \
+                 ({per_connection} a connection + {per_request} a shared request)",
                 self.by_descriptors, self.open, self.open_files
             )?,
-            None => write!(f, "; descriptors: unlimited")?,
-        }
-        match self.memory {
-            Some(memory) => write!(
+            (Some(limit), Some(_)) => write!(
                 f,
-                "; memory allows {}: {memory} bytes / {MEMORY_SHARE_DIVISOR} / {bytes} a \
-                 connection",
+                "; descriptors allow {}: (limit {limit} - {} open - {} for files kept open - \
+                 {DESCRIPTOR_HEADROOM} kept aside - {spare} for spare connections - \
+                 {per_request} x {shared} shared requests) / {per_connection} a connection",
+                self.by_descriptors, self.open, self.open_files
+            )?,
+            (None, _) => write!(f, "; descriptors: unlimited")?,
+        }
+        match (self.memory, self.configured.shared) {
+            (Some(memory), None) => write!(
+                f,
+                "; memory allows {}: ({memory} bytes / {MEMORY_SHARE_DIVISOR} - {spare_memory} \
+                 for spare connections) / ({connection} a connection + {request} a shared \
+                 request)",
                 self.by_memory
             ),
-            None => write!(f, "; memory: unknown"),
+            (Some(memory), Some(_)) => write!(
+                f,
+                "; memory allows {}: ({memory} bytes / {MEMORY_SHARE_DIVISOR} - {spare_memory} \
+                 for spare connections - {request} x {shared} shared requests) / {connection} \
+                 a connection",
+                self.by_memory
+            ),
+            (None, _) => write!(f, "; memory: unknown"),
         }
     }
 }
@@ -338,27 +400,30 @@ fn arenas_set_by_operator(
 }
 
 /// How many connections the server may hold at once, all listeners
-/// together, worked out once startup has opened all it opens: the
-/// smaller of what the descriptors allow ([`by_descriptors`]) and what
-/// the memory allows ([`by_memory`]), or `configured`
-/// (`[server] max_connections`) in their place, which may not pass what
-/// the descriptors allow. The soft descriptor limit is raised to the hard
-/// one first. Fails, saying why, when the result is below
+/// together, and how many requests may be in flight beyond the one each
+/// connection has of its own, worked out once startup has opened all it
+/// opens. Connections: the smaller of what the descriptors allow
+/// ([`by_descriptors`]) and what the memory allows ([`by_memory`]), or
+/// `[server] max_connections` in their place, which may not pass what the
+/// descriptors allow. Shared requests: as many as connections, or
+/// `[server] max_shared_requests` ([`Shared`]); both numbers above count
+/// them. The soft descriptor limit is raised to the hard one first.
+/// Fails, saying why, when the connections are below
 /// [`FEWEST_CONNECTIONS`]. nfsd needs no such budget: its sockets take no
-/// descriptors, and its memory per connection is its threads'.
+/// descriptors, and what it executes at once is its threads.
 ///
 /// `to_come`: descriptors the exports will hold that are not open yet
 /// (a canary not made yet: `MultiExportFilesystem::descriptors_to_come`),
 /// counted as open. `open_files`: the files the exports keep open at most
 /// (`MultiExportFilesystem::open_files`), counted as taken whether or not
 /// they are open yet, so that a full table never takes a descriptor a
-/// connection or its request was counted on.
+/// connection or a request was counted on.
 ///
 /// Also the warnings to print where startup warnings go: the limit that
 /// could not be raised, and a `max_connections` above what the memory
 /// allows (accepted: the operator knows the site).
 pub fn connection_budget(
-    configured: Option<usize>,
+    configured: Configured,
     to_come: usize,
     open_files: usize,
 ) -> Result<(Budget, Vec<String>)> {
@@ -379,15 +444,87 @@ pub fn connection_budget(
 impl Budget {
     /// The warning for a `max_connections` above what the memory allows.
     pub fn memory_warning(&self) -> Option<String> {
-        let configured = self.configured?;
+        let configured = self.configured.connections?;
         (configured > self.by_memory).then(|| {
             format!(
                 "[server] max_connections = {configured} is more than the memory the process \
-                 may use allows: {} ({} bytes / {MEMORY_SHARE_DIVISOR} / {} a connection); the \
+                 may use allows with {} shared requests: {} ({} bytes / {MEMORY_SHARE_DIVISOR}, \
+                 at {} a connection, {} spare ones counted, and {} a shared request); the \
                  server holds {configured}",
+                self.shared,
                 self.by_memory,
                 self.memory.unwrap_or_default(),
-                crate::rpc::connections::CONNECTION_MEMORY
+                crate::rpc::connections::CONNECTION_MEMORY,
+                crate::rpc::connections::SPARE_CONNECTIONS,
+                crate::rpc::connections::REQUEST_MEMORY
+            )
+        })
+    }
+
+    /// How many connections may be open at once: the budget's and the
+    /// spare ones.
+    fn open_at_most(&self) -> u64 {
+        (self.connections as u64).saturating_add(crate::rpc::connections::SPARE_CONNECTIONS as u64)
+    }
+
+    /// What the budget counts for the server itself, in bytes: its
+    /// connections and the spare ones at `CONNECTION_MEMORY` each, and
+    /// its shared requests at `REQUEST_MEMORY` each ([`by_memory`]).
+    pub fn counted(&self) -> u64 {
+        let connection = crate::rpc::connections::CONNECTION_MEMORY as u64;
+        let request = crate::rpc::connections::REQUEST_MEMORY as u64;
+        self.open_at_most()
+            .saturating_mul(connection)
+            .saturating_add((self.shared as u64).saturating_mul(request))
+    }
+
+    /// The most the kernel may hold in the socket buffers of the
+    /// connections that may be open at once, in bytes: each socket's
+    /// two buffers at the most `buffers` says they may be.
+    pub fn in_sockets(&self, buffers: SocketBuffers) -> u64 {
+        self.open_at_most()
+            .saturating_mul(buffers.receive.saturating_add(buffers.send))
+    }
+
+    /// What startup says of the socket buffers, after the budget: that
+    /// they are not counted, and what they could come to at this budget.
+    pub fn sockets(&self, buffers: Option<SocketBuffers>) -> String {
+        let Some(buffers) = buffers else {
+            return "not in that count; the most the kernel allows a socket \
+                    (net.ipv4.tcp_rmem, tcp_wmem) could not be read"
+                .to_string();
+        };
+        format!(
+            "not in that count. The kernel may hold up to {} bytes in them at this budget: \
+             ({} connections + {} spare) x ({} to receive + {} to send, the most \
+             net.ipv4.tcp_rmem and tcp_wmem allow a socket)",
+            self.in_sockets(buffers),
+            self.connections,
+            crate::rpc::connections::SPARE_CONNECTIONS,
+            buffers.receive,
+            buffers.send
+        )
+    }
+
+    /// The warning for a budget whose connections could have the kernel
+    /// hold, in their socket buffers, more than the memory leaves beside
+    /// what the server counts for itself: clients that all send or take
+    /// the most at once can then fill the memory, and the kernel kills
+    /// the server (measured: `crate::limits`, "What the budget does not
+    /// count"). None when the memory is not known, or the buffers' most
+    /// could not be read.
+    pub fn sockets_warning(&self, buffers: Option<SocketBuffers>) -> Option<String> {
+        let (memory, buffers) = (self.memory?, buffers?);
+        let (counted, in_sockets) = (self.counted(), self.in_sockets(buffers));
+        let in_all = counted.saturating_add(in_sockets);
+        (in_all > memory).then(|| {
+            format!(
+                "at this budget the server counts {counted} bytes for itself and the kernel \
+                 may hold up to {in_sockets} bytes in socket buffers, {in_all} in all: more \
+                 than the memory the process may use ({memory} bytes). Clients that all send \
+                 or take the most at once can then have the kernel kill the server; lower \
+                 [server] max_connections for a server that must not be (arcticwolf.example.toml \
+                 says how to work out a number)"
             )
         })
     }
@@ -395,15 +532,55 @@ impl Budget {
     /// How many connections the server may hold when `extra` descriptors
     /// more than at startup are held for good (exports added at run time;
     /// fewer, removed): the descriptors' number worked out again, and the
-    /// memory's or `max_connections` as at startup.
+    /// memory's or `max_connections` as at startup. The shared requests
+    /// stay as many as startup set, so the descriptors left are divided
+    /// among connections alone once they are fewer than that leaves room
+    /// for.
     pub fn with_more_open(&self, extra: isize) -> usize {
-        let open = self.open.saturating_add_signed(extra);
-        let by_descriptors = by_descriptors(self.limit, open.saturating_add(self.open_files));
-        match self.configured {
+        let open = self
+            .open
+            .saturating_add_signed(extra)
+            .saturating_add(self.open_files);
+        let as_at_startup = by_descriptors(self.limit, open, self.configured.shared_rule());
+        let beside_the_shared = by_descriptors(self.limit, open, Shared::Fixed(self.shared));
+        let by_descriptors = as_at_startup.min(beside_the_shared);
+        match self.configured.connections {
             Some(configured) => configured.min(by_descriptors),
             None => by_descriptors.min(self.by_memory),
         }
     }
+}
+
+/// The most the kernel lets the two buffers of one TCP socket grow to, in
+/// bytes: the last of the three numbers of `net.ipv4.tcp_rmem`, to
+/// receive, and of `net.ipv4.tcp_wmem`, to send. The server gives a
+/// connection's buffers no size and the budget does not count them
+/// (`crate::limits`, "What the budget does not count"); these are read
+/// at startup to say what the budget's connections could have the kernel
+/// hold beside what is counted ([`Budget::sockets`]), and to warn when
+/// the two together are more than the memory there is
+/// ([`Budget::sockets_warning`]). They change nothing in the budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketBuffers {
+    pub receive: u64,
+    pub send: u64,
+}
+
+/// [`SocketBuffers`] as the kernel has them now; `None` when either
+/// cannot be read.
+pub fn socket_buffers() -> Option<SocketBuffers> {
+    let read = |name: &str| std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}")).ok();
+    socket_buffers_from(read("tcp_rmem"), read("tcp_wmem"))
+}
+
+/// [`socket_buffers`] from what the two files say: each the least, the
+/// default and the most a socket's buffer may be.
+pub fn socket_buffers_from(rmem: Option<String>, wmem: Option<String>) -> Option<SocketBuffers> {
+    let most = |said: Option<String>| said?.split_whitespace().nth(2)?.parse::<u64>().ok();
+    Some(SocketBuffers {
+        receive: most(rmem)?,
+        send: most(wmem)?,
+    })
 }
 
 /// The connection budget as exports are added and removed at run time:
@@ -485,7 +662,7 @@ pub fn budget_from(
     limit: Option<u64>,
     open: usize,
     memory: Option<u64>,
-    configured: Option<usize>,
+    configured: Configured,
 ) -> Result<Budget> {
     budget_keeping(limit, open, 0, memory, configured)
 }
@@ -496,17 +673,26 @@ pub fn budget_keeping(
     open: usize,
     open_files: usize,
     memory: Option<u64>,
-    configured: Option<usize>,
+    configured: Configured,
 ) -> Result<Budget> {
-    let by_descriptors = by_descriptors(limit, open.saturating_add(open_files));
-    let by_memory = memory.map_or(usize::MAX, by_memory);
-    let connections = match configured {
-        Some(configured) if configured > by_descriptors => anyhow::bail!(
-            "[server] max_connections = {configured} is more than the descriptor limit \
-             (RLIMIT_NOFILE) allows: {by_descriptors}; raise the limit (LimitNOFILE=) or \
-             lower max_connections"
+    let rule = configured.shared_rule();
+    let by_descriptors = by_descriptors(limit, open.saturating_add(open_files), rule);
+    let by_memory = memory.map_or(usize::MAX, |memory| by_memory(memory, rule));
+    let connections = match configured.connections {
+        Some(connections) if connections > by_descriptors => anyhow::bail!(
+            "[server] max_connections = {connections} is more than the descriptor limit \
+             (RLIMIT_NOFILE) allows{}: {by_descriptors}; raise the limit (LimitNOFILE=) or \
+             lower max_connections{}",
+            match rule {
+                Shared::AsConnections => " with as many shared requests".to_string(),
+                Shared::Fixed(shared) => format!(" with {shared} shared requests"),
+            },
+            match rule {
+                Shared::AsConnections => " (or set max_shared_requests lower than it)",
+                Shared::Fixed(_) => " or max_shared_requests",
+            }
         ),
-        Some(configured) => configured,
+        Some(connections) => connections,
         None => by_descriptors.min(by_memory),
     };
     if connections < FEWEST_CONNECTIONS {
@@ -515,10 +701,24 @@ pub fn budget_keeping(
              {FEWEST_CONNECTIONS}: descriptors allow {by_descriptors} (limit {limit:?}, \
              {open} open at startup, {open_files} for files kept open, \
              {DESCRIPTOR_HEADROOM} kept aside), memory allows \
-             {by_memory} ({memory:?} bytes); raise the descriptor limit (ulimit -n, \
-             LimitNOFILE=) or the memory limit"
+             {by_memory} ({memory:?} bytes){}; raise the descriptor limit (ulimit -n, \
+             LimitNOFILE=) or the memory limit{}",
+            match rule {
+                Shared::AsConnections => String::new(),
+                Shared::Fixed(shared) => format!(
+                    ", each beside the {shared} shared requests of [server] max_shared_requests"
+                ),
+            },
+            match rule {
+                Shared::AsConnections => "",
+                Shared::Fixed(_) => ", or lower max_shared_requests",
+            }
         );
     }
+    let shared = match rule {
+        Shared::AsConnections => connections,
+        Shared::Fixed(shared) => shared,
+    };
     Ok(Budget {
         limit,
         open,
@@ -528,32 +728,61 @@ pub fn budget_keeping(
         by_memory,
         configured,
         connections,
+        shared,
     })
 }
 
 /// The connections a soft limit of `limit` descriptors (`None`:
 /// unlimited) allows with `open` open or taken (the files kept open
-/// among them): C + k*C + open + headroom <= limit,
-/// each connection taking its socket and what its request can hold in the
-/// backend (`fsal::local::DESCRIPTORS_PER_REQUEST`, k), less the spare
-/// ones that may be open while connections closed for the budget end
-/// (`rpc::connections::SPARE_CONNECTIONS`).
-pub fn by_descriptors(limit: Option<u64>, open: usize) -> usize {
+/// among them), beside the requests they share:
+/// (C + spare) * (1 + k) + S * k + open + headroom <= limit. Each
+/// connection takes its socket and what its own request can hold in the
+/// backend (`fsal::local::DESCRIPTORS_PER_REQUEST`, k); each shared
+/// request (S of them: as many as connections, or the number set) what a
+/// request can hold; and the spare connections, which may be open while
+/// connections closed for the budget end
+/// (`rpc::connections::SPARE_CONNECTIONS`), what a connection takes.
+pub fn by_descriptors(limit: Option<u64>, open: usize, shared: Shared) -> usize {
     let Some(limit) = limit else {
         return usize::MAX;
     };
-    let per_connection = 1 + crate::fsal::local::DESCRIPTORS_PER_REQUEST;
+    let per_request = crate::fsal::local::DESCRIPTORS_PER_REQUEST;
+    let per_connection = 1 + per_request;
+    let spare = crate::rpc::connections::SPARE_CONNECTIONS * per_connection;
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    (limit.saturating_sub(open + DESCRIPTOR_HEADROOM) / per_connection)
-        .saturating_sub(crate::rpc::connections::SPARE_CONNECTIONS)
+    let left = limit.saturating_sub(open + DESCRIPTOR_HEADROOM + spare);
+    match shared {
+        Shared::AsConnections => left / (per_connection + per_request),
+        Shared::Fixed(shared) => {
+            left.saturating_sub(shared.saturating_mul(per_request)) / per_connection
+        }
+    }
 }
 
-/// The connections `memory` bytes allow: 1/[`MEMORY_SHARE_DIVISOR`] of
-/// it, at the most one connection can make the server hold
-/// (`rpc::connections::CONNECTION_MEMORY`).
-pub fn by_memory(memory: u64) -> usize {
+/// The connections `memory` bytes allow beside the requests they share:
+/// (C + spare) * `CONNECTION_MEMORY` + S * `REQUEST_MEMORY` within
+/// 1/[`MEMORY_SHARE_DIVISOR`] of it, a connection at the most it can make
+/// the server hold with one request in flight
+/// (`rpc::connections::CONNECTION_MEMORY`) and a shared request (S of
+/// them: as many as connections, or the number set) at the most one
+/// request holds (`rpc::connections::REQUEST_MEMORY`). The spare
+/// connections (`rpc::connections::SPARE_CONNECTIONS`) are those that
+/// may be open beyond the budget while connections told to close for it
+/// end: such a one reads no more and holds the request it is executing,
+/// so it is counted as a connection, which is no less, as the
+/// descriptors count it ([`by_descriptors`]).
+pub fn by_memory(memory: u64, shared: Shared) -> usize {
     let per_connection = crate::rpc::connections::CONNECTION_MEMORY as u64;
-    usize::try_from(memory / MEMORY_SHARE_DIVISOR / per_connection).unwrap_or(usize::MAX)
+    let per_request = crate::rpc::connections::REQUEST_MEMORY as u64;
+    let spare = crate::rpc::connections::SPARE_CONNECTIONS as u64 * per_connection;
+    let left = (memory / MEMORY_SHARE_DIVISOR).saturating_sub(spare);
+    let connections = match shared {
+        Shared::AsConnections => left / (per_connection + per_request),
+        Shared::Fixed(shared) => {
+            left.saturating_sub((shared as u64).saturating_mul(per_request)) / per_connection
+        }
+    };
+    usize::try_from(connections).unwrap_or(usize::MAX)
 }
 
 /// The memory this process may use, in bytes: its cgroup's limit (v2
@@ -606,15 +835,47 @@ mod tests {
     use crate::rpc::connections::ConnectionBudget;
     use std::sync::Arc;
 
-    /// What a pod limited to 512 MiB allows: half of it at
-    /// `CONNECTION_MEMORY` a connection.
-    const POD_MEMORY_ALLOWS: usize = 60;
+    /// What 512 MiB, a small pod's limit, allows: half of it, less the
+    /// spare connections, at `CONNECTION_MEMORY` a connection and
+    /// `REQUEST_MEMORY` for the shared request there is for each.
+    const SMALL_POD_ALLOWS: usize = 67;
+
+    /// The same with no shared requests: at `CONNECTION_MEMORY` a
+    /// connection.
+    const SMALL_POD_ALLOWS_ALONE: usize = 105;
+
+    /// What a pod limited to 2 GiB allows, as the small one: `limits`
+    /// says this number of the pod the manifest deploys.
+    const LARGER_POD_ALLOWS: usize = 286;
+
+    /// No shared requests, `[server] max_shared_requests = 0`: every
+    /// connection has its one request, and the descriptors' arithmetic is
+    /// the one of a server that serves a connection one request at a time.
+    const ALONE: Configured = Configured {
+        connections: None,
+        shared: Some(0),
+    };
+
+    /// `connections` set, the shared requests as `shared` says.
+    fn set(connections: usize, shared: Option<usize>) -> Configured {
+        Configured {
+            connections: Some(connections),
+            shared,
+        }
+    }
+
+    /// The default: nothing set.
+    const DEFAULT: Configured = Configured {
+        connections: None,
+        shared: None,
+    };
 
     /// The files kept open are a quarter of the descriptor limit, at most
     /// 4096, and are counted out of what the connections may take: every
-    /// one of them is a descriptor a connection or its request does not
+    /// one of them is a descriptor a connection or a request does not
     /// get. With them counted as taken, and the table full, the limit
-    /// still has a connection's five for each connection of the budget.
+    /// still has a connection's five for each connection of the budget
+    /// and a request's four for each shared request.
     #[test]
     fn the_files_kept_open_are_counted_out_of_the_descriptors() {
         use crate::fsal::local::{DESCRIPTORS_PER_REQUEST, MOST_OPEN_FILES, open_files_for};
@@ -633,83 +894,117 @@ mod tests {
             assert_eq!(open_files_for(limit), kept, "{limit:?}");
         }
 
-        // (1024 - 20 open - 256 kept open - 8 kept aside) / 5 - 8.
-        let budget = budget_keeping(Some(1024), 20, 256, None, None).unwrap();
-        assert_eq!((budget.open_files, budget.connections), (256, 140));
+        // (1024 - 20 open - 256 kept open - 8 kept aside - 40 spare) / 9.
+        let budget = budget_keeping(Some(1024), 20, 256, None, DEFAULT).unwrap();
         assert_eq!(
-            budget_from(Some(1024), 20, None, None).unwrap().connections,
-            191
+            (budget.open_files, budget.connections, budget.shared),
+            (256, 77, 77)
         );
-        // An export added counts on top of them, as before.
-        assert_eq!(budget.with_more_open(0), 140);
-        assert_eq!(budget.with_more_open(7), 138);
+        let none_kept = budget_from(Some(1024), 20, None, DEFAULT).unwrap();
+        assert_eq!((none_kept.connections, none_kept.shared), (106, 106));
+        // An export added counts on top of them.
+        assert_eq!(budget.with_more_open(0), 77);
+        assert_eq!(budget.with_more_open(7), 77);
+        assert_eq!(budget.with_more_open(9), 76);
         assert!(budget.to_string().contains("- 256 for files kept open -"));
         // More than the descriptors allow with the files counted is
         // refused, though it would fit without them.
-        assert!(budget_keeping(Some(1024), 20, 256, None, Some(141)).is_err());
-        assert!(budget_keeping(Some(1024), 20, 256, None, Some(140)).is_ok());
+        assert!(budget_keeping(Some(1024), 20, 256, None, set(78, None)).is_err());
+        assert!(budget_keeping(Some(1024), 20, 256, None, set(77, None)).is_ok());
+        // Without shared requests: (1024 - 20 - 256 - 8) / 5 - 8.
+        let alone = budget_keeping(Some(1024), 20, 256, None, ALONE).unwrap();
+        assert_eq!((alone.connections, alone.shared), (140, 0));
+        assert!(budget_keeping(Some(1024), 20, 256, None, set(141, Some(0))).is_err());
+        assert!(budget_keeping(Some(1024), 20, 256, None, set(140, Some(0))).is_ok());
 
         for limit in [300u64, 1024, 4096, 65_536, 1_048_576] {
             let kept = open_files_for(Some(limit));
-            let budget = budget_keeping(Some(limit), 20, kept, None, None).unwrap();
-            let taken = 20
-                + kept
-                + DESCRIPTOR_HEADROOM
-                + (budget.connections + SPARE_CONNECTIONS) * (1 + DESCRIPTORS_PER_REQUEST);
-            assert!(taken as u64 <= limit, "{limit}: {taken} taken");
-            assert!(
-                taken as u64 + 5 > limit,
-                "{limit}: {taken} taken, room left"
-            );
+            for configured in [DEFAULT, ALONE, set(4, Some(9))] {
+                let budget = budget_keeping(Some(limit), 20, kept, None, configured).unwrap();
+                let taken = |connections: usize, shared: usize| {
+                    20 + kept
+                        + DESCRIPTOR_HEADROOM
+                        + (connections + SPARE_CONNECTIONS) * (1 + DESCRIPTORS_PER_REQUEST)
+                        + shared * DESCRIPTORS_PER_REQUEST
+                };
+                let all = taken(budget.connections, budget.shared);
+                assert!(all as u64 <= limit, "{limit}, {configured:?}: {all} taken");
+                // And no room is left for what the rule would add: a
+                // connection, with its shared request where there is one
+                // for each.
+                let one_more = match configured.shared {
+                    None => taken(budget.connections + 1, budget.shared + 1),
+                    Some(_) => taken(budget.by_descriptors + 1, budget.shared),
+                };
+                assert!(
+                    one_more as u64 > limit,
+                    "{limit}, {configured:?}: room left"
+                );
+            }
         }
     }
 
     /// An export added at run time lowers the budget by what its
-    /// descriptor takes from the descriptors' number, and one removed
+    /// descriptors take from the descriptors' number, and one removed
     /// raises it again; an export is refused only when the budget would
     /// fall below the connections open or the fewest the server serves
-    /// with, saying what to raise.
+    /// with, saying what to raise. The shared requests stay as startup
+    /// set them, so past the first few an export's descriptors come out
+    /// of the connections alone.
     #[test]
     fn an_export_added_shrinks_the_budget_and_is_refused_only_below_what_is_open() {
-        // (1024 - 20 open - 8) / 5 - 8: 191; each descriptor more is a
-        // fifth of a connection.
-        let budget = budget_from(Some(1024), 20, None, None).unwrap();
-        assert_eq!(budget.with_more_open(0), 191);
-        assert_eq!(budget.with_more_open(1), 191);
-        assert_eq!(budget.with_more_open(2), 190);
-        assert_eq!(budget.with_more_open(6), 190);
-        assert_eq!(budget.with_more_open(7), 189);
-        assert_eq!(budget.with_more_open(-20), 195);
-        let held = budget_from(Some(1024), 20, Some(64 << 30), Some(100)).unwrap();
+        // (1024 - 20 open - 8 - 40) / 9: 106 connections and 106 shared
+        // requests, with 2 descriptors to spare.
+        let budget = budget_from(Some(1024), 20, None, DEFAULT).unwrap();
+        assert_eq!((budget.connections, budget.shared), (106, 106));
+        assert_eq!(budget.with_more_open(0), 106);
+        assert_eq!(budget.with_more_open(2), 106);
+        // Then a connection for every five descriptors: (956 - 424 - 5) / 5.
+        assert_eq!(budget.with_more_open(5), 105);
+        assert_eq!(budget.with_more_open(7), 105);
+        assert_eq!(budget.with_more_open(8), 104);
+        // Fewer than at startup: as startup would have had it, the shared
+        // requests still 106.
+        assert_eq!(budget.with_more_open(-20), 108);
+        let held = budget_from(Some(1024), 20, Some(64 << 30), set(100, None)).unwrap();
+        assert_eq!((held.connections, held.shared), (100, 100));
         assert_eq!(
             held.with_more_open(500),
-            91,
-            "the descriptors' number, if lower"
+            11,
+            "the descriptors' number, if lower: (456 - 400) / 5"
         );
         assert_eq!(held.with_more_open(1), 100);
-        let by_memory = budget_from(Some(1024), 20, Some(512 << 20), None).unwrap();
-        assert_eq!(by_memory.with_more_open(1), POD_MEMORY_ALLOWS);
+        let by_memory = budget_from(Some(1024), 20, Some(512 << 20), DEFAULT).unwrap();
+        assert_eq!(by_memory.with_more_open(1), SMALL_POD_ALLOWS);
+        // With no shared requests, a fifth of a connection a descriptor.
+        let alone = budget_from(Some(1024), 20, None, ALONE).unwrap();
+        assert_eq!(alone.with_more_open(0), 191);
+        assert_eq!(alone.with_more_open(1), 191);
+        assert_eq!(alone.with_more_open(2), 190);
+        assert_eq!(alone.with_more_open(7), 189);
+        assert_eq!(alone.with_more_open(-20), 195);
 
         // Each export added holds two descriptors (its root and its
         // canary: `fsal::local::DESCRIPTORS_PER_EXPORT`).
         assert_eq!(crate::fsal::local::DESCRIPTORS_PER_EXPORT, 2);
-        let connections = Arc::new(ConnectionBudget::new(191));
+        let connections = Arc::new(ConnectionBudget::with_shared(106, 106));
         let plan = ConnectionPlan::new(budget, 1, connections.clone());
         let _changing = plan.changing();
-        assert_eq!(plan.room_for(3).unwrap(), 190);
-        assert_eq!(connections.max(), 191, "room_for changes nothing");
-        assert_eq!(plan.exports_now(8), 188);
-        assert_eq!(connections.max(), 188);
-        assert_eq!(plan.exports_now(1), 191, "removed, raised again");
-        assert_eq!(connections.max(), 191);
-        // Room for 3 is left with (1024 - 20 - 8 - 2x) / 5 - 8 >= 3: 470
-        // exports more at most.
-        assert_eq!(plan.room_for(471).unwrap(), 3);
-        let refused = plan.room_for(472).unwrap_err().to_string();
+        assert_eq!(plan.room_for(3).unwrap(), 105);
+        assert_eq!(connections.max(), 106, "room_for changes nothing");
+        assert_eq!(plan.exports_now(8), 103);
+        assert_eq!(connections.max(), 103);
+        assert_eq!(plan.exports_now(1), 106, "removed, raised again");
+        assert_eq!(connections.max(), 106);
+        assert_eq!(connections.shared_free(), (106, 106), "the shared stay");
+        // Room for 3 is left with (956 - 424 - 2x) / 5 >= 3: 258 exports
+        // more at most.
+        assert_eq!(plan.room_for(259).unwrap(), 3);
+        let refused = plan.room_for(260).unwrap_err().to_string();
         assert_eq!(
             refused,
             "the descriptor limit (RLIMIT_NOFILE Some(1024)) cannot take another export: \
-             with 472 exports it leaves room for 2 connections, and 0 are open (the server \
+             with 260 exports it leaves room for 2 connections, and 0 are open (the server \
              needs at least 3); raise the limit (LimitNOFILE=) and restart, or remove an \
              export"
         );
@@ -719,98 +1014,347 @@ mod tests {
     /// stays at or above them, and refused past that.
     #[test]
     fn an_export_is_refused_when_the_budget_would_fall_below_the_connections_open() {
-        let budget = budget_from(Some(1024), 20, None, None).unwrap();
-        let connections = Arc::new(ConnectionBudget::new(191));
+        let budget = budget_from(Some(1024), 20, None, DEFAULT).unwrap();
+        let connections = Arc::new(ConnectionBudget::with_shared(106, 106));
         let slots = connections.hold_places(10);
         assert_eq!(slots.len(), 10);
         let plan = ConnectionPlan::new(budget, 1, connections.clone());
-        // 10 connections: (996 - 2x) / 5 - 8 >= 10 holds up to x = 453
-        // exports more.
-        assert_eq!(plan.room_for(454).unwrap(), 10);
-        let refused = plan.room_for(455).unwrap_err().to_string();
+        // 10 connections: (532 - 2x) / 5 >= 10 holds up to x = 241 exports
+        // more.
+        assert_eq!(plan.room_for(242).unwrap(), 10);
+        let refused = plan.room_for(243).unwrap_err().to_string();
         assert!(
             refused.contains("leaves room for 9 connections, and 10 are open"),
             "{refused}"
         );
         drop(slots);
-        assert_eq!(plan.room_for(455).unwrap(), 9);
+        assert_eq!(plan.room_for(243).unwrap(), 9);
     }
 
     #[test]
     fn the_budget_is_the_smaller_of_what_descriptors_and_memory_allow() {
-        // (1024 - 20 open - 8 kept aside) / 5 a connection - 8 spare.
-        assert_eq!(by_descriptors(Some(1024), 20), 191);
-        assert_eq!(by_descriptors(Some(83), 20), 3);
-        assert_eq!(by_descriptors(Some(10), 20), 0);
-        assert_eq!(by_descriptors(None, 20), usize::MAX);
-        // 512 MiB, half of it, at CONNECTION_MEMORY a connection.
-        let per = crate::rpc::connections::CONNECTION_MEMORY as u64;
-        assert_eq!(by_memory(512 << 20), ((256 << 20) / per) as usize);
-        assert_eq!(by_memory(512 << 20), POD_MEMORY_ALLOWS);
-
-        let pod = budget_from(Some(1_048_576), 20, Some(512 << 20), None).unwrap();
+        use crate::rpc::connections::{CONNECTION_MEMORY, REQUEST_MEMORY, SPARE_CONNECTIONS};
+        let (as_many, none) = (Shared::AsConnections, Shared::Fixed(0));
+        // (1024 - 20 open - 8 kept aside - 40 for the spare) / (5 a
+        // connection + 4 a shared request).
+        assert_eq!(by_descriptors(Some(1024), 20, as_many), 106);
+        assert_eq!(by_descriptors(Some(95), 20, as_many), 3);
+        assert_eq!(by_descriptors(Some(94), 20, as_many), 2);
+        assert_eq!(by_descriptors(Some(10), 20, as_many), 0);
+        assert_eq!(by_descriptors(None, 20, as_many), usize::MAX);
+        // With the shared requests set: what they leave, at 5 a
+        // connection. With none, (1024 - 20 - 8) / 5 - 8.
+        assert_eq!(by_descriptors(Some(1024), 20, none), 191);
+        assert_eq!(by_descriptors(Some(83), 20, none), 3);
+        assert_eq!(by_descriptors(Some(10), 20, none), 0);
+        assert_eq!(by_descriptors(Some(1024), 20, Shared::Fixed(50)), 151);
+        assert_eq!(by_descriptors(Some(1024), 20, Shared::Fixed(239)), 0);
+        assert_eq!(by_descriptors(Some(1024), 20, Shared::Fixed(usize::MAX)), 0);
+        assert_eq!(by_descriptors(None, 20, Shared::Fixed(50)), usize::MAX);
+        // 512 MiB, half of it, less what the spare connections may hold,
+        // at a connection and a shared request each.
+        let (connection, request) = (CONNECTION_MEMORY as u64, REQUEST_MEMORY as u64);
+        let spare = SPARE_CONNECTIONS as u64 * connection;
+        let left = (256u64 << 20) - spare;
         assert_eq!(
-            (pod.by_descriptors, pod.by_memory, pod.connections),
-            (209_701, POD_MEMORY_ALLOWS, POD_MEMORY_ALLOWS)
+            by_memory(512 << 20, as_many),
+            (left / (connection + request)) as usize
+        );
+        assert_eq!(by_memory(512 << 20, as_many), SMALL_POD_ALLOWS);
+        assert_eq!(by_memory(512 << 20, none), (left / connection) as usize);
+        assert_eq!(by_memory(512 << 20, none), SMALL_POD_ALLOWS_ALONE);
+        assert_eq!(
+            by_memory(512 << 20, Shared::Fixed(10)),
+            ((left - 10 * request) / connection) as usize
+        );
+        assert_eq!(by_memory(512 << 20, Shared::Fixed(1 << 40)), 0);
+        assert_eq!(by_memory(512 << 20, Shared::Fixed(usize::MAX)), 0);
+        // Less than the spare connections alone may hold: none.
+        assert_eq!(by_memory(2 * spare - 2, as_many), 0);
+        assert_eq!(by_memory(2 * (spare + connection + request), as_many), 1);
+        // What the budget's connections, the spare ones and the shared
+        // requests may hold, all together, is within half the memory, and
+        // one connection more (with its shared request, where there is
+        // one for each) would not be.
+        for memory in [64u64 << 20, 512 << 20, 2 << 30, 64 << 30] {
+            for rule in [as_many, none, Shared::Fixed(5)] {
+                let connections = by_memory(memory, rule) as u64;
+                let held = |connections: u64| {
+                    let shared = match rule {
+                        Shared::AsConnections => connections,
+                        Shared::Fixed(shared) => shared as u64,
+                    };
+                    (connections + SPARE_CONNECTIONS as u64) * connection + shared * request
+                };
+                assert!(connections > 0, "{memory}, {rule:?}");
+                assert!(held(connections) <= memory / 2, "{memory}, {rule:?}");
+                assert!(held(connections + 1) > memory / 2, "{memory}, {rule:?}");
+            }
+        }
+
+        let pod = budget_from(Some(1_048_576), 20, Some(512 << 20), DEFAULT).unwrap();
+        assert_eq!(
+            (
+                pod.by_descriptors,
+                pod.by_memory,
+                pod.connections,
+                pod.shared
+            ),
+            (
+                116_500,
+                SMALL_POD_ALLOWS,
+                SMALL_POD_ALLOWS,
+                SMALL_POD_ALLOWS
+            )
         );
         assert_eq!(pod.memory_warning(), None);
-        let plenty = budget_from(Some(1024), 20, Some(64 << 30), None).unwrap();
-        assert_eq!(plenty.connections, 191);
-        let most = budget_from(Some(1024), 20, None, Some(191)).unwrap();
-        assert_eq!(most.connections, 191, "as many as the descriptors allow");
-        let set = budget_from(Some(1024), 20, Some(512 << 20), Some(POD_MEMORY_ALLOWS)).unwrap();
-        assert_eq!(set.connections, POD_MEMORY_ALLOWS);
-        assert_eq!(set.memory_warning(), None);
-        let above = budget_from(Some(1024), 20, Some(512 << 20), Some(150)).unwrap();
-        assert_eq!(above.connections, 150, "more than memory allows, held");
+        // With 2 GiB and as many descriptors, the memory still binds.
+        let larger = budget_from(Some(1_048_576), 20, Some(2 << 30), DEFAULT).unwrap();
+        assert_eq!(
+            (larger.by_descriptors, larger.connections, larger.shared),
+            (116_500, LARGER_POD_ALLOWS, LARGER_POD_ALLOWS)
+        );
+        let alone = budget_from(Some(1_048_576), 20, Some(512 << 20), ALONE).unwrap();
+        assert_eq!(
+            (alone.by_descriptors, alone.connections, alone.shared),
+            (209_701, SMALL_POD_ALLOWS_ALONE, 0)
+        );
+        let plenty = budget_from(Some(1024), 20, Some(64 << 30), DEFAULT).unwrap();
+        assert_eq!((plenty.connections, plenty.shared), (106, 106));
+        let most = budget_from(Some(1024), 20, None, set(106, None)).unwrap();
+        assert_eq!(
+            (most.connections, most.shared),
+            (106, 106),
+            "as many as the descriptors allow"
+        );
+        let both = budget_from(Some(1024), 20, None, set(151, Some(50))).unwrap();
+        assert_eq!((both.connections, both.shared), (151, 50));
+        let few_shared = budget_from(Some(1024), 20, Some(64 << 30), set(20, Some(3))).unwrap();
+        assert_eq!((few_shared.connections, few_shared.shared), (20, 3));
+        let only_shared = Configured {
+            connections: None,
+            shared: Some(50),
+        };
+        let fixed = budget_from(Some(1024), 20, None, only_shared).unwrap();
+        assert_eq!((fixed.connections, fixed.shared), (151, 50));
+        let within = set(SMALL_POD_ALLOWS, None);
+        let within = budget_from(Some(1024), 20, Some(512 << 20), within).unwrap();
+        assert_eq!(within.connections, SMALL_POD_ALLOWS);
+        assert_eq!(within.memory_warning(), None);
+        let above = budget_from(Some(1024), 20, Some(512 << 20), set(100, None)).unwrap();
+        assert_eq!(
+            (above.connections, above.shared),
+            (100, 100),
+            "more than memory allows, held"
+        );
         assert_eq!(
             above.memory_warning().unwrap(),
             format!(
-                "[server] max_connections = 150 is more than the memory the process may use \
-                 allows: {POD_MEMORY_ALLOWS} ({} bytes / 2 / {per} a connection); the server \
-                 holds 150",
+                "[server] max_connections = 100 is more than the memory the process may use \
+                 allows with 100 shared requests: {SMALL_POD_ALLOWS} ({} bytes / 2, at \
+                 {connection} a connection, 8 spare ones counted, and {request} a shared \
+                 request); the server holds 100",
                 512u64 << 20
             )
         );
-        let too_many = budget_from(Some(1024), 20, None, Some(192)).unwrap_err();
-        assert!(
-            too_many
-                .to_string()
-                .contains("max_connections = 192 is more"),
-            "{too_many}"
+        let too_many = budget_from(Some(1024), 20, None, set(107, None)).unwrap_err();
+        assert_eq!(
+            too_many.to_string(),
+            "[server] max_connections = 107 is more than the descriptor limit (RLIMIT_NOFILE) \
+             allows with as many shared requests: 106; raise the limit (LimitNOFILE=) or lower \
+             max_connections (or set max_shared_requests lower than it)"
         );
-        let low = budget_from(Some(82), 20, None, None)
+        let too_many = budget_from(Some(1024), 20, None, set(152, Some(50))).unwrap_err();
+        assert_eq!(
+            too_many.to_string(),
+            "[server] max_connections = 152 is more than the descriptor limit (RLIMIT_NOFILE) \
+             allows with 50 shared requests: 151; raise the limit (LimitNOFILE=) or lower \
+             max_connections or max_shared_requests"
+        );
+        let low = budget_from(Some(94), 20, None, DEFAULT)
             .unwrap_err()
             .to_string();
         assert!(low.contains("only 2 connections"), "{low}");
+        assert!(!low.contains("max_shared_requests"), "{low}");
+        let low = budget_from(
+            Some(1024),
+            20,
+            None,
+            Configured {
+                shared: Some(237),
+                ..DEFAULT
+            },
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
-            budget_from(None, 20, Some(1 << 20), None).is_err(),
+            low.contains("only 1 connections")
+                && low.contains("each beside the 237 shared requests")
+                && low.ends_with("or lower max_shared_requests"),
+            "{low}"
+        );
+        assert!(
+            budget_from(None, 20, Some(1 << 20), DEFAULT).is_err(),
             "memory too small"
         );
-        assert!(budget_from(None, 20, None, Some(2)).is_err());
-        assert_eq!(budget_from(None, 20, None, Some(3)).unwrap().connections, 3);
+        assert!(budget_from(None, 20, None, set(2, None)).is_err());
+        let unlimited = budget_from(None, 20, None, set(3, None)).unwrap();
+        assert_eq!((unlimited.connections, unlimited.shared), (3, 3));
 
         assert_eq!(
             plenty.to_string(),
             format!(
-                "at most 191 at once, all listeners together, the smaller of; descriptors \
-                 allow 191: (limit 1024 - 20 open - 0 for files kept open - 8 kept aside) \
-                 / 5 a connection - 8 spare; memory allows {}: {} bytes / 2 / {per} a \
-                 connection",
-                by_memory(64 << 30),
+                "at most 106 at once, all listeners together, each with one request in \
+                 flight (the smaller of what descriptors and memory allow), and 106 requests \
+                 more in flight shared among them (as many as connections); descriptors allow \
+                 106: (limit 1024 - 20 open - 0 for files kept open - 8 kept aside - 40 for \
+                 spare connections) / (5 a connection + 4 a shared request); memory allows \
+                 {}: ({} bytes / 2 - {spare} for spare connections) / ({connection} a \
+                 connection + {request} a shared request)",
+                by_memory(64 << 30, as_many),
                 64u64 << 30
             )
         );
-        assert!(set.to_string().contains("([server] max_connections)"));
+        let both = budget_from(Some(1024), 20, Some(64 << 30), set(20, Some(3))).unwrap();
         assert_eq!(
-            budget_from(None, 20, None, Some(3))
+            both.to_string(),
+            format!(
+                "at most 20 at once, all listeners together, each with one request in flight \
+                 ([server] max_connections), and 3 requests more in flight shared among them \
+                 ([server] max_shared_requests); descriptors allow 188: (limit 1024 - 20 open \
+                 - 0 for files kept open - 8 kept aside - 40 for spare connections - 4 x 3 \
+                 shared requests) / 5 a connection; memory allows {}: ({} bytes / 2 - \
+                 {spare} for spare connections - {request} x 3 shared requests) / \
+                 {connection} a connection",
+                by_memory(64 << 30, Shared::Fixed(3)),
+                64u64 << 30
+            )
+        );
+        assert_eq!(
+            budget_from(None, 20, None, set(3, None))
                 .unwrap()
                 .memory_warning(),
             None,
             "memory unknown"
         );
-        let unknown = budget_from(None, 20, None, None).unwrap().to_string();
+        let unknown = budget_from(None, 20, None, DEFAULT).unwrap().to_string();
         assert!(unknown.contains("descriptors: unlimited") && unknown.contains("memory: unknown"));
+    }
+
+    /// The most a socket's two buffers may be is the last number of each
+    /// of the kernel's two settings, as Linux 6.8 and 7.0 have them
+    /// unset; anything else read is no number at all.
+    #[test]
+    fn the_most_a_sockets_buffers_may_be_is_read_from_the_kernels_settings() {
+        let said = |text: &str| Some(text.to_string());
+        let wmem = "4096\t16384\t4194304\n";
+        assert_eq!(
+            socket_buffers_from(said("4096\t131072\t6291456\n"), said(wmem)),
+            Some(SocketBuffers {
+                receive: 6_291_456,
+                send: 4_194_304
+            })
+        );
+        assert_eq!(
+            socket_buffers_from(said("4096 131072 33554432"), said(wmem)),
+            Some(SocketBuffers {
+                receive: 33_554_432,
+                send: 4_194_304
+            })
+        );
+        assert_eq!(socket_buffers_from(None, said(wmem)), None);
+        assert_eq!(socket_buffers_from(said(wmem), None), None);
+        assert_eq!(
+            socket_buffers_from(said("4096\t131072\n"), said(wmem)),
+            None
+        );
+        assert_eq!(
+            socket_buffers_from(said(wmem), said("4096 16384 most")),
+            None
+        );
+        // On Linux, where the tests run, both are there.
+        let here = socket_buffers().expect("net.ipv4.tcp_rmem and tcp_wmem");
+        assert!(here.receive >= 131_072 && here.send >= 16_384, "{here:?}");
+    }
+
+    /// Startup says what the kernel may hold in the socket buffers of
+    /// the connections that may be open at once (the budget's and the
+    /// eight spare ones, each socket at both of its buffers' most), and
+    /// warns when that and what the server counts for itself are more
+    /// than the memory: from the first byte over, not at it. Neither
+    /// changes the budget.
+    #[test]
+    fn startup_says_what_the_sockets_may_hold_and_warns_when_memory_is_less() {
+        use crate::rpc::connections::{CONNECTION_MEMORY, REQUEST_MEMORY};
+        let (connection, request) = (CONNECTION_MEMORY as u64, REQUEST_MEMORY as u64);
+        let buffers = SocketBuffers {
+            receive: 6 << 20,
+            send: 4 << 20,
+        };
+        // Five connections and two shared requests, in a pod of 512 MiB.
+        let pod: u64 = 512 << 20;
+        let few = budget_from(Some(1024), 20, Some(pod), set(5, Some(2))).unwrap();
+        assert_eq!(few.counted(), 13 * connection + 2 * request);
+        assert_eq!(few.in_sockets(buffers), 13 * (10 << 20));
+        assert_eq!(few.in_sockets(buffers), 136_314_880);
+        assert_eq!(
+            few.sockets(Some(buffers)),
+            "not in that count. The kernel may hold up to 136314880 bytes in them at this \
+             budget: (5 connections + 8 spare) x (6291456 to receive + 4194304 to send, the \
+             most net.ipv4.tcp_rmem and tcp_wmem allow a socket)"
+        );
+        assert_eq!(few.sockets_warning(Some(buffers)), None, "there is room");
+        // The default budget of that pod: the server's own half, and
+        // the sockets of its connections at ten mebibytes each.
+        let all = budget_from(Some(1_048_576), 20, Some(pod), DEFAULT).unwrap();
+        assert_eq!(
+            (all.connections, all.shared),
+            (SMALL_POD_ALLOWS, SMALL_POD_ALLOWS)
+        );
+        let open = SMALL_POD_ALLOWS as u64 + 8;
+        let counted = open * connection + SMALL_POD_ALLOWS as u64 * request;
+        assert_eq!(all.counted(), counted);
+        assert!(counted <= pod / 2 && counted > pod / 2 - connection - request);
+        let in_sockets = open * (10 << 20);
+        assert_eq!(all.in_sockets(buffers), in_sockets);
+        assert!(counted + in_sockets > pod);
+        assert_eq!(
+            all.sockets_warning(Some(buffers)).unwrap(),
+            format!(
+                "at this budget the server counts {counted} bytes for itself and the kernel \
+                 may hold up to {in_sockets} bytes in socket buffers, {} in all: more than the \
+                 memory the process may use ({pod} bytes). Clients that all send or take the \
+                 most at once can then have the kernel kill the server; lower [server] \
+                 max_connections for a server that must not be (arcticwolf.example.toml says \
+                 how to work out a number)",
+                counted + in_sockets
+            )
+        );
+        // Warned of from the first byte the two are over the memory.
+        let with = |memory: Option<u64>| Budget { memory, ..all };
+        let in_all = counted + in_sockets;
+        assert_eq!(with(Some(in_all)).sockets_warning(Some(buffers)), None);
+        assert!(
+            with(Some(in_all - 1))
+                .sockets_warning(Some(buffers))
+                .is_some()
+        );
+        // Nothing to compare with: no warning, and the line says what
+        // could not be read.
+        assert_eq!(with(None).sockets_warning(Some(buffers)), None);
+        assert_eq!(all.sockets_warning(None), None);
+        assert_eq!(
+            all.sockets(None),
+            "not in that count; the most the kernel allows a socket (net.ipv4.tcp_rmem, \
+             tcp_wmem) could not be read"
+        );
+        // No limit of anything: nothing overflows.
+        let unbounded = budget_from(None, 20, None, DEFAULT).unwrap();
+        assert_eq!(unbounded.connections, usize::MAX);
+        assert_eq!(
+            (unbounded.counted(), unbounded.in_sockets(buffers)),
+            (u64::MAX, u64::MAX)
+        );
     }
 
     #[test]
@@ -938,7 +1482,7 @@ mod tests {
         setrlimit(Resource::Nofile, limit).unwrap();
         assert_eq!(raise_descriptor_limit(), None);
         assert_eq!(getrlimit(Resource::Nofile).current, hard);
-        let (budget, warnings) = connection_budget(None, 0, 0).unwrap();
+        let (budget, warnings) = connection_budget(Configured::default(), 0, 0).unwrap();
         assert_eq!(budget.limit, hard);
         assert!(warnings.is_empty(), "{warnings:?}");
     }

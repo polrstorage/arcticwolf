@@ -264,17 +264,31 @@ What clients' handles survive:
 
 ### `[server]`: connections
 
-- `max_connections` — how many connections all listeners hold together.
+- `max_connections` — how many connections all listeners hold together,
+  each of which may always have one request in flight.
   Default: worked out at startup and printed:
-  min((descriptor limit − descriptors open − files kept open − 8) / 5 − 8,
-  memory / 2 / `CONNECTION_MEMORY`), the soft limit raised to the hard one
-  first (warned of when it cannot be). The files kept open are a quarter
-  of the descriptor limit, at most 4096 (see "WRITE's `stable`" below):
-  counted as taken from the start, so a full table never takes a
-  descriptor a connection was counted on. At 1024 descriptors that is 256
-  files and 140 connections. An export added at run time lowers
-  it, and is refused only when the result would be below the connections
-  open. A value above what memory allows is warned of.
+  min((descriptor limit − descriptors open − files kept open − 8 − 40) / (5 + 4),
+  (memory / 2 − 8 × `CONNECTION_MEMORY`) / (`CONNECTION_MEMORY` + `REQUEST_MEMORY`)),
+  the soft limit raised to the hard one first (warned of when it cannot
+  be). What the kernel holds in a connection's socket buffers is not
+  counted, and the server sets them no size (`src/limits.rs`, "What the
+  budget does not count"): startup prints what they could come to at the
+  budget (`Socket buffers:`) and warns when that and the server's own
+  count are more than the memory; lowering `max_connections` is the
+  remedy, and `arcticwolf.example.toml` says how to choose it. The files
+  kept open are a quarter of the descriptor limit, at most 4096 (see
+  "WRITE's `stable`" below): counted as taken from the start, so a full
+  table never takes a descriptor a connection was counted on. At 1024
+  descriptors that is 256 files and 77 connections. An export added at
+  run time lowers it, and is refused only when the result would be below
+  the connections open. A value above what memory allows is warned of.
+- `max_shared_requests` — how many requests may be in flight beyond the
+  one of each connection, all connections together. Default: as many as
+  connections, which is what the 4 descriptors and `REQUEST_MEMORY` in the
+  arithmetic above are for. Set, the connections are worked out beside
+  it; `0` serves every connection one request at a time, and the
+  arithmetic is then (… − 8) / 5 − 8 and
+  memory / 2 / `CONNECTION_MEMORY` − 8.
 
 ### `[[exports]]`
 

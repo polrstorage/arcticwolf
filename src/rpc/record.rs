@@ -55,8 +55,9 @@ pub(crate) enum Next {
 /// `close` is heeded first and until the record is whole: a record not
 /// yet whole carries no request the server has executed, so closing then
 /// undoes nothing it did, and a record already whole but not yet read is
-/// left unread. Only a request read whole before `close` is answered: the
-/// caller does that before it reads again. nfsd closes a connection
+/// left unread. A request read whole before `close` is the caller's:
+/// `rpc::server` executes it, unless the connection is told to close
+/// before it has begun to. nfsd closes a connection
 /// marked `XPT_CLOSE` as soon as a thread takes it up, whatever it holds
 /// of a record (net/sunrpc/svc_xprt.c, `svc_handle_xprt`), and a thread
 /// does not take up one busy with a request until that is answered.
