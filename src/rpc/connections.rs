@@ -27,37 +27,54 @@
 //!   completed no request for one to two periods of `svc_conn_age_period`,
 //!   six minutes (`svc_age_temp_xprts`, a mark-and-sweep that skips one
 //!   busy with a request). Here: [`IDLE_TIMEOUT`], six minutes with no
-//!   whole request since the last reply or the accept.
+//!   whole request since the last reply or the accept; the time does not
+//!   run while a request of the connection is in flight.
+//! - **How many requests at once.** A connection whose peer has proven
+//!   itself may have up to [`MOST_IN_FLIGHT`] requests in flight: read
+//!   whole and being executed, or their reply not yet written. At that
+//!   many its next record is not read, and what the client has sent waits
+//!   in the socket's buffers. Any other connection has one, so a peer
+//!   that has proven nothing and takes no replies sends nothing more that
+//!   is read, as nfsd takes no request from a transport without write
+//!   space (`svc_xprt_ready`: `xpo_has_wspace`). Every request in flight
+//!   holds a [`Permit`] ("How many in all"). nfsd reads the next request
+//!   of a connection while it executes the last, and what bounds it is
+//!   its threads: its limit for one connection exists and is off unless
+//!   set (`svc_rpc_per_connection_limit`, net/sunrpc/svc_xprt.c, v6.12).
+//!   Replies are written one at a time, whole, in the order their
+//!   requests end (`rpc::server`).
 //! - **Closing.** A connection told to close (for a limit, or at
-//!   shutdown) closes at once while it waits for a record, is in the
-//!   middle of one, or has one whole but not yet read or not yet begun
-//!   to be executed: nothing it sent is executed. A request it has begun
-//!   to execute is executed to its end. If it
+//!   shutdown) reads no more, at once, whether it waits for a record, is
+//!   in the middle of one, or has one whole and not yet begun to be
+//!   executed (it waited for a permit): nothing of that is executed. The
+//!   requests it has begun to execute run to their end. If one
 //!   succeeded (an NFS call, not NULL, answered NFS3_OK: [`shows_access`]),
 //!   its reply is written: it may have changed something, and with no
 //!   cache of replies a retransmitted REMOVE, RENAME or MKDIR would then
 //!   be answered NOENT or EXIST; only a write the peer does not take for
-//!   [`CLOSE_GRACE`] after the close loses to it. Any other reply loses to
-//!   the close at once: NULL, a call refused or failed (it changed
-//!   nothing a retransmission would be answered differently for), and
-//!   every reply of the portmap and MOUNT listeners (PORTMAP SET and
-//!   UNSET are refused; MNT keeps no state here, and a retransmitted MNT
-//!   is answered as the first). So an unproven connection, which has had
-//!   no request succeed, gets no grace at all. Here this server parts
-//!   from nfsd, which does not send
+//!   [`CLOSE_GRACE`] after the close loses to it, and the replies still
+//!   to come with it. Any other reply is not written: NULL, a call
+//!   refused or failed (it changed nothing a retransmission would be
+//!   answered differently for), and every reply of the portmap and MOUNT
+//!   listeners (PORTMAP SET and UNSET are refused; MNT keeps no state
+//!   here, and a retransmitted MNT is answered as the first). One of
+//!   those being written when the close comes loses to it at once,
+//!   unless other requests of the connection are in flight: a reply of
+//!   one that succeeded could not follow a reply cut short, so it is
+//!   given the same [`CLOSE_GRACE`]. So an unproven connection, which
+//!   has one request and has had none succeed, gets no grace at all.
+//!   Here this server parts from nfsd, which does not send
 //!   a reply on a transport marked to close (net/sunrpc/svcsock.c,
 //!   `svc_tcp_sendto`: `svc_xprt_is_dead`, which is true for `XPT_CLOSE`
 //!   as for `XPT_DEAD`, include/linux/sunrpc/svc_xprt.h, master
 //!   693c2e0): nfsd has a duplicate reply cache (fs/nfsd/nfscache.c) that
 //!   answers the retransmission from the reply it kept; this server has
-//!   none, so it must not lose the reply. A connection
-//!   takes no new request while its last reply is not written: one
-//!   request at a time, so a peer not taking replies sends nothing more
-//!   that is read, as nfsd takes no request from a transport without
-//!   write space (`svc_xprt_ready`: `xpo_has_wspace`). A reply written may
+//!   none, so it must not lose the reply. A reply written may
 //!   still not arrive: a socket closed with bytes of the peer's unread is
-//!   reset (`tcp_close`, nfsd's close too). A reply the peer has not taken
-//!   all of within [`IDLE_TIMEOUT`] closes the connection.
+//!   reset (`tcp_close`, nfsd's close too). A reply the connection
+//!   takes no more of for [`REPLY_STALL`] closes it, and the replies
+//!   behind it are dropped. A record that is none (too long, too short, cut
+//!   off) closes it the same way as being told to.
 //! - **How many in all.** For this server, unlike nfsd, a connection
 //!   holds a descriptor and up to [`CONNECTION_MEMORY`], a request in
 //!   flight up to [`REQUEST_MEMORY`] and the descriptors the backend opens
@@ -68,7 +85,7 @@
 //!   memory the process may use. A request is in flight only with a
 //!   [`Permit`]: each connection has one of its own, which is what its
 //!   place in the budget pays for, and the budget has a number more that
-//!   connections share ([`Permits`]). At the budget a
+//!   proven connections share ([`Permits`]). At the budget a
 //!   newcomer takes the place of the oldest unproven connection, which
 //!   closes at once; it is refused when every open connection is proven,
 //!   or when [`SPARE_CONNECTIONS`] told to close for it are still ending
@@ -140,12 +157,14 @@ const AT_ONCE_IN_ROW: u64 = 16;
 /// this long: nfsd's `net_ratelimit` interval.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 
-/// How many unproven connections a listener holds, and for how long any
-/// connection may be idle.
+/// How many unproven connections a listener holds, for how long any
+/// connection may be idle, and how many requests a proven one may have
+/// in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectionLimits {
     pub max_unproven: usize,
     pub idle_timeout: Duration,
+    pub most_in_flight: usize,
 }
 
 impl Default for ConnectionLimits {
@@ -153,6 +172,7 @@ impl Default for ConnectionLimits {
         Self {
             max_unproven: MAX_UNPROVEN_CONNECTIONS,
             idle_timeout: IDLE_TIMEOUT,
+            most_in_flight: MOST_IN_FLIGHT,
         }
     }
 }
@@ -196,10 +216,68 @@ struct Member {
 /// Connections beyond the budget while those told to close for it end.
 pub const SPARE_CONNECTIONS: usize = 8;
 
-/// The most requests of one connection in flight at once: one. The next
-/// record is not read before the last reply is written, so a peer that
-/// takes no replies sends nothing more that is read.
-pub const MOST_IN_FLIGHT: usize = 1;
+/// The most requests in flight at once of one connection whose peer has
+/// proven itself: 16. A connection that has that many reads no more
+/// until one of their replies is written or dropped. (Any other
+/// connection has one: [`Connection::may_have_in_flight`].)
+///
+/// Basis, measured (2026-12-04, Linux 6.8 VM with 4 CPUs, a Linux client
+/// and fio over loopback): 16 requests in flight, then on 16 connections
+/// of one mount, did 4 to 8 times the 4 KiB reads of one request at a
+/// time, and a client queue of 32 over one of 8 added little once 16
+/// were in flight. More costs every busy connection that many more of
+/// the shared permits ([`Permits`]) while it has them in flight. nfsd
+/// has no such number unless one is set (`svc_rpc_per_connection_limit`):
+/// its threads are what bounds it.
+///
+/// NFSv4: for a 4.1 session this becomes the session's, not a
+/// connection's: the slots the server grants at CREATE_SESSION
+/// (`ca_maxrequests`), whichever of the session's connections a request
+/// comes on.
+pub const MOST_IN_FLIGHT: usize = 16;
+
+/// How long the writing of a reply may go without the connection taking
+/// more of it before the connection is closed: 30 seconds. The time
+/// starts again with each write that takes some.
+///
+/// What taking is, on a socket: a write returns once the kernel has put
+/// some of the reply into the socket's send buffer, and with that full
+/// the writer waits until the kernel says the socket can be written to
+/// again, which it says only when a third of the buffer is free
+/// (net/core/stream.c, `sk_stream_write_space`: the room left,
+/// `sk_stream_wspace`, no less than `sk_stream_min_wspace`, half of what
+/// is queued; include/net/sock.h, `__sk_stream_is_writeable`; v6.8 and
+/// v7.0). So a peer is closed when it has not taken a third of the send
+/// buffer in 30 seconds, not only when it has taken nothing: it is
+/// stricter than "none of it". The server sets the buffer no size
+/// (`crate::limits`), so the step is the kernel's, which sizes the
+/// buffer by the connection's congestion window (net/ipv4/tcp_input.c,
+/// `tcp_sndbuf_expand`) up to the most of `net.ipv4.tcp_wmem`: 4 MiB
+/// unless set, a third of which in 30 seconds is about 45 KiB a second.
+/// Measured (2026-12-05, Linux 6.8, over loopback, where the server's
+/// send buffers came to 4 MiB; READ replies of 1 MiB, 16 in flight): a
+/// peer that took nothing, 8 KiB or 32 KiB a second was closed after 30
+/// seconds, and one that took 48 KiB a second after 58; one that took
+/// 64 KiB a second or more was not, and kept 16 requests in flight for
+/// as long as it went on. (In review, with send buffers held at
+/// 416 KiB, a peer that took 2 KiB a second was closed and one that
+/// took 8 KiB a second was not.)
+///
+/// nfsd gives each accepted socket a send timeout of 30 seconds
+/// (net/sunrpc/svcsock.c, `svc_tcp_accept`: `sk_sndtimeo = HZ*30`) and
+/// closes the connection when a reply was not sent whole
+/// (`svc_tcp_sendto`: "shutting down socket"). Its time is all that one
+/// reply's send may wait for room in the socket's buffer, and does not
+/// start again (net/core/stream.c, `sk_stream_wait_memory`; v6.12); its
+/// buffer takes a reply whole, where here a reply of the most waits for
+/// the peer to take part of it.
+///
+/// While a connection had one request at a time, this bound was
+/// [`IDLE_TIMEOUT`]. A reply that waits now keeps its request's permit,
+/// and those behind it theirs, up to [`MOST_IN_FLIGHT`] of them, all but
+/// one shared with every other connection: six minutes of that is too
+/// long.
+pub const REPLY_STALL: Duration = Duration::from_secs(30);
 
 /// What the memory budget counts for one request in flight, in bytes: a
 /// record of the longest and 256 KiB. No request's data is held more than
@@ -235,17 +313,22 @@ pub const MOST_IN_FLIGHT: usize = 1;
 pub const REQUEST_MEMORY: usize = crate::limits::MAX_RECORD + 256 * 1024;
 
 /// What the memory budget counts for one connection, in bytes: one
-/// record, being read, and the one request it may always have in flight
-/// ([`REQUEST_MEMORY`]). `rpc::server`'s test
-/// `what_one_connection_holds_at_most` measures a record of the longest
-/// begun and a reply of the most waiting on its peer, and holds each to
-/// one record and 256 KiB.
+/// record, being read or read whole and waiting for a permit; the one
+/// request it may always have in flight ([`REQUEST_MEMORY`]); and what
+/// its filter of retransmissions holds (`duplicates::MEMORY`).
+/// `rpc::server`'s test `what_one_connection_holds_at_most` measures a
+/// record of the longest begun and a reply of the most waiting on its
+/// peer, and holds each to one record and 256 KiB. A connection with
+/// more requests in flight holds a permit for each beyond its own,
+/// counted apart: `what_a_connection_with_the_most_in_flight_holds_at_most`
+/// holds it to a request's memory for each and one record more.
 ///
 /// What the kernel holds in the two buffers of the connection's socket
 /// is not in it, and the server sets them no size: `crate::limits`,
 /// "What the budget does not count", says what they can come to, what
 /// the kernel does about it, and why no size is set.
-pub const CONNECTION_MEMORY: usize = crate::limits::MAX_RECORD + REQUEST_MEMORY;
+pub const CONNECTION_MEMORY: usize =
+    crate::limits::MAX_RECORD + REQUEST_MEMORY + super::duplicates::MEMORY;
 
 /// What became of a connection that asked for a place.
 enum Admission {
@@ -409,7 +492,18 @@ pub(crate) struct Permit {
 
 /// Where a connection's requests get their [`Permit`]s: one of its own,
 /// so that a connection is never served worse than when it had one
-/// request at a time, and those all connections share.
+/// request at a time, and those all proven connections share. A
+/// connection whose peer has proven nothing has one request at a time,
+/// for which its own permit is free: it takes none of those shared.
+///
+/// "Never worse" is all its own permit promises. Nothing bounds what one
+/// proven connection takes of the shared ones but [`MOST_IN_FLIGHT`], so
+/// a few connections slow to take their replies can hold them all, for
+/// as long as [`REPLY_STALL`] lets them, and every other connection then
+/// has its own and no more (`crate::limits`, "What a hostile host still
+/// can do", has it measured: a tenth of what it does alone). That is
+/// accepted for now: a limit on a connection's part of the shared
+/// permits would stop it, and none is here.
 #[derive(Clone, Debug)]
 pub(crate) struct Permits {
     own: Arc<Semaphore>,
@@ -427,6 +521,8 @@ impl Permits {
         if let Ok(held) = Arc::clone(&self.own).try_acquire_owned() {
             return Some(Permit { _held: held });
         }
+        // Both are waited for from here: the try above is only the
+        // shorter way to the first.
         let held = tokio::select! {
             biased;
             held = Arc::clone(&self.own).acquire_owned() => held,
@@ -475,9 +571,27 @@ pub(crate) struct Connection {
     pub proven: Arc<AtomicBool>,
     /// Where its requests get the permit each is in flight with.
     pub permits: Permits,
+    /// How many requests it may have in flight once its peer has proven
+    /// itself ([`ConnectionLimits::most_in_flight`]).
+    pub most_in_flight: usize,
+    /// Where the requests in flight of every connection are counted, for
+    /// the drain to say.
+    pub in_flight: Arc<InFlight>,
 }
 
 impl Connection {
+    /// How many requests it may have in flight now: as many as a proven
+    /// connection may, once its peer has proven itself; one until then,
+    /// and so for good on the portmap and MOUNT listeners, where no call
+    /// proves a peer ([`shows_access`]).
+    pub(crate) fn may_have_in_flight(&self) -> usize {
+        if self.proven.load(Ordering::Relaxed) {
+            self.most_in_flight.max(1)
+        } else {
+            1
+        }
+    }
+
     /// Notes that `request` was answered with `reply`: proves the peer
     /// when [`shows_access`] says so, and says whether it did.
     pub(crate) fn answered(&self, request: &[u8], reply: &[u8]) -> bool {
@@ -611,6 +725,8 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
             idle_timeout: limits.idle_timeout,
             proven: Arc::new(AtomicBool::new(false)),
             permits: budget.permits(),
+            most_in_flight: limits.most_in_flight,
+            in_flight: Arc::clone(in_flight),
         };
         let (close, proven) = (connection.close.clone(), connection.proven.clone());
         let slot = match budget.admit(&close, &proven) {
@@ -682,10 +798,12 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
     info!(
         server = label,
         in_flight = tasks.len(),
+        requests = in_flight.requests(),
         "shutdown requested, draining in-flight requests"
     );
     // Every connection's `close` is a child of `shutdown`: each closes at
-    // once, but one executing a request, which finishes it first.
+    // once, but one with requests being executed, which finishes them
+    // first.
     while tasks.join_next().await.is_some() {}
     info!(server = label, "drain complete");
 }
@@ -897,6 +1015,30 @@ pub(crate) mod tests {
         let limits = ConnectionLimits::default();
         assert_eq!(limits.max_unproven, 64);
         assert_eq!(limits.idle_timeout, Duration::from_secs(360));
+        // And one that is not: what a proven connection may have in
+        // flight.
+        assert_eq!((limits.most_in_flight, MOST_IN_FLIGHT), (16, 16));
+    }
+
+    /// A connection may have one request in flight until its peer has
+    /// proven itself, and then as many as its listener's limits say: one
+    /// at the least.
+    #[test]
+    fn a_connection_may_have_more_in_flight_once_its_peer_is_proven() {
+        let mut connection = Connection {
+            reports: Arc::default(),
+            close: CancellationToken::new(),
+            idle_timeout: IDLE_TIMEOUT,
+            proven: Arc::new(AtomicBool::new(false)),
+            permits: ConnectionBudget::new(1).permits(),
+            most_in_flight: 16,
+            in_flight: Arc::new(InFlight::new()),
+        };
+        assert_eq!(connection.may_have_in_flight(), 1);
+        connection.proven.store(true, Ordering::Relaxed);
+        assert_eq!(connection.may_have_in_flight(), 16);
+        connection.most_in_flight = 0;
+        assert_eq!(connection.may_have_in_flight(), 1);
     }
 
     /// One that fails only for the connection it was taking (a firewall
@@ -1432,6 +1574,7 @@ pub(crate) mod tests {
     const LIMITS: ConnectionLimits = ConnectionLimits {
         max_unproven: 2,
         idle_timeout: Duration::from_secs(60),
+        most_in_flight: MOST_IN_FLIGHT,
     };
 
     #[tokio::test(start_paused = true)]

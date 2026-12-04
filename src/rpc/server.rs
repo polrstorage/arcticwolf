@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use bytes::{Buf, Bytes, BytesMut};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -18,9 +18,9 @@ use crate::portmap::Registry;
 use crate::protocol::v3::rpc::{GarbageArgs, RpcMessage, rpc_call_msg};
 use crate::rpc::auth;
 use crate::rpc::connections::{
-    self, Connection, ConnectionBudget, ConnectionLimits, Listener, Listening, MOST_IN_FLIGHT,
-    Permit,
+    self, Connection, ConnectionBudget, ConnectionLimits, Listener, Listening, Permit,
 };
+use crate::rpc::duplicates::{CopyOf, Duplicates, Original, Seen};
 use crate::rpc::record::{self, Next, RecordError};
 use crate::shutdown::InFlight;
 
@@ -55,7 +55,7 @@ impl RpcServer {
         allowed_programs: Vec<u32>,
         metrics: Arc<Metrics>,
     ) -> Result<Self> {
-        let listener = TcpListener::bind(addr).await?;
+        let listener = listen(addr).await?;
         info!("RPC server bound to {}", listener.local_addr()?);
         Ok(Self {
             listener,
@@ -103,7 +103,8 @@ impl RpcServer {
     /// taken, while connections already accepted continue to run. After the
     /// loop breaks we wait for every connection's task, so in-flight requests
     /// drain before returning: a connection waiting for a request closes at
-    /// once, one with a request answers it first. The whole-daemon drain
+    /// once, one with requests being executed answers them first
+    /// (`crate::rpc::connections`, "Closing"). The whole-daemon drain
     /// timeout lives in `main.rs`, so this wait is intentionally unbounded
     /// here.
     ///
@@ -113,7 +114,8 @@ impl RpcServer {
     ///
     /// `in_flight` is the process-wide handler counter shared by all four
     /// servers; each spawned handler holds a [`crate::shutdown::InFlightGuard`] so the
-    /// drain-timeout warn can report the aggregate still-running count. (Fix 9)
+    /// drain-timeout warn can report the aggregate still-running count, and
+    /// each request in flight is counted in it as well. (Fix 9)
     pub async fn serve(&self, shutdown: CancellationToken, in_flight: Arc<InFlight>) -> Result<()> {
         info!(
             "RPC server listening on {} for programs {:?}",
@@ -141,22 +143,16 @@ impl RpcServer {
             shutdown: &shutdown,
             in_flight: &in_flight,
         };
+        let serving = Arc::new(Serving {
+            registry: self.registry.clone(),
+            filesystem: self.filesystem.clone(),
+            allowed_programs: self.allowed_programs.clone(),
+            metrics: self.metrics.clone(),
+        });
         connections::accept_until_shutdown(listener, listening, |socket, peer_addr, connection| {
-            let registry = self.registry.clone();
-            let filesystem = self.filesystem.clone();
-            let allowed_programs = self.allowed_programs.clone();
-            let metrics = self.metrics.clone();
+            let serving = Arc::clone(&serving);
             async move {
-                if let Err(e) = handle_connection(
-                    socket,
-                    registry,
-                    filesystem,
-                    &allowed_programs,
-                    metrics,
-                    connection,
-                )
-                .await
-                {
+                if let Err(e) = handle_connection(socket, serving, connection).await {
                     debug!("Connection error from {}: {}", peer_addr, e);
                 }
             }
@@ -165,42 +161,116 @@ impl RpcServer {
     }
 }
 
-/// How many requests of one connection are in flight: read whole, and
-/// their reply not yet written or dropped. The connection's reader reads
-/// the next record only while they are fewer than it may have at once.
-#[derive(Debug)]
-struct Requests(Arc<watch::Sender<usize>>);
+/// A listener ([`listen_on`]) on the first of the addresses `addr` names
+/// that can be listened on, as `TcpListener::bind` takes the first.
+async fn listen(addr: &str) -> Result<TcpListener> {
+    let mut failed = None;
+    for address in tokio::net::lookup_host(addr).await? {
+        match listen_on(address) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => failed = Some(error),
+        }
+    }
+    match failed {
+        Some(error) => Err(error.into()),
+        None => Err(anyhow!("{addr} names no address to listen on")),
+    }
+}
 
-/// One request in flight, from its record read whole until its reply is
-/// written or dropped: it goes with the request and then with the reply,
-/// and counts for as long as either is there.
+/// A listener on `address` whose connections send what is written to
+/// them at once (TCP_NODELAY), and are otherwise as the kernel makes
+/// them: no size is set for their buffers (`crate::limits`, "What the
+/// budget does not count").
+///
+/// Without the option the last segment of a reply, when it is not a full
+/// one, is held back while an earlier such segment is not acknowledged
+/// (Nagle's rule as Linux has it: net/ipv4/tcp_output.c,
+/// `tcp_nagle_check` and `tcp_minshall_check`; v6.8 and v7.0). While a
+/// connection had one request at a time that did not happen: a client
+/// sent its next call once it had the reply, and the call carried the
+/// acknowledgement. With several requests in flight replies follow one
+/// another, and each small one waited for the one before to be
+/// acknowledged: a round trip a reply. Measured (2026-12-04, Linux 6.8,
+/// one connection, READs of 4 KiB at a queue depth of 8, 1 ms of delay
+/// each way): 1611 a second without the option, 3138 with it. A reply is
+/// written whole, its mark with it, in one write ([`write_reply`]), so
+/// the delay has nothing to gather. nfsd sets the option on every
+/// connection (net/sunrpc/svcsock.c, `svc_tcp_init`:
+/// `tcp_sock_set_nodelay`, v6.12).
+///
+/// It is set on the listening socket, before it listens, and a
+/// connection accepted has it from its first byte
+/// (`an_accepted_connection_writes_without_delay`).
+fn listen_on(address: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // As `TcpListener::bind` does: the port may be bound again while
+    // connections of a server that just ended linger.
+    socket.set_reuseaddr(true)?;
+    socket.set_nodelay(true)?;
+    socket.bind(address)?;
+    // As long a queue of connections not yet accepted as the kernel
+    // allows (`net.core.somaxconn`), which is what `TcpListener::bind`
+    // asks for.
+    socket.listen(i32::MAX as u32)
+}
+
+/// How many requests of one connection are in flight: read whole, given
+/// a permit, and their reply not yet written or dropped. The
+/// connection's reader reads the next record only while they are fewer
+/// than it may have at once.
+#[derive(Clone, Debug)]
+struct Requests {
+    of_connection: Arc<watch::Sender<usize>>,
+    /// The requests in flight of every connection, for the drain to say.
+    of_all: Arc<InFlight>,
+}
+
+/// One request in flight, from its permit until its reply is written or
+/// dropped: it goes with the request and then with the reply, and counts
+/// for as long as either is there.
 #[derive(Debug)]
-struct Running(Arc<watch::Sender<usize>>);
+struct Running(Requests);
 
 impl Requests {
-    fn new() -> Self {
-        Self(Arc::new(watch::Sender::new(0)))
+    fn new(of_all: Arc<InFlight>) -> Self {
+        Self {
+            of_connection: Arc::new(watch::Sender::new(0)),
+            of_all,
+        }
     }
 
     /// Counts one more request in flight, until the [`Running`] is
     /// dropped.
     fn begin(&self) -> Running {
-        self.0.send_modify(|running| *running += 1);
-        Running(Arc::clone(&self.0))
+        self.of_connection.send_modify(|running| *running += 1);
+        self.of_all.request_begins();
+        Running(self.clone())
+    }
+
+    /// How many are in flight now.
+    fn in_flight(&self) -> usize {
+        *self.of_connection.borrow()
     }
 
     /// Waits until fewer than `most` are in flight.
     async fn fewer_than(&self, most: usize) {
         // The sender is this value's own: the wait cannot fail for want
         // of one.
-        let _ = self.0.subscribe().wait_for(|running| *running < most).await;
+        let mut running = self.of_connection.subscribe();
+        let _ = running.wait_for(|running| *running < most).await;
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.0
+            .of_connection
             .send_modify(|running| *running = running.saturating_sub(1));
+        self.0.of_all.request_ends();
     }
 }
 
@@ -209,21 +279,31 @@ struct Reply {
     bytes: BytesMut,
     /// Whether its request succeeded (`Connection::answered`): it may have
     /// changed something a retransmission would then be answered
-    /// differently for, so the reply is kept being written for a while
-    /// when the connection is told to close.
+    /// differently for, so the reply is written even when the connection
+    /// is told to close.
     succeeded: bool,
+    /// Its request, if of a procedure whose retransmissions are filtered
+    /// (`duplicates`): in flight until this reply is written or dropped,
+    /// and remembered once it is written.
+    original: Option<Original>,
+    /// What its request was in flight with, given back with the reply: a
+    /// peer that takes no replies keeps the permits of those it is owed,
+    /// and no more. Before `_running`, as in [`Request`]: the permit is
+    /// back by the time the request no longer counts, so a connection
+    /// that may have one request finds its own permit free for the next.
+    _permit: Permit,
     /// Its request, in flight until this reply is written or dropped.
     _running: Running,
-    /// What its request was in flight with, given back with the reply: a
-    /// peer that takes no replies keeps the permits of those it is owed.
-    _permit: Permit,
 }
 
 /// Handle a single connection: a reader, which takes its requests off
-/// the socket and has them executed ([`read_requests`]), and one writer,
-/// the only one to write to the socket, which sends each reply whole
-/// ([`write_replies`]). It ends when both have: the reader reads no more,
-/// and every reply made has been written or dropped.
+/// the socket and has each executed in a task of its own
+/// ([`read_requests`]), and one writer, the only one to write to the
+/// socket, which sends each reply whole ([`write_replies`]). It ends
+/// when both have: the reader reads no more, every request it had
+/// executed has ended, and every reply made has been written or
+/// dropped. So a connection keeps its place in the budget, and its
+/// descriptor, for as long as a request of its is executed.
 ///
 /// NFSv4: the writer is where the server's own calls to a client (the
 /// callbacks of a 4.0 client, the backchannel of a 4.1 session) would be
@@ -231,93 +311,165 @@ struct Reply {
 /// has to tell a reply to such a call from a call.
 async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     socket: S,
-    registry: Registry,
-    filesystem: Arc<dyn NfsBackend>,
-    allowed_programs: &[u32],
-    metrics: Arc<Metrics>,
+    serving: Arc<Serving>,
     connection: Connection,
 ) -> Result<()> {
     let (reader, writer) = tokio::io::split(socket);
-    // Cancelled when the connection is told to close, and by its own
-    // writer once a reply could not be written whole: the reader then
-    // reads no more.
+    // Cancelled when the connection is told to close, by its reader when
+    // a record is none, by its writer once a reply could not be written
+    // whole, and by a request that panics: the reader then reads no
+    // more, and the writer does with each reply what a close has it do.
     let close = connection.close.child_token();
-    let serving = Serving {
-        registry: &registry,
-        filesystem: filesystem.as_ref(),
-        allowed_programs,
-        metrics: &metrics,
+    let requests = Requests::new(Arc::clone(&connection.in_flight));
+    // Shared with each request, which notes on it what its reply proves.
+    let connection = Arc::new(connection);
+    let link = Link {
+        serving: &serving,
         connection: &connection,
         close: &close,
+        requests: &requests,
     };
-    // The sending end goes with the reader: the writer ends once the
-    // reader has, and every reply has come to it.
-    let (replies, to_write) = mpsc::channel(MOST_IN_FLIGHT);
-    let reading = read_requests(reader, &serving, replies);
-    let writing = write_replies(writer, to_write, &serving);
+    // The sending end goes with the reader and with each request: the
+    // writer ends once the reader has, and every request has ended. No
+    // more replies wait in it than requests are in flight.
+    let (replies, to_write) = mpsc::channel(connection.most_in_flight.max(1));
+    let reading = read_requests(reader, link, replies);
+    let writing = write_replies(writer, to_write, link);
     let (read, written) = tokio::join!(reading, writing);
     read.and(written)
 }
 
+/// What every request of a listener is executed with.
+struct Serving {
+    registry: Registry,
+    filesystem: Arc<dyn NfsBackend>,
+    allowed_programs: Vec<u32>,
+    metrics: Arc<Metrics>,
+}
+
 /// What a connection's reader and its writer share.
-struct Serving<'a> {
-    registry: &'a Registry,
-    filesystem: &'a dyn NfsBackend,
-    allowed_programs: &'a [u32],
-    metrics: &'a Metrics,
-    connection: &'a Connection,
+#[derive(Clone, Copy)]
+struct Link<'a> {
+    serving: &'a Arc<Serving>,
+    connection: &'a Arc<Connection>,
     /// Cancelled when the connection is to read no more
     /// ([`handle_connection`]).
     close: &'a CancellationToken,
+    requests: &'a Requests,
 }
 
-/// A connection's reader: takes records off `socket` one at a time,
-/// executes each request and hands its reply to the writer through
-/// `replies`. It ends when the peer has closed, when the connection is
-/// told to close or has been idle too long, or with the error that made
-/// a record none.
+/// Cancels a connection's `close` when the request that holds it
+/// panics: its reply will not come, and a client waits a `timeo` for one
+/// before it sends the call again. Closed, the connection has the client
+/// connect and send again at once, as when a connection was one task
+/// and a panic ended it.
+struct ClosesWhenUnwound(CancellationToken);
+
+impl Drop for ClosesWhenUnwound {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.cancel();
+        }
+    }
+}
+
+/// A connection's reader: takes records off `socket`, one at a time,
+/// and has each request executed in a task of its own, which hands the
+/// reply to the writer through `replies`. It ends when the peer has
+/// closed, when the connection is told to close or has been idle too
+/// long, or with the error that made a record none; the requests it had
+/// executed go on to their end.
+///
+/// How many requests it has in flight at once
+/// (`Connection::may_have_in_flight`):
+/// - a connection whose peer has not proven itself, and every connection
+///   of the portmap and MOUNT listeners, which never does: one. The
+///   next record is not read before the reply is written, so such a peer
+///   that takes no replies sends nothing more that is read, and holds no
+///   more than it did (`connections`, "How many");
+/// - a proven connection: up to `connections::MOST_IN_FLIGHT`. Past that
+///   it reads no more, and what the client has sent waits in the
+///   socket's buffers until the client's window is closed.
+///
+/// Each request needs a permit (`connections::Permit`), which bounds
+/// what the whole server executes at once: the connection's own, or one
+/// of those shared, for which a record read whole waits; a connection
+/// with one request at a time never needs a shared one. nfsd does the
+/// same with threads: one reads a record and
+/// gives the transport back to be read from before it executes the
+/// request (net/sunrpc/svcsock.c, `svc_tcp_recvfrom`:
+/// `svc_xprt_received`; net/sunrpc/svc_xprt.c, `svc_handle_xprt`,
+/// v6.12), so its bound is its threads; its limit for one connection
+/// exists and is off unless set (`svc_rpc_per_connection_limit`).
+///
+/// Order between the requests of a connection is not kept, as nfsd keeps
+/// none: each is executed as soon as it is read, and the filesystem says
+/// what two that overlap come to. What must hold is said of each reply:
+/// a change answered is on stable storage (`fsal::durable`), whatever
+/// else was in flight. A retransmission must not be executed beside its
+/// original, or beside what the client sent later: `duplicates`.
 async fn read_requests<R: AsyncRead + Unpin>(
     mut socket: R,
-    serving: &Serving<'_>,
+    link: Link<'_>,
     replies: mpsc::Sender<Reply>,
 ) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
-    let (connection, close) = (serving.connection, serving.close);
+    let Link {
+        serving,
+        connection,
+        close,
+        requests,
+    } = link;
     let mut buffer = BytesMut::with_capacity(RECORD_BUFFER);
     let idle = connection.idle_timeout;
     let counters = &serving.metrics.server;
-    let requests = Requests::new();
+    let duplicates = Duplicates::default();
 
     loop {
-        // The reply is written whole before the next request is read: a
-        // peer that takes no replies sends nothing more that is read. A
-        // connection told to close meanwhile reads no more; the writer
-        // sees to its reply.
+        // Room for one more request in flight, before its record is
+        // read. A connection told to close meanwhile reads no more; the
+        // writer sees to the replies of those in flight.
+        let most = connection.may_have_in_flight();
         tokio::select! {
             biased;
-            () = requests.fewer_than(MOST_IN_FLIGHT) => {}
             () = close.cancelled() => {
                 debug!("Closing the connection, as asked");
                 break;
             }
+            () = requests.fewer_than(most) => {}
         }
 
         // The next record, whole, of `record::MIN_RECORD` to
         // `limits::MAX_RECORD` bytes (any other is an error, which closes
-        // the connection). None whole within `idle` closes it, as does
-        // `close`, heeded until a record is whole
-        // (`record::read_record`).
-        match timeout(idle, record::read_record(&mut socket, &mut buffer, close)).await {
-            Ok(Ok(Next::Record)) => {}
-            Ok(Ok(Next::PeerClosed)) => {
+        // the connection). `close` closes it, heeded until a record is
+        // whole (`record::read_record`); so does no record whole within
+        // `idle` of the last reply written, or of the wait's start. The
+        // time runs only while no request is in flight, so a request
+        // that takes longer does not close its connection, as nfsd's
+        // ageing skips a transport a request holds
+        // (net/sunrpc/svc_xprt.c, `svc_age_temp_xprts`: `kref_read`).
+        let next = {
+            let idle_too_long = async {
+                requests.fewer_than(1).await;
+                tokio::time::sleep(idle).await;
+            };
+            tokio::select! {
+                biased;
+                next = record::read_record(&mut socket, &mut buffer, close) => Some(next),
+                () = idle_too_long => None,
+            }
+        };
+        match next {
+            Some(Ok(Next::Record)) => {}
+            Some(Ok(Next::PeerClosed)) => {
                 debug!("Connection closed by peer");
                 break;
             }
-            Ok(Ok(Next::CloseRequested)) => {
+            Some(Ok(Next::CloseRequested)) => {
                 debug!("Closing the connection, as asked");
                 break;
             }
-            Ok(Err(e)) => {
+            Some(Err(e)) => {
                 let counter = match &e {
                     RecordError::TooLong { .. } => &counters.records_too_long_total,
                     RecordError::TooShort(_) => &counters.records_too_short_total,
@@ -327,9 +479,13 @@ async fn read_requests<R: AsyncRead + Unpin>(
                 if connection.reports.logs(&e, tokio::time::Instant::now()) {
                     warn!("{e}");
                 }
+                // Nothing more can be read of this stream: closed, as
+                // when told to, for the replies of the requests in
+                // flight.
+                close.cancel();
                 return Err(e.into());
             }
-            Err(_) => {
+            None => {
                 counters.connections_idle_closed_total.fetch_add(1, Relaxed);
                 debug!("Closing the connection: no whole request for {:?}", idle);
                 break;
@@ -337,16 +493,39 @@ async fn read_requests<R: AsyncRead + Unpin>(
         }
 
         // The record, to be shared and not copied: a WRITE's data goes
-        // from it to the call that writes it.
-        let record = std::mem::take(&mut buffer).freeze();
+        // from it to the call that writes it. A large record's buffer is
+        // not kept while the connection waits for the next one: a fresh
+        // one, of the size it starts with, for each request.
+        let record = std::mem::replace(&mut buffer, BytesMut::with_capacity(RECORD_BUFFER));
+        let record = record.freeze();
         debug!("Complete RPC message received ({} bytes)", record.len());
 
+        // A retransmission of a request this connection has in flight,
+        // or has just answered, is not executed again (`duplicates`).
+        let original = match duplicates.seen(&record, tokio::time::Instant::now()) {
+            Seen::Unfiltered => None,
+            Seen::First(original) => Some(original),
+            // Its reply, still to come, answers the copy.
+            Seen::Copy(CopyOf::InFlight) => {
+                debug!("A retransmission of a request in flight: dropped");
+                continue;
+            }
+            // Nothing more comes for this one: nfsd would send the reply
+            // it kept (`duplicates`, "What a copy dropped costs").
+            Seen::Copy(CopyOf::Answered) => {
+                debug!("A retransmission of a request just answered: dropped, unanswered");
+                continue;
+            }
+        };
+
         // No request is executed without a permit, which bounds what the
-        // server executes at once (`connections::Permit`). The record
-        // waits for it, as it would for the rest of itself: one record,
-        // being read or waiting, is what a connection is counted for. A
-        // connection told to close meanwhile executes nothing more: the
-        // record is dropped, as one not yet whole would be.
+        // server executes at once (`connections::Permit`): the
+        // connection's own, or a shared one when a request of its holds
+        // that. The record waits for it, as it would for the rest of
+        // itself: one record, being read or waiting, is what a
+        // connection is counted for. A connection told to close
+        // meanwhile executes nothing more: the record is dropped, as one
+        // not yet whole would be.
         let permit = tokio::select! {
             biased;
             () = close.cancelled() => None,
@@ -357,47 +536,87 @@ async fn read_requests<R: AsyncRead + Unpin>(
             break;
         };
 
-        // One request: answered, and the answer handed to the writer.
-        let running = requests.begin();
-        if let Some(bytes) = answer(&record, serving).await {
-            // A peer that proved it may use the server is no longer
-            // counted or closed for the limit (`connections`). The same
-            // test says whether this request may have changed something
-            // a retransmission would then be answered differently for: a
-            // reply to keep writing for a while when told to close.
-            let succeeded = connection.answered(&record, &bytes);
-            // The request is done with: its record, which may be as long
-            // as the longest, is not held while the reply is.
-            drop(record);
-            let reply = Reply {
-                bytes,
-                succeeded,
-                _running: running,
-                _permit: permit,
-            };
-            // The writer takes replies for as long as the reader lives.
-            if replies.send(reply).await.is_err() {
-                break;
-            }
-        }
-        // A large record's buffer is not kept while the connection waits
-        // for the next one: a fresh one, of the size it starts with, for
-        // each request.
-        buffer = BytesMut::with_capacity(RECORD_BUFFER);
+        // One request, in a task of its own: answered, and the answer
+        // handed to the writer. The task is not waited for here, and is
+        // never stopped: a request the backend has begun runs to its
+        // end, holding its permit, whatever becomes of the connection.
+        let request = Request {
+            record,
+            original,
+            permit,
+            running: requests.begin(),
+            close: close.clone(),
+        };
+        let (serving, connection) = (Arc::clone(serving), Arc::clone(connection));
+        tokio::spawn(request.answered(serving, connection, replies.clone()));
     }
 
     Ok(())
 }
 
+/// A request read whole and given its permit, to be executed.
+struct Request {
+    record: Bytes,
+    original: Option<Original>,
+    permit: Permit,
+    running: Running,
+    /// Its connection's, to cancel should the request panic.
+    close: CancellationToken,
+}
+
+impl Request {
+    /// Executes the request and hands its reply to the connection's
+    /// writer through `replies`.
+    async fn answered(
+        self,
+        serving: Arc<Serving>,
+        connection: Arc<Connection>,
+        replies: mpsc::Sender<Reply>,
+    ) {
+        // Bound in this order so that, should the request end here, the
+        // permit is given back before the request stops counting.
+        let Request {
+            record,
+            original,
+            running,
+            permit,
+            close,
+        } = self;
+        let _unwound = ClosesWhenUnwound(close);
+        let Some(bytes) = answer(&record, &serving).await else {
+            return;
+        };
+        // A peer that proved it may use the server is no longer counted
+        // or closed for the limit, and may have several requests in
+        // flight (`connections`). The same test says whether this
+        // request may have changed something a retransmission would then
+        // be answered differently for: a reply to write even when told
+        // to close.
+        let succeeded = connection.answered(&record, &bytes);
+        // The request is done with: its record, which may be as long as
+        // the longest, is not held while the reply is.
+        drop(record);
+        let reply = Reply {
+            bytes,
+            succeeded,
+            original,
+            _permit: permit,
+            _running: running,
+        };
+        // The writer takes replies until every request has ended.
+        let _ = replies.send(reply).await;
+    }
+}
+
 /// The reply to the request in `record`; none when not even an error
 /// could be made into one, and the request goes unanswered.
-async fn answer(record: &Bytes, serving: &Serving<'_>) -> Option<BytesMut> {
+async fn answer(record: &Bytes, serving: &Serving) -> Option<BytesMut> {
     let handled = handle_rpc_message(
         record,
-        serving.registry,
-        serving.filesystem,
-        serving.allowed_programs,
-        serving.metrics,
+        &serving.registry,
+        serving.filesystem.as_ref(),
+        &serving.allowed_programs,
+        &serving.metrics,
     )
     .await;
     match handled {
@@ -426,7 +645,7 @@ async fn answer(record: &Bytes, serving: &Serving<'_>) -> Option<BytesMut> {
 /// Why a reply was not written whole.
 enum Unwritten {
     Io(std::io::Error),
-    /// The peer did not take all of it in time.
+    /// The connection took no more of it for `REPLY_STALL`.
     NotTaken,
     /// The connection was told to close, and the reply lost to it.
     Closed,
@@ -439,27 +658,51 @@ enum Unwritten {
 /// `sendmsg` of a reply for the same (net/sunrpc/svcsock.c,
 /// `svc_tcp_sendto`: `xpt_mutex`, v6.12).
 ///
+/// Replies go out in the order their requests finish, which is not the
+/// order the requests came in. RFC 5531 section 9 has the xid "only used
+/// for clients matching reply messages with call messages or for servers
+/// detecting retransmissions", and a client matches by it: Linux looks
+/// each reply up by xid among the calls it waits for
+/// (net/sunrpc/xprtsock.c, `xs_read_stream_reply`; net/sunrpc/xprt.c,
+/// `xprt_lookup_rqst`; v6.12).
+///
 /// Once a reply is not written whole (an error, a peer that did not take
 /// it, a close it lost to), part of it may be on the socket, and nothing
 /// can follow it: the connection is given up (`close`, so that the reader
-/// reads no more) and replies that still come are dropped. It ends when
-/// no reply can come any more, with the error that made it give up.
+/// reads no more) and the replies that still come are dropped, each as
+/// its request ends. A connection told to close writes the replies of
+/// requests that succeeded and drops the others unwritten
+/// ([`write_reply`]). It ends when no reply can come any more, with the
+/// error that made it give up.
 async fn write_replies<W: AsyncWrite + Unpin>(
     mut socket: W,
     mut replies: mpsc::Receiver<Reply>,
-    serving: &Serving<'_>,
+    link: Link<'_>,
 ) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
-    let counters = &serving.metrics.server;
-    let idle = serving.connection.idle_timeout;
+    let counters = &link.serving.metrics.server;
     let mut given_up = None;
     while let Some(reply) = replies.recv().await {
         if given_up.is_some() {
             continue;
         }
-        let unwritten = match write_reply(&mut socket, &reply, serving).await {
+        // Told to close, with nothing of this reply written: one whose
+        // request changed nothing a retransmission would be answered
+        // differently for is not begun, and what follows it can still be
+        // written.
+        if link.close.is_cancelled() && !reply.succeeded {
+            debug!("Closing the connection, as asked: a reply not written");
+            continue;
+        }
+        let unwritten = match write_reply(&mut socket, &reply, link).await {
             Ok(()) => {
                 debug!("Sent response ({} bytes)", reply.bytes.len());
+                // Its request, if one whose retransmissions are
+                // filtered, is remembered from now, when the reply is in
+                // the stream.
+                if let Some(original) = reply.original {
+                    original.answered(&reply.bytes, tokio::time::Instant::now());
+                }
                 continue;
             }
             Err(unwritten) => unwritten,
@@ -474,8 +717,8 @@ async fn write_replies<W: AsyncWrite + Unpin>(
                     .connections_write_timeout_total
                     .fetch_add(1, Relaxed);
                 debug!(
-                    "Closing the connection: a reply not taken within {:?}",
-                    idle
+                    "Closing the connection: no more of a reply taken for {:?}",
+                    connections::REPLY_STALL
                 );
                 Ok(())
             }
@@ -487,23 +730,31 @@ async fn write_replies<W: AsyncWrite + Unpin>(
                 Ok(())
             }
         });
-        serving.close.cancel();
+        link.close.cancel();
     }
     given_up.unwrap_or(Ok(()))
 }
 
 /// Writes `reply` to `socket` whole, or says why not.
 ///
-/// The reply of a request that succeeded is written even when the
-/// connection is told to close meanwhile: only a write the peer has not
-/// taken within `CLOSE_GRACE` of the close loses to it. Any other reply
-/// loses to the close at once (`connections`, "Closing"). A reply the
-/// peer has not taken all of within the idle timeout is not being
-/// delivered either.
+/// A reply the connection takes no more of for `REPLY_STALL` is not
+/// being delivered, and the connection is closed for it; the time starts
+/// again with each write that takes some. On a socket that is a third
+/// of its send buffer at a time once the buffer is full, not any byte
+/// the peer takes (`connections::REPLY_STALL`).
+///
+/// A connection told to close while a reply is being written finishes
+/// it, if the peer takes it within `CLOSE_GRACE` of the close, when the
+/// reply is of a request that succeeded, or when other requests of the
+/// connection are in flight: a reply of one that succeeded may come
+/// behind it, and could not be written after a reply cut short. Any
+/// other reply loses to the close at once: that of an unproven
+/// connection always does, which has one request and none that
+/// succeeded.
 async fn write_reply<W: AsyncWrite + Unpin>(
     socket: &mut W,
     reply: &Reply,
-    serving: &Serving<'_>,
+    link: Link<'_>,
 ) -> Result<(), Unwritten> {
     // The record mark and the reply, in one write (`writev`), and no
     // second copy of the reply beside it. The last-fragment bit, and the
@@ -513,23 +764,32 @@ async fn write_reply<W: AsyncWrite + Unpin>(
         .wrapping_add(reply.bytes.len() as u32)
         .to_be_bytes();
     let mut record = (&mark[..]).chain(&reply.bytes[..]);
-    let write = timeout(serving.connection.idle_timeout, async {
-        socket.write_all_buf(&mut record).await?;
-        socket.flush().await
-    });
+    let write = async {
+        // Each write that takes some of the reply starts the time again.
+        while record.has_remaining() {
+            let taking = socket.write_buf(&mut record);
+            match timeout(connections::REPLY_STALL, taking).await {
+                Err(_) => return Err(Unwritten::NotTaken),
+                Ok(Err(e)) => return Err(Unwritten::Io(e)),
+                Ok(Ok(0)) => return Err(Unwritten::Io(std::io::ErrorKind::WriteZero.into())),
+                Ok(Ok(_)) => {}
+            }
+        }
+        match timeout(connections::REPLY_STALL, socket.flush()).await {
+            Err(_) => Err(Unwritten::NotTaken),
+            Ok(Err(e)) => Err(Unwritten::Io(e)),
+            Ok(Ok(())) => Ok(()),
+        }
+    };
     let closing = async {
-        serving.connection.close.cancelled().await;
-        if reply.succeeded {
+        link.close.cancelled().await;
+        if reply.succeeded || link.requests.in_flight() > 1 {
             tokio::time::sleep(connections::CLOSE_GRACE).await;
         }
     };
     tokio::select! {
         biased;
-        written = write => match written {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(Unwritten::Io(e)),
-            Err(_) => Err(Unwritten::NotTaken),
-        },
+        written = write => written,
         () = closing => Err(Unwritten::Closed),
     }
 }
@@ -1182,6 +1442,7 @@ mod tests {
         const LIMITS: ConnectionLimits = ConnectionLimits {
             max_unproven: 2,
             idle_timeout: Duration::from_secs(60),
+            most_in_flight: crate::rpc::connections::MOST_IN_FLIGHT,
         };
 
         /// A record mark claiming 2 GiB closes the connection when it is
@@ -1351,6 +1612,32 @@ mod tests {
             Served,
             Arc<crate::fsal::faulty::FaultyBackend<MultiExportFilesystem>>,
         ) {
+            let unbounded = Arc::new(ConnectionBudget::new(usize::MAX));
+            faulty_served_within(limits, unbounded).await
+        }
+
+        /// [`faulty_served`], its connections and their requests within
+        /// `budget`.
+        async fn faulty_served_within(
+            limits: ConnectionLimits,
+            budget: Arc<ConnectionBudget>,
+        ) -> (
+            Served,
+            Arc<crate::fsal::faulty::FaultyBackend<MultiExportFilesystem>>,
+        ) {
+            let (export, server, faulty) = faulty_nfs_server(limits).await;
+            (served_by(export, server.with_budget(budget)), faulty)
+        }
+
+        /// [`nfs_server`] on a backend that fails, holds and runs what a
+        /// test asks ([`crate::fsal::faulty::FaultyBackend`]).
+        async fn faulty_nfs_server(
+            limits: ConnectionLimits,
+        ) -> (
+            tempfile::TempDir,
+            RpcServer,
+            Arc<crate::fsal::faulty::FaultyBackend<MultiExportFilesystem>>,
+        ) {
             let (export, plain) = nfs_server(limits).await;
             let root = plain.filesystem.root_handle_for("/data").unwrap();
             let exports = vec![ExportConfig {
@@ -1385,7 +1672,7 @@ mod tests {
             .unwrap();
             server.limits = limits;
             assert_eq!(server.filesystem.root_handle_for("/data").unwrap(), root);
-            (served_by(export, server), faulty)
+            (export, server, faulty)
         }
 
         /// The reviewer's probe of a request executed while its connection
@@ -1415,7 +1702,7 @@ mod tests {
             let mut slow = server.connect_buffered(16);
             // A GETATTR that succeeds: its reply, over a hundred bytes,
             // does not fit the 16 the connection buffers.
-            slow.write_all(&getattr_call(5, &server.root))
+            within(slow.write_all(&getattr_call(5, &server.root)))
                 .await
                 .unwrap();
             settle().await;
@@ -1435,7 +1722,7 @@ mod tests {
             let mut slow = server.connect_buffered(16);
             // Its reply, 32 bytes with its mark, does not fit the 16 the
             // connection buffers.
-            slow.write_all(&null_call(5)).await.unwrap();
+            within(slow.write_all(&null_call(5))).await.unwrap();
             settle().await;
             let _second = server.connect();
             let _third = server.connect();
@@ -1506,7 +1793,9 @@ mod tests {
             for _ in 0..N {
                 let mut client = server.connect_buffered(64);
                 let header = (MAX_RECORD as u32) | 0x8000_0000;
-                client.write_all(&header.to_be_bytes()).await.unwrap();
+                within(client.write_all(&header.to_be_bytes()))
+                    .await
+                    .unwrap();
                 clients.push(client);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1529,8 +1818,7 @@ mod tests {
             let mut clients = Vec::new();
             for xid in 0..N as u32 {
                 let mut client = server.connect_buffered(64);
-                client
-                    .write_all(&read_call(xid, &file, MAX_DATA))
+                within(client.write_all(&read_call(xid, &file, MAX_DATA)))
                     .await
                     .unwrap();
                 clients.push(client);
@@ -1574,13 +1862,15 @@ mod tests {
         /// at a time, then reads the reply 64 KiB at a time: its length.
         async fn streamed(client: &mut DuplexStream, head: &[u8], zeros: usize) -> usize {
             let length = (head.len() + zeros) as u32 | 0x8000_0000;
-            client.write_all(&length.to_be_bytes()).await.unwrap();
-            client.write_all(head).await.unwrap();
+            within(client.write_all(&length.to_be_bytes()))
+                .await
+                .unwrap();
+            within(client.write_all(head)).await.unwrap();
             let chunk = vec![0u8; 64 * 1024];
             let mut left = zeros;
             while left > 0 {
                 let now = left.min(chunk.len());
-                client.write_all(&chunk[..now]).await.unwrap();
+                within(client.write_all(&chunk[..now])).await.unwrap();
                 left -= now;
             }
             let mut mark = [0u8; 4];
@@ -1606,19 +1896,18 @@ mod tests {
             zeros: usize,
         ) -> usize {
             let chunk = vec![0u8; 64 * 1024];
-            client
-                .write_all(&(head.len() as u32).to_be_bytes())
+            within(client.write_all(&(head.len() as u32).to_be_bytes()))
                 .await
                 .unwrap();
-            client.write_all(head).await.unwrap();
+            within(client.write_all(head)).await.unwrap();
             let mut left = zeros;
             while left > 0 {
                 let now = left.min(chunk.len());
                 left -= now;
                 let last = if left == 0 { 0x8000_0000 } else { 0 };
                 let header = (now as u32 | last).to_be_bytes();
-                client.write_all(&header).await.unwrap();
-                client.write_all(&chunk[..now]).await.unwrap();
+                within(client.write_all(&header)).await.unwrap();
+                within(client.write_all(&chunk[..now])).await.unwrap();
             }
             reply_length(client).await
         }
@@ -1792,7 +2081,7 @@ mod tests {
             }
             let mut call = (body.len() as u32 | 0x8000_0000).to_be_bytes().to_vec();
             call.extend_from_slice(&body);
-            client.write_all(&call).await.unwrap();
+            within(client.write_all(&call)).await.unwrap();
             let mut mark = [0u8; 4];
             let read = tokio::time::timeout(CEILING, client.read_exact(&mut mark)).await;
             read.unwrap().unwrap();
@@ -1894,20 +2183,21 @@ mod tests {
             server.stop().await;
         }
 
-        /// A peer that takes no reply within the idle timeout is closed,
-        /// and counted.
+        /// A peer that takes none of a reply for `REPLY_STALL`, 30
+        /// seconds, is closed, and counted: well before the idle timeout,
+        /// which is not what bounds a reply.
         #[tokio::test(start_paused = true)]
         async fn a_reply_not_taken_closes_the_connection() {
-            let server = served(ConnectionLimits {
-                max_unproven: 64,
-                idle_timeout: Duration::from_secs(60),
-            })
-            .await;
+            use crate::rpc::connections::REPLY_STALL;
+            use std::sync::atomic::Ordering::Relaxed;
+            assert_eq!(REPLY_STALL, Duration::from_secs(30));
+            let server = served(ConnectionLimits::default()).await;
             let writer = server.pinned(8);
-            tokio::time::sleep(Duration::from_secs(61)).await;
-            assert_eq!(server.in_flight.load(), 0);
             let timeouts = &server.metrics.server.connections_write_timeout_total;
-            assert_eq!(timeouts.load(std::sync::atomic::Ordering::Relaxed), 1);
+            tokio::time::sleep(REPLY_STALL - Duration::from_secs(1)).await;
+            assert_eq!((server.in_flight.load(), timeouts.load(Relaxed)), (1, 0));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!((server.in_flight.load(), timeouts.load(Relaxed)), (0, 1));
             drop(writer);
             server.stop().await;
         }
@@ -1998,9 +2288,14 @@ mod tests {
         crate::test_children::alone_test! {
         crate::test_children::Setup::Plain,
         /// With the descriptor limit low, the budget is reached: a
-        /// newcomer is closed, and a connection open still gets what the
-        /// backend opens most for one request (LOOKUP of `..` three
-        /// directories down).
+        /// newcomer is closed, and with every permit of the budget busy
+        /// in the backend at once, each connection's own and the shared
+        /// ones, the descriptors left are those the budget keeps aside
+        /// and, for each request, what the backend opens most for one
+        /// (LOOKUP of `..` three directories down): no fewer. And no
+        /// more are needed: with all the others taken, each request is
+        /// answered with its four, where one that opened a fifth would
+        /// fail.
         fn at_the_budget_the_backend_still_opens(_alone) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2040,8 +2335,12 @@ mod tests {
         }
 
         async fn at_the_budget() {
+            use crate::fsal::faulty::Op;
             use std::os::unix::fs::PermissionsExt;
-            let (export, server) = nfs_server(ConnectionLimits::default()).await;
+            // How many connections, and as many shared requests, the
+            // budget is made to come to: the fewest a server starts with.
+            const EACH: usize = crate::startup::FEWEST_CONNECTIONS;
+            let (export, server, faulty) = faulty_nfs_server(ConnectionLimits::default()).await;
             let deep = export.path().join("a/b/c");
             std::fs::create_dir_all(&deep).unwrap();
             for dir in [
@@ -2056,14 +2355,16 @@ mod tests {
             let metrics = server.metrics.clone();
             let port = server.local_port().unwrap();
 
-            // A limit that leaves four connections with no shared
+            // A limit that leaves `EACH` connections and as many shared
             // requests, soft and hard: the budget raises the soft one to
             // the hard one.
-            let open = std::fs::read_dir("/proc/self/fd").unwrap().count() - 1;
-            let per_connection = 1 + crate::fsal::local::DESCRIPTORS_PER_REQUEST;
+            let open_now = || std::fs::read_dir("/proc/self/fd").unwrap().count() - 1;
+            let open = open_now();
+            let per_request = crate::fsal::local::DESCRIPTORS_PER_REQUEST;
+            let per_connection = 1 + per_request;
             let spare = crate::rpc::connections::SPARE_CONNECTIONS;
-            let limit =
-                (open + crate::startup::DESCRIPTOR_HEADROOM + (4 + spare) * per_connection) as u64;
+            let aside = crate::startup::DESCRIPTOR_HEADROOM + spare * per_connection;
+            let limit = open + aside + EACH * per_connection + EACH * per_request;
             let mut was = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
@@ -2071,48 +2372,40 @@ mod tests {
             // SAFETY: `was` is a valid rlimit for getrlimit to fill in.
             assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut was) }, 0);
             let lowered = libc::rlimit {
-                rlim_cur: limit,
-                rlim_max: limit,
+                rlim_cur: limit as u64,
+                rlim_max: limit as u64,
             };
             // SAFETY: a valid rlimit, lowering this process's limits (root
             // may raise the hard one again); it runs this test alone.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
-            let alone = crate::startup::Configured {
-                connections: None,
-                shared: Some(0),
-            };
-            let budget = crate::startup::connection_budget(alone, 0, 0).unwrap().0;
-            assert_eq!((budget.connections, budget.shared), (4, 0));
+            let nothing_set = crate::startup::Configured::default();
+            let budget = crate::startup::connection_budget(nothing_set, 0, 0)
+                .unwrap()
+                .0;
+            assert_eq!((budget.connections, budget.shared), (EACH, EACH));
             let budget = ConnectionBudget::with_shared(budget.connections, budget.shared);
-            let server = server.with_budget(Arc::new(budget));
+            let budget = Arc::new(budget);
+            let server = server.with_budget(budget.clone());
             let shutdown = CancellationToken::new();
             let serving = {
                 let shutdown = shutdown.clone();
                 tokio::spawn(async move { server.serve(shutdown, Arc::new(InFlight::new())).await })
             };
 
-            // Four proven connections: none is closed to make room.
+            // As many proven connections: none is closed to make room.
             let mut clients = Vec::new();
-            for xid in 0..4 {
+            for xid in 0..EACH as u32 {
                 let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 client.write_all(&getattr_call(xid, &root)).await.unwrap();
                 assert_eq!(nfs_status(&mut client).await, Some(0), "GETATTR proves it");
                 clients.push(client);
             }
             let mut refused = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let fds: Vec<_> = std::fs::read_dir("/proc/self/fd")
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-                .collect();
             assert!(
                 closed(&mut refused).await,
-                "the newcomer is closed (limit {limit}, open at start {open}, fds now {fds:?}, \
-                 refused {})",
-                metrics
-                    .server
-                    .connections_refused_total
-                    .load(std::sync::atomic::Ordering::Relaxed)
+                "the newcomer is closed (limit {limit}, open at start {open})"
             );
+            drop(refused);
             let count = metrics
                 .server
                 .connections_refused_total
@@ -2126,12 +2419,736 @@ mod tests {
             let up = lookup(client, 13, &c, "..").await;
             assert_eq!(up, b, "the backend opened what it needed");
 
+            // Every permit busy in the backend at once: two LOOKUPs of
+            // `..` on each connection, its own and a shared one, each
+            // held where it comes to the backend, in the order sent.
+            let held = faulty.hold(Op::Lookup);
+            let in_flight = 2 * EACH;
+            let mut sent = Vec::new();
+            for xid in 0..in_flight {
+                let at = xid % EACH;
+                let call = lookup_call(xid as u32, &c, "..");
+                clients[at].write_all(&call).await.unwrap();
+                within(held.arrived(xid + 1)).await;
+                sent.push(at);
+            }
+            assert_eq!(budget.shared_free(), (0, EACH), "every permit is busy");
+
+            // What is left of the limit now is what each request may
+            // open, and what the budget keeps aside (less this test's
+            // own ends of its connections, which a server does not
+            // have): the arithmetic left every request its descriptors,
+            // and nothing it did not say.
+            let free = limit - open_now();
+            assert_eq!(
+                free,
+                in_flight * per_request + aside - EACH,
+                "limit {limit}, {open} open at the start, {} now",
+                open_now()
+            );
+            // All of it taken but what one request needs, as when every
+            // other request holds the most it may: each in its turn is
+            // answered. A request that opened a fifth descriptor would
+            // not be.
+            let null = || std::fs::File::open("/dev/null").unwrap();
+            let taken: Vec<_> = (0..free - per_request).map(|_| null()).collect();
+            assert_eq!(limit - open_now(), per_request);
+            let answered = |xid: u32, reply: Vec<u8>, what: &str| {
+                assert_eq!(&reply[24..28], &[0; 4], "LOOKUP {xid}, {what}");
+                let length = u32::from_be_bytes(reply[28..32].try_into().unwrap());
+                assert_eq!(&reply[32..32 + length as usize], &b[..], "LOOKUP {xid}");
+            };
+            for (xid, at) in sent.iter().enumerate() {
+                held.let_go(1);
+                let (answer, reply) = reply_of(&mut clients[*at]).await.expect("a reply");
+                assert_eq!(answer, xid as u32, "in the order they came to the backend");
+                answered(answer, reply, "with a request's descriptors left");
+            }
+            drop(taken);
+
+            // And with what the requests in flight may open left, no
+            // more, they are answered when they run at once, again and
+            // again.
+            held.let_all_go();
+            let taken: Vec<_> = (0..free - in_flight * per_request)
+                .map(|_| null())
+                .collect();
+            for round in 0..32u32 {
+                for client in &mut clients {
+                    for xid in [round, round + 1000] {
+                        let call = lookup_call(xid, &c, "..");
+                        client.write_all(&call).await.unwrap();
+                    }
+                }
+                for client in &mut clients {
+                    for _ in 0..2 {
+                        let (xid, reply) = reply_of(client).await.expect("a reply");
+                        answered(xid, reply, &format!("round {round}"));
+                    }
+                }
+            }
+            drop(taken);
+
             // SAFETY: as above, the limit as it was.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &was) }, 0);
             shutdown.cancel();
             drop(clients);
             let drained = tokio::time::timeout(CEILING, serving).await;
             drained.expect("the drain ends").unwrap().unwrap();
+        }
+
+        /// A connection of `server` whose peer has proven itself (a
+        /// GETATTR of the export's root answered NFS3_OK), each direction
+        /// buffering `bytes`.
+        async fn proven(server: &Served, bytes: usize) -> DuplexStream {
+            let mut client = server.connect_buffered(bytes);
+            let call = getattr_call(1000, &server.root);
+            within(client.write_all(&call)).await.unwrap();
+            assert_eq!(nfs_status(&mut client).await, Some(0), "GETATTR proves it");
+            client
+        }
+
+        /// Reads one reply of any length: its xid, and all of it; `None`
+        /// when the connection was closed instead.
+        async fn reply_of<S: AsyncRead + Unpin>(client: &mut S) -> Option<(u32, Vec<u8>)> {
+            let mut mark = [0u8; 4];
+            let read = tokio::time::timeout(CEILING, client.read_exact(&mut mark)).await;
+            read.expect("a reply, or the end of the connection").ok()?;
+            let mut body = vec![0u8; (u32::from_be_bytes(mark) & 0x7fff_ffff) as usize];
+            let read = tokio::time::timeout(CEILING, client.read_exact(&mut body)).await;
+            read.expect("the rest of the reply").ok()?;
+            Some((u32::from_be_bytes(body[..4].try_into().unwrap()), body))
+        }
+
+        /// The xids of the next `count` replies, in order of xid.
+        async fn xids_of<S: AsyncRead + Unpin>(client: &mut S, count: usize) -> Vec<u32> {
+            let mut xids = Vec::new();
+            for _ in 0..count {
+                xids.push(reply_of(client).await.expect("a reply").0);
+            }
+            xids.sort();
+            xids
+        }
+
+        /// What `wait` waits for, within the ceiling only a server that
+        /// does not do it reaches: a reply, and as much a request sent
+        /// on a connection that buffers less than the request, which
+        /// goes no further than the server reads.
+        async fn within<T>(wait: impl std::future::Future<Output = T>) -> T {
+            tokio::time::timeout(CEILING, wait).await.expect("in time")
+        }
+
+        /// How many of two GETATTRs, sent one behind the other on one
+        /// connection, are in the backend before either is answered. The
+        /// backend holds each until the test lets it go, which it does
+        /// once both are there, or once the second has not come within
+        /// the ceiling (in paused time: at once, when nothing is left to
+        /// run). Both are answered in the end.
+        async fn in_the_backend_at_once(limits: ConnectionLimits, proven_first: bool) -> usize {
+            let (server, faulty) = faulty_served(limits).await;
+            let mut client = if proven_first {
+                proven(&server, 4096).await
+            } else {
+                server.connect()
+            };
+            let held = faulty.hold(crate::fsal::faulty::Op::Getattr);
+            for xid in [2, 3] {
+                let call = getattr_call(xid, &server.root);
+                within(client.write_all(&call)).await.unwrap();
+            }
+            let _ = tokio::time::timeout(CEILING, held.arrived(2)).await;
+            let at_once = held.arrived_now();
+            held.let_all_go();
+            assert_eq!(xids_of(&mut client, 2).await, [2, 3]);
+            server.stop().await;
+            at_once
+        }
+
+        /// Two requests of one proven connection overlap: the backend,
+        /// which holds the first until the second has reached it, gets
+        /// both. Served one request at a time, the second never reaches
+        /// it while the first is held.
+        #[tokio::test(start_paused = true)]
+        async fn requests_of_a_proven_connection_are_executed_at_once() {
+            assert_eq!(LIMITS.most_in_flight, 16);
+            assert_eq!(in_the_backend_at_once(LIMITS, true).await, 2);
+            let one_at_a_time = ConnectionLimits {
+                most_in_flight: 1,
+                ..LIMITS
+            };
+            assert_eq!(in_the_backend_at_once(one_at_a_time, true).await, 1);
+        }
+
+        /// A connection whose peer has proven nothing has one request at
+        /// a time: its second is not executed before its first is
+        /// answered, whatever a proven connection may have in flight.
+        #[tokio::test(start_paused = true)]
+        async fn an_unproven_connection_has_one_request_at_a_time() {
+            assert_eq!(in_the_backend_at_once(LIMITS, false).await, 1);
+        }
+
+        /// The replies of requests executed at once arrive whole, each
+        /// once, whatever their sizes and the order they finish in: 96
+        /// READs of files of one byte to the most a READ returns, sent
+        /// in one go on a connection that buffers 64 KiB, each answered
+        /// with its own file's bytes.
+        #[tokio::test]
+        async fn replies_of_requests_executed_at_once_arrive_whole_each_once() {
+            use crate::limits::MAX_DATA;
+            use std::os::unix::fs::PermissionsExt;
+            const CALLS: u32 = 96;
+            let server = served(LIMITS).await;
+            let export = server._export.path();
+            std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let sizes = [1, 3, 4, 1000, 4096, 65_537, 300_000, MAX_DATA as usize];
+            let mut client = proven(&server, 64 * 1024).await;
+            let mut files = Vec::new();
+            for (at, size) in sizes.iter().enumerate() {
+                let name = format!("file{at}");
+                std::fs::write(export.join(&name), vec![at as u8 + 1; *size]).unwrap();
+                files.push(lookup_in(&mut client, &server.root, &name).await);
+            }
+            let calls: Vec<u8> = (0..CALLS)
+                .flat_map(|xid| read_call(xid, &files[xid as usize % files.len()], MAX_DATA))
+                .collect();
+            let (mut reader, mut writer) = tokio::io::split(client);
+            let sending = tokio::spawn(async move {
+                writer.write_all(&calls).await.unwrap();
+                writer
+            });
+            let mut answered = std::collections::BTreeSet::new();
+            for _ in 0..CALLS {
+                let (xid, reply) = reply_of(&mut reader).await.expect("a reply");
+                assert!(answered.insert(xid), "xid {xid} answered twice");
+                let at = xid as usize % files.len();
+                // The reply's header, NFS3_OK, the file's attributes,
+                // `count` and `eof`, then the data: its length, its
+                // bytes and their padding.
+                assert_eq!(&reply[24..28], &[0; 4], "READ {xid}");
+                let length = u32::from_be_bytes(reply[124..128].try_into().unwrap()) as usize;
+                assert_eq!(length, sizes[at], "READ {xid}");
+                assert_eq!(reply.len(), 128 + length.next_multiple_of(4), "READ {xid}");
+                let data = &reply[128..128 + length];
+                assert!(data.iter().all(|byte| *byte == at as u8 + 1), "READ {xid}");
+            }
+            assert_eq!(answered.len(), CALLS as usize);
+            within(sending).await.unwrap();
+            server.stop().await;
+        }
+
+        /// A proven peer that sends more requests than a connection may
+        /// have in flight, and takes no reply: as many as it may have are
+        /// executed and no more, the next record is not read, and each
+        /// holds its permit. Once the peer has taken none of a reply for
+        /// `REPLY_STALL` the connection is closed, and every permit is
+        /// back.
+        #[tokio::test(start_paused = true)]
+        async fn a_peer_that_takes_no_replies_has_no_more_in_flight_than_it_may() {
+            use crate::rpc::connections::{MOST_IN_FLIGHT, REPLY_STALL};
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::Ordering::Relaxed;
+            const SHARED: usize = 2 * MOST_IN_FLIGHT;
+            let (export, server) = nfs_server(ConnectionLimits::default()).await;
+            let budget = Arc::new(ConnectionBudget::with_shared(8, SHARED));
+            let server = served_by(export, server.with_budget(budget.clone()));
+            let export = server._export.path();
+            std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(export.join("data"), vec![7u8; 8192]).unwrap();
+            // What the connection buffers, 64 bytes, holds no reply.
+            let mut client = proven(&server, 64).await;
+            let file = lookup_in(&mut client, &server.root, "data").await;
+
+            let calls: Vec<u8> = (0..3 * MOST_IN_FLIGHT as u32)
+                .flat_map(|xid| read_call(xid, &file, 8192))
+                .collect();
+            let sending = tokio::spawn(async move {
+                let _ = client.write_all(&calls).await;
+                client
+            });
+            let executed = &server.metrics.nfs_ops.read;
+            let stalled = &server.metrics.server.connections_write_timeout_total;
+            for after in [Duration::from_secs(1), REPLY_STALL - Duration::from_secs(2)] {
+                tokio::time::sleep(after).await;
+                assert_eq!(server.in_flight.requests(), MOST_IN_FLIGHT);
+                assert_eq!(executed.load(Relaxed), MOST_IN_FLIGHT as u64);
+                let free = SHARED - (MOST_IN_FLIGHT - 1);
+                assert_eq!(budget.shared_free(), (free, SHARED), "its own, and shared");
+                assert_eq!((server.in_flight.load(), stalled.load(Relaxed)), (1, 0));
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(server.in_flight.load(), 0, "closed");
+            assert_eq!(stalled.load(Relaxed), 1);
+            assert_eq!(server.in_flight.requests(), 0);
+            assert_eq!(
+                budget.shared_free(),
+                (SHARED, SHARED),
+                "every permit is back"
+            );
+            assert_eq!(
+                executed.load(Relaxed),
+                MOST_IN_FLIGHT as u64,
+                "no more read"
+            );
+            let mut client = within(sending).await.unwrap();
+            assert!(closed(&mut client).await);
+            server.stop().await;
+        }
+
+        /// The stall time starts again with each write that takes some
+        /// of a reply. Held on an in-memory pipe that takes 64 bytes
+        /// whenever its peer has read as many: a reply read 64 bytes at
+        /// a time, each just within `REPLY_STALL`, arrives whole though
+        /// it takes many times as long, and its connection is not closed
+        /// for it. No TCP socket takes in such steps: one takes again
+        /// only when a third of its send buffer is free (`REPLY_STALL`
+        /// says how), and a peer as slow as this one is closed there.
+        #[tokio::test(start_paused = true)]
+        async fn the_stall_time_starts_again_with_each_write_that_takes_some() {
+            use crate::rpc::connections::REPLY_STALL;
+            use std::os::unix::fs::PermissionsExt;
+            let server = served(ConnectionLimits::default()).await;
+            let export = server._export.path();
+            std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(export.join("data"), vec![7u8; 1024]).unwrap();
+            let mut client = proven(&server, 64).await;
+            let file = lookup_in(&mut client, &server.root, "data").await;
+            within(client.write_all(&read_call(5, &file, 1024)))
+                .await
+                .unwrap();
+            // 64 bytes of it at a time, each just within the time: the
+            // whole takes several times `REPLY_STALL`.
+            let mut reply = vec![0u8; 4 + 128 + 1024];
+            for part in reply.chunks_mut(64) {
+                tokio::time::sleep(REPLY_STALL - Duration::from_secs(1)).await;
+                within(client.read_exact(part)).await.expect("more of it");
+            }
+            assert_eq!(
+                &reply[..4],
+                &0x8000_0480u32.to_be_bytes(),
+                "the whole reply"
+            );
+            assert_eq!(&reply[4..8], &5u32.to_be_bytes());
+            let stalled = &server.metrics.server.connections_write_timeout_total;
+            assert_eq!(stalled.load(std::sync::atomic::Ordering::Relaxed), 0);
+            server.stop().await;
+        }
+
+        /// With every shared permit held by a connection that takes no
+        /// replies, another proven connection is still served: one
+        /// request at a time, with the permit of its own.
+        #[tokio::test(start_paused = true)]
+        async fn with_every_shared_permit_held_a_connection_still_has_its_own() {
+            use crate::fsal::faulty::Op;
+            use std::os::unix::fs::PermissionsExt;
+            let budget = Arc::new(ConnectionBudget::with_shared(8, 3));
+            let (server, faulty) = faulty_served_within(LIMITS, budget.clone()).await;
+            let export = server._export.path();
+            std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(export.join("data"), vec![7u8; 8192]).unwrap();
+            let mut pinned = proven(&server, 64).await;
+            let file = lookup_in(&mut pinned, &server.root, "data").await;
+            let mut other = proven(&server, 4096).await;
+
+            let calls: Vec<u8> = (0..8).flat_map(|xid| read_call(xid, &file, 8192)).collect();
+            let sending = tokio::spawn(async move {
+                let _ = pinned.write_all(&calls).await;
+                pinned
+            });
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(budget.shared_free(), (0, 3), "all held");
+            assert_eq!(server.in_flight.requests(), 4, "its own and the three");
+
+            let held = faulty.hold(Op::Getattr);
+            for xid in [2, 3] {
+                let call = getattr_call(xid, &server.root);
+                within(other.write_all(&call)).await.unwrap();
+            }
+            let _ = tokio::time::timeout(CEILING, held.arrived(2)).await;
+            assert_eq!(held.arrived_now(), 1, "one at a time");
+            held.let_all_go();
+            assert_eq!(xids_of(&mut other, 2).await, [2, 3], "and both answered");
+            drop(sending);
+            server.stop().await;
+        }
+
+        /// An NFS LOOKUP call of `xid` for `name` in `dir`, with its
+        /// record mark.
+        fn lookup_call(xid: u32, dir: &[u8], name: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            for word in [xid, 0, 2, 100003, 3, 3, 0, 0, 0, 0] {
+                body.extend_from_slice(&word.to_be_bytes());
+            }
+            for field in [dir, name.as_bytes()] {
+                body.extend_from_slice(&(field.len() as u32).to_be_bytes());
+                body.extend_from_slice(field);
+                body.resize(body.len().next_multiple_of(4), 0);
+            }
+            let mut call = (body.len() as u32 | 0x8000_0000).to_be_bytes().to_vec();
+            call.extend_from_slice(&body);
+            call
+        }
+
+        /// Requests being executed when the connection is told to close
+        /// run to their end, and the reply of each that succeeded is
+        /// written: as many replies as requests succeeded. The reply of
+        /// one that failed, which changed nothing, is not written, and
+        /// does not keep the others from being.
+        #[tokio::test(start_paused = true)]
+        async fn requests_executed_at_shutdown_are_each_answered() {
+            use crate::fsal::faulty::Op;
+            use std::os::unix::fs::PermissionsExt;
+            let (server, faulty) = faulty_served(LIMITS).await;
+            let export = server._export.path();
+            std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut client = proven(&server, 4096).await;
+            // A LOOKUP of a name that is not there, held where it looks
+            // the name up; then GETATTRs, held as well.
+            let missing = faulty.hold(Op::Lookup);
+            let call = lookup_call(2, &server.root, "missing");
+            within(client.write_all(&call)).await.unwrap();
+            within(missing.arrived(1)).await;
+            let held = faulty.hold(Op::Getattr);
+            for xid in [1, 3, 4] {
+                let call = getattr_call(xid, &server.root);
+                within(client.write_all(&call)).await.unwrap();
+            }
+            within(held.arrived(3)).await;
+            server.shutdown.cancel();
+            settle().await;
+            assert_eq!(server.in_flight.requests(), 4);
+            // The LOOKUP ends first, answered NFS3ERR_NOENT: not written.
+            missing.let_all_go();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(server.in_flight.requests(), 3);
+            held.let_all_go();
+            assert_eq!(xids_of(&mut client, 3).await, [1, 3, 4]);
+            assert!(
+                closed(&mut client).await,
+                "then closed, with no fourth reply"
+            );
+            assert_eq!(server.in_flight.requests(), 0);
+            server.stop().await;
+        }
+
+        /// A connection told to close while it writes a reply that
+        /// changed nothing, with another request still being executed:
+        /// the reply is finished, since nothing could follow one cut
+        /// short, and the other's, which succeeded, is written behind it.
+        #[tokio::test(start_paused = true)]
+        async fn a_reply_being_written_at_the_close_is_finished_for_those_behind_it() {
+            let (server, faulty) = faulty_served(LIMITS).await;
+            // The reply to a NULL call, 32 bytes with its mark, does not
+            // fit the 16 the connection buffers.
+            let mut client = proven(&server, 16).await;
+            let held = faulty.hold(crate::fsal::faulty::Op::Getattr);
+            let call = getattr_call(1, &server.root);
+            within(client.write_all(&call)).await.unwrap();
+            within(held.arrived(1)).await;
+            within(client.write_all(&null_call(2))).await.unwrap();
+            settle().await;
+            server.shutdown.cancel();
+            settle().await;
+            assert_eq!(reply_xid(&mut client).await, Some(2), "finished");
+            held.let_all_go();
+            assert_eq!(xids_of(&mut client, 1).await, [1], "and the one behind it");
+            assert!(closed(&mut client).await);
+            server.stop().await;
+        }
+
+        /// A request read whole that waits for a permit when its
+        /// connection is told to close is not executed; the one being
+        /// executed is answered.
+        #[tokio::test(start_paused = true)]
+        async fn a_request_read_and_not_begun_when_told_to_close_is_not_executed() {
+            let budget = Arc::new(ConnectionBudget::with_shared(8, 0));
+            let (server, faulty) = faulty_served_within(LIMITS, budget).await;
+            let mut client = proven(&server, 4096).await;
+            let held = faulty.hold(crate::fsal::faulty::Op::Getattr);
+            for xid in [1, 2] {
+                let call = getattr_call(xid, &server.root);
+                within(client.write_all(&call)).await.unwrap();
+            }
+            within(held.arrived(1)).await;
+            // The second is read, and waits: no permit is free.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(server.in_flight.requests(), 1);
+            server.shutdown.cancel();
+            settle().await;
+            held.let_all_go();
+            assert_eq!(xids_of(&mut client, 1).await, [1]);
+            assert!(closed(&mut client).await, "and no second reply");
+            assert_eq!(held.arrived_now(), 1, "the second was not executed");
+            server.stop().await;
+        }
+
+        /// A request in flight for longer than the idle timeout does not
+        /// close its connection: the time runs from its reply.
+        #[tokio::test(start_paused = true)]
+        async fn a_request_in_flight_past_the_idle_timeout_keeps_its_connection() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let (server, faulty) = faulty_served(LIMITS).await;
+            let mut client = proven(&server, 4096).await;
+            let held = faulty.hold(crate::fsal::faulty::Op::Getattr);
+            let call = getattr_call(4, &server.root);
+            within(client.write_all(&call)).await.unwrap();
+            within(held.arrived(1)).await;
+            tokio::time::sleep(3 * LIMITS.idle_timeout).await;
+            let idle_closed = &server.metrics.server.connections_idle_closed_total;
+            assert_eq!(idle_closed.load(Relaxed), 0);
+            held.let_all_go();
+            assert_eq!(xids_of(&mut client, 1).await, [4], "answered, however late");
+            // Idle from then: open just short of the timeout, closed past it.
+            tokio::time::sleep(LIMITS.idle_timeout - Duration::from_secs(1)).await;
+            assert_eq!((server.in_flight.load(), idle_closed.load(Relaxed)), (1, 0));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(closed(&mut client).await);
+            assert_eq!(idle_closed.load(Relaxed), 1);
+            server.stop().await;
+        }
+
+        /// An NFS MKDIR call of `xid` for `name` in `dir`, no attribute
+        /// set, with its record mark.
+        fn mkdir_call(xid: u32, dir: &[u8], name: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            for word in [xid, 0, 2, 100003, 3, 9, 0, 0, 0, 0] {
+                body.extend_from_slice(&word.to_be_bytes());
+            }
+            for field in [dir, name.as_bytes()] {
+                body.extend_from_slice(&(field.len() as u32).to_be_bytes());
+                body.extend_from_slice(field);
+                body.resize(body.len().next_multiple_of(4), 0);
+            }
+            // `sattr3`: none of its six set.
+            body.extend_from_slice(&[0u8; 24]);
+            let mut call = (body.len() as u32 | 0x8000_0000).to_be_bytes().to_vec();
+            call.extend_from_slice(&body);
+            call
+        }
+
+        /// A retransmission on the connection of its original is not
+        /// executed again: not while the original is in flight (executed
+        /// once, answered once), and not for a minute after its reply was
+        /// written. After that it is, as every retransmission was; so is
+        /// one of an idempotent call at any time; and a call refused
+        /// before its procedure is not remembered.
+        #[tokio::test(start_paused = true)]
+        async fn a_retransmission_on_its_connection_is_not_executed_again() {
+            use crate::fsal::faulty::Op;
+            use crate::rpc::duplicates::REMEMBERED_FOR;
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::Ordering::Relaxed;
+            let limits = ConnectionLimits {
+                idle_timeout: 4 * REMEMBERED_FOR,
+                ..LIMITS
+            };
+            let (server, faulty) = faulty_served(limits).await;
+            let export = server._export.path();
+            std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let mut client = proven(&server, 4096).await;
+            let executed = &server.metrics.nfs_ops.mkdir;
+            let status = |reply: &[u8]| u32::from_be_bytes(reply[24..28].try_into().unwrap());
+            let mkdir = mkdir_call(7, &server.root, "made");
+            let getattr = |xid: u32| getattr_call(xid, &server.root);
+
+            // The original, held in the backend, and its copy behind it:
+            // a GETATTR behind both is answered, so the copy was read.
+            let held = faulty.hold(Op::Mkdir);
+            within(client.write_all(&mkdir)).await.unwrap();
+            within(held.arrived(1)).await;
+            within(client.write_all(&mkdir)).await.unwrap();
+            within(client.write_all(&getattr(8))).await.unwrap();
+            assert_eq!(xids_of(&mut client, 1).await, [8]);
+            assert_eq!((held.arrived_now(), executed.load(Relaxed)), (1, 1));
+            held.let_all_go();
+            let (xid, reply) = reply_of(&mut client).await.unwrap();
+            assert_eq!((xid, status(&reply)), (7, 0), "answered once, NFS3_OK");
+
+            // A copy that comes after the reply was written is dropped,
+            // and nothing is sent for it.
+            tokio::time::sleep(REMEMBERED_FOR - Duration::from_secs(1)).await;
+            within(client.write_all(&mkdir)).await.unwrap();
+            within(client.write_all(&getattr(9))).await.unwrap();
+            assert_eq!(xids_of(&mut client, 1).await, [9]);
+            assert_eq!(executed.load(Relaxed), 1);
+
+            // A minute after the reply, it is executed again, as every
+            // retransmission was: the directory is there.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            within(client.write_all(&mkdir)).await.unwrap();
+            let (xid, reply) = reply_of(&mut client).await.unwrap();
+            assert_eq!((xid, status(&reply)), (7, 17), "NFS3ERR_EXIST");
+            assert_eq!(executed.load(Relaxed), 2);
+            // That one failed, and is remembered as much.
+            within(client.write_all(&mkdir)).await.unwrap();
+            within(client.write_all(&getattr(10))).await.unwrap();
+            assert_eq!(xids_of(&mut client, 1).await, [10]);
+            assert_eq!(executed.load(Relaxed), 2);
+
+            // An idempotent call sent twice is executed twice.
+            let held = faulty.hold(Op::Getattr);
+            within(client.write_all(&getattr(11))).await.unwrap();
+            within(client.write_all(&getattr(11))).await.unwrap();
+            within(held.arrived(2)).await;
+            held.let_all_go();
+            assert_eq!(xids_of(&mut client, 2).await, [11, 11]);
+
+            // A MKDIR cut short after its directory's handle is garbage,
+            // each time it comes: nothing was executed, nothing is
+            // remembered.
+            let mut cut = mkdir_call(12, &server.root, "cut");
+            cut.truncate(4 + 40 + 4 + server.root.len().next_multiple_of(4));
+            let length = (cut.len() as u32 - 4) | 0x8000_0000;
+            cut[..4].copy_from_slice(&length.to_be_bytes());
+            for _ in 0..2 {
+                within(client.write_all(&cut)).await.unwrap();
+                let (xid, reply) = reply_of(&mut client).await.unwrap();
+                let accept_stat = u32::from_be_bytes(reply[20..24].try_into().unwrap());
+                assert_eq!((xid, accept_stat), (12, 4), "GARBAGE_ARGS");
+            }
+            server.stop().await;
+        }
+
+        /// A request that panics closes its connection, which the client
+        /// then knows to connect again and send on, and gives back what
+        /// it held: here a shared permit, the connection's own being
+        /// held by another request of its, which runs to its end. The
+        /// server goes on. (With the connection's own permit, which goes
+        /// with the connection, a permit forgotten would not show.)
+        #[tokio::test(start_paused = true)]
+        async fn a_request_that_panics_closes_its_connection() {
+            use crate::fsal::faulty::Op;
+            let budget = Arc::new(ConnectionBudget::with_shared(8, 3));
+            let (server, faulty) = faulty_served_within(LIMITS, budget.clone()).await;
+            let mut client = proven(&server, 4096).await;
+            // A LOOKUP held in the backend has the connection's own
+            // permit.
+            let first = faulty.hold(Op::Lookup);
+            let call = lookup_call(4, &server.root, "missing");
+            within(client.write_all(&call)).await.unwrap();
+            within(first.arrived(1)).await;
+            assert_eq!(budget.shared_free(), (3, 3), "the first has its own");
+            // So the GETATTR behind it has a shared one, and panics with
+            // it once the backend has answered.
+            let second = faulty.hold(Op::Getattr);
+            faulty.after_next(Op::Getattr, || panic!("a request panics, for the test"));
+            let call = getattr_call(5, &server.root);
+            within(client.write_all(&call)).await.unwrap();
+            within(second.arrived(1)).await;
+            assert_eq!(budget.shared_free(), (2, 3), "the second has a shared one");
+            assert_eq!(server.in_flight.requests(), 2);
+            second.let_all_go();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(server.in_flight.requests(), 1, "the one held");
+            assert_eq!(budget.shared_free(), (3, 3), "the shared permit is back");
+            // The other runs to its end; its reply, of a LOOKUP that
+            // found nothing, is not written to a connection that closes.
+            first.let_all_go();
+            assert!(closed(&mut client).await);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                (server.in_flight.load(), server.in_flight.requests()),
+                (0, 0)
+            );
+            assert_eq!(budget.shared_free(), (3, 3));
+            let mut next = proven(&server, 4096).await;
+            within(next.write_all(&null_call(6))).await.unwrap();
+            assert_eq!(reply_xid(&mut next).await, Some(6));
+            server.stop().await;
+        }
+
+        crate::test_children::alone_test! {
+        crate::test_children::Setup::Plain,
+        /// What a proven connection with as many requests in flight as it
+        /// may have makes the server hold at most, measured over four of
+        /// them: each has sent twice as many READs of the most as it may
+        /// have in flight and takes no reply. Each holds as many replies
+        /// as it may have requests in flight, each once, and of the
+        /// calls behind them one record at the most: no more than a
+        /// record and 256 KiB for each request in flight
+        /// (`REQUEST_MEMORY`) and one record. A second copy of the
+        /// replies fails this; the budget counts no less for the
+        /// connection and the permits it holds beyond its own.
+        fn what_a_connection_with_the_most_in_flight_holds_at_most(_alone) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(what_a_connection_with_the_most_in_flight_holds());
+        }
+        }
+
+        async fn what_a_connection_with_the_most_in_flight_holds() {
+            use crate::limits::{MAX_DATA, MAX_RECORD};
+            use crate::rpc::connections::{CONNECTION_MEMORY, MOST_IN_FLIGHT, REQUEST_MEMORY};
+            use crate::test_allocations::live_bytes;
+            use std::os::unix::fs::PermissionsExt;
+            const N: usize = 4;
+            let most = MOST_IN_FLIGHT * REQUEST_MEMORY + MAX_RECORD;
+            assert!(most <= CONNECTION_MEMORY + (MOST_IN_FLIGHT - 1) * REQUEST_MEMORY);
+            assert!(most < 2 * MOST_IN_FLIGHT * MAX_DATA as usize);
+            let server = served(ConnectionLimits::default()).await;
+            let export = server._export.path();
+            std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(export.join("big"), vec![7u8; MAX_DATA as usize]).unwrap();
+            let mut finder = server.connect();
+            let file = lookup_in(&mut finder, &server.root, "big").await;
+            drop(finder);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            let before = live_bytes();
+            let mut clients = Vec::new();
+            for _ in 0..N {
+                let mut client = proven(&server, 64).await;
+                let file = file.clone();
+                clients.push(tokio::spawn(async move {
+                    for xid in 0..2 * MOST_IN_FLIGHT as u32 {
+                        if client
+                            .write_all(&read_call(xid, &file, MAX_DATA))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    client
+                }));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(server.in_flight.requests(), N * MOST_IN_FLIGHT);
+            let held = usize::try_from(live_bytes() - before).unwrap() / N;
+            println!("{MOST_IN_FLIGHT} untaken READ replies: {held} bytes a connection");
+            assert!(held >= MOST_IN_FLIGHT * MAX_DATA as usize, "{held}");
+            assert!(held <= most, "{held} bytes, not within {most}");
+            drop(clients);
+            server.stop().await;
+        }
+
+        /// A connection a listener accepts writes without delay: the
+        /// option set on the listening socket is the accepted one's. And
+        /// the listening socket was given no size for its buffers, which
+        /// the kernel then goes on sizing: they are what a socket nothing
+        /// was asked of has.
+        #[tokio::test]
+        async fn an_accepted_connection_writes_without_delay() {
+            use nix::sys::socket::{getsockopt, sockopt};
+            let (_export, server) = nfs_server(ConnectionLimits::default()).await;
+            let port = server.local_port().unwrap();
+            let _client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let mut listener = &server.listener;
+            let (accepted, _peer) = within(Listener::accept(&mut listener)).await.unwrap();
+            assert!(accepted.nodelay().unwrap(), "TCP_NODELAY");
+            let plain = TcpSocket::new_v4().unwrap();
+            assert!(!plain.nodelay().unwrap(), "not what a socket has unasked");
+            let listener = (
+                getsockopt(&server.listener, sockopt::RcvBuf).unwrap(),
+                getsockopt(&server.listener, sockopt::SndBuf).unwrap(),
+            );
+            let unasked = (
+                plain.recv_buffer_size().unwrap() as usize,
+                plain.send_buffer_size().unwrap() as usize,
+            );
+            assert_eq!(listener, unasked, "to receive and to send");
         }
 
         /// Whether `client` has been closed: it answers a NULL call

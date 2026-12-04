@@ -838,15 +838,15 @@ mod tests {
     /// What 512 MiB, a small pod's limit, allows: half of it, less the
     /// spare connections, at `CONNECTION_MEMORY` a connection and
     /// `REQUEST_MEMORY` for the shared request there is for each.
-    const SMALL_POD_ALLOWS: usize = 67;
+    const SMALL_POD_ALLOWS: usize = 62;
 
     /// The same with no shared requests: at `CONNECTION_MEMORY` a
     /// connection.
-    const SMALL_POD_ALLOWS_ALONE: usize = 105;
+    const SMALL_POD_ALLOWS_ALONE: usize = 92;
 
     /// What a pod limited to 2 GiB allows, as the small one: `limits`
     /// says this number of the pod the manifest deploys.
-    const LARGER_POD_ALLOWS: usize = 286;
+    const LARGER_POD_ALLOWS: usize = 264;
 
     /// No shared requests, `[server] max_shared_requests = 0`: every
     /// connection has its one request, and the descriptors' arithmetic is
