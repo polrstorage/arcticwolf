@@ -9,7 +9,8 @@
 // RFC 1813 does not ask for them, nfsd sends them (it encodes whatever
 // the filesystem gives, fs/nfsd/nfs3xdr.c, `nfs3svc_encode_entry3`), and
 // the Linux NFSv3 client makes up neither, so a raw readdir (opendir and
-// readdir) shows what the server sent; an `ls -a` may add them itself.
+// readdir, as the check in ci/nfstest.sh does) shows what the server
+// sent; an `ls -a` may add them itself.
 
 use anyhow::Result;
 use bytes::BytesMut;
