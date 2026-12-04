@@ -31,9 +31,14 @@ use std::time::{Duration, Instant};
 /// `warn!` can report how many handlers were still running when the ceiling
 /// fired — a bare "drain timed out" is far less actionable than "drain timed
 /// out with 4 requests still in flight". (Fix 9)
+///
+/// It also counts the requests in flight on the RPC servers'
+/// connections, of which one connection may have several
+/// (`rpc::server`): the drain says both.
 #[derive(Debug, Default)]
 pub struct InFlight {
     count: AtomicUsize,
+    requests: AtomicUsize,
 }
 
 impl InFlight {
@@ -56,6 +61,21 @@ impl InFlight {
     /// Current number of in-flight handlers.
     pub fn load(&self) -> usize {
         self.count.load(Relaxed)
+    }
+
+    /// Counts one more request in flight, until [`Self::request_ends`].
+    pub fn request_begins(&self) {
+        self.requests.fetch_add(1, Relaxed);
+    }
+
+    /// Counts one request in flight fewer.
+    pub fn request_ends(&self) {
+        self.requests.fetch_sub(1, Relaxed);
+    }
+
+    /// Current number of requests in flight.
+    pub fn requests(&self) -> usize {
+        self.requests.load(Relaxed)
     }
 }
 
@@ -153,6 +173,7 @@ pub async fn drain_with_timeout(
                 ms = elapsed.as_millis(),
                 timeout_secs = timeout.as_secs(),
                 in_flight = in_flight.load(),
+                requests = in_flight.requests(),
                 "drain timeout exceeded, exiting with in-flight requests still pending",
             );
             DrainOutcome::TimedOut(elapsed)
@@ -259,6 +280,12 @@ mod tests {
         let in_flight = Arc::new(InFlight::new());
         let _guard = InFlightGuard::new(in_flight.clone());
         assert_eq!(in_flight.load(), 1, "one live guard → in-flight count 1");
+        // And three requests in flight on it, one of which has ended.
+        for _ in 0..3 {
+            in_flight.request_begins();
+        }
+        in_flight.request_ends();
+        assert_eq!(in_flight.requests(), 2);
 
         let outcome = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -290,6 +317,10 @@ mod tests {
         assert!(
             logs.contains("in_flight=1"),
             "the drain-timeout warn must report the non-zero in-flight count; captured logs:\n{logs}",
+        );
+        assert!(
+            logs.contains("requests=2"),
+            "and how many requests were in flight; captured logs:\n{logs}",
         );
     }
     }

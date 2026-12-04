@@ -32,9 +32,16 @@
 //!
 //! ## What a hostile host can and cannot do
 //!
-//! A connection holds at most one record being read ([`MAX_RECORD`]);
-//! once a record is read whole it is let go, and the reply, for a READ
-//! about [`MAX_DATA`], is held, once, until the peer takes it. While a
+//! A connection holds at most one record being read, or read whole and
+//! waiting to be executed ([`MAX_RECORD`]). Its requests in flight, one
+//! for a connection whose peer has proven nothing and up to
+//! `rpc::connections::MOST_IN_FLIGHT` for a proven one, each hold their
+//! record while they are executed; then the record is let go, and the
+//! reply, for a READ about [`MAX_DATA`], is held, once, until the peer
+//! takes it, or until its socket has taken no more of it for 30 seconds,
+//! which closes the connection (`rpc::connections::REPLY_STALL` says
+//! what a socket's taking is). No request is in flight without a permit,
+//! of which there are as many as the budget below counts. While a
 //! READ, a WRITE or a SYMLINK executes, its data is held once and not
 //! copied (`rpc::server`'s tests
 //! `what_one_executing_request_holds_at_most` and
@@ -43,12 +50,14 @@
 //! over [`MAX_NAME`] is read past and never kept. The memory budget
 //! counts a request in flight at that
 //! (`rpc::connections::REQUEST_MEMORY`), and a connection at its one
-//! request and the record it reads (`CONNECTION_MEMORY`). That is what
-//! the server holds for a connection, not what the kernel does: "What
-//! the budget does not count", below. A connection told to close ends
-//! at once, but one executing a request, which finishes it first; the
-//! reply of one that succeeded is still written, abandoned only when the
-//! peer does not take it within five seconds of the close
+//! request, the record it reads and the requests it remembers so as not
+//! to execute a retransmission again (`rpc::duplicates`), which is
+//! `CONNECTION_MEMORY`. That is what the server holds for a connection,
+//! not what the kernel does: "What the budget does not count", below. A
+//! connection told to close ends
+//! at once, but one with requests being executed, which finishes them
+//! first; the reply of each that succeeded is still written, abandoned
+//! only when the peer does not take it within five seconds of the close
 //! (`crate::rpc::connections`). So:
 //!
 //! - **Unproven connections** (whose peer has made no NFS call answered
@@ -71,8 +80,8 @@
 //!   requests. At 1024 descriptors and plenty of memory that is 77
 //!   connections and 77 shared requests (a quarter of the descriptors
 //!   being the files kept open, `fsal::local::open_files_for`); in a pod
-//!   limited to 512 MiB, 67 and 67; in the deployment's pod (2 GiB,
-//!   1,048,576 descriptors), 286 and 286, what the memory allows. An export
+//!   limited to 512 MiB, 62 and 62; in the deployment's pod (2 GiB,
+//!   1,048,576 descriptors), 264 and 264, what the memory allows. An export
 //!   added at run time lowers the connections by what its descriptors
 //!   take (`crate::startup::ConnectionPlan`). At the budget a
 //!   newcomer takes the place of the oldest unproven connection of any
@@ -90,11 +99,28 @@
 //! (any host that reaches MOUNT and NFS can: MNT checks no client address
 //! here, and a GETATTR of the root it returns proves the connection) can
 //! take every place in the budget and so keep new clients out, holding up
-//! to `CONNECTION_MEMORY` in each. A host that proves nothing cannot: at the
-//! budget its connections make room for newcomers. Neither can take
-//! descriptors from the backend nor cut off clients already connected. A
-//! limit per address, or lists of clients, would stop the first; neither
-//! is here.
+//! to `CONNECTION_MEMORY` in each, and can hold every shared permit for
+//! as long as it likes, with requests it sends and replies it takes
+//! slowly: `REPLY_STALL` closes a connection whose socket takes nothing
+//! more of a reply for 30 seconds, not one that takes little, and each
+//! such connection holds up to `MOST_IN_FLIGHT` less one of them. The
+//! other connections are then served one request at a time, each with
+//! the permit of its own, as all were before requests of a connection
+//! were served at once, and no worse. Measured (2026-12-04, Linux 6.8,
+//! 17 shared permits, all held by three connections that took their
+//! READ replies at 8 KiB/s): a client on one connection did 7,697 reads
+//! of 4 KiB a second at a queue depth of 32, where alone it did 78,787
+//! and before this change 4,067 to 8,185. A host that proves nothing
+//! cannot: at the budget its connections make room for newcomers, and
+//! it has no shared permit. Neither can take descriptors from the
+//! backend nor cut off clients already connected. A limit per address,
+//! or lists of clients, would stop the first, and a limit on what one
+//! connection may take of the shared permits the second; none is here.
+//! And a host with as many connections as the budget, writing on all of
+//! them at once, can fill a pod's memory through what the kernel holds
+//! in their sockets, which the budget does not count, and have the
+//! kernel kill the server: measured, in "What the budget does not
+//! count", below.
 //!
 //! A request executing in the backend keeps its connection's place until
 //! the backend returns. READDIR and READDIRPLUS, whatever count they ask
@@ -177,6 +203,37 @@
 //!   are more than the memory (`crate::startup::Budget::sockets`,
 //!   `sockets_warning`). The budget stays as it was worked out:
 //!   `[server] max_connections` is what lowers it.
+//!
+//!   Measured (2026-12-05, Linux 6.8 and 7.0, a pod limited to 512 MiB,
+//!   one Linux client on the server's machine with as many connections
+//!   as the server takes, on every one of them more WRITEs of 1 MiB
+//!   outstanding than it may have in flight, 30 seconds a run):
+//!   - with `[server] max_connections = 48`, and as many shared
+//!     requests, the server held in five runs of five on each kernel,
+//!     at 204 to 241 MiB of its own (`anon`) and 125 to 238 MiB in
+//!     socket buffers (`sock`), the page cache giving way to both;
+//!   - with 56 the kernel killed it, in three runs of four on 6.8 and
+//!     three of three on 7.0, at 210 to 261 MiB of its own and 186 to
+//!     295 MiB in socket buffers. The 62 connections the budget works
+//!     out for that pod are past that, and the one run made at them,
+//!     on 6.8, was killed as well;
+//!   - READs of 1 MiB the same way killed nothing: at 62, five runs of
+//!     five on each kernel, 158 to 190 MiB of its own and 10 MiB at the
+//!     most in socket buffers;
+//!   - the server as it was before requests of a connection were served
+//!     at once, at the 60 connections it worked out for that pod, held
+//!     under the same WRITEs in six runs of six: 90 to 105 MiB of its
+//!     own, 104 to 261 MiB in socket buffers. The buffers are no more
+//!     now than they were. What is new is the server's own part, which
+//!     with a request in flight for every permit comes to the half of
+//!     the memory the budget gives it, and at times a little over
+//!     (thread stacks and the allocator's own are in `anon` and not in
+//!     the count).
+//!
+//!   So a pod sized near its budget does not survive clients that all
+//!   write at once, and what is set against that is
+//!   `[server] max_connections`: `arcticwolf.example.toml` says how to
+//!   choose it.
 //!
 //!   Why no size is set all the same: a buffer given a size is tuned no
 //!   more, and the window a connection offers is clamped to it

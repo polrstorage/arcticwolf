@@ -112,6 +112,54 @@ impl DirSink for Watched {
 /// What to change in what the backend says of its filesystem.
 type StatsAs = Box<dyn Fn(&mut FsStats) + Send>;
 
+/// The calls of an operation a test holds at the door
+/// ([`FaultyBackend::hold`]): each waits there, before it reaches the
+/// backend, until the test lets it go.
+#[derive(Clone)]
+pub struct Held {
+    arrived: std::sync::Arc<tokio::sync::watch::Sender<usize>>,
+    go: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Held {
+    fn new() -> Self {
+        Self {
+            arrived: std::sync::Arc::new(tokio::sync::watch::Sender::new(0)),
+            go: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+        }
+    }
+
+    /// Waits until `count` calls in all have come to the door.
+    pub async fn arrived(&self, count: usize) {
+        let mut arrived = self.arrived.subscribe();
+        let _ = arrived.wait_for(|arrived| *arrived >= count).await;
+    }
+
+    /// How many calls have come to the door so far.
+    pub fn arrived_now(&self) -> usize {
+        *self.arrived.borrow()
+    }
+
+    /// Lets every call go on from now: those waiting, and those to come.
+    pub fn let_all_go(&self) {
+        self.go.close();
+    }
+
+    /// Lets `count` calls go on and no more: those that have waited
+    /// longest, in the order they came to the door.
+    pub fn let_go(&self, count: usize) {
+        self.go.add_permits(count);
+    }
+
+    /// A call comes to the door, and waits there until it is let go.
+    async fn wait(&self) {
+        self.arrived.send_modify(|arrived| *arrived += 1);
+        if let Ok(go) = self.go.acquire().await {
+            go.forget();
+        }
+    }
+}
+
 /// `inner`, with failures on demand.
 pub struct FaultyBackend<B> {
     inner: B,
@@ -119,6 +167,7 @@ pub struct FaultyBackend<B> {
     after: Mutex<Option<After>>,
     as_listed: Mutex<Option<AsListed>>,
     stats_as: Mutex<Option<StatsAs>>,
+    held: Mutex<HashMap<Op, Held>>,
 }
 
 impl<B> FaultyBackend<B> {
@@ -129,6 +178,7 @@ impl<B> FaultyBackend<B> {
             after: Mutex::new(None),
             as_listed: Mutex::new(None),
             stats_as: Mutex::new(None),
+            held: Mutex::new(HashMap::new()),
         }
     }
 
@@ -137,6 +187,26 @@ impl<B> FaultyBackend<B> {
     /// whose limits are not those of the one the test runs on.
     pub fn stats_as(&self, change: impl Fn(&mut FsStats) + Send + 'static) {
         *self.stats_as.lock().unwrap() = Some(Box::new(change));
+    }
+
+    /// From now on every call of `op` waits, before it reaches the
+    /// backend or fails as told, until the test lets it go through what
+    /// this returns: to have requests in the backend at once, and to see
+    /// how many are.
+    pub fn hold(&self, op: Op) -> Held {
+        let held = Held::new();
+        self.held.lock().unwrap().insert(op, held.clone());
+        held
+    }
+
+    /// A call of `op` begins: it waits while the test holds `op`, then
+    /// fails if `op` was told to.
+    async fn enter(&self, op: Op) -> Result<()> {
+        let held = self.held.lock().unwrap().get(&op).cloned();
+        if let Some(held) = held {
+            held.wait().await;
+        }
+        self.check(op)
     }
 
     /// From now on, do `then` with each entry of a listing (READDIR) once
@@ -235,14 +305,14 @@ impl<B> FaultyBackend<B> {
 #[async_trait]
 impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     async fn lookup(&self, dir_handle: &FileHandle, name: &LookupName) -> Result<FileHandle> {
-        self.check(Op::Lookup)?;
+        self.enter(Op::Lookup).await?;
         let answer = self.inner.lookup(dir_handle, name).await;
         self.done(Op::Lookup);
         answer
     }
 
     async fn getattr(&self, handle: &FileHandle) -> Result<FileAttributes> {
-        self.check(Op::Getattr)?;
+        self.enter(Op::Getattr).await?;
         let answer = self.inner.getattr(handle).await;
         self.done(Op::Getattr);
         answer
@@ -254,7 +324,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         range: ReadRange,
         into: Vec<u8>,
     ) -> Result<(Vec<u8>, FileAttributes)> {
-        self.check(Op::Read)?;
+        self.enter(Op::Read).await?;
         self.inner.read(handle, range, into).await
     }
 
@@ -264,7 +334,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         from: DirCookie,
         sink: Box<dyn DirSink>,
     ) -> Result<Listing> {
-        self.check(Op::Readdir)?;
+        self.enter(Op::Readdir).await?;
         let Some(then) = self.as_listed.lock().unwrap().take() else {
             return self.inner.readdir(dir_handle, from, sink).await;
         };
@@ -277,12 +347,12 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     }
 
     async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written> {
-        self.check(Op::Write)?;
+        self.enter(Op::Write).await?;
         self.inner.write(handle, at).await
     }
 
     async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>> {
-        self.check(Op::Setattr)?;
+        self.enter(Op::Setattr).await?;
         self.inner.setattr(handle, attrs).await
     }
 
@@ -293,7 +363,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         mode: u32,
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
-        self.check(Op::Create)?;
+        self.enter(Op::Create).await?;
         self.inner.create(dir_handle, name, mode, made_as).await
     }
 
@@ -304,14 +374,14 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         made_as: &Caller,
         verifier: [u8; 8],
     ) -> Result<Durable<FileHandle>> {
-        self.check(Op::CreateExclusive)?;
+        self.enter(Op::CreateExclusive).await?;
         self.inner
             .create_exclusive(dir_handle, name, made_as, verifier)
             .await
     }
 
     async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
-        self.check(Op::Remove)?;
+        self.enter(Op::Remove).await?;
         self.inner.remove(dir_handle, name).await
     }
 
@@ -322,12 +392,12 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         mode: u32,
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
-        self.check(Op::Mkdir)?;
+        self.enter(Op::Mkdir).await?;
         self.inner.mkdir(dir_handle, name, mode, made_as).await
     }
 
     async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
-        self.check(Op::Rmdir)?;
+        self.enter(Op::Rmdir).await?;
         self.inner.rmdir(dir_handle, name).await
     }
 
@@ -338,7 +408,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         to_dir_handle: &FileHandle,
         to_name: &EntryName,
     ) -> Result<Durable<()>> {
-        self.check(Op::Rename)?;
+        self.enter(Op::Rename).await?;
         self.inner
             .rename(from_dir_handle, from_name, to_dir_handle, to_name)
             .await
@@ -351,12 +421,12 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         target: &str,
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
-        self.check(Op::Symlink)?;
+        self.enter(Op::Symlink).await?;
         self.inner.symlink(dir_handle, name, target, made_as).await
     }
 
     async fn readlink(&self, handle: &FileHandle) -> Result<String> {
-        self.check(Op::Readlink)?;
+        self.enter(Op::Readlink).await?;
         self.inner.readlink(handle).await
     }
 
@@ -366,7 +436,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         dir_handle: &FileHandle,
         name: &EntryName,
     ) -> Result<Durable<FileHandle>> {
-        self.check(Op::Link)?;
+        self.enter(Op::Link).await?;
         self.inner.link(file_handle, dir_handle, name).await
     }
 
@@ -376,7 +446,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         offset: u64,
         count: u32,
     ) -> Result<Durable<Verifier>> {
-        self.check(Op::Commit)?;
+        self.enter(Op::Commit).await?;
         self.inner.commit(handle, offset, count).await
     }
 
@@ -389,14 +459,14 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         rdev: (u32, u32),
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
-        self.check(Op::Mknod)?;
+        self.enter(Op::Mknod).await?;
         self.inner
             .mknod(dir_handle, name, file_type, mode, rdev, made_as)
             .await
     }
 
     async fn fs_stats(&self, handle: &FileHandle) -> Result<FsStats> {
-        self.check(Op::FsStats)?;
+        self.enter(Op::FsStats).await?;
         let mut stats = self.inner.fs_stats(handle).await?;
         if let Some(change) = self.stats_as.lock().unwrap().as_ref() {
             change(&mut stats);

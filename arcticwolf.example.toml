@@ -21,10 +21,12 @@ mount_port = 0
 #   is closed.
 # All listeners together hold at most max_connections connections, each of
 # which may always have one request in flight, and have at most
-# max_shared_requests requests in flight beyond those, whichever
-# connections they are of. Without them the server works the numbers out
-# at startup and prints them with their arithmetic: as many shared
-# requests as connections, and for the connections the smaller of
+# max_shared_requests requests in flight beyond those: a connection whose
+# client has made an NFS call answered OK may have up to 16 in flight at
+# once, all but its own taken from the shared ones. Without them the
+# server works the numbers out at startup and prints them with their
+# arithmetic: as many shared requests as connections, and for the
+# connections the smaller of
 #   (descriptor limit - descriptors open at startup - files kept open -
 #   8 kept aside - 40 for 8 spare connections) / (5 descriptors a
 #   connection + 4 a shared request), the files kept open (what READ,
@@ -34,21 +36,22 @@ mount_port = 0
 # soft one used, when it cannot be), and
 #   the memory the process may use (its own cgroup's limit, else the
 #   machine's; a lower limit on a cgroup above it is not seen) / 2,
-#   less 18939904 bytes for the 8 spare connections, /
-#   (2367488 bytes a connection + 1314816 a shared request). A request is
+#   less 21299200 bytes for the 8 spare connections, /
+#   (2662400 bytes a connection + 1314816 a shared request). A request is
 #   counted at the most it can make the server hold: 1 MiB + 4 KiB and
-#   256 KiB; a connection at its one request and 1 MiB + 4 KiB for the
-#   request it is reading. What the kernel keeps in a connection's socket
-#   buffers is not counted, and nothing here bounds it: the server sets
-#   them no size, and the kernel sizes them by the traffic (megabytes for
-#   a busy connection, up to the maxima of net.ipv4.tcp_rmem and
-#   tcp_wmem) and charges them to the same cgroup. Leave room for them
-#   in a pod's memory limit: startup prints, after the budget, what they
-#   could come to at it ("Socket buffers:"), and warns when that and
-#   what the server counts for itself are more than the memory
-#   (src/limits.rs, "What the budget does not count").
+#   256 KiB; a connection at its one request, 1 MiB + 4 KiB for the
+#   request it is reading, and 288 KiB for the requests it remembers so
+#   as not to execute a retransmission again. What the kernel keeps in a
+#   connection's socket buffers is not counted, and nothing here bounds
+#   it: the server sets them no size, and the kernel sizes them by the
+#   traffic (megabytes for a busy connection, up to the maxima of
+#   net.ipv4.tcp_rmem and tcp_wmem) and charges them to the same cgroup.
+#   Leave room for them in a pod's memory limit: startup prints, after
+#   the budget, what they could come to at it ("Socket buffers:"), and
+#   warns when that and what the server counts for itself are more than
+#   the memory (src/limits.rs, "What the budget does not count").
 # At 1024 descriptors with plenty of memory that is 77 connections and 77
-# shared requests; in a pod limited to 512 MiB, 67 and 67. An export added
+# shared requests; in a pod limited to 512 MiB, 62 and 62. An export added
 # at run time (the admin "exports add") holds two descriptors and lowers
 # the connections to what the descriptors then allow; it is refused only
 # when that would leave fewer than the connections open. max_connections
@@ -57,7 +60,36 @@ mount_port = 0
 # than the memory allows. max_shared_requests replaces the number of
 # shared requests, and the connections are worked out beside it; with 0
 # every connection is served one request at a time (140 connections at
-# 1024 descriptors, 105 in that pod).
+# 1024 descriptors, 92 in that pod).
+# Choosing max_connections for a pod with little memory. The budget is of
+# the server's own memory, half of what the pod has, and with every
+# request it permits in flight the server holds that half. The socket
+# buffers come beside it, and clients that all write at once fill them.
+# Measured (2026-12-05, a pod limited to 512 MiB, one Linux client on
+# the server's machine with as many connections as the server takes,
+# each with more WRITEs of 1 MiB outstanding than it may have in flight,
+# runs of 30 s, on Linux 6.8 and on 7.0): with max_connections = 48 the
+# server held in five runs of five on each, at up to 241 MiB of its own
+# and 238 MiB in socket buffers, about 5 MiB a connection of each; with
+# 56 the kernel killed it (three runs of four on 6.8, three of three on
+# 7.0), and the 62 worked out for that pod are past that. READs of 1 MiB
+# the same way killed nothing. Two ways to a number for another pod:
+#   - by arithmetic, every socket at the most the kernel lets its
+#     buffers grow to: the pod's limit is to hold what the server counts
+#     for itself and (max_connections + 8) x (the last numbers of
+#     net.ipv4.tcp_rmem and tcp_wmem: unless set, 6 MiB and 4 MiB on
+#     Linux 6.8, 32 MiB and 4 MiB on 7.0). Startup prints both sums and
+#     warns while they pass the memory. That is 29 connections in
+#     512 MiB on 6.8 and 5 on 7.0; in the 2 GiB of
+#     deploy/k8s/deployment.yaml, 141 and 43, where 264 are worked out.
+#   - by what was measured: 10.7 MiB of the pod's limit for each
+#     connection (512 MiB / 48), 192 connections in 2 GiB. It is what
+#     that load came to and no bound: one that fills the buffers further
+#     (peers slow to take large replies, beside the writers) is not in
+#     it. The 2 GiB pod itself held at its 264 under the same WRITEs,
+#     three runs of three on 6.8 (1064 MiB of its own, 637 MiB in socket
+#     buffers), with the client on the server's machine, whose own limit
+#     on TCP memory (net.ipv4.tcp_mem) both then share: not a clearance.
 #   max_connections = 60
 #   max_shared_requests = 0
 # At the limit a new connection takes the place of the oldest one whose

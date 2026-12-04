@@ -149,8 +149,8 @@ pub struct ServerMetrics {
     pub connections_closed_for_budget_total: AtomicU64,
     /// Connections closed after the idle timeout without a whole request.
     pub connections_idle_closed_total: AtomicU64,
-    /// Connections closed because the peer did not take a reply within
-    /// the idle timeout.
+    /// Connections closed because they took no more of a reply for
+    /// `rpc::connections::REPLY_STALL`: closed for a stalled reply.
     pub connections_write_timeout_total: AtomicU64,
     /// Connections that ended on an I/O error, a record cut short among
     /// them.
