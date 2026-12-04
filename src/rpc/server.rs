@@ -7,6 +7,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -163,32 +164,151 @@ impl RpcServer {
     }
 }
 
-/// Handle a single connection
+/// How many requests of one connection are in flight: read whole, and
+/// their reply not yet written or dropped. The connection's reader reads
+/// the next record only while they are fewer than it may have at once.
+#[derive(Debug)]
+struct Requests(Arc<watch::Sender<usize>>);
+
+/// One request in flight, from its record read whole until its reply is
+/// written or dropped: it goes with the request and then with the reply,
+/// and counts for as long as either is there.
+#[derive(Debug)]
+struct Running(Arc<watch::Sender<usize>>);
+
+impl Requests {
+    fn new() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+
+    /// Counts one more request in flight, until the [`Running`] is
+    /// dropped.
+    fn begin(&self) -> Running {
+        self.0.send_modify(|running| *running += 1);
+        Running(Arc::clone(&self.0))
+    }
+
+    /// Waits until fewer than `most` are in flight.
+    async fn fewer_than(&self, most: usize) {
+        // The sender is this value's own: the wait cannot fail for want
+        // of one.
+        let _ = self.0.subscribe().wait_for(|running| *running < most).await;
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|running| *running = running.saturating_sub(1));
+    }
+}
+
+/// A reply on its way to its connection's writer.
+struct Reply {
+    bytes: BytesMut,
+    /// Whether its request succeeded (`Connection::answered`): it may have
+    /// changed something a retransmission would then be answered
+    /// differently for, so the reply is kept being written for a while
+    /// when the connection is told to close.
+    succeeded: bool,
+    /// Its request, in flight until this reply is written or dropped.
+    _running: Running,
+}
+
+/// The most requests of one connection in flight at once: one. The next
+/// record is not read before the last reply is written, so a peer that
+/// takes no replies sends nothing more that is read.
+const MOST_IN_FLIGHT: usize = 1;
+
+/// Handle a single connection: a reader, which takes its requests off
+/// the socket and has them executed ([`read_requests`]), and one writer,
+/// the only one to write to the socket, which sends each reply whole
+/// ([`write_replies`]). It ends when both have: the reader reads no more,
+/// and every reply made has been written or dropped.
+///
+/// NFSv4: the writer is where the server's own calls to a client (the
+/// callbacks of a 4.0 client, the backchannel of a 4.1 session) would be
+/// queued with the replies, each a record of its own; the reader then
+/// has to tell a reply to such a call from a call.
 async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
-    mut socket: S,
+    socket: S,
     registry: Registry,
     filesystem: Arc<dyn NfsBackend>,
     allowed_programs: &[u32],
     metrics: Arc<Metrics>,
     connection: Connection,
 ) -> Result<()> {
+    let (reader, writer) = tokio::io::split(socket);
+    // Cancelled when the connection is told to close, and by its own
+    // writer once a reply could not be written whole: the reader then
+    // reads no more.
+    let close = connection.close.child_token();
+    let serving = Serving {
+        registry: &registry,
+        filesystem: filesystem.as_ref(),
+        allowed_programs,
+        metrics: &metrics,
+        connection: &connection,
+        close: &close,
+    };
+    // The sending end goes with the reader: the writer ends once the
+    // reader has, and every reply has come to it.
+    let (replies, to_write) = mpsc::channel(MOST_IN_FLIGHT);
+    let reading = read_requests(reader, &serving, replies);
+    let writing = write_replies(writer, to_write, &serving);
+    let (read, written) = tokio::join!(reading, writing);
+    read.and(written)
+}
+
+/// What a connection's reader and its writer share.
+struct Serving<'a> {
+    registry: &'a Registry,
+    filesystem: &'a dyn NfsBackend,
+    allowed_programs: &'a [u32],
+    metrics: &'a Metrics,
+    connection: &'a Connection,
+    /// Cancelled when the connection is to read no more
+    /// ([`handle_connection`]).
+    close: &'a CancellationToken,
+}
+
+/// A connection's reader: takes records off `socket` one at a time,
+/// executes each request and hands its reply to the writer through
+/// `replies`. It ends when the peer has closed, when the connection is
+/// told to close or has been idle too long, or with the error that made
+/// a record none.
+async fn read_requests<R: AsyncRead + Unpin>(
+    mut socket: R,
+    serving: &Serving<'_>,
+    replies: mpsc::Sender<Reply>,
+) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
+    let (connection, close) = (serving.connection, serving.close);
     let mut buffer = BytesMut::with_capacity(RECORD_BUFFER);
     let idle = connection.idle_timeout;
-    let counters = &metrics.server;
+    let counters = &serving.metrics.server;
+    let requests = Requests::new();
 
     loop {
+        // The reply is written whole before the next request is read: a
+        // peer that takes no replies sends nothing more that is read. A
+        // connection told to close meanwhile reads no more; the writer
+        // sees to its reply.
+        tokio::select! {
+            biased;
+            () = requests.fewer_than(MOST_IN_FLIGHT) => {}
+            () = close.cancelled() => {
+                debug!("Closing the connection, as asked");
+                break;
+            }
+        }
+
         // The next record, whole, of `record::MIN_RECORD` to
         // `limits::MAX_RECORD` bytes (any other is an error, which closes
         // the connection). None whole within `idle` closes it, as does
-        // `connection.close`, heeded until a record is whole
+        // `close`, heeded until a record is whole
         // (`record::read_record`).
-        match timeout(
-            idle,
-            record::read_record(&mut socket, &mut buffer, &connection.close),
-        )
-        .await
-        {
+        match timeout(idle, record::read_record(&mut socket, &mut buffer, close)).await {
             Ok(Ok(Next::Record)) => {}
             Ok(Ok(Next::PeerClosed)) => {
                 debug!("Connection closed by peer");
@@ -217,112 +337,31 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
 
-        // One request: answered, and the answer sent.
-        {
-            // The record, to be shared and not copied: a WRITE's data goes
-            // from it to the call that writes it.
-            let buffer = std::mem::take(&mut buffer).freeze();
-            debug!("Complete RPC message received ({} bytes)", buffer.len());
-
-            let response = match handle_rpc_message(
-                &buffer,
-                &registry,
-                filesystem.as_ref(),
-                allowed_programs,
-                &metrics,
-            )
-            .await
-            {
-                Ok(response) => response,
-                Err(e) => {
-                    debug!("Failed to handle RPC message: {}", e);
-
-                    // The xid, for a proper error response: a record holds
-                    // at least `record::MIN_RECORD` bytes, so it is there.
-                    let xid = buffer.first_chunk().copied().map_or(0, u32::from_be_bytes);
-                    // Send PROG_UNAVAIL error response
-                    match RpcMessage::create_prog_unavail_reply(xid) {
-                        Ok(error_response) => {
-                            debug!("Sending PROG_UNAVAIL error response for xid={}", xid);
-                            error_response
-                        }
-                        Err(serialize_err) => {
-                            error!("Failed to create error response: {}", serialize_err);
-                            continue; // Skip this message and wait for next one
-                        }
-                    }
-                }
-            };
-
+        // One request: answered, and the answer handed to the writer.
+        let running = requests.begin();
+        // The record, to be shared and not copied: a WRITE's data goes
+        // from it to the call that writes it.
+        let record = std::mem::take(&mut buffer).freeze();
+        debug!("Complete RPC message received ({} bytes)", record.len());
+        if let Some(bytes) = answer(&record, serving).await {
             // A peer that proved it may use the server is no longer
             // counted or closed for the limit (`connections`). The same
             // test says whether this request may have changed something
             // a retransmission would then be answered differently for: a
             // reply to keep writing for a while when told to close.
-            let succeeded = connection.answered(&buffer, &response);
+            let succeeded = connection.answered(&record, &bytes);
             // The request is done with: its record, which may be as long
             // as the longest, is not held while the reply is.
-            drop(buffer);
-
-            // The record mark and the reply, in one write (`writev`), and
-            // no second copy of the reply beside it.
-            // The last-fragment bit, and the length below it: a reply is
-            // far shorter than 2^31 bytes, so adding is setting the bit.
-            let mark = 0x8000_0000u32
-                .wrapping_add(response.len() as u32)
-                .to_be_bytes();
-            let mut record = (&mark[..]).chain(&response[..]);
-
-            // The reply is written whole before the next request is read:
-            // a peer that takes no replies sends nothing more that is
-            // read. The reply of a request that succeeded is written even
-            // when the connection is told to close meanwhile: only a write
-            // the peer has not taken within `CLOSE_GRACE` of the close
-            // loses to it. Any other reply loses to the close at once
-            // (`connections`, "Closing"). A reply the peer has not taken
-            // all of within `idle` is not being delivered either: both
-            // close the connection.
-            let write = timeout(idle, async {
-                socket.write_all_buf(&mut record).await?;
-                socket.flush().await
-            });
-            let closing = async {
-                connection.close.cancelled().await;
-                if succeeded {
-                    tokio::time::sleep(connections::CLOSE_GRACE).await;
-                }
+            drop(record);
+            let reply = Reply {
+                bytes,
+                succeeded,
+                _running: running,
             };
-            let written = tokio::select! {
-                biased;
-                written = write => Some(written),
-                () = closing => None,
-            };
-            match written {
-                Some(Ok(Ok(()))) => {}
-                Some(Ok(Err(e))) => {
-                    counters.connection_errors_total.fetch_add(1, Relaxed);
-                    return Err(e.into());
-                }
-                Some(Err(_)) => {
-                    counters
-                        .connections_write_timeout_total
-                        .fetch_add(1, Relaxed);
-                    debug!(
-                        "Closing the connection: a reply not taken within {:?}",
-                        idle
-                    );
-                    break;
-                }
-                None => {
-                    debug!(
-                        "Closing the connection, as asked: its reply not taken within {:?}",
-                        connections::CLOSE_GRACE
-                    );
-                    break;
-                }
+            // The writer takes replies for as long as the reader lives.
+            if replies.send(reply).await.is_err() {
+                break;
             }
-
-            debug!("Sent response ({} bytes)", response.len());
         }
         // A large record's buffer is not kept while the connection waits
         // for the next one: a fresh one, of the size it starts with, for
@@ -331,6 +370,151 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     Ok(())
+}
+
+/// The reply to the request in `record`; none when not even an error
+/// could be made into one, and the request goes unanswered.
+async fn answer(record: &Bytes, serving: &Serving<'_>) -> Option<BytesMut> {
+    let handled = handle_rpc_message(
+        record,
+        serving.registry,
+        serving.filesystem,
+        serving.allowed_programs,
+        serving.metrics,
+    )
+    .await;
+    match handled {
+        Ok(response) => Some(response),
+        Err(e) => {
+            debug!("Failed to handle RPC message: {}", e);
+
+            // The xid, for a proper error response: a record holds
+            // at least `record::MIN_RECORD` bytes, so it is there.
+            let xid = record.first_chunk().copied().map_or(0, u32::from_be_bytes);
+            // Send PROG_UNAVAIL error response
+            match RpcMessage::create_prog_unavail_reply(xid) {
+                Ok(error_response) => {
+                    debug!("Sending PROG_UNAVAIL error response for xid={}", xid);
+                    Some(error_response)
+                }
+                Err(serialize_err) => {
+                    error!("Failed to create error response: {}", serialize_err);
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Why a reply was not written whole.
+enum Unwritten {
+    Io(std::io::Error),
+    /// The peer did not take all of it in time.
+    NotTaken,
+    /// The connection was told to close, and the reply lost to it.
+    Closed,
+}
+
+/// A connection's writer, the only one to write to `socket`: each reply
+/// that comes through `replies` goes out whole, its record mark and its
+/// bytes in one write (`writev`), and none is begun before the one before
+/// it has ended. nfsd holds a mutex of the transport around the one
+/// `sendmsg` of a reply for the same (net/sunrpc/svcsock.c,
+/// `svc_tcp_sendto`: `xpt_mutex`, v6.12).
+///
+/// Once a reply is not written whole (an error, a peer that did not take
+/// it, a close it lost to), part of it may be on the socket, and nothing
+/// can follow it: the connection is given up (`close`, so that the reader
+/// reads no more) and replies that still come are dropped. It ends when
+/// no reply can come any more, with the error that made it give up.
+async fn write_replies<W: AsyncWrite + Unpin>(
+    mut socket: W,
+    mut replies: mpsc::Receiver<Reply>,
+    serving: &Serving<'_>,
+) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = &serving.metrics.server;
+    let idle = serving.connection.idle_timeout;
+    let mut given_up = None;
+    while let Some(reply) = replies.recv().await {
+        if given_up.is_some() {
+            continue;
+        }
+        let unwritten = match write_reply(&mut socket, &reply, serving).await {
+            Ok(()) => {
+                debug!("Sent response ({} bytes)", reply.bytes.len());
+                continue;
+            }
+            Err(unwritten) => unwritten,
+        };
+        given_up = Some(match unwritten {
+            Unwritten::Io(e) => {
+                counters.connection_errors_total.fetch_add(1, Relaxed);
+                Err(e.into())
+            }
+            Unwritten::NotTaken => {
+                counters
+                    .connections_write_timeout_total
+                    .fetch_add(1, Relaxed);
+                debug!(
+                    "Closing the connection: a reply not taken within {:?}",
+                    idle
+                );
+                Ok(())
+            }
+            Unwritten::Closed => {
+                debug!(
+                    "Closing the connection, as asked: its reply not taken within {:?}",
+                    connections::CLOSE_GRACE
+                );
+                Ok(())
+            }
+        });
+        serving.close.cancel();
+    }
+    given_up.unwrap_or(Ok(()))
+}
+
+/// Writes `reply` to `socket` whole, or says why not.
+///
+/// The reply of a request that succeeded is written even when the
+/// connection is told to close meanwhile: only a write the peer has not
+/// taken within `CLOSE_GRACE` of the close loses to it. Any other reply
+/// loses to the close at once (`connections`, "Closing"). A reply the
+/// peer has not taken all of within the idle timeout is not being
+/// delivered either.
+async fn write_reply<W: AsyncWrite + Unpin>(
+    socket: &mut W,
+    reply: &Reply,
+    serving: &Serving<'_>,
+) -> Result<(), Unwritten> {
+    // The record mark and the reply, in one write (`writev`), and no
+    // second copy of the reply beside it. The last-fragment bit, and the
+    // length below it: a reply is far shorter than 2^31 bytes, so adding
+    // is setting the bit.
+    let mark = 0x8000_0000u32
+        .wrapping_add(reply.bytes.len() as u32)
+        .to_be_bytes();
+    let mut record = (&mark[..]).chain(&reply.bytes[..]);
+    let write = timeout(serving.connection.idle_timeout, async {
+        socket.write_all_buf(&mut record).await?;
+        socket.flush().await
+    });
+    let closing = async {
+        serving.connection.close.cancelled().await;
+        if reply.succeeded {
+            tokio::time::sleep(connections::CLOSE_GRACE).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        written = write => match written {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(Unwritten::Io(e)),
+            Err(_) => Err(Unwritten::NotTaken),
+        },
+        () = closing => Err(Unwritten::Closed),
+    }
 }
 
 /// Handle a complete RPC message.
