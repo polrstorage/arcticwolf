@@ -30,8 +30,9 @@
 //!   whole request since the last reply or the accept.
 //! - **Closing.** A connection told to close (for a limit, or at
 //!   shutdown) closes at once while it waits for a record, is in the
-//!   middle of one, or has one whole but not yet read: nothing it sent
-//!   is executed. A request it has read whole is executed. If it
+//!   middle of one, or has one whole but not yet read or not yet begun
+//!   to be executed: nothing it sent is executed. A request it has begun
+//!   to execute is executed to its end. If it
 //!   succeeded (an NFS call, not NULL, answered NFS3_OK: [`shows_access`]),
 //!   its reply is written: it may have changed something, and with no
 //!   cache of replies a retransmitted REMOVE, RENAME or MKDIR would then
@@ -58,11 +59,16 @@
 //!   reset (`tcp_close`, nfsd's close too). A reply the peer has not taken
 //!   all of within [`IDLE_TIMEOUT`] closes the connection.
 //! - **How many in all.** For this server, unlike nfsd, a connection
-//!   holds a descriptor and up to [`CONNECTION_MEMORY`], and a backend that
-//!   cannot open a descriptor answers every client NFS3ERR_IO. So the
-//!   connections of all listeners together are bounded by
-//!   [`ConnectionBudget`], set at startup (`crate::startup`) from the
-//!   descriptor limit and the memory the process may use. At the budget a
+//!   holds a descriptor and up to [`CONNECTION_MEMORY`], a request in
+//!   flight up to [`REQUEST_MEMORY`] and the descriptors the backend opens
+//!   for it, and a backend that cannot open a descriptor answers every
+//!   client NFS3ERR_IO. So the connections of all listeners together, and
+//!   the requests they have in flight, are bounded by [`ConnectionBudget`],
+//!   set at startup (`crate::startup`) from the descriptor limit and the
+//!   memory the process may use. A request is in flight only with a
+//!   [`Permit`]: each connection has one of its own, which is what its
+//!   place in the budget pays for, and the budget has a number more that
+//!   connections share ([`Permits`]). At the budget a
 //!   newcomer takes the place of the oldest unproven connection, which
 //!   closes at once; it is refused when every open connection is proven,
 //!   or when [`SPARE_CONNECTIONS`] told to close for it are still ending
@@ -93,6 +99,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{Id, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -162,10 +169,15 @@ impl Default for ConnectionLimits {
 /// [`SPARE_CONNECTIONS`] more than the budget are open (the startup
 /// arithmetic keeps descriptors for them). A newcomer is refused when
 /// every open connection is proven, or when that many are still ending.
+///
+/// It also holds the permits connections share for the requests they
+/// have in flight beyond their own one ([`Permits`]).
 #[derive(Debug)]
 pub struct ConnectionBudget {
     max: AtomicUsize,
     open: Mutex<Members>,
+    shared: Arc<Semaphore>,
+    shared_in_all: usize,
 }
 
 /// The connections holding a place, oldest first.
@@ -184,11 +196,14 @@ struct Member {
 /// Connections beyond the budget while those told to close for it end.
 pub const SPARE_CONNECTIONS: usize = 8;
 
-/// What the memory budget counts for one connection, in bytes: four
-/// records of the longest and 256 KiB. That was what a READ of the most
-/// held on the heap while its data was copied on the way to its reply
-/// (4,272,957 bytes, measured). No request's data is held more than once
-/// now. Executing a request of the most, measured:
+/// The most requests of one connection in flight at once: one. The next
+/// record is not read before the last reply is written, so a peer that
+/// takes no replies sends nothing more that is read.
+pub const MOST_IN_FLIGHT: usize = 1;
+
+/// What the memory budget counts for one request in flight, in bytes: a
+/// record of the longest and 256 KiB. No request's data is held more than
+/// once. Executing a request of the most, measured:
 /// - WRITE of the most: the record, which the data is written from
 ///   (`nfs::write`), sent whole or in fragments (`rpc::record` gives a
 ///   record of several fragments its room once): 1,185,941 and 1,190,439
@@ -209,30 +224,28 @@ pub const SPARE_CONNECTIONS: usize = 8;
 /// - a record waiting (1,057,384 bytes), or a reply waiting on its peer
 ///   (1,053,791), one.
 ///
-/// `rpc::server`'s tests `what_one_executing_request_holds_at_most` and
-/// `what_one_connection_holds_at_most` measure each, hold the first four
-/// to one record and 256 KiB, whatever the length is modulo four, and
-/// fail when anything is more than this.
+/// `rpc::server`'s test `what_one_executing_request_holds_at_most`
+/// measures each, holds the first four to one record and 256 KiB,
+/// whatever the length is modulo four, and fails when anything is more.
+/// A request with a name holds no more, which `nfs::entry_names`
+/// measures at the dispatcher: a name of more than `limits::MAX_NAME`
+/// bytes (255, nfsd's bound) is read past and kept nowhere, and refused
+/// NAMETOOLONG, so one of a mebibyte allocates nothing of its size
+/// beside its record (`protocol::v3::filename`).
+pub const REQUEST_MEMORY: usize = crate::limits::MAX_RECORD + 256 * 1024;
+
+/// What the memory budget counts for one connection, in bytes: one
+/// record, being read, and the one request it may always have in flight
+/// ([`REQUEST_MEMORY`]). `rpc::server`'s test
+/// `what_one_connection_holds_at_most` measures a record of the longest
+/// begun and a reply of the most waiting on its peer, and holds each to
+/// one record and 256 KiB.
 ///
-/// It stays four records because it also has to stand for what those
-/// tests do not measure, some of which it does not cover (measured in
-/// review, Linux 6.8):
-/// - the kernel's socket buffers, which are charged to the process's
-///   cgroup and which nothing here sets or counts: about 4 MB a busy
-///   connection in one direction with the default `tcp_rmem` and
-///   `tcp_wmem` (16 connections put 128 MB in the cgroup's `sock`). The
-///   three records beyond the one a request takes are what has covered
-///   them;
-/// - a request with a name, which `nfs::entry_names` measures instead,
-///   at the dispatcher: a name of more than `limits::MAX_NAME` bytes
-///   (255, nfsd's bound) is read past and kept nowhere, and refused
-///   NAMETOOLONG, so one of a mebibyte allocates nothing of its size
-///   beside its record (`protocol::v3::filename`).
-///
-/// To lower it: set and count the socket buffers, then measure
-/// `memory.current` of a limited cgroup with real sockets at the full
-/// budget.
-pub const CONNECTION_MEMORY: usize = 4 * crate::limits::MAX_RECORD + 256 * 1024;
+/// What the kernel holds in the two buffers of the connection's socket
+/// is not in it, and the server sets them no size: `crate::limits`,
+/// "What the budget does not count", says what they can come to, what
+/// the kernel does about it, and why no size is set.
+pub const CONNECTION_MEMORY: usize = crate::limits::MAX_RECORD + REQUEST_MEMORY;
 
 /// What became of a connection that asked for a place.
 enum Admission {
@@ -246,11 +259,38 @@ enum Admission {
 }
 
 impl ConnectionBudget {
+    /// A budget of `max` connections, and as many shared permits as a
+    /// semaphore holds: for tests, which bound what they test.
     pub fn new(max: usize) -> Self {
+        Self::with_shared(max, Semaphore::MAX_PERMITS)
+    }
+
+    /// A budget of `max` connections, each with a permit of its own, and
+    /// `shared` permits more for all of them together
+    /// (`crate::startup::Budget`).
+    pub fn with_shared(max: usize, shared: usize) -> Self {
+        let shared = shared.min(Semaphore::MAX_PERMITS);
         Self {
             max: AtomicUsize::new(max),
             open: Mutex::new(Members::default()),
+            shared: Arc::new(Semaphore::new(shared)),
+            shared_in_all: shared,
         }
+    }
+
+    /// The permits of a new connection: one of its own, and its share in
+    /// those of the budget.
+    pub(crate) fn permits(&self) -> Permits {
+        Permits {
+            own: Arc::new(Semaphore::new(1)),
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// How many shared permits no request holds now, and how many there
+    /// are.
+    pub fn shared_free(&self) -> (usize, usize) {
+        (self.shared.available_permits(), self.shared_in_all)
     }
 
     fn members(&self) -> std::sync::MutexGuard<'_, Members> {
@@ -349,6 +389,53 @@ impl Drop for Slot {
     }
 }
 
+/// The right to have one request in flight: what bounds the requests the
+/// server executes at once, and with them the memory and the descriptors
+/// they hold ([`REQUEST_MEMORY`], `fsal::local::DESCRIPTORS_PER_REQUEST`).
+/// It is held from before the request is executed until its reply is
+/// written or dropped, and given back when dropped.
+///
+/// NFSv4: this is what a 4.1 session's slot table bounds. The server
+/// answers CREATE_SESSION with the `ca_maxrequests` it grants, which
+/// would be a number of these set aside for the session (nfsd grants at
+/// most `NFSD_MAX_SLOTS_PER_SESSION`, 160, fewer when memory is short:
+/// fs/nfsd/state.h, fs/nfsd/nfs4state.c, v6.12), and a slot in use holds
+/// one. A session spans connections, so the permits would then be the
+/// session's and not each connection's.
+#[derive(Debug)]
+pub(crate) struct Permit {
+    _held: OwnedSemaphorePermit,
+}
+
+/// Where a connection's requests get their [`Permit`]s: one of its own,
+/// so that a connection is never served worse than when it had one
+/// request at a time, and those all connections share.
+#[derive(Clone, Debug)]
+pub(crate) struct Permits {
+    own: Arc<Semaphore>,
+    shared: Arc<Semaphore>,
+}
+
+impl Permits {
+    /// A permit for the next request: the connection's own when no
+    /// request of its holds it, else whichever comes first, its own or a
+    /// shared one. Those waiting for a shared one are served in the order
+    /// they began to wait (`tokio::sync::Semaphore` is fair), each for one
+    /// permit: connections that wait take turns. `None` never comes: no
+    /// one closes the semaphores.
+    pub(crate) async fn next(&self) -> Option<Permit> {
+        if let Ok(held) = Arc::clone(&self.own).try_acquire_owned() {
+            return Some(Permit { _held: held });
+        }
+        let held = tokio::select! {
+            biased;
+            held = Arc::clone(&self.own).acquire_owned() => held,
+            held = Arc::clone(&self.shared).acquire_owned() => held,
+        };
+        held.ok().map(|held| Permit { _held: held })
+    }
+}
+
 /// The lines about connections that are logged at most once in
 /// [`REPORT_EVERY`], shared by every connection of a listener.
 #[derive(Debug, Default)]
@@ -386,6 +473,8 @@ pub(crate) struct Connection {
     /// ([`shows_access`]): from then on the limit does not count or close
     /// it.
     pub proven: Arc<AtomicBool>,
+    /// Where its requests get the permit each is in flight with.
+    pub permits: Permits,
 }
 
 impl Connection {
@@ -521,6 +610,7 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
             close: shutdown.child_token(),
             idle_timeout: limits.idle_timeout,
             proven: Arc::new(AtomicBool::new(false)),
+            permits: budget.permits(),
         };
         let (close, proven) = (connection.close.clone(), connection.proven.clone());
         let slot = match budget.admit(&close, &proven) {
@@ -1232,6 +1322,111 @@ pub(crate) mod tests {
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
+    }
+
+    /// Whether `permits` gives its next permit without waiting: at once,
+    /// in paused time, or not while nothing else changes.
+    async fn at_once(permits: &Permits) -> Option<Permit> {
+        tokio::time::timeout(Duration::from_secs(1), permits.next())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// A connection always has the permit of its own, whatever the others
+    /// hold; beyond it, its requests take the permits all connections
+    /// share, and wait when none is free.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_has_a_permit_of_its_own_and_shares_the_rest() {
+        let budget = ConnectionBudget::with_shared(8, 2);
+        let (busy, other) = (budget.permits(), budget.permits());
+        assert_eq!(budget.shared_free(), (2, 2));
+
+        let own = at_once(&busy).await.expect("its own");
+        assert_eq!(
+            budget.shared_free(),
+            (2, 2),
+            "its own is none of the shared"
+        );
+        let first = at_once(&busy).await.expect("a shared one");
+        let second = at_once(&busy).await.expect("the other shared one");
+        assert_eq!(budget.shared_free(), (0, 2));
+        assert!(at_once(&busy).await.is_none(), "none left: it waits");
+
+        // The other connection is served all the same, one request at a
+        // time.
+        let others_own = at_once(&other).await.expect("its own");
+        assert!(at_once(&other).await.is_none(), "one at a time");
+        drop(others_own);
+        let others_own = at_once(&other).await.expect("its own again");
+
+        // A shared permit given back goes to whoever waits; the
+        // connection's own, given back, is taken before a shared one.
+        drop(first);
+        assert_eq!(budget.shared_free(), (1, 2));
+        let shared = at_once(&other).await.expect("the shared one given back");
+        assert_eq!(budget.shared_free(), (0, 2));
+        drop(own);
+        let own = at_once(&busy).await.expect("its own, given back");
+        assert_eq!(budget.shared_free(), (0, 2));
+        drop((own, second, shared, others_own));
+        assert_eq!(budget.shared_free(), (2, 2));
+    }
+
+    /// A connection waiting for a permit gets its own as soon as it is
+    /// given back, though no shared one is; and those waiting for a
+    /// shared one get it in the order they began to wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_connection_takes_whichever_permit_comes_first() {
+        let budget = ConnectionBudget::with_shared(8, 1);
+        let (first, second, holder) = (budget.permits(), budget.permits(), budget.permits());
+        let owns = [
+            at_once(&first).await.unwrap(),
+            at_once(&second).await.unwrap(),
+        ];
+        let held = [
+            at_once(&holder).await.unwrap(),
+            at_once(&holder).await.unwrap(),
+        ];
+        assert_eq!(budget.shared_free(), (0, 1));
+        let waiting = |permits: Permits| tokio::spawn(async move { permits.next().await });
+        let (mut first_waits, mut second_waits) = (waiting(first), waiting(second));
+        settle().await;
+        assert!(!first_waits.is_finished() && !second_waits.is_finished());
+
+        // The second's own comes back: it waits no longer, and the shared
+        // permit stays taken.
+        let [first_own, second_own] = owns;
+        drop(second_own);
+        let got = tokio::time::timeout(Duration::from_secs(1), &mut second_waits).await;
+        assert!(got.expect("its own").unwrap().is_some());
+        assert!(!first_waits.is_finished());
+        assert_eq!(budget.shared_free(), (0, 1));
+
+        // The shared one comes back: to the first, which has waited for
+        // it longer than a third connection that came to wait after it.
+        let third = budget.permits();
+        let third_own = at_once(&third).await.unwrap();
+        let mut third_waits = waiting(third);
+        settle().await;
+        drop(held);
+        let got = tokio::time::timeout(Duration::from_secs(1), &mut first_waits).await;
+        let shared = got.expect("the shared one").unwrap();
+        assert!(shared.is_some());
+        settle().await;
+        assert!(!third_waits.is_finished(), "the third waits its turn");
+        assert_eq!(
+            budget.shared_free(),
+            (0, 1),
+            "the first holds the shared one"
+        );
+        drop(first_own);
+        assert_eq!(budget.shared_free(), (0, 1));
+        drop(shared);
+        let got = tokio::time::timeout(Duration::from_secs(1), &mut third_waits).await;
+        assert!(got.expect("the shared one, in its turn").unwrap().is_some());
+        drop(third_own);
+        assert_eq!(budget.shared_free(), (1, 1));
     }
 
     const LIMITS: ConnectionLimits = ConnectionLimits {

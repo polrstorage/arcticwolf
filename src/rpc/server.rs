@@ -18,7 +18,8 @@ use crate::portmap::Registry;
 use crate::protocol::v3::rpc::{GarbageArgs, RpcMessage, rpc_call_msg};
 use crate::rpc::auth;
 use crate::rpc::connections::{
-    self, Connection, ConnectionBudget, ConnectionLimits, Listener, Listening,
+    self, Connection, ConnectionBudget, ConnectionLimits, Listener, Listening, MOST_IN_FLIGHT,
+    Permit,
 };
 use crate::rpc::record::{self, Next, RecordError};
 use crate::shutdown::InFlight;
@@ -213,12 +214,10 @@ struct Reply {
     succeeded: bool,
     /// Its request, in flight until this reply is written or dropped.
     _running: Running,
+    /// What its request was in flight with, given back with the reply: a
+    /// peer that takes no replies keeps the permits of those it is owed.
+    _permit: Permit,
 }
-
-/// The most requests of one connection in flight at once: one. The next
-/// record is not read before the last reply is written, so a peer that
-/// takes no replies sends nothing more that is read.
-const MOST_IN_FLIGHT: usize = 1;
 
 /// Handle a single connection: a reader, which takes its requests off
 /// the socket and has them executed ([`read_requests`]), and one writer,
@@ -337,12 +336,29 @@ async fn read_requests<R: AsyncRead + Unpin>(
             }
         }
 
-        // One request: answered, and the answer handed to the writer.
-        let running = requests.begin();
         // The record, to be shared and not copied: a WRITE's data goes
         // from it to the call that writes it.
         let record = std::mem::take(&mut buffer).freeze();
         debug!("Complete RPC message received ({} bytes)", record.len());
+
+        // No request is executed without a permit, which bounds what the
+        // server executes at once (`connections::Permit`). The record
+        // waits for it, as it would for the rest of itself: one record,
+        // being read or waiting, is what a connection is counted for. A
+        // connection told to close meanwhile executes nothing more: the
+        // record is dropped, as one not yet whole would be.
+        let permit = tokio::select! {
+            biased;
+            () = close.cancelled() => None,
+            permit = connection.permits.next() => permit,
+        };
+        let Some(permit) = permit else {
+            debug!("Closing the connection, as asked: a request read is not executed");
+            break;
+        };
+
+        // One request: answered, and the answer handed to the writer.
+        let running = requests.begin();
         if let Some(bytes) = answer(&record, serving).await {
             // A peer that proved it may use the server is no longer
             // counted or closed for the limit (`connections`). The same
@@ -357,6 +373,7 @@ async fn read_requests<R: AsyncRead + Unpin>(
                 bytes,
                 succeeded,
                 _running: running,
+                _permit: permit,
             };
             // The writer takes replies for as long as the reader lives.
             if replies.send(reply).await.is_err() {
@@ -1463,8 +1480,9 @@ mod tests {
         /// What one connection makes the server hold at most, measured
         /// over 16 of them: with a record of the longest begun, and with
         /// the reply of a READ of the most waiting on a peer that takes
-        /// none of it. Each is within `CONNECTION_MEMORY`, which the
-        /// memory budget divides by.
+        /// none of it. Each is one record and less than 256 KiB, which
+        /// is what `CONNECTION_MEMORY` counts a record at and a request
+        /// at: a second copy of either fails this.
         fn what_one_connection_holds_at_most(_alone) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1479,7 +1497,8 @@ mod tests {
             use crate::limits::{MAX_DATA, MAX_RECORD};
             use crate::test_allocations::live_bytes;
             const N: usize = 16;
-            let most = crate::rpc::connections::CONNECTION_MEMORY;
+            let most = crate::rpc::connections::REQUEST_MEMORY;
+            assert_eq!(most, MAX_RECORD + 256 * 1024);
             let server = served(ConnectionLimits::default()).await;
 
             let before = live_bytes();
@@ -1539,9 +1558,8 @@ mod tests {
         /// the directory. The client streams what it sends and reads,
         /// so that what is measured is the server's. None is more than one
         /// record and 256 KiB: a copy made of a request's data anywhere on
-        /// its way fails this. `CONNECTION_MEMORY`, which the memory
-        /// budget divides by, is four records, and none is more than that
-        /// either.
+        /// its way fails this. `REQUEST_MEMORY`, which the memory budget
+        /// counts for a request in flight, is no less.
         fn what_one_executing_request_holds_at_most(_alone) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1638,7 +1656,7 @@ mod tests {
             use crate::limits::MAX_DATA;
             use crate::test_allocations::{live_bytes, peak_bytes, peak_reset};
             use std::os::unix::fs::PermissionsExt;
-            let most = crate::rpc::connections::CONNECTION_MEMORY;
+            let most = crate::rpc::connections::REQUEST_MEMORY;
             let server = served(ConnectionLimits::default()).await;
             let export = server._export.path().to_path_buf();
             std::fs::set_permissions(&export, std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -1742,9 +1760,9 @@ mod tests {
             // directory. (Before: a WRITE three times, a READ four, a
             // listing every entry of the directory.) What is beside it:
             // the connection's own buffers, and a reply's few bytes.
-            // `CONNECTION_MEMORY` counts four records all the same, for
-            // what this does not measure (it says what).
-            let once = crate::limits::MAX_RECORD + 256 * 1024;
+            // `REQUEST_MEMORY` counts no more.
+            let once = crate::rpc::connections::REQUEST_MEMORY;
+            assert_eq!(once, crate::limits::MAX_RECORD + 256 * 1024);
             for (name, peak) in &held {
                 assert!(
                     (data..=once).contains(peak),
@@ -2038,8 +2056,9 @@ mod tests {
             let metrics = server.metrics.clone();
             let port = server.local_port().unwrap();
 
-            // A limit that leaves four connections, soft and hard: the
-            // budget raises the soft one to the hard one.
+            // A limit that leaves four connections with no shared
+            // requests, soft and hard: the budget raises the soft one to
+            // the hard one.
             let open = std::fs::read_dir("/proc/self/fd").unwrap().count() - 1;
             let per_connection = 1 + crate::fsal::local::DESCRIPTORS_PER_REQUEST;
             let spare = crate::rpc::connections::SPARE_CONNECTIONS;
@@ -2058,12 +2077,14 @@ mod tests {
             // SAFETY: a valid rlimit, lowering this process's limits (root
             // may raise the hard one again); it runs this test alone.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
-            let budget = crate::startup::connection_budget(None, 0, 0)
-                .unwrap()
-                .0
-                .connections;
-            assert_eq!(budget, 4);
-            let server = server.with_budget(Arc::new(ConnectionBudget::new(budget)));
+            let alone = crate::startup::Configured {
+                connections: None,
+                shared: Some(0),
+            };
+            let budget = crate::startup::connection_budget(alone, 0, 0).unwrap().0;
+            assert_eq!((budget.connections, budget.shared), (4, 0));
+            let budget = ConnectionBudget::with_shared(budget.connections, budget.shared);
+            let server = server.with_budget(Arc::new(budget));
             let shutdown = CancellationToken::new();
             let serving = {
                 let shutdown = shutdown.clone();

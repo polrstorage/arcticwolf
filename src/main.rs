@@ -430,14 +430,19 @@ async fn main() -> Result<()> {
         });
     }
 
-    // How many connections the three listeners may hold together: the
-    // smaller of what the descriptor limit (raised to its hard value)
-    // leaves beside what the backend needs and what the memory the process
-    // may use allows, or `[server] max_connections`; worked out now that
-    // everything startup opens is open (listeners, exports, audit log,
-    // admin socket). Too few stops the server here, saying why.
+    // How many connections the three listeners may hold together, and how
+    // many requests they may have in flight beyond one each: the smaller
+    // of what the descriptor limit (raised to its hard value) leaves
+    // beside what the backend needs and what the memory the process may
+    // use allows, or `[server] max_connections` and
+    // `max_shared_requests`; worked out now that everything startup opens
+    // is open (listeners, exports, audit log, admin socket). Too few
+    // stops the server here, saying why.
     let (budget, warnings) = arcticwolf::startup::connection_budget(
-        config.server.max_connections,
+        arcticwolf::startup::Configured {
+            connections: config.server.max_connections,
+            shared: config.server.max_shared_requests,
+        },
         multi_export.descriptors_to_come(),
         multi_export.open_files(),
     )?;
@@ -445,7 +450,18 @@ async fn main() -> Result<()> {
         eprintln!("Warning: {warning}");
     }
     println!("Connections: {budget}");
-    let connections = Arc::new(rpc::connections::ConnectionBudget::new(budget.connections));
+    // What the kernel may hold in the connections' socket buffers is not
+    // in the budget: said beside it, and warned of when the two together
+    // are more than the memory (`startup::Budget::sockets_warning`).
+    let socket_buffers = arcticwolf::startup::socket_buffers();
+    println!("Socket buffers: {}", budget.sockets(socket_buffers));
+    if let Some(warning) = budget.sockets_warning(socket_buffers) {
+        eprintln!("Warning: {warning}");
+    }
+    let connections = Arc::new(rpc::connections::ConnectionBudget::with_shared(
+        budget.connections,
+        budget.shared,
+    ));
     // An export added at run time holds its descriptors more
     // (`fsal::local::DESCRIPTORS_PER_EXPORT`), one removed as many fewer:
     // the admin commands work the budget out again.

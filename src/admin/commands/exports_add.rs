@@ -155,9 +155,16 @@ mod tests {
         assert_eq!(context.filesystem.list_exports().len(), 2);
     }
 
+    /// No shared requests (`[server] max_shared_requests = 0`): what the
+    /// descriptors allow is then a connection for every five.
+    const ALONE: crate::startup::Configured = crate::startup::Configured {
+        connections: None,
+        shared: Some(0),
+    };
+
     /// The context with a connection plan as `main.rs` sets it: a limit
     /// of 1025 descriptors, 20 open at startup with its one export, and a
-    /// budget of 191 connections.
+    /// budget of 191 connections, with no shared requests.
     fn planned() -> (
         std::sync::Arc<AdminContext>,
         tempfile::TempDir,
@@ -165,7 +172,7 @@ mod tests {
         std::sync::Arc<crate::rpc::connections::ConnectionBudget>,
     ) {
         let (context, tmp, guard) = AdminContext::for_test();
-        let budget = crate::startup::budget_from(Some(1025), 20, None, None).unwrap();
+        let budget = crate::startup::budget_from(Some(1025), 20, None, ALONE).unwrap();
         assert_eq!(budget.connections, 191);
         let connections = std::sync::Arc::new(crate::rpc::connections::ConnectionBudget::new(191));
         let plan = crate::startup::ConnectionPlan::new(budget, 1, connections.clone());
@@ -211,7 +218,7 @@ mod tests {
     #[test]
     fn an_export_refused_gives_the_budget_back() {
         let (context, _tmp, _log_guard) = AdminContext::for_test();
-        let budget = crate::startup::budget_from(Some(1023), 20, None, None).unwrap();
+        let budget = crate::startup::budget_from(Some(1023), 20, None, ALONE).unwrap();
         let connections = std::sync::Arc::new(crate::rpc::connections::ConnectionBudget::new(191));
         let plan = crate::startup::ConnectionPlan::new(budget, 1, connections.clone());
         context.connection_plan.set(plan).unwrap();

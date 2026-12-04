@@ -61,9 +61,15 @@ impl Setup {
     /// The configuration: the export, the key file, everything else as
     /// the defaults have it (the admin socket off).
     fn config(&self) -> PathBuf {
+        self.config_with("")
+    }
+
+    /// [`Self::config`], with the lines `server` more in its `[server]`
+    /// section.
+    fn config_with(&self, server: &str) -> PathBuf {
         let path = self.dir.path().join("config.toml");
         let text = format!(
-            "[server]\nbind_address = \"0.0.0.0\"\nhandle_key_file = \"{}\"\n\n\
+            "[server]\nbind_address = \"0.0.0.0\"\nhandle_key_file = \"{}\"\n{server}\n\
              [[exports]]\nname = \"/data\"\nuid = 1\nbackend = \"local\"\npath = \"{}\"\n\
              handles = \"kernel\"\n\n[logging]\nlevel = \"warn\"\n",
             self.key().display(),
@@ -254,6 +260,38 @@ fn a_server_starts_says_what_it_serves_and_stops_on_sigterm() {
     let (status, stderr) = server.exit();
     assert!(status.success(), "{status:?}\n{stderr}");
     assert!(!stderr.contains("Warning: the handle key file"), "{stderr}");
+}
+
+/// The server holds as many connections, and has as many requests more
+/// in flight among them, as its configuration says, and says so as it
+/// starts: `[server] max_connections` and `max_shared_requests` reach the
+/// budget.
+#[test]
+fn a_server_says_the_connections_and_shared_requests_it_was_configured_for() {
+    let setup = Setup::new().with_key();
+    let config = setup.config_with("max_connections = 5\nmax_shared_requests = 2\n");
+    let server = Server::start(&config);
+    let said = server.until("Connections: ").join("\n");
+    let line = said.lines().last().unwrap();
+    let wanted = "Connections: at most 5 at once, all listeners together, each with one request \
+                  in flight ([server] max_connections), and 2 requests more in flight shared \
+                  among them ([server] max_shared_requests); ";
+    assert!(line.starts_with(wanted), "{line}");
+    // And, beside the budget, what the kernel may hold in the sockets
+    // of those connections, which it does not count.
+    let said = server.until("Socket buffers: ").join("\n");
+    let line = said.lines().last().unwrap();
+    assert!(
+        line.starts_with("Socket buffers: not in that count"),
+        "{line}"
+    );
+    assert!(
+        line.contains("(5 connections + 8 spare) x (") || line.contains("could not be read"),
+        "{line}"
+    );
+    server.terminate();
+    let (status, stderr) = server.exit();
+    assert!(status.success(), "{status:?}\n{stderr}");
 }
 
 /// A server dropped while it runs (as when its test panics) is killed and

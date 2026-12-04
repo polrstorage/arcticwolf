@@ -39,11 +39,13 @@
 //! copied (`rpc::server`'s tests
 //! `what_one_executing_request_holds_at_most` and
 //! `what_one_connection_holds_at_most` measure it: one record and less
-//! than 256 KiB). The memory budget counts more for a connection,
-//! `rpc::connections::CONNECTION_MEMORY`, four records and 256 KiB, for
-//! what those tests do not measure, and that is still no bound on all a
-//! connection can make the server hold: the constant says what is not
-//! covered. A connection told to close ends
+//! than 256 KiB). A request that names an entry holds no more: a name
+//! over [`MAX_NAME`] is read past and never kept. The memory budget
+//! counts a request in flight at that
+//! (`rpc::connections::REQUEST_MEMORY`), and a connection at its one
+//! request and the record it reads (`CONNECTION_MEMORY`). That is what
+//! the server holds for a connection, not what the kernel does: "What
+//! the budget does not count", below. A connection told to close ends
 //! at once, but one executing a request, which finishes it first; the
 //! reply of one that succeeded is still written, abandoned only when the
 //! peer does not take it within five seconds of the close
@@ -53,24 +55,34 @@
 //!   NFS3_OK): at most 64 a listener (`MAX_UNPROVEN_CONNECTIONS`); about
 //!   64 MiB a listener, measured (`what_unproven_connections_hold_is_bounded`).
 //! - **All connections**, proven or not, of all listeners together: at
-//!   most the budget `crate::startup::connection_budget` sets, the smaller
-//!   of what the descriptor limit allows (keeping per connection the four
-//!   descriptors its request can hold in the backend,
-//!   `fsal::local::DESCRIPTORS_PER_REQUEST`) and what half the memory the
-//!   process may use allows at `CONNECTION_MEMORY` each, or
-//!   `[server] max_connections`. At 1024 descriptors and plenty of memory
-//!   that is 140 (a quarter of the descriptors being the files kept open,
-//!   `fsal::local::open_files_for`); in the deployment's pod (2 GiB,
-//!   1,048,576 descriptors), 240, what the memory allows. An export
-//!   added at run time lowers it by what its
-//!   descriptor takes (`crate::startup::ConnectionPlan`). At the budget a
+//!   most the budget `crate::startup::connection_budget` sets, each with
+//!   one request in flight, and as many requests more in flight, shared
+//!   among them (`rpc::connections::Permits`). The connections are the
+//!   smaller of what the descriptor limit allows (keeping the four
+//!   descriptors a request can hold in the backend,
+//!   `fsal::local::DESCRIPTORS_PER_REQUEST`, for each connection's own
+//!   request and for each shared one) and what half the memory the
+//!   process may use allows at `CONNECTION_MEMORY` a connection and
+//!   `REQUEST_MEMORY` a shared request, the eight spare connections
+//!   counted as connections in both (`crate::startup::by_descriptors`,
+//!   `by_memory`), or
+//!   `[server] max_connections`;
+//!   `[server] max_shared_requests` replaces the number of shared
+//!   requests. At 1024 descriptors and plenty of memory that is 77
+//!   connections and 77 shared requests (a quarter of the descriptors
+//!   being the files kept open, `fsal::local::open_files_for`); in a pod
+//!   limited to 512 MiB, 67 and 67; in the deployment's pod (2 GiB,
+//!   1,048,576 descriptors), 286 and 286, what the memory allows. An export
+//!   added at run time lowers the connections by what its descriptors
+//!   take (`crate::startup::ConnectionPlan`). At the budget a
 //!   newcomer takes the place of the oldest unproven connection of any
 //!   listener, which closes at once; it is refused, counted and logged
 //!   when every open connection is proven, or when the spare places are
 //!   taken by connections still finishing a request. The backend never
-//!   runs out of descriptors because of connections, and connections hold
-//!   at most half the memory (unless `max_connections` says more, which
-//!   startup warns of). The memory read is the process's own cgroup's
+//!   runs out of descriptors because of connections, and the server
+//!   holds at most half the memory for them and their requests (unless
+//!   `max_connections` says more, which startup warns of), beside what
+//!   the kernel holds. The memory read is the process's own cgroup's
 //!   limit (and the machine's): a lower limit set on a cgroup above it is
 //!   not seen, and the budget is then too high for it.
 //!
@@ -102,6 +114,85 @@
 //! [`MAX_DIR_REPLY`] bytes and the reply's header
 //! (`crate::nfs::dir_reply`), measured with the rest
 //! (`what_one_executing_request_holds_at_most`).
+//!
+//! ## What the budget does not count
+//!
+//! The budget is of what the server itself holds. What the kernel holds
+//! for it is charged to the same cgroup, so a pod's memory limit counts
+//! both, and is the kernel's to keep within it:
+//!
+//! - **A socket's two buffers.** The server sets them no size, and the
+//!   kernel sizes each by its traffic, up to the maxima of
+//!   `net.ipv4.tcp_rmem` and `tcp_wmem`: unless set, 6 MiB to receive in
+//!   Linux 6.8 and 32 MiB in 7.0, and 4 MiB to send (net/ipv4/tcp.c,
+//!   `tcp_init`). Measured (2026-12-04, Linux 6.8, a pod limited to
+//!   512 MiB): 16 connections receiving WRITEs of 1 MiB had 77.7 MiB in
+//!   them (`sock` in the cgroup's `memory.stat`), 4.9 MiB each, and
+//!   nothing was killed.
+//!
+//!   That is what was measured, not a bound, and the budget has none
+//!   for it. The buffers of the budget's connections, each at its most,
+//!   come to more than a small pod has: some sixty connections in a pod
+//!   of 512 MiB, at 10 MiB each and more. A receive buffer fills only
+//!   while the server does not read its connection (which has all the
+//!   requests in flight it may, or waits for a permit), and a send
+//!   buffer only while the peer is slow to take its replies; a host
+//!   with proven connections can bring about both. What the kernel then
+//!   does for a cgroup short of memory (read at v6.8 and at v7.0, which
+//!   has `mem_cgroup_charge_skmem` as `mem_cgroup_sk_charge` and
+//!   `mem_cgroup_under_socket_pressure` as
+//!   `mem_cgroup_sk_under_memory_pressure`):
+//!   - socket memory is charged to the cgroup as the rest of the pod's
+//!     is (mm/memcontrol.c, `mem_cgroup_charge_skmem`). At the limit, a
+//!     charge made within a call of the server's (a reply being
+//!     written) first reclaims the pod's pages, its page cache before
+//!     all (`try_charge_memcg`: `try_to_free_mem_cgroup_pages`): socket
+//!     memory takes the place of cached pages of files first;
+//!   - data that arrives is charged as it arrives, for the most part in
+//!     the network's soft interrupt, where nothing can be reclaimed: it
+//!     is charged all the same, past the limit (include/net/sock.h,
+//!     `gfp_memcg_charge`: `GFP_ATOMIC`; `try_charge_memcg`: forced for
+//!     `__GFP_HIGH`). So the pod can read above its limit for a time,
+//!     until a charge that can reclaim does;
+//!   - while reclaim in the pod frees little of what it scans, the
+//!     pod's sockets are under memory pressure, a second at a time
+//!     (mm/vmpressure.c, `vmpressure`; include/linux/memcontrol.h,
+//!     `mem_cgroup_under_socket_pressure`; include/net/tcp.h,
+//!     `tcp_under_memory_pressure`). Then neither their windows nor
+//!     their buffers grow (net/ipv4/tcp_input.c, `tcp_grow_window`,
+//!     `tcp_clamp_window`, `tcp_should_expand_sndbuf`), and a
+//!     connection whose receive buffer is more than half full offers
+//!     its peer a window of four segments at the most
+//!     (net/ipv4/tcp_output.c, `__tcp_select_window`:
+//!     `tcp_adjust_rcv_ssthresh`);
+//!   - with nothing left to reclaim, a charge that may wait calls the
+//!     cgroup's OOM killer, whatever it is a charge for
+//!     (`try_charge_memcg`: `mem_cgroup_oom`). The pressure above slows
+//!     what comes in and gives back nothing already held, so socket
+//!     memory can be what fills the pod.
+//!
+//!   Startup says what the buffers could come to at the budget it has
+//!   worked out (the connections that may be open, each at both
+//!   maxima), and warns when that and what the server counts for itself
+//!   are more than the memory (`crate::startup::Budget::sockets`,
+//!   `sockets_warning`). The budget stays as it was worked out:
+//!   `[server] max_connections` is what lowers it.
+//!
+//!   Why no size is set all the same: a buffer given a size is tuned no
+//!   more, and the window a connection offers is clamped to it
+//!   (net/core/sock.c, `__sock_set_rcvbuf`: `SOCK_RCVBUF_LOCK`;
+//!   net/ipv4/tcp_minisocks.c, `tcp_openreq_init_rwin`). Measured
+//!   (2026-12-04, Linux 6.8, one connection, 1 MiB at a queue depth of
+//!   8, 1 ms of delay each way): with both set to 208 KiB, READs fell
+//!   from 1361 to 173 MiB/s and WRITEs from 338 to 99. A size small
+//!   enough to count costs a link with any delay that much, so the
+//!   buffers are left to the kernel and out of the count. nfsd sets
+//!   none for TCP either (only for UDP, net/sunrpc/svcsock.c,
+//!   `svc_udp_init`).
+//! - **Pages of the files** it reads and writes, those written and not
+//!   yet on disk among them: the kernel's cache, which it reclaims and
+//!   writes out. Measured in the same pod: 122 to 131 MiB dirty at the
+//!   most under buffered WRITEs of 1 MiB, and nothing was killed.
 //!
 //! NFSv4: the rule of the bounds test (`tests/test_xdr_bounds.rs`, every
 //! variable-length field bounded by a record) is not enough for an array

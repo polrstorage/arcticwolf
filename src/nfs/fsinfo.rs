@@ -83,8 +83,8 @@ pub async fn handle_fsinfo(
     // `nfsd3_proc_fsinfo`). They matter: a Linux client mounted without
     // rsize/wsize takes them as its transfer sizes (fs/nfs/client.c,
     // `nfs_server_set_fsinfo`), so a smaller rtpref is more READs for the
-    // same bytes. What a connection may hold is budgeted for requests of
-    // the maxima already (`rpc::connections::CONNECTION_MEMORY`).
+    // same bytes. What a request may hold is budgeted for requests of
+    // the maxima already (`rpc::connections::REQUEST_MEMORY`).
     let rtmax = crate::limits::MAX_DATA;
     let rtpref = crate::limits::MAX_DATA;
     let rtmult = 4096; // 4 KB - suggested read multiple
@@ -104,8 +104,8 @@ pub async fn handle_fsinfo(
     // same in two runs made apart). The calls are the fact. The time was
     // 1.15 s with 2,084 and, with 21, 0.53 s in one run and 0.98 s in
     // another: about a second either way. A reply is one buffer of what
-    // the request allows (`crate::nfs::dir_reply`), which a connection's
-    // memory is budgeted for (`rpc::connections::CONNECTION_MEMORY`).
+    // the request allows (`crate::nfs::dir_reply`), which a request's
+    // memory is budgeted for (`rpc::connections::REQUEST_MEMORY`).
     let dtpref = crate::limits::MAX_DIR_REPLY;
     let maxfilesize = crate::limits::MAX_FILE_SIZE;
 

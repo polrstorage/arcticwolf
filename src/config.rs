@@ -49,6 +49,11 @@ pub struct ServerConfig {
     /// [`crate::startup::FEWEST_CONNECTIONS`]; the server refuses to start
     /// with more than its descriptor limit allows.
     pub max_connections: Option<usize>,
+    /// How many requests may be in flight at once beyond the one each
+    /// connection has of its own, all connections together, in place of
+    /// as many as there are connections (`startup::Shared`). `0`: every
+    /// connection is served one request at a time.
+    pub max_shared_requests: Option<usize>,
 }
 
 /// Where the handle key is read from when `handle_key_file` is not given.
@@ -372,6 +377,7 @@ impl Default for ServerConfig {
             mount_port: 0, // 0 = dynamic (OS-assigned)
             handle_key_file: None,
             max_connections: None,
+            max_shared_requests: None,
         }
     }
 }
@@ -1011,8 +1017,8 @@ path = "/srv/data"
     }
 
     /// The example configuration loads and validates as shipped, and
-    /// with its commented `max_connections` line put in effect, which
-    /// sits in `[server]`.
+    /// with its commented `max_connections` line, or its commented
+    /// `max_shared_requests` line, put in effect: both sit in `[server]`.
     #[test]
     fn the_example_configuration_loads() {
         let example = include_str!("../arcticwolf.example.toml");
@@ -1024,6 +1030,12 @@ path = "/srv/data"
         let set = load_from_str(&example.replace(line, "max_connections = 60\n")).unwrap();
         set.validate().unwrap();
         assert_eq!(set.server.max_connections, Some(60));
+        let line = "#   max_shared_requests = 0\n";
+        assert_eq!(example.matches(line).count(), 1);
+        let set = load_from_str(&example.replace(line, "max_shared_requests = 0\n")).unwrap();
+        set.validate().unwrap();
+        assert_eq!(set.server.max_shared_requests, Some(0));
+        assert_eq!(set.server.max_connections, None);
     }
 
     #[test]
@@ -1445,8 +1457,10 @@ path = "/srv/data"
         )
         .unwrap();
         assert_eq!(parsed.server.max_connections, Some(300));
+        assert_eq!(parsed.server.max_shared_requests, None);
         assert!(parsed.validate().is_ok());
         assert_eq!(Config::default().server.max_connections, None);
+        assert_eq!(Config::default().server.max_shared_requests, None);
         let mut few = parsed.clone();
         few.server.max_connections = Some(2);
         let refused = few.validate().unwrap_err().to_string();
