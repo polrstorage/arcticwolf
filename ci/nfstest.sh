@@ -51,14 +51,33 @@ node_ip() {
     -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'
 }
 
+# Where the admin socket of the server under test is, in its pod:
+# render_manifest turns it on there, and server_metric asks through it.
+ADMIN_SOCKET=/tmp/arcticwolf-admin.sock
+
 # Point the deployment at the locally built image instead of pulling
-# from the registry. Rendered to stdout so the checked-in manifest is
-# never modified.
+# from the registry, and turn on the admin socket, which the manifest
+# leaves off, in a directory the image has: cmd_verify reads the
+# server's own counters through it. Rendered to stdout so the checked-in
+# manifest is never modified.
 render_manifest() {
+  if ! grep -q '^    \[logging\]$' "${MANIFEST}"; then
+    echo "render_manifest: no [logging] section in ${MANIFEST} to put [admin] before" >&2
+    return 1
+  fi
   sed -e "s|freezevicente/arcticwolf:latest|${IMAGE}|g" \
       -e '/imagePullPolicy/d' \
       -e "s|image: ${IMAGE}|image: ${IMAGE}\n          imagePullPolicy: Never|g" \
+      -e "s|^    \[logging\]$|    [admin]\n    enabled = true\n    socket_path = \"${ADMIN_SOCKET}\"\n\n    [logging]|" \
       "${MANIFEST}"
+}
+
+# What the server under test says of itself: the value of `server.<name>`
+# among its counters (`arcticwolfctl metrics`), asked in its pod.
+server_metric() {
+  kc exec deploy/arcticwolf -- ./target/release/arcticwolfctl \
+      --socket "${ADMIN_SOCKET}" --json metrics |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["server"][sys.argv[1]])' "$1"
 }
 
 cmd_setup() {
@@ -248,6 +267,42 @@ cmd_verify() {
     *,wsize=1048576,*) ;;
     *) echo "FAILURE: /mnt/nfs_data does not have wsize=1048576" >&2; exit 1 ;;
   esac
+
+  # Requests of one mount are served at once. A mount is one connection
+  # (nothing here mounts with nconnect), and the server counts the most
+  # requests any one connection has had in flight at once since it
+  # started (`connection_requests_in_flight_most`): served one request at
+  # a time that stays 1, however many the client has sent. So 2 or more
+  # proves that a real client's requests on one connection have
+  # overlapped, and that is all this holds: the number is of the whole
+  # run so far, not of the readers below, which only make sure there has
+  # been a mount with several requests outstanding (eight readers of one
+  # file through a mount of its own, each reading its own eighth with
+  # O_DIRECT so that every read(2) is a READ on the wire). What it read
+  # before them is printed beside it.
+  log "Verify requests of one mount are served at once"
+  local most before reader reading
+  before="$(server_metric connection_requests_in_flight_most)"
+  sudo mkdir -p /mnt/nfs_data5
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache "${ip}:/data" /mnt/nfs_data5
+  sudo dd if=/dev/zero of=/mnt/nfs_data5/at-once bs=1M count=64 conv=fsync status=none
+  reading=()
+  for reader in 0 1 2 3 4 5 6 7; do
+    sudo dd if=/mnt/nfs_data5/at-once of=/dev/null bs=64k skip=$((reader * 128)) count=128 \
+      iflag=direct status=none &
+    reading+=("$!")
+  done
+  for reader in "${reading[@]}"; do
+    wait "${reader}"
+  done
+  most="$(server_metric connection_requests_in_flight_most)"
+  echo "most requests of one connection in flight at once: ${most} (before the eight readers: ${before})"
+  if [ "${most:-0}" -lt 2 ]; then
+    echo "FAILURE: no connection has had two requests in flight at once, eight readers of one mount among them: the server serves a connection one request at a time" >&2
+    exit 1
+  fi
+  sudo rm -f /mnt/nfs_data5/at-once
+  sudo umount /mnt/nfs_data5
 
   # Files written through /data must not show up in /backup — the
   # multi-export router dispatches by the uid prefix in each file
@@ -852,6 +907,7 @@ cmd_cleanup() {
   sudo umount /mnt/nfs_data2 2>/dev/null || true
   sudo umount /mnt/nfs_data3 2>/dev/null || true
   sudo umount /mnt/nfs_data4 2>/dev/null || true
+  sudo umount /mnt/nfs_data5 2>/dev/null || true
   sudo umount /mnt/nfs_backup 2>/dev/null || true
   sudo umount /mnt/nfs_scratch 2>/dev/null || true
   # Only this run's namespace goes, PVC included; anything deployed from

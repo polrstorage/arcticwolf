@@ -70,8 +70,9 @@
 //! `timeo`: narrow, and it has not been seen. The cure is a reply cache,
 //! which answers a retransmitted request with the reply it kept
 //! (polrstorage/arcticwolf#66) and which this change does not add; the
-//! copies dropped are told apart by kind ([`CopyOf`]), so that the
-//! second can be seen.
+//! copies dropped are told apart by kind ([`CopyOf`]) and counted each
+//! under its own name (`crate::metrics::ServerMetrics`), so that the
+//! second can be seen by whoever runs the server.
 //!
 //! This is no duplicate reply cache: a call sent again after a
 //! reconnect, on another connection, is executed again, as it was before

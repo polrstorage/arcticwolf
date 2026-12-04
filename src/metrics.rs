@@ -66,7 +66,7 @@ impl Metrics {
     /// Shape:
     /// ```json
     /// {
-    ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .. },
+    ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .., "requests_in_flight": .., ... },
     ///   "nfs_ops": { "getattr": .., "read": .., ... },
     ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .., "listing_looks_failed": .. } ],
     ///   "admin":   { "commands_total": .., "by_command": { "status": .., ... } }
@@ -85,6 +85,11 @@ impl Metrics {
                 "rpc_requests_total": self.server.rpc_requests_total.load(Ordering::Relaxed),
                 "rpc_errors_total": self.server.rpc_errors_total.load(Ordering::Relaxed),
                 "rpc_decode_errors_total": self.server.rpc_decode_errors_total.load(Ordering::Relaxed),
+                "requests_in_flight": self.server.requests_in_flight.load(Ordering::Relaxed),
+                "requests_in_flight_most": self.server.requests_in_flight_most.load(Ordering::Relaxed),
+                "connection_requests_in_flight_most": self.server.connection_requests_in_flight_most.load(Ordering::Relaxed),
+                "duplicates_dropped_in_flight_total": self.server.duplicates_dropped_in_flight_total.load(Ordering::Relaxed),
+                "duplicates_dropped_answered_total": self.server.duplicates_dropped_answered_total.load(Ordering::Relaxed),
                 "connections_refused_total": self.server.connections_refused_total.load(Ordering::Relaxed),
                 "connections_closed_for_limit_total": self.server.connections_closed_for_limit_total.load(Ordering::Relaxed),
                 "connections_closed_for_budget_total": self.server.connections_closed_for_budget_total.load(Ordering::Relaxed),
@@ -138,6 +143,28 @@ pub struct ServerMetrics {
     /// counts successful decodes) and from `rpc_errors_total` (which counts
     /// decoded-but-failed requests).
     pub rpc_decode_errors_total: AtomicU64,
+    /// Requests in flight now, all connections together: read whole,
+    /// given a permit, and their reply not yet written or dropped
+    /// (`crate::rpc::server`). A gauge, not a counter.
+    pub requests_in_flight: AtomicU64,
+    /// The most requests in flight at once since the server started.
+    pub requests_in_flight_most: AtomicU64,
+    /// The most requests any one connection has had in flight at once
+    /// since the server started: 1 while each is served one request at a
+    /// time, and up to `rpc::connections::MOST_IN_FLIGHT`.
+    pub connection_requests_in_flight_most: AtomicU64,
+    /// Records dropped, unexecuted and unanswered, as the retransmission
+    /// of a request their connection had in flight
+    /// (`crate::rpc::duplicates`): the original's reply, which came
+    /// after, answered them.
+    pub duplicates_dropped_in_flight_total: AtomicU64,
+    /// Records dropped, unexecuted and unanswered, as the retransmission
+    /// of a request their connection had answered in the last minute.
+    /// Nothing more was sent for them, where nfsd would have sent the
+    /// reply again: a client that had lost the reply waited for its next
+    /// retransmission (`crate::rpc::duplicates`, "What a copy dropped
+    /// costs"). The number to watch of the two.
+    pub duplicates_dropped_answered_total: AtomicU64,
     /// Connections closed at once on accept because the server held as
     /// many as its descriptor budget allows (`crate::rpc::connections`).
     pub connections_refused_total: AtomicU64,
@@ -160,6 +187,23 @@ pub struct ServerMetrics {
     /// Connections closed for a record shorter than an xid and a message
     /// type.
     pub records_too_short_total: AtomicU64,
+}
+
+impl ServerMetrics {
+    /// Notes one more request in flight, with which its connection has
+    /// `of_its_connection` in flight.
+    pub fn request_begins(&self, of_its_connection: usize) {
+        let in_flight = self.requests_in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.requests_in_flight_most
+            .fetch_max(in_flight, Ordering::Relaxed);
+        self.connection_requests_in_flight_most
+            .fetch_max(of_its_connection as u64, Ordering::Relaxed);
+    }
+
+    /// Notes one request in flight fewer.
+    pub fn request_ends(&self) {
+        self.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// One [`AtomicU64`] per NFSv3 procedure the dispatcher routes on.
@@ -611,6 +655,42 @@ mod tests {
         );
     }
 
+    /// Requests in flight are counted as they begin and end, and the
+    /// most at once is kept: of all connections together, and of any one
+    /// connection, which is told with each request that begins.
+    #[test]
+    fn requests_in_flight_are_counted_and_the_most_is_kept() {
+        let metrics = Metrics::new();
+        let server = &metrics.server;
+        let read = || {
+            let snap = metrics.snapshot_json(0, Vec::new());
+            let of = |name: &str| snap["server"][name].as_u64().unwrap();
+            (
+                of("requests_in_flight"),
+                of("requests_in_flight_most"),
+                of("connection_requests_in_flight_most"),
+            )
+        };
+        // Two of one connection, then one of another.
+        server.request_begins(1);
+        server.request_begins(2);
+        server.request_begins(1);
+        assert_eq!(read(), (3, 3, 2));
+        server.request_ends();
+        server.request_ends();
+        assert_eq!(read(), (1, 3, 2));
+        server.request_begins(1);
+        assert_eq!(read(), (2, 3, 2));
+        // The copies dropped are counted by kind, each under its name.
+        let dropped = &server.duplicates_dropped_in_flight_total;
+        dropped.fetch_add(4, Ordering::Relaxed);
+        let dropped = &server.duplicates_dropped_answered_total;
+        dropped.fetch_add(3, Ordering::Relaxed);
+        let snap = metrics.snapshot_json(0, Vec::new());
+        assert_eq!(snap["server"]["duplicates_dropped_in_flight_total"], 4);
+        assert_eq!(snap["server"]["duplicates_dropped_answered_total"], 3);
+    }
+
     /// Golden shape for the full snapshot of a fresh registry: every section
     /// present, all server / nfs_ops counters at 0, exports empty, and the
     /// admin `by_command` map carrying exactly the pre-populated known tags
@@ -627,6 +707,11 @@ mod tests {
                     "rpc_requests_total": 0,
                     "rpc_errors_total": 0,
                     "rpc_decode_errors_total": 0,
+                    "requests_in_flight": 0,
+                    "requests_in_flight_most": 0,
+                    "connection_requests_in_flight_most": 0,
+                    "duplicates_dropped_in_flight_total": 0,
+                    "duplicates_dropped_answered_total": 0,
                     "connections_refused_total": 0,
                     "connections_closed_for_limit_total": 0,
                     "connections_closed_for_budget_total": 0,

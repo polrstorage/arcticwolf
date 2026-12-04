@@ -283,7 +283,10 @@ What clients' handles survive:
   run time lowers it, and is refused only when the result would be below
   the connections open. A value above what memory allows is warned of.
 - `max_shared_requests` — how many requests may be in flight beyond the
-  one of each connection, all connections together. Default: as many as
+  one of each connection, all connections together. A connection whose
+  client has made an NFS call answered OK may have up to 16 in flight at
+  once (`MOST_IN_FLIGHT`): its own and shared ones, replies in the order
+  they finish. Default: as many as
   connections, which is what the 4 descriptors and `REQUEST_MEMORY` in the
   arithmetic above are for. Set, the connections are worked out beside
   it; `0` serves every connection one request at a time, and the
