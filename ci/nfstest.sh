@@ -1027,7 +1027,8 @@ cmd_pjdfstest() {
 # xfstests' auto group against NFSv3 mounts of /data (TEST_DEV) and
 # /scratch (SCRATCH_DEV), held to ci/xfstests.known-failures. It takes
 # most of an hour, so it is not part of `all` (the per-pull-request run):
-# `make xfstests` runs it on a Linux host with k3s (ci/verify.sh xfstests).
+# .github/workflows/xfstests-nightly.yml runs it every night, and
+# `make xfstests` on a Linux host with k3s (ci/verify.sh xfstests).
 #
 #   xfstests-deploy   the server, with /data and /scratch on filesystems
 #                     of their own (xfstests_fs_up, xfstests_manifest)
