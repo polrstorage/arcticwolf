@@ -176,14 +176,14 @@ fn auth_sys() -> auth_sys_params {
 
 fn credential(body: &[u8]) -> opaque_auth {
     opaque_auth {
-        flavor: auth_flavor::AUTH_SYS,
+        flavor: auth_flavor::AUTH_SYS as u32,
         body: body.to_vec(),
     }
 }
 
 fn no_verifier() -> opaque_auth {
     opaque_auth {
-        flavor: auth_flavor::AUTH_NONE,
+        flavor: auth_flavor::AUTH_NONE as u32,
         body: Vec::new(),
     }
 }

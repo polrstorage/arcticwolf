@@ -930,7 +930,7 @@ async fn route_rpc_call(
         Ok(cred) => cred,
         Err(stat) => {
             debug!(
-                "Denying xid={} prog={} proc={}: cred flavor {:?} rejected with {:?}",
+                "Denying xid={} prog={} proc={}: cred flavor {} rejected with {:?}",
                 call.xid, call.prog, call.proc_, call.cred.flavor, stat
             );
             return RpcMessage::create_auth_error_reply(call.xid, stat).map(Routed::Refused);
@@ -1401,6 +1401,22 @@ mod tests {
         assert_eq!(mounts[6..], [0]);
         // MOUNT UMNTALL: void.
         assert_eq!(answered(100005, 3, 4).await, header);
+    }
+
+    /// A credential or verifier of a flavor the XDR enum does not list
+    /// decodes, and is denied: AUTH_ERROR, AUTH_BADCRED for the
+    /// credential (AUTH_TLS 7, and 4), AUTH_BADVERF for the verifier, as
+    /// nfsd answers them (net/sunrpc/svcauth.c, `svc_authenticate`). They
+    /// were answered PROG_UNAVAIL, as a header that did not decode.
+    #[tokio::test]
+    async fn a_flavor_the_enum_does_not_list_is_denied() {
+        for (cred, verf, stat) in [(7, 0, 1), (4, 0, 1), (0, 7, 3), (7, 7, 1)] {
+            let words = [28, 0, 2, 100003, 3, 0, cred, 0, verf, 0];
+            let (reply, counted) = answered_words(&[100003], &words).await;
+            // xid, REPLY, MSG_DENIED, AUTH_ERROR, the stat.
+            assert_eq!(reply, Some(vec![28, 1, 1, 1, stat]), "{cred} {verf}");
+            assert_eq!(counted, [1, 1, 0], "{cred} {verf}");
+        }
     }
 
     /// The credential is checked before the program and version, as nfsd
