@@ -27,9 +27,15 @@ enum auth_flavor {
     RPCSEC_GSS = 6
 };
 
-/* Authentication data */
+/*
+ * Authentication data. The flavor is a number, not an `auth_flavor`: a
+ * flavor the enum does not list (AUTH_TLS, 7; flavors registered since)
+ * must decode, so that it is answered AUTH_ERROR / AUTH_BADCRED as nfsd
+ * answers it (net/sunrpc/svcauth.c, `svc_authenticate`), not taken for a
+ * header that does not decode.
+ */
 struct opaque_auth {
-    auth_flavor flavor;
+    unsigned int flavor;
     opaque body<400>;
 };
 

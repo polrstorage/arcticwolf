@@ -62,20 +62,30 @@ impl Credentials {
     }
 }
 
+/// The flavors served, as numbers on the wire.
+const AUTH_NONE: u32 = auth_flavor::AUTH_NONE as u32;
+const AUTH_SYS: u32 = auth_flavor::AUTH_SYS as u32;
+
 /// Decode the credential and verifier of an RPC call.
 ///
 /// Returns the `auth_stat` to send in an `AUTH_ERROR` reply when the call
-/// must be denied: an unsupported flavor or an undecodable `AUTH_SYS` body
-/// is `AUTH_BADCRED`; a verifier that is not `AUTH_NONE` is `AUTH_BADVERF`
-/// (both accepted flavors require a null verifier).
+/// must be denied: a credential flavor not served, whatever its number,
+/// or an undecodable `AUTH_SYS` body is `AUTH_BADCRED`; a verifier that
+/// is not `AUTH_NONE` is `AUTH_BADVERF` (both accepted flavors require a
+/// null verifier). The credential's flavor is looked at first, as nfsd
+/// does (net/sunrpc/svcauth.c, `svc_authenticate`: an unknown flavor is
+/// `rpc_autherr_badcred` before any verifier is read).
 pub fn parse_credentials(cred: &opaque_auth, verf: &opaque_auth) -> Result<Credentials, auth_stat> {
-    if verf.flavor != auth_flavor::AUTH_NONE {
+    if !matches!(cred.flavor, AUTH_NONE | AUTH_SYS) {
+        return Err(auth_stat::AUTH_BADCRED);
+    }
+    if verf.flavor != AUTH_NONE {
         return Err(auth_stat::AUTH_BADVERF);
     }
 
     match cred.flavor {
-        auth_flavor::AUTH_NONE => Ok(Credentials::Anonymous),
-        auth_flavor::AUTH_SYS => {
+        AUTH_NONE => Ok(Credentials::Anonymous),
+        AUTH_SYS => {
             let mut cursor = Cursor::new(&cred.body[..]);
             let (params, _) =
                 auth_sys_params::unpack(&mut cursor).map_err(|_| auth_stat::AUTH_BADCRED)?;
@@ -96,7 +106,7 @@ mod tests {
 
     fn none() -> opaque_auth {
         opaque_auth {
-            flavor: auth_flavor::AUTH_NONE,
+            flavor: AUTH_NONE,
             body: Vec::new(),
         }
     }
@@ -116,7 +126,7 @@ mod tests {
 
     fn sys(body: Vec<u8>) -> opaque_auth {
         opaque_auth {
-            flavor: auth_flavor::AUTH_SYS,
+            flavor: AUTH_SYS,
             body,
         }
     }
@@ -169,12 +179,22 @@ mod tests {
         );
     }
 
+    /// Every flavor not served is AUTH_BADCRED, those the enum lists and
+    /// those it does not (4, AUTH_TLS 7, the largest number), and so it
+    /// is with a verifier that is not AUTH_NONE either.
     #[test]
     fn unsupported_flavor_is_badcred() {
+        let verf = opaque_auth {
+            flavor: 7,
+            body: Vec::new(),
+        };
         for flavor in [
-            auth_flavor::AUTH_SHORT,
-            auth_flavor::AUTH_DH,
-            auth_flavor::RPCSEC_GSS,
+            auth_flavor::AUTH_SHORT as u32,
+            auth_flavor::AUTH_DH as u32,
+            auth_flavor::RPCSEC_GSS as u32,
+            4,
+            7,
+            u32::MAX,
         ] {
             let cred = opaque_auth {
                 flavor,
@@ -183,20 +203,25 @@ mod tests {
             assert_eq!(
                 parse_credentials(&cred, &none()),
                 Err(auth_stat::AUTH_BADCRED),
-                "{flavor:?}"
+                "{flavor}"
             );
+            let denied = parse_credentials(&cred, &verf);
+            assert_eq!(denied, Err(auth_stat::AUTH_BADCRED), "{flavor}");
         }
     }
 
     #[test]
     fn non_null_verifier_is_badverf() {
-        let verf = opaque_auth {
-            flavor: auth_flavor::AUTH_SYS,
-            body: Vec::new(),
-        };
-        assert_eq!(
-            parse_credentials(&sys(sys_body(0, 0, &[])), &verf),
-            Err(auth_stat::AUTH_BADVERF)
-        );
+        for flavor in [AUTH_SYS, 7] {
+            let verf = opaque_auth {
+                flavor,
+                body: Vec::new(),
+            };
+            assert_eq!(
+                parse_credentials(&sys(sys_body(0, 0, &[])), &verf),
+                Err(auth_stat::AUTH_BADVERF),
+                "{flavor}"
+            );
+        }
     }
 }

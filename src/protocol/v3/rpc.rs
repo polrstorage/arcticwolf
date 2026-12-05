@@ -95,7 +95,7 @@ impl RpcMessage {
             mtype: msg_type::REPLY,
             body: reply_body::MSG_ACCEPTED(accepted_reply {
                 verf: opaque_auth {
-                    flavor: auth_flavor::AUTH_NONE,
+                    flavor: auth_flavor::AUTH_NONE as u32,
                     body: vec![],
                 },
                 reply_data: data,
