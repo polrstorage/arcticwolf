@@ -196,49 +196,7 @@ pub async fn handle_rename(
         Err(e) => {
             warn!("RENAME failed for {}: {}", args.from_name, e);
 
-            // Determine appropriate error code
-            let error_string = e.to_string();
-            let status = if error_string.contains("not found") || error_string.contains("No such") {
-                nfsstat3::NFS3ERR_NOENT
-            } else if error_string.contains("already exists")
-                || error_string.contains("File exists")
-            {
-                nfsstat3::NFS3ERR_EXIST
-            } else if error_string.contains("permission") || error_string.contains("Permission") {
-                nfsstat3::NFS3ERR_ACCES
-            } else if error_string.contains("not a directory")
-                || error_string.contains("Not a directory")
-            {
-                nfsstat3::NFS3ERR_NOTDIR
-            } else if error_string.contains("is a directory")
-                || error_string.contains("Is a directory")
-            {
-                nfsstat3::NFS3ERR_ISDIR
-            } else if error_string.contains("not empty")
-                || error_string.contains("Directory not empty")
-            {
-                nfsstat3::NFS3ERR_NOTEMPTY
-            } else if error_string.contains("cross-device")
-                || error_string.contains("Invalid cross-device")
-            {
-                nfsstat3::NFS3ERR_XDEV
-            } else {
-                // Try to get std::io::Error from anyhow::Error
-                if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
-                    match io_err.kind() {
-                        std::io::ErrorKind::NotFound => nfsstat3::NFS3ERR_NOENT,
-                        std::io::ErrorKind::AlreadyExists => nfsstat3::NFS3ERR_EXIST,
-                        std::io::ErrorKind::PermissionDenied => nfsstat3::NFS3ERR_ACCES,
-                        _ => nfsstat3::NFS3ERR_IO,
-                    }
-                } else {
-                    nfsstat3::NFS3ERR_IO
-                }
-            };
-            // A name too long for the filesystem is NAMETOOLONG, whatever
-            // the message says.
-            let status = super::error::not_synced_status(&e).unwrap_or(status);
-            let status = super::error::too_long(&e).unwrap_or(status);
+            let status = rename_error_status(&e);
 
             // Try to get current directory attributes for wcc_data
             let fromdir_after = filesystem
@@ -259,6 +217,50 @@ pub async fn handle_rename(
             create_rename_response(xid, status, fromdir_after, todir_after)
         }
     }
+}
+
+/// The status of a rename the backend failed: by the type of the error
+/// and the OS error in it, never by its words, which carry the two names
+/// the client chose (a file called "Directory not empty" picked
+/// NFS3ERR_NOTEMPTY for any failure, and the words a real ENOTEMPTY was
+/// wrapped in hid it: NFS3ERR_IO).
+///
+/// - A handle that reaches no object: [`handle_status`] (a malformed
+///   one, which carries no OS error, NFS3ERR_BADHANDLE; another export's,
+///   NFS3ERR_STALE).
+/// - Any other, a rename made and not synced included: the status of the OS error `renameat(2)` failed with
+///   ([`os_error_status`]), as nfsd answers `nfserrno` of what
+///   `vfs_rename` gave it (`nfsd_rename`, fs/nfsd/vfs.c): ENOENT
+///   NFS3ERR_NOENT, EEXIST NFS3ERR_EXIST and ENOTEMPTY NFS3ERR_NOTEMPTY
+///   (a directory replaced that is not empty: Linux filesystems answer
+///   ENOTEMPTY, POSIX lets them answer EEXIST, and either is passed on),
+///   ENOTDIR NFS3ERR_NOTDIR, EISDIR NFS3ERR_ISDIR, EINVAL NFS3ERR_INVAL
+///   (a directory moved under itself), EXDEV NFS3ERR_XDEV (no handle
+///   crosses a mount point, so not from that: from btrfs, an entry that
+///   is no subvolume moved between subvolumes, and from XFS, between two
+///   project-quota trees), EMLINK NFS3ERR_MLINK, ENOSPC
+///   NFS3ERR_NOSPC, EDQUOT NFS3ERR_DQUOT, EROFS NFS3ERR_ROFS, EACCES
+///   NFS3ERR_ACCES, EPERM NFS3ERR_PERM, ENAMETOOLONG NFS3ERR_NAMETOOLONG,
+///   ENOMEM NFS3ERR_JUKEBOX; EIO, EBUSY (a mount point), and what has no
+///   status of its own, NFS3ERR_IO, as `nfserrno` gives them.
+/// - A failure with no OS error in it: NFS3ERR_IO.
+///
+///
+/// A rename made and not synced is not asked of [`not_synced_status`]
+/// first, as other handlers do: its error carries the sync's OS error,
+/// the first in the chain, which [`os_error_status`] maps by the same
+/// kind (`status_for_kind`), so the two agree on everything `fsync(2)`
+/// fails with (EIO, ENOSPC, EDQUOT, EROFS, EINVAL), and where they part
+/// `os_error_status` is nfsd's (`nfserrno` of the commit's error):
+/// EPERM NFS3ERR_PERM, not NFS3ERR_ACCES.
+///
+/// [`handle_status`]: super::error::handle_status
+/// [`not_synced_status`]: super::error::not_synced_status
+/// [`os_error_status`]: super::error::os_error_status
+fn rename_error_status(e: &anyhow::Error) -> nfsstat3 {
+    super::error::handle_status(e)
+        .or_else(|| super::error::os_error_status(e))
+        .unwrap_or(nfsstat3::NFS3ERR_IO)
 }
 
 /// Create RENAME response
@@ -471,6 +473,126 @@ mod tests {
         assert!(temp.path().join("file").exists());
     }
 
+    /// Each error the filesystem can refuse a rename with is answered by
+    /// its number, as nfsd answers `nfserrno` of it (fs/nfsd/vfs.c): every
+    /// status RFC 1813 lists for RENAME that `renameat(2)` gives, and the
+    /// two nfsd adds (EPERM, ENOMEM); EBUSY has none, NFS3ERR_IO. Nothing
+    /// is renamed, and both directories' attributes come after.
+    #[tokio::test]
+    async fn what_the_filesystem_refuses_a_rename_with_is_answered_by_its_number() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        let temp = tempfile::TempDir::new().unwrap();
+        fs::write(temp.path().join("file"), b"x").unwrap();
+        let local =
+            LocalFilesystem::new(temp.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let backend = FaultyBackend::new(local);
+        let args = rename_args(&backend.inner().root_file_handle(), "file", "other");
+        let refusals = [
+            (libc::ENOENT, nfsstat3::NFS3ERR_NOENT),
+            (libc::EEXIST, nfsstat3::NFS3ERR_EXIST),
+            (libc::ENOTEMPTY, nfsstat3::NFS3ERR_NOTEMPTY),
+            (libc::ENOTDIR, nfsstat3::NFS3ERR_NOTDIR),
+            (libc::EISDIR, nfsstat3::NFS3ERR_ISDIR),
+            (libc::EINVAL, nfsstat3::NFS3ERR_INVAL),
+            (libc::EXDEV, nfsstat3::NFS3ERR_XDEV),
+            (libc::EMLINK, nfsstat3::NFS3ERR_MLINK),
+            (libc::ENOSPC, nfsstat3::NFS3ERR_NOSPC),
+            (libc::EDQUOT, nfsstat3::NFS3ERR_DQUOT),
+            (libc::EROFS, nfsstat3::NFS3ERR_ROFS),
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::ENAMETOOLONG, nfsstat3::NFS3ERR_NAMETOOLONG),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
+            (libc::EBUSY, nfsstat3::NFS3ERR_IO),
+        ];
+        for (errno, status) in refusals {
+            backend.fail_with(Op::Rename, errno);
+            let reply = handle_rename(1, &args, &backend, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), status as i32, "errno {errno}");
+            // fromdir_wcc and todir_wcc: no attributes before, and after.
+            assert_eq!(&reply[28..32], &[0; 4], "errno {errno}");
+            assert_eq!(&reply[32..36], &[0, 0, 0, 1], "errno {errno}");
+        }
+        assert!(temp.path().join("file").exists());
+        assert!(!temp.path().join("other").exists());
+    }
+
+    /// A backend that finds a directory's handle reaches no object answers
+    /// by why: malformed NFS3ERR_BADHANDLE, though the failure carries no
+    /// OS error; another export's NFS3ERR_STALE.
+    #[tokio::test]
+    async fn a_handle_the_backend_finds_unusable_is_answered_by_why() {
+        use crate::fsal::Unusable;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        let temp = tempfile::TempDir::new().unwrap();
+        fs::write(temp.path().join("file"), b"x").unwrap();
+        let local =
+            LocalFilesystem::new(temp.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let backend = FaultyBackend::new(local);
+        let args = rename_args(&backend.inner().root_file_handle(), "file", "other");
+        for (why, status) in [
+            (Unusable::Malformed, nfsstat3::NFS3ERR_BADHANDLE),
+            (Unusable::NotOurs, nfsstat3::NFS3ERR_STALE),
+        ] {
+            backend.refuse(Op::Rename, why);
+            let reply = handle_rename(1, &args, &backend, &Credentials::root()).await;
+            assert_eq!(status_of(&reply.unwrap()), status as i32, "{why:?}");
+        }
+        assert!(temp.path().join("file").exists());
+    }
+
+    /// What a real filesystem refuses, answered as nfsd answers it: a
+    /// directory onto one that is not empty is NFS3ERR_NOTEMPTY (pjdfstest
+    /// rename/20.t, which takes EEXIST as well); a file onto a directory
+    /// NFS3ERR_ISDIR; a directory onto a file NFS3ERR_NOTDIR; a directory
+    /// into a directory under it NFS3ERR_INVAL; a name that is not there
+    /// NFS3ERR_NOENT. And a name is only a name: one spelled as an
+    /// error's words picks nothing.
+    #[tokio::test]
+    async fn what_a_filesystem_refuses_is_answered_by_the_error_not_the_names() {
+        use crate::fsal::Filesystem;
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        fs::create_dir_all(path("dir/sub")).unwrap();
+        fs::create_dir_all(path("full/entry")).unwrap();
+        fs::write(path("file"), b"x").unwrap();
+        fs::create_dir(path("Directory not empty")).unwrap();
+        let fs = LocalFilesystem::new(temp.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let root = fs.root_file_handle();
+        let dir = fs
+            .lookup(&root, &crate::fsal::name::checked_lookup("dir"))
+            .await
+            .unwrap();
+        let rename = |args: Vec<u8>| {
+            let fs = &fs;
+            async move {
+                let reply = handle_rename(1, &args, fs, &Credentials::root()).await;
+                status_of(&reply.unwrap())
+            }
+        };
+        let onto_full = rename_args(&root, "dir", "full");
+        assert_eq!(rename(onto_full).await, nfsstat3::NFS3ERR_NOTEMPTY as i32);
+        let file_onto_dir = rename_args(&root, "file", "dir");
+        assert_eq!(rename(file_onto_dir).await, nfsstat3::NFS3ERR_ISDIR as i32);
+        let dir_onto_file = rename_args(&root, "dir", "file");
+        assert_eq!(rename(dir_onto_file).await, nfsstat3::NFS3ERR_NOTDIR as i32);
+        let under_itself = rename_between(&root, "dir", &dir, "sub2");
+        assert_eq!(rename(under_itself).await, nfsstat3::NFS3ERR_INVAL as i32);
+        // Names spelled as errors: the words of EEXIST and EISDIR for a
+        // name that is not there, of ENOTEMPTY for an empty directory
+        // moved onto a file.
+        let not_there = rename_args(&root, "File exists", "Is a directory");
+        assert_eq!(rename(not_there).await, nfsstat3::NFS3ERR_NOENT as i32);
+        let worded = rename_args(&root, "Directory not empty", "file");
+        assert_eq!(rename(worded).await, nfsstat3::NFS3ERR_NOTDIR as i32);
+        assert!(path("dir/sub").is_dir() && path("full/entry").is_dir());
+        assert!(path("file").is_file() && !path("dir/sub2").exists());
+        assert!(path("Directory not empty").is_dir());
+    }
+
     /// Either name of 255 bytes is renamed from or to; either of 256
     /// bytes, or of a mebibyte, is NFS3ERR_NAMETOOLONG with both
     /// `wcc_data` empty and nothing after them, and nothing is renamed:
@@ -652,12 +774,10 @@ mod tests {
         assert!(top.join("b/empty").is_dir() && !top.join("b/moved").exists());
         // Onto a target that is no directory the kernel answers ENOTDIR
         // before it asks for the write permission: that is the backend's
-        // rename(2) to answer, not this check. (Its status is the one the
-        // handler gives rename(2)'s errors, NFS3ERR_IO today, upstream
-        // issue #28.)
+        // rename(2) to answer, not this check, and it is NFS3ERR_NOTDIR.
         let args = rename_between(&a, "theirs", &b, "plain");
         let refused = status(args, user.clone()).await;
-        assert!(refused != ok && refused != acces, "{refused}");
+        assert_eq!(refused, nfsstat3::NFS3ERR_NOTDIR as i32);
         assert!(top.join("a/theirs").is_dir() && top.join("b/plain").is_file());
 
         let args = rename_between(&a, "theirs", &a, "theirs-2");
@@ -771,7 +891,7 @@ mod tests {
     /// nfsd's (`access_check::check_moved_directory` says why):
     ///
     /// - onto the source's own parent: the backend's answer, as before
-    ///   the check, NFS3ERR_IO today (issue #28; nfsd: NFS3ERR_NOTEMPTY);
+    ///   the check, NFS3ERR_NOTEMPTY (nfsd's too, from its own check);
     /// - onto a deeper ancestor of the source: NFS3ERR_ACCES (nfsd:
     ///   NFS3ERR_NOTEMPTY);
     /// - into the source's own subtree: NFS3ERR_ACCES (nfsd:
@@ -821,13 +941,10 @@ mod tests {
         let acces = nfsstat3::NFS3ERR_ACCES as i32;
 
         // Onto its own parent, `mid`, from `up`: the backend's rename(2)
-        // answers ENOTEMPTY, which the handler answers NFS3ERR_IO, as it
-        // answers rename(2)'s errors by their words (issue #28): what it
-        // answered before this check; not the check's ACCES. (Not
-        // asserted as IO: that would mark the RFC's IO cell of RENAME
-        // tested by an answer that is wrong.)
+        // answers ENOTEMPTY, which the handler answers NFS3ERR_NOTEMPTY:
+        // what it answered before this check; not the check's ACCES.
         let onto_parent = status(rename_between(&mid, "theirs", &up, "mid")).await;
-        assert!(onto_parent != acces && onto_parent != nfsstat3::NFS3_OK as i32);
+        assert_eq!(onto_parent, nfsstat3::NFS3ERR_NOTEMPTY as i32);
         assert!(top.join("up/mid/theirs").is_dir());
         // Onto `up`, a deeper ancestor: ACCES.
         let onto_ancestor = status(rename_between(&mid, "theirs", &root, "up")).await;

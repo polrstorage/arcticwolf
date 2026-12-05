@@ -1851,8 +1851,8 @@ mod tests {
             &[
                 "MKDIR taken: Some(NFS3ERR_EXIST)",
                 "RENAME missing x: Some(NFS3ERR_NOENT)",
-                "RENAME taken full: Some(NFS3ERR_IO)",
-                "RENAME file taken: Some(NFS3ERR_IO)",
+                "RENAME taken full: Some(NFS3ERR_NOTEMPTY)",
+                "RENAME file taken: Some(NFS3ERR_ISDIR)",
                 "CREATE guarded file: Some(NFS3ERR_EXIST)",
                 "CREATE too long: Some(NFS3ERR_NAMETOOLONG)",
                 "MKDIR too long: Some(NFS3ERR_NAMETOOLONG)",
