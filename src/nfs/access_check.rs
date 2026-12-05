@@ -6,8 +6,9 @@
 // - the per-export `read_only` flag: every handler that mutates the
 //   filesystem (write, create, setattr, mkdir, remove, rmdir, rename,
 //   symlink, link, mknod) passes [`ReadOnly::Refuses`] to the gate it
-//   goes through and is answered `NFS3ERR_ROFS`. COMMIT is intentionally
-//   not gated — see the dispatcher for the rationale;
+//   goes through and is answered `NFS3ERR_ROFS` (CREATE asks it in
+//   [`may_make_in`], once it is to make a file: see there). COMMIT is
+//   intentionally not gated — see the dispatcher for the rationale;
 // - POSIX permissions for the caller: [`identity_for`] applies the export's
 //   squash policy to the RPC credential, and [`require`] / [`require_io`]
 //   compare the resulting identity against the object's mode bits (see
@@ -180,6 +181,35 @@ pub async fn require(
     let who = identity_for(backend, handle, cred);
     perm::permit(&attrs, &who, kind, want)?;
     Ok(attrs)
+}
+
+/// The second half of CREATE's gate: whether `cred` may make an entry in
+/// the directory `handle`, whose attributes the first half
+/// ([`require`] with search permission alone) fetched as `dir_attrs`. A
+/// read-only export is `NFS3ERR_ROFS`, then a caller without write and
+/// search permission `NFS3ERR_ACCES`: what [`require`] with
+/// [`ReadOnly::Refuses`] and both bits answers, from the attributes
+/// already in hand.
+///
+/// CREATE asks it in two halves because nfsd does: search permission on
+/// the directory first, and "create" permission only when the name is free
+/// (`nfsd3_create_file`, fs/nfsd/nfs3proc.c: `fh_verify` with
+/// `NFSD_MAY_EXEC`, then, for a negative dentry, with `NFSD_MAY_CREATE`,
+/// which is `NFSD_MAY_EXEC | NFSD_MAY_WRITE`, fs/nfsd/vfs.h).
+pub fn may_make_in(
+    backend: &dyn NfsBackend,
+    handle: &FileHandle,
+    dir_attrs: &FileAttributes,
+    cred: &Credentials,
+) -> Result<(), nfsstat3> {
+    check_writable(backend, handle)?;
+    let who = identity_for(backend, handle, cred);
+    perm::permit(
+        dir_attrs,
+        &who,
+        Requires::Directory,
+        perm::WRITE | perm::EXEC,
+    )
 }
 
 /// [`require`] for READ / WRITE / COMMIT, with the owner override of
@@ -1254,11 +1284,12 @@ mod tests {
     /// the caller's permission. So an object of the wrong kind has the
     /// status of its kind, the right kind is NFS3ERR_ROFS, and neither
     /// depends on who asks: the stranger here has no right on anything.
+    /// CREATE alone asks a permission first, as nfsd does (see below).
     #[tokio::test]
     async fn on_a_read_only_export_the_kind_comes_first_and_the_permission_last() {
         use nfsstat3::{
-            NFS3_OK as OK, NFS3ERR_INVAL as INVAL, NFS3ERR_ISDIR as ISDIR,
-            NFS3ERR_NOTDIR as NOTDIR, NFS3ERR_ROFS as ROFS,
+            NFS3_OK as OK, NFS3ERR_ACCES as ACCES, NFS3ERR_EXIST as EXIST, NFS3ERR_INVAL as INVAL,
+            NFS3ERR_ISDIR as ISDIR, NFS3ERR_NOTDIR as NOTDIR, NFS3ERR_ROFS as ROFS,
         };
         use std::os::unix::fs::PermissionsExt;
 
@@ -1333,12 +1364,7 @@ mod tests {
                 made(&link).put(0u32).attributes(Some(0o644), None),
                 NOTDIR,
             ),
-            (
-                "CREATE in a directory",
-                8,
-                made(&dir).put(0u32).attributes(Some(0o644), None),
-                ROFS,
-            ),
+            // CREATE in a directory: see below, it depends on who asks.
             (
                 "MKDIR in a file",
                 9,
@@ -1414,6 +1440,19 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+
+        // CREATE asks search permission on the directory before it looks
+        // at the name, and the export only of a name that is free, as nfsd
+        // does (`nfsd3_create_file`: `NFSD_MAY_EXEC`, then
+        // `NFSD_MAY_CREATE`): so the owner of `dir` (0700) is refused by
+        // the export, and a stranger, who may not search it, by the
+        // permission. A name that is taken is no file to make: GUARDED
+        // answers that it exists, whatever the export.
+        let create = made(&dir).put(0u32).attributes(Some(0o644), None);
+        assert_eq!(answered(&router, 8, &create, &callers[0]).await, ROFS);
+        assert_eq!(answered(&router, 8, &create, &callers[1]).await, ACCES);
+        let guarded = named(&dir, "entry").put(1u32).attributes(Some(0o644), None);
+        assert_eq!(answered(&router, 8, &guarded, &callers[0]).await, EXIST);
 
         // COMMIT of a regular file is served to its owner, read-only
         // export or not.
