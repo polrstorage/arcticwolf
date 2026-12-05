@@ -8,11 +8,21 @@ exports of a local directory. The exports are listed in
 
 ## Mounting from a Linux client
 
-Mount with these options:
+Mount with `tcp` and `nolock`:
 
 ```sh
-mount -t nfs -o nfsvers=3,tcp,nolock <server>:/data /mnt/data
+mount -t nfs -o tcp,nolock <server>:/data /mnt/data
 ```
+
+`tcp` because the server serves TCP only, and without it `mount.nfs`
+looks the MOUNT service up over UDP first: where UDP is dropped rather
+than refused, every mount then waits for that lookup to time out (3
+seconds, measured with Ubuntu 26.04's `mount.nfs`).
+
+No `vers=` is needed: `mount.nfs` asks for NFSv4 first, the server
+answers that it serves version 3 only, and the client mounts with NFSv3.
+`/proc/mounts` then shows `vers=3`. Naming the version
+(`-o nfsvers=3,tcp,nolock`) skips that first exchange.
 
 `nolock` is required because the server does not offer file locking
 between clients yet: it serves no NLM (Network Lock Manager) and no NSM
@@ -25,8 +35,9 @@ them, so two clients can hold the same lock at once. Do not rely on file
 locks to coordinate work across machines. For example, do not put a SQLite
 database on an export and use it from two machines.
 
-Without `nolock`, the mount succeeds if the client runs `rpc.statd`. If it
-does not, `mount.nfs` refuses and tells you to use `nolock`. On a mount
+Without `nolock` (checked with `nfsvers=3`), the mount succeeds if the
+client runs `rpc.statd`. If it does not, `mount.nfs` refuses and tells
+you to use `nolock`. On a mount
 made without `nolock`, every lock request then hangs, a non-blocking one
 included: the client keeps asking the server for a lock manager it does
 not have, and logs nothing. The process can be killed.

@@ -86,6 +86,7 @@ pub(crate) mod tests {
 
         for (prog, port) in [(100003, 9999), (400000, 1)] {
             let reply = crate::portmap::handle_portmap_call(
+                crate::portmap::Procedure::Set,
                 &call(procedures::SET),
                 &mapping_args(prog, port),
                 &registry,

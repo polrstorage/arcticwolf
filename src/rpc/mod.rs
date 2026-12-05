@@ -5,5 +5,6 @@
 pub mod auth;
 pub mod connections;
 pub(crate) mod duplicates;
+pub mod programs;
 pub(crate) mod record;
 pub mod server;

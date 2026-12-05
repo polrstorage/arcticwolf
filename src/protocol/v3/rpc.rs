@@ -24,6 +24,51 @@ mod generated {
 // Re-export generated types
 pub use generated::*;
 
+/// `RPC_VERSION` as a word of the wire: the only RPC version served.
+pub const RPC_VERSION_SERVED: u32 = RPC_VERSION as u32;
+const _: () = assert!(RPC_VERSION_SERVED as i64 == RPC_VERSION);
+
+/// What the first three words of a record say it is, read before the
+/// rest of its call header is decoded: nfsd reads the same words first,
+/// and in this order (the direction in net/sunrpc/svcsock.c,
+/// `svc_tcp_recvfrom`, over TCP, and in svc.c, `svc_process`, over UDP;
+/// then the RPC version in `svc_process_common`, before the credential).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Header {
+    /// A CALL of RPC version 2: the rest is decoded as one.
+    Call,
+    /// Not a CALL: a REPLY, or a word that is no `msg_type`. Nothing is
+    /// executed and nothing is answered, as nfsd drops it and keeps the
+    /// connection (over TCP in `svc_tcp_recvfrom`: `receive_cb_reply`
+    /// finds no backchannel, -EAGAIN; over UDP "bad direction" in
+    /// `svc_process`). Told before the RPC version: a reply's third word
+    /// is its `reply_stat`.
+    NotACall,
+    /// A CALL of another RPC version: answered RPC_MISMATCH.
+    OtherRpcVersion { xid: u32 },
+    /// Too short to say: decoded as a call, which fails.
+    Short,
+}
+
+impl Header {
+    pub fn of(record: &[u8]) -> Self {
+        let word = |at: usize| {
+            record
+                .get(at..at + 4)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u32::from_be_bytes)
+        };
+        match (word(0), word(4), word(8)) {
+            (Some(_), Some(mtype), _) if mtype != msg_type::CALL as u32 => Self::NotACall,
+            (Some(xid), Some(_), Some(rpcvers)) if rpcvers != RPC_VERSION_SERVED => {
+                Self::OtherRpcVersion { xid }
+            }
+            (Some(_), Some(_), Some(_)) => Self::Call,
+            _ => Self::Short,
+        }
+    }
+}
+
 /// Wrapper for RPC messages providing serialization helpers
 pub struct RpcMessage;
 
@@ -42,18 +87,26 @@ impl RpcMessage {
         Ok(BytesMut::from(&buf[..]))
     }
 
-    /// Create a successful NULL reply
-    pub fn create_null_reply(xid: u32) -> rpc_reply_msg {
+    /// The header of an accepted reply to `xid` saying `data`, with the
+    /// empty AUTH_NONE verifier the server sends.
+    fn accepted(xid: u32, data: reply_data) -> rpc_reply_msg {
         rpc_reply_msg {
             xid,
             mtype: msg_type::REPLY,
-            stat: reply_stat::MSG_ACCEPTED,
-            verf: opaque_auth {
-                flavor: auth_flavor::AUTH_NONE,
-                body: vec![],
-            },
-            accept_stat: accept_stat::SUCCESS,
+            body: reply_body::MSG_ACCEPTED(accepted_reply {
+                verf: opaque_auth {
+                    flavor: auth_flavor::AUTH_NONE,
+                    body: vec![],
+                },
+                reply_data: data,
+            }),
         }
+    }
+
+    /// Create a successful NULL reply: the header of every reply whose
+    /// procedure ran, its results to follow.
+    pub fn create_null_reply(xid: u32) -> rpc_reply_msg {
+        Self::accepted(xid, reply_data::SUCCESS)
     }
 
     /// Create a successful reply with procedure result data
@@ -72,45 +125,52 @@ impl RpcMessage {
         Ok(response)
     }
 
-    /// Create a `MSG_DENIED` / `AUTH_ERROR` reply (RFC 5531 §9).
-    ///
-    /// The generated `rpc_reply_msg` is flattened around the accepted-reply
-    /// shape and has no room for `reject_stat` / `auth_stat`, so the
-    /// rejected form is packed by hand:
+    /// An accepted reply that is only its header: `data` is any arm but
+    /// SUCCESS, whose results would follow.
+    pub fn create_accepted_reply(xid: u32, data: reply_data) -> Result<BytesMut> {
+        Self::serialize_reply(&Self::accepted(xid, data))
+    }
+
+    /// A `MSG_DENIED` reply (RFC 5531 §9): `xid, REPLY, MSG_DENIED`, then
+    /// `rejected`.
+    pub fn create_rejected_reply(xid: u32, rejected: rejected_reply) -> Result<BytesMut> {
+        Self::serialize_reply(&rpc_reply_msg {
+            xid,
+            mtype: msg_type::REPLY,
+            body: reply_body::MSG_DENIED(rejected),
+        })
+    }
+
+    /// Create a `MSG_DENIED` / `AUTH_ERROR` reply (RFC 5531 §9):
     /// `xid, REPLY, MSG_DENIED, AUTH_ERROR, auth_stat`.
     pub fn create_auth_error_reply(xid: u32, stat: auth_stat) -> Result<BytesMut> {
-        let mut buf = Vec::with_capacity(20);
-        xid.pack(&mut buf)?;
-        msg_type::REPLY.pack(&mut buf)?;
-        reply_stat::MSG_DENIED.pack(&mut buf)?;
-        reject_stat::AUTH_ERROR.pack(&mut buf)?;
-        stat.pack(&mut buf)?;
-        Ok(BytesMut::from(&buf[..]))
+        Self::create_rejected_reply(xid, rejected_reply::AUTH_ERROR(stat))
+    }
+
+    /// The reply to a call of an RPC version other than 2: `MSG_DENIED` /
+    /// `RPC_MISMATCH` with the versions served, 2 to 2 (RFC 5531 §9:
+    /// "RPC_MISMATCH = 0, /* RPC version number != 2 */"), as nfsd sends
+    /// it (net/sunrpc/svc.c, `svc_process_common`: `err_bad_rpc`). A
+    /// Linux client fails the call with EPROTONOSUPPORT
+    /// (net/sunrpc/clnt.c, `rpc_decode_header`).
+    pub fn create_rpc_mismatch_reply(xid: u32) -> Result<BytesMut> {
+        Self::create_rejected_reply(
+            xid,
+            rejected_reply::RPC_MISMATCH(mismatch_info {
+                low: RPC_VERSION_SERVED,
+                high: RPC_VERSION_SERVED,
+            }),
+        )
     }
 
     /// Create an RPC error reply for unsupported programs
     pub fn create_prog_unavail_reply(xid: u32) -> Result<BytesMut> {
-        Self::create_accepted_error_reply(xid, accept_stat::PROG_UNAVAIL)
+        Self::create_accepted_reply(xid, reply_data::PROG_UNAVAIL)
     }
 
     /// The reply to a call whose arguments do not decode ([`GarbageArgs`]).
     pub fn create_garbage_args_reply(xid: u32) -> Result<BytesMut> {
-        Self::create_accepted_error_reply(xid, accept_stat::GARBAGE_ARGS)
-    }
-
-    /// An accepted reply that carries no result, only `stat`.
-    fn create_accepted_error_reply(xid: u32, stat: accept_stat) -> Result<BytesMut> {
-        let rpc_reply = rpc_reply_msg {
-            xid,
-            mtype: msg_type::REPLY,
-            stat: reply_stat::MSG_ACCEPTED,
-            verf: opaque_auth {
-                flavor: auth_flavor::AUTH_NONE,
-                body: vec![],
-            },
-            accept_stat: stat,
-        };
-        Self::serialize_reply(&rpc_reply)
+        Self::create_accepted_reply(xid, reply_data::GARBAGE_ARGS)
     }
 }
 
@@ -172,6 +232,44 @@ mod tests {
         assert_eq!(words(&unavail), [7, 1, 0, 0, 0, 1]);
         let garbage = RpcMessage::create_garbage_args_reply(8).unwrap();
         assert_eq!(words(&garbage), [8, 1, 0, 0, 0, 4]);
+    }
+
+    /// The rejected replies: xid, REPLY, MSG_DENIED, then RPC_MISMATCH
+    /// with the RPC versions served, 2 to 2, or AUTH_ERROR and its stat.
+    #[test]
+    fn rejected_replies_carry_their_reject_stat_and_what_it_takes() {
+        let mismatch = RpcMessage::create_rpc_mismatch_reply(9).unwrap();
+        assert_eq!(words(&mismatch), [9, 1, 1, 0, 2, 2]);
+        let denied = RpcMessage::create_auth_error_reply(10, auth_stat::AUTH_TOOWEAK).unwrap();
+        assert_eq!(words(&denied), [10, 1, 1, 1, 5]);
+    }
+
+    /// PROG_MISMATCH carries the range after its stat.
+    #[test]
+    fn prog_mismatch_carries_the_range() {
+        let range = mismatch_info { low: 3, high: 4 };
+        let reply = RpcMessage::create_accepted_reply(11, reply_data::PROG_MISMATCH(range));
+        assert_eq!(words(&reply.unwrap()), [11, 1, 0, 0, 0, 2, 3, 4]);
+        let header = RpcMessage::serialize_reply(&RpcMessage::create_null_reply(12)).unwrap();
+        assert_eq!(words(&header), [12, 1, 0, 0, 0, 0]);
+    }
+
+    /// What the first words of a record say it is.
+    #[test]
+    fn a_header_is_told_by_its_first_three_words() {
+        let record = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|w| w.to_be_bytes()).collect() };
+        assert_eq!(Header::of(&record(&[1, 0, 2, 100003])), Header::Call);
+        assert_eq!(Header::of(&record(&[1, 1, 2, 100003])), Header::NotACall);
+        assert_eq!(Header::of(&record(&[1, 7])), Header::NotACall);
+        // Real replies: the third word is MSG_ACCEPTED or MSG_DENIED.
+        assert_eq!(Header::of(&record(&[1, 1, 0, 0, 0, 0])), Header::NotACall);
+        assert_eq!(Header::of(&record(&[1, 1, 1, 1, 5])), Header::NotACall);
+        assert_eq!(
+            Header::of(&record(&[5, 0, 3, 100003])),
+            Header::OtherRpcVersion { xid: 5 }
+        );
+        assert_eq!(Header::of(&record(&[1, 0])), Header::Short);
+        assert_eq!(Header::of(&[0, 0, 0, 1, 0, 0]), Header::Short);
     }
 
     /// Arguments that do not decode say so, and why.

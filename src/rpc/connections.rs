@@ -604,8 +604,8 @@ impl Connection {
 }
 
 /// Whether `reply` to `request` shows the caller may use the server: an
-/// NFS call (program 100003) other than NULL, accepted, answered SUCCESS
-/// and NFS3_OK. Every such call takes a file handle, and NFS3_OK means
+/// NFSv3 call other than NULL (`programs::nfs3_procedure_of`: the whole
+/// header, version included), accepted, answered SUCCESS and NFS3_OK. Every such call takes a file handle, and NFS3_OK means
 /// the server accepted it for this caller (nfsd: `fh_verify`,
 /// `svc_xprt_set_valid`). The reply's verifier is the empty AUTH_NONE one
 /// the server sends.
@@ -616,7 +616,8 @@ pub(crate) fn shows_access(request: &[u8], reply: &[u8]) -> bool {
             .and_then(|b| b.try_into().ok())
             .map(u32::from_be_bytes)
     };
-    let nfs_call = word(request, 12) == Some(100003) && word(request, 20).is_some_and(|p| p != 0);
+    let nfs_call = crate::rpc::programs::nfs3_procedure_of(request)
+        .is_some_and(|procedure| procedure != crate::nfs::Procedure::Null);
     // xid, REPLY, MSG_ACCEPTED, verifier flavor and empty body, SUCCESS,
     // then the procedure's status.
     let ok = word(reply, 4) == Some(1)
@@ -1080,6 +1081,9 @@ pub(crate) mod tests {
         assert!(!shows_access(&call(100003, 0), &reply(0, 0)), "NULL");
         assert!(!shows_access(&call(100005, 1), &reply(0, 0)), "MOUNT");
         assert!(!shows_access(&call(100000, 3), &reply(0, 0)), "PORTMAP");
+        let mut v4 = call(100003, 1);
+        v4[16..20].copy_from_slice(&4u32.to_be_bytes());
+        assert!(!shows_access(&v4, &reply(0, 0)), "NFSv4 COMPOUND");
         assert!(!shows_access(&call(100003, 1), &reply(0, 70)), "STALE");
         assert!(
             !shows_access(&call(100003, 1), &reply(1, 0)),

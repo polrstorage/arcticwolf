@@ -15,12 +15,13 @@ use tracing::{debug, error, info, warn};
 use crate::fsal::{ExportRegistry, NfsBackend};
 use crate::metrics::Metrics;
 use crate::portmap::Registry;
-use crate::protocol::v3::rpc::{GarbageArgs, RpcMessage, rpc_call_msg};
+use crate::protocol::v3::rpc::{GarbageArgs, Header, RpcMessage, rpc_call_msg};
 use crate::rpc::auth;
 use crate::rpc::connections::{
     self, Connection, ConnectionBudget, ConnectionLimits, Listener, Listening, Permit,
 };
 use crate::rpc::duplicates::{CopyOf, Duplicates, Original, Seen};
+use crate::rpc::programs::{self, Procedure};
 use crate::rpc::record::{self, Next, RecordError};
 use crate::shutdown::InFlight;
 
@@ -625,8 +626,9 @@ impl Request {
     }
 }
 
-/// The reply to the request in `record`; none when not even an error
-/// could be made into one, and the request goes unanswered.
+/// The reply to the request in `record`; none when it is not answered
+/// (a record that is no call, [`Header::NotACall`]) or when not even an
+/// error could be made into one.
 async fn answer(record: &Bytes, serving: &Serving) -> Option<BytesMut> {
     let handled = handle_rpc_message(
         record,
@@ -637,7 +639,7 @@ async fn answer(record: &Bytes, serving: &Serving) -> Option<BytesMut> {
     )
     .await;
     match handled {
-        Ok(response) => Some(response),
+        Ok(response) => response,
         Err(e) => {
             debug!("Failed to handle RPC message: {}", e);
 
@@ -811,18 +813,26 @@ async fn write_reply<W: AsyncWrite + Unpin>(
     }
 }
 
-/// Handle a complete RPC message.
+/// Handle a complete RPC message: its reply, or none for a record that
+/// is not answered.
 ///
 /// Takes `&dyn NfsBackend` so each dispatcher can be handed the trait view
 /// it actually needs: MOUNT only touches `ExportRegistry`, while NFS still
 /// needs the full `Filesystem`. Trait upcasting is stable since Rust 1.86.
+///
+/// What a call is answered before any program's code runs is decided
+/// here, for every program alike, in the order nfsd decides it
+/// (net/sunrpc/svc.c, `svc_process` and `svc_process_common`): a record
+/// that is not a CALL is dropped; a call of an RPC version other than 2
+/// is answered RPC_MISMATCH; then the credential is checked (AUTH_ERROR);
+/// then the program, version and procedure (`crate::rpc::programs`).
 async fn handle_rpc_message(
     data: &Bytes,
     registry: &Registry,
     filesystem: &dyn NfsBackend,
     allowed_programs: &[u32],
     metrics: &Metrics,
-) -> Result<BytesMut> {
+) -> Result<Option<BytesMut>> {
     use std::sync::atomic::Ordering::Relaxed;
 
     // Debug: dump complete RPC message
@@ -831,6 +841,24 @@ async fn handle_rpc_message(
         data.len(),
         data.get(..100).unwrap_or(data)
     );
+
+    match Header::of(data) {
+        Header::Call | Header::Short => {}
+        // Not executed, not answered; the connection stays, as nfsd
+        // keeps it (over TCP `svc_tcp_recvfrom` drops it before
+        // `svc_process`: `receive_cb_reply`, then -EAGAIN; over UDP
+        // `svc_process`: `out_baddir`, then `svc_drop`).
+        Header::NotACall => {
+            metrics.server.rpc_decode_errors_total.fetch_add(1, Relaxed);
+            debug!("A record that is not a CALL: dropped, unanswered");
+            return Ok(None);
+        }
+        Header::OtherRpcVersion { xid } => {
+            metrics.server.rpc_decode_errors_total.fetch_add(1, Relaxed);
+            debug!("Answering xid={xid} RPC_MISMATCH: an RPC version other than 2");
+            return RpcMessage::create_rpc_mismatch_reply(xid).map(Some);
+        }
+    }
 
     // Deserialize RPC call header. A failure here means the frame's RPC call
     // header was undecodable, so we never learned which program/procedure it
@@ -853,29 +881,40 @@ async fn handle_rpc_message(
 
     // A decoded RPC call is a request the server has accepted, regardless of
     // which program it targets. Count it here, once, for portmap/mount/NFS
-    // alike; the per-program error counter is bumped below if routing fails.
+    // alike; the error counter is bumped below if it was refused or failed.
     metrics.server.rpc_requests_total.fetch_add(1, Relaxed);
 
     let result = route_rpc_call(&call, data, registry, filesystem, allowed_programs, metrics).await;
-    if result.is_err() {
+    if !matches!(result, Ok(Routed::Answered(_))) {
         metrics.server.rpc_errors_total.fetch_add(1, Relaxed);
     }
     match result {
+        // Answered by its procedure, or without one running: AUTH_ERROR,
+        // or a program, version or procedure not served.
+        Ok(Routed::Answered(reply) | Routed::Refused(reply)) => Ok(Some(reply)),
         // Arguments that do not decode are answered GARBAGE_ARGS (RFC
         // 5531 section 9); any other failure is answered by the caller.
         Err(e) if e.is::<GarbageArgs>() => {
             debug!("Answering xid={} GARBAGE_ARGS: {e}", call.xid);
-            RpcMessage::create_garbage_args_reply(call.xid)
+            RpcMessage::create_garbage_args_reply(call.xid).map(Some)
         }
-        other => other,
+        Err(e) => Err(e),
     }
+}
+
+/// What [`route_rpc_call`] made of a call.
+enum Routed {
+    /// Its procedure ran: this is its reply.
+    Answered(BytesMut),
+    /// It was answered without a procedure running: this reply says why.
+    Refused(BytesMut),
 }
 
 /// Route an already-decoded RPC call to its program handler.
 ///
 /// Split out of [`handle_rpc_message`] so the request/error counters wrap a
-/// single call site: every `Err` this returns (unknown program, malformed
-/// auth, downstream handler failure) is counted once as an RPC error.
+/// single call site: every `Err` this returns (a downstream handler
+/// failure) and every call it refuses is counted once as an RPC error.
 async fn route_rpc_call(
     call: &rpc_call_msg,
     data: &Bytes,
@@ -883,19 +922,10 @@ async fn route_rpc_call(
     filesystem: &dyn NfsBackend,
     allowed_programs: &[u32],
     metrics: &Metrics,
-) -> Result<BytesMut> {
-    // Check if this program is allowed on this server instance
-    if !allowed_programs.contains(&call.prog) {
-        debug!(
-            "Program {} not allowed on this port (allowed: {:?})",
-            call.prog, allowed_programs
-        );
-        return Err(anyhow!("Program {} not served on this port", call.prog));
-    }
-
-    // Authenticate before touching the procedure arguments. A denied call
-    // gets a MSG_DENIED reply (not a handler `Err`), so count it here to
-    // keep the "decoded but failed" semantics of `rpc_errors_total`.
+) -> Result<Routed> {
+    // Authenticate before looking at the program, as nfsd does
+    // (`svc_process_common`: `svc_authenticate` comes first). A denied
+    // call gets a MSG_DENIED reply, not a handler `Err`.
     let cred = match auth::parse_credentials(&call.cred, &call.verf) {
         Ok(cred) => cred,
         Err(stat) => {
@@ -903,13 +933,24 @@ async fn route_rpc_call(
                 "Denying xid={} prog={} proc={}: cred flavor {:?} rejected with {:?}",
                 call.xid, call.prog, call.proc_, call.cred.flavor, stat
             );
-            metrics
-                .server
-                .rpc_errors_total
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return RpcMessage::create_auth_error_reply(call.xid, stat);
+            return RpcMessage::create_auth_error_reply(call.xid, stat).map(Routed::Refused);
         }
     };
+
+    // The program, version and procedure, each one this port serves; or
+    // the reply that says which is not (`programs`).
+    let procedure = match programs::resolve(allowed_programs, call.prog, call.vers, call.proc_) {
+        Ok(procedure) => procedure,
+        Err(refusal) => {
+            debug!(
+                "Answering xid={} prog={} vers={} proc={}: {refusal}",
+                call.xid, call.prog, call.vers, call.proc_
+            );
+            let reply = RpcMessage::create_accepted_reply(call.xid, refusal.reply_data());
+            return reply.map(Routed::Refused);
+        }
+    };
+
     // Procedure arguments follow the fixed 24-byte call header and the two
     // opaque_auth fields, whose bodies `deserialize_call` already decoded:
     // each is flavor(4) + length(4) + body padded to a 4-byte boundary.
@@ -919,29 +960,19 @@ async fn route_rpc_call(
     let args = data.slice(args_offset.min(data.len())..);
     let args_data: &[u8] = &args;
 
-    // Route to appropriate handler based on program number
-    match call.prog {
-        100000 => {
-            // Portmapper protocol (program 100000)
-            debug!("Routing to PORTMAP protocol handler");
-            crate::portmap::handle_portmap_call(call, args_data, registry)
+    let reply = match procedure {
+        Procedure::Portmap2(procedure) => {
+            crate::portmap::handle_portmap_call(procedure, call, args_data, registry)
         }
-        100005 => {
-            // MOUNT protocol (program 100005)
-            debug!("Routing to MOUNT protocol handler");
-            crate::mount::handle_mount_call(call, args_data, filesystem as &dyn ExportRegistry)
-                .await
+        Procedure::Mount3(procedure) => {
+            let exports = filesystem as &dyn ExportRegistry;
+            crate::mount::handle_mount_call(procedure, call, args_data, exports).await
         }
-        100003 => {
-            // NFS protocol (program 100003)
-            debug!("Routing to NFS protocol handler");
-            crate::nfs::dispatch_record(call, &args, filesystem, metrics, &cred).await
+        Procedure::Nfs3(procedure) => {
+            crate::nfs::dispatch_procedure(procedure, call, &args, filesystem, metrics, &cred).await
         }
-        _ => {
-            debug!("Unknown program number: {}", call.prog);
-            Err(anyhow!("Unknown program number: {}", call.prog))
-        }
-    }
+    };
+    reply.map(Routed::Answered)
 }
 
 #[cfg(test)]
@@ -952,7 +983,7 @@ mod tests {
     use std::sync::atomic::Ordering::Relaxed;
 
     /// [`super::handle_rpc_message`], given a record nobody shares yet, as
-    /// a test has it.
+    /// a test has it; a record not answered is an error.
     async fn handle_rpc_message(
         data: &[u8],
         registry: &Registry,
@@ -961,7 +992,9 @@ mod tests {
         metrics: &Metrics,
     ) -> Result<BytesMut> {
         let record = Bytes::copy_from_slice(data);
-        super::handle_rpc_message(&record, registry, filesystem, allowed_programs, metrics).await
+        super::handle_rpc_message(&record, registry, filesystem, allowed_programs, metrics)
+            .await?
+            .ok_or_else(|| anyhow!("not answered"))
     }
 
     /// A frame whose RPC call header can't be decoded must bump
@@ -1164,6 +1197,177 @@ mod tests {
         assert_eq!(words, vec![11, 1, 0, 0, 0, 0, 0, 2]);
     }
 
+    /// A backend of one empty export, for the calls that never reach it.
+    fn empty_backend() -> (tempfile::TempDir, Arc<dyn NfsBackend>) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exports = vec![ExportConfig {
+            name: "/data".to_string(),
+            uid: 1,
+            read_only: false,
+            squash: Default::default(),
+            anonuid: crate::config::DEFAULT_ANON_ID,
+            anongid: crate::config::DEFAULT_ANON_ID,
+            backend: BackendConfig::Local {
+                path: tmp.path().to_path_buf(),
+                handles: crate::config::Handles::Kernel,
+            },
+        }];
+        let filesystem: Arc<dyn NfsBackend> = Arc::new(
+            MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
+                .expect("build_from_config"),
+        );
+        (tmp, filesystem)
+    }
+
+    /// What the server answers the record of `words` on a port serving
+    /// `programs`, as words; and the requests, errors and decode errors
+    /// it counted.
+    async fn answered_words(programs: &[u32], words: &[u32]) -> (Option<Vec<u32>>, [u64; 3]) {
+        let (_tmp, filesystem) = empty_backend();
+        let (registry, metrics) = (Registry::new(), Metrics::new());
+        let record: Bytes = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let reply =
+            super::handle_rpc_message(&record, &registry, filesystem.as_ref(), programs, &metrics)
+                .await
+                .expect("a reply or none, not an error");
+        let words = reply.map(|reply| {
+            reply
+                .chunks_exact(4)
+                .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+                .collect()
+        });
+        let counted = [
+            metrics.server.rpc_requests_total.load(Relaxed),
+            metrics.server.rpc_errors_total.load(Relaxed),
+            metrics.server.rpc_decode_errors_total.load(Relaxed),
+        ];
+        (words, counted)
+    }
+
+    /// A call of a version of a program the port serves, that is not
+    /// served: PROG_MISMATCH with the lowest and highest versions that
+    /// are (RFC 5531 section 9), after the empty verifier, and nothing
+    /// after them. NFSv4 and v2, MOUNT v1 and v2, and rpcbind v3 and v4
+    /// on the portmap port. A Linux client takes it for EPROTONOSUPPORT,
+    /// on which `mount.nfs` steps down from v4 to v3.
+    #[tokio::test]
+    async fn a_version_not_served_is_answered_prog_mismatch_with_the_range() {
+        for (port, prog, vers, proc_, low, high) in [
+            (100003, 100003, 4, 0, 3, 3),
+            (100003, 100003, 4, 1, 3, 3),
+            (100003, 100003, 2, 1, 3, 3),
+            (100005, 100005, 1, 0, 3, 3),
+            (100005, 100005, 2, 5, 3, 3),
+            (100000, 100000, 3, 3, 2, 2),
+            (100000, 100000, 4, 4, 2, 2),
+        ] {
+            let (reply, counted) =
+                answered_words(&[port], &[21, 0, 2, prog, vers, proc_, 0, 0, 0, 0]).await;
+            // xid, REPLY, MSG_ACCEPTED, verifier (AUTH_NONE, empty),
+            // PROG_MISMATCH, low, high.
+            let expected = vec![21, 1, 0, 0, 0, 2, low, high];
+            assert_eq!(reply, Some(expected), "{prog} v{vers} proc {proc_}");
+            assert_eq!(counted, [1, 1, 0], "{prog} v{vers}");
+        }
+    }
+
+    /// A procedure a served version does not have: PROC_UNAVAIL, and
+    /// nothing after it. NFS procedures past COMMIT (21) answered
+    /// NFS3ERR_NOTSUPP inside SUCCESS before.
+    #[tokio::test]
+    async fn a_procedure_not_served_is_answered_proc_unavail() {
+        for (prog, vers, proc_) in [
+            (100003, 3, 22),
+            (100003, 3, u32::MAX),
+            (100005, 3, 6),
+            (100000, 2, 5),
+            (100000, 2, 6),
+        ] {
+            let (reply, counted) =
+                answered_words(&[prog], &[22, 0, 2, prog, vers, proc_, 0, 0, 0, 0]).await;
+            assert_eq!(reply, Some(vec![22, 1, 0, 0, 0, 3]), "{prog} proc {proc_}");
+            assert_eq!(counted, [1, 1, 0], "{prog} proc {proc_}");
+        }
+    }
+
+    /// A program the port does not serve: PROG_UNAVAIL. NLM and NSM, of
+    /// which there are none, and NFS on the MOUNT port.
+    #[tokio::test]
+    async fn a_program_not_served_on_the_port_is_answered_prog_unavail() {
+        for (port, prog, vers) in [
+            (100003, 100021, 4),
+            (100003, 100024, 1),
+            (100005, 100003, 3),
+        ] {
+            let (reply, counted) =
+                answered_words(&[port], &[23, 0, 2, prog, vers, 0, 0, 0, 0, 0]).await;
+            assert_eq!(reply, Some(vec![23, 1, 0, 0, 0, 1]), "{prog} on {port}");
+            assert_eq!(counted, [1, 1, 0], "{prog} on {port}");
+        }
+    }
+
+    /// A call of an RPC version other than 2: MSG_DENIED, RPC_MISMATCH,
+    /// 2 to 2, as nfsd answers it (`svc_process_common`: `err_bad_rpc`),
+    /// whatever program it names. Counted as a call header not decoded.
+    #[tokio::test]
+    async fn an_rpc_version_other_than_2_is_answered_rpc_mismatch() {
+        for (rpcvers, prog) in [(1, 100003), (3, 100003), (0, 100000), (u32::MAX, 100021)] {
+            let (reply, counted) =
+                answered_words(&[100003], &[24, 0, rpcvers, prog, 3, 0, 0, 0, 0, 0]).await;
+            // xid, REPLY, MSG_DENIED, RPC_MISMATCH, low, high.
+            assert_eq!(reply, Some(vec![24, 1, 1, 0, 2, 2]), "rpcvers {rpcvers}");
+            assert_eq!(counted, [0, 0, 1], "rpcvers {rpcvers}");
+        }
+    }
+
+    /// A record that is not a CALL is not executed and not answered, as
+    /// nfsd drops it (`svc_tcp_recvfrom`): a REPLY that would be an NFS
+    /// MKDIR as a call, a word that is no `msg_type`, and real replies,
+    /// whose third word is MSG_ACCEPTED (0) or MSG_DENIED (1), not an RPC
+    /// version.
+    #[tokio::test]
+    async fn a_record_that_is_not_a_call_is_dropped() {
+        let (tmp, filesystem) = empty_backend();
+        let root = filesystem.root_handle_for("/data").unwrap();
+        for (mtype, third) in [(1, 2), (2, 2), (u32::MAX, 2), (1, 0), (1, 1)] {
+            let mut words = vec![25, mtype, third, 100003, 3, 9, 0, 0, 0, 0];
+            words.push(root.len() as u32);
+            let mut record: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            record.extend_from_slice(&root);
+            record.resize(record.len().next_multiple_of(4), 0);
+            record.extend_from_slice(&[0, 0, 0, 3, b'n', b'e', b'w', 0]);
+            record.extend_from_slice(&[0u8; 24]);
+            let (registry, metrics) = (Registry::new(), Metrics::new());
+            let reply = super::handle_rpc_message(
+                &Bytes::from(record),
+                &registry,
+                filesystem.as_ref(),
+                &[100003],
+                &metrics,
+            )
+            .await
+            .expect("not an error");
+            assert!(reply.is_none(), "mtype {mtype}, then {third}");
+            assert_eq!(metrics.server.rpc_decode_errors_total.load(Relaxed), 1);
+            assert_eq!(metrics.server.rpc_requests_total.load(Relaxed), 0);
+            assert_eq!(metrics.nfs_ops.mkdir.load(Relaxed), 0);
+        }
+        let entries = std::fs::read_dir(tmp.path()).unwrap().count();
+        assert_eq!(entries, 0, "nothing was made");
+    }
+
+    /// The credential is checked before the program and version, as nfsd
+    /// checks it (`svc_process_common`): a call of NFSv4 with a
+    /// credential of a flavor not served is denied, not told the range.
+    #[tokio::test]
+    async fn the_credential_is_checked_before_the_version() {
+        let (reply, counted) =
+            answered_words(&[100003], &[26, 0, 2, 100003, 4, 0, 3, 0, 0, 0]).await;
+        // xid, REPLY, MSG_DENIED, AUTH_ERROR, AUTH_BADCRED.
+        assert_eq!(reply, Some(vec![26, 1, 1, 1, 1]));
+        assert_eq!(counted, [1, 1, 0]);
+    }
+
     /// What `handle_rpc_message` answers `frame`, and the requests and
     /// errors it counted, on a thread of its own: the test fails, saying
     /// why, when no answer comes within five seconds, as when a decoder
@@ -1206,8 +1410,7 @@ mod tests {
     /// Arguments that do not decode, here cut short, are answered
     /// GARBAGE_ARGS (RFC 5531), for a procedure of each program and both
     /// of MOUNT's that take a path, and counted a decoded call that
-    /// failed. A call that fails for another reason is still an error,
-    /// for the caller to answer.
+    /// failed.
     #[test]
     fn arguments_that_do_not_decode_are_answered_garbage_args() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1263,10 +1466,6 @@ mod tests {
             );
             assert_eq!((requests, errors), (1, 1), "{prog} {proc_}");
         }
-        // PORTMAP DUMP, which the server does not serve: an error.
-        let frame = call(5, 100000, 2, 4, &[]);
-        let (dump, _, _) = answered_within_a_deadline(&filesystem, frame);
-        assert!(dump.is_err());
     }
 
     /// The connection tests, end to end through `serve`: what a client is
@@ -3224,6 +3423,32 @@ mod tests {
                 .unwrap();
             client.write_all(b"abcd").await.unwrap();
             assert!(closed(&mut client).await);
+            server.stop().await;
+        }
+
+        /// Records that are REPLYs, not calls, are not answered, do not
+        /// close the connection and give back the permit each was read
+        /// with: the call after them is answered, with no shared permit
+        /// to fall back on. nfsd drops such a record over TCP and keeps
+        /// the transport (net/sunrpc/svcsock.c, `svc_tcp_recvfrom`:
+        /// `receive_cb_reply`, -EAGAIN for a server with no backchannel).
+        #[tokio::test]
+        async fn replies_sent_to_the_server_are_dropped_and_the_connection_stays() {
+            let (export, server) = nfs_server(LIMITS).await;
+            let budget = Arc::new(ConnectionBudget::with_shared(8, 0));
+            let server = served_by(export, server.with_budget(budget));
+            let mut client = server.connect();
+            // A REPLY-typed NULL call, and a real accepted reply.
+            let mut typed = null_call(7);
+            typed[8..12].copy_from_slice(&1u32.to_be_bytes());
+            client.write_all(&typed).await.unwrap();
+            let mut real = 0x8000_0018u32.to_be_bytes().to_vec();
+            for word in [6u32, 1, 0, 0, 0, 0] {
+                real.extend_from_slice(&word.to_be_bytes());
+            }
+            client.write_all(&real).await.unwrap();
+            client.write_all(&null_call(8)).await.unwrap();
+            assert_eq!(reply_xid(&mut client).await, Some(8));
             server.stop().await;
         }
 
