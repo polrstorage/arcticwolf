@@ -24,6 +24,7 @@ make build    # Build in container (Earthly)
 make test     # Run unit tests (Earthly)
 make lint     # Run clippy + rustfmt (Earthly)
 make verify   # lint + test + ci/nfstest.sh on a Linux host: one verdict per stage
+make xfstests # xfstests' auto group over NFSv3, held to ci/xfstests.known-failures (~1 h)
 make guards   # what the current change does to the checks themselves
 make mutants  # changes to the code that no unit test would notice
 make measure  # what READ, WRITE, COMMIT and a large listing cost (a measurement, not a check)

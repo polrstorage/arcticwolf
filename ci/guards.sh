@@ -79,10 +79,12 @@ report "Tests removed" \
 report "Tests ignored" \
   "$(changed_lines + '#[[]ignore' '*.rs')"
 
+# Every suite's list in ci/ by its name, so that a new suite's list is seen
+# from its first line (not ci/known-failures-tests/, the checker's own
+# test data: `:(glob)` keeps `*` from crossing a `/`).
 report "Entries added to the lists of tolerated failures and gaps" \
   "$(changed_lines + '^.[^#]' \
-    ci/nfstest-posix.known-failures \
-    ci/cthon04.known-failures ci/pjdfstest.known-failures \
+    ':(glob)ci/*.known-failures' \
     tests/rfc1813/known-gaps.txt tests/rfc1813/exempt.txt \
     tests/handle-object-types/known-failures.txt \
     tests/entry-names/known-failures.txt)"

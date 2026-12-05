@@ -7,6 +7,7 @@
 # `docker tag`).
 #
 # Usage: ci/nfstest.sh <selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all>
+#        ci/nfstest.sh <xfstests-deploy|xfstests|xfstests-logs|xfstests-cleanup|xfstests-all>
 
 set -euo pipefail
 
@@ -107,7 +108,10 @@ cmd_setup() {
   sudo systemctl mask --now rpcbind.socket rpcbind.service 2>/dev/null || true
 }
 
+# [renderer]: the function that prints the manifest (default
+# render_manifest; the xfstests run deploys its own, xfstests_manifest).
 cmd_deploy() {
+  local render="${1:-render_manifest}"
   log "Load image ${IMAGE} into k3s"
   docker save "${IMAGE}" | sudo k3s ctr images import -
 
@@ -122,7 +126,7 @@ cmd_deploy() {
     kc create secret generic arcticwolf-handle-key --from-file=handle.key="${key}"
     rm -f "${key}"
   fi
-  render_manifest | kc apply -f -
+  "${render}" | kc apply -f -
   kc rollout status deployment/arcticwolf --timeout=120s
   kc wait --for=condition=Ready pod -l app=arcticwolf --timeout=120s
 
@@ -915,25 +919,37 @@ PJDFSTEST_MINUTES="${NFSTEST_PJDFSTEST_MINUTES:-30}"
 # also fails a log that does not show a whole run; a suite stopped by its
 # time limit says so in its log (`SUITE TIMED OUT`), which the checker
 # reads as BROKEN. The image's entrypoint is `sh -c`: the command is one
-# argument.
+# argument. SUITE_IMAGE names another image than the client's, and
+# SUITE_RESULTS a host directory the container sees as /results.
 run_suite() {
   local suite="$1" known="$2" minutes="$3" command="$4" out rc=0 status
   local start="${SECONDS}" name="arcticwolf-suite-${suite//_/-}-$$"
+  local image="${SUITE_IMAGE:-${NFSTEST_CLIENT_IMAGE}}" volumes=()
+  [ -z "${SUITE_RESULTS:-}" ] || volumes=(--volume "${SUITE_RESULTS}:/results")
   shift 4
   out="$(mktemp)"
   # --sig-proxy=false: timeout(1)'s SIGTERM ends the docker client, which
   # would otherwise pass it on to the container's shell, which ignores it,
   # and wait for the suite to end; the container is then killed by name.
-  { timeout --kill-after=30s "${minutes}m" docker run --sig-proxy=false \
+  # --foreground: timeout stays in this process group, so that a Ctrl-C
+  # reaches it and the docker client, and this script's EXIT trap then
+  # kills the container (kill_suites).
+  { timeout --foreground --kill-after=30s "${minutes}m" docker run --sig-proxy=false \
       --name "${name}" --network host --privileged --rm \
-      "${NFSTEST_CLIENT_IMAGE}" "${command}"
+      "${volumes[@]}" "${image}" "${command}"
     echo "$?" >"${out}.status"
   } 2>&1 | tee "${out}" || true
   status="$(cat "${out}.status")"
   rm -f "${out}.status"
+  # timeout(1) answers 124 at its limit and 137 when it had to KILL; a
+  # Ctrl-C that it passed on can end the same way.
   if [ "${status}" = 124 ] || [ "${status}" = 137 ]; then
-    docker kill "${name}" >/dev/null 2>&1 || true
-    echo "SUITE TIMED OUT after ${minutes} min (ci/nfstest.sh)" | tee -a "${out}"
+    echo "SUITE TIMED OUT (its limit is ${minutes} min) or was stopped: exit status ${status} (ci/nfstest.sh)" |
+      tee -a "${out}"
+  fi
+  if [ -n "$(docker ps -q --filter "name=^${name}\$")" ]; then
+    docker kill "${name}" >/dev/null ||
+      echo "FAILURE: could not kill the suite container ${name}" >&2
   fi
   echo "TIME ${suite}: $((SECONDS - start))s"
 
@@ -941,6 +957,20 @@ run_suite() {
   "${REPO_ROOT}/ci/known-failures-check.py" "${suite}" "${out}" "${known}" "$@" || rc=$?
   rm -f "${out}"
   return "${rc}"
+}
+
+# Kill the suite containers still running whose names match <pattern>
+# (default: those run_suite started from this script, named
+# arcticwolf-suite-<suite>-<its pid>). The EXIT traps call it before the
+# namespace goes: a container left on a hard mount whose server is gone
+# can no longer be killed.
+kill_suites() {
+  local pattern="${1:-arcticwolf-suite-.*-$$}" name
+  for name in $(docker ps --format '{{.Names}}' | grep -E "^${pattern}\$"); do
+    echo "Kill the suite container ${name}"
+    docker kill "${name}" >/dev/null ||
+      echo "FAILURE: could not kill the suite container ${name}" >&2
+  done
 }
 
 # The command, for the client container, that mounts /data as the other
@@ -992,6 +1022,173 @@ cmd_pjdfstest() {
     "$(on_data pjdfstest.run "prove -rv /opt/pjdfstest/tests")"
 }
 
+# xfstests ------------------------------------------------------------------
+#
+# xfstests' auto group against NFSv3 mounts of /data (TEST_DEV) and
+# /scratch (SCRATCH_DEV), held to ci/xfstests.known-failures. It takes
+# most of an hour, so it is not part of `all` (the per-pull-request run):
+# `make xfstests` runs it on a Linux host with k3s (ci/verify.sh xfstests).
+#
+#   xfstests-deploy   the server, with /data and /scratch on filesystems
+#                     of their own (xfstests_fs_up, xfstests_manifest)
+#   xfstests          the run (XFSTESTS_TESTS="generic/001 ..." runs those
+#                     tests only, not held to the list's floor)
+#   xfstests-logs     the server's and the kernel's log, into the results
+#   xfstests-cleanup  cleanup, and the filesystems taken away
+#   xfstests-all      all of the above, as `all` does for the other suites
+#
+# The results (./check's own results directory, check.out, the logs) are
+# left in ${XFSTESTS_DIR}/results for whoever ran it: the workflow uploads
+# them. The client image is left in docker, as the nfstest client is.
+
+XFSTESTS_IMAGE="${XFSTESTS_IMAGE:-arcticwolf-xfstests:client}"
+XFSTESTS_DIR="${XFSTESTS_DIR:-/var/tmp/arcticwolf-xfstests}"
+XFSTESTS_TESTS="${XFSTESTS_TESTS:-}"
+# Each of /data and /scratch: an ext4 filesystem in a sparse file of this
+# size. Two tests want more free space on TEST_DEV and do not run (the list
+# names them).
+XFSTESTS_FS_SIZE="${XFSTESTS_FS_SIZE:-3G}"
+# A test still running after this is killed (nfstest/client/xfstests-run.sh)
+# and the run is BROKEN; the longest one measured took 416 s (generic/438,
+# from 186 s to 416 s in four alike runs).
+XFSTESTS_TEST_SECONDS="${XFSTESTS_TEST_SECONDS:-1200}"
+# The whole run, after which it is stopped and BROKEN: measured 39 to 55
+# minutes in the Linux 6.8 and 7.0 VMs (4 CPUs); room for a runner twice
+# as slow.
+XFSTESTS_MINUTES="${NFSTEST_XFSTESTS_MINUTES:-120}"
+# Tests left out of the run (./check -e), each with its reason. They are
+# not in the log, and not in ci/xfstests.known-failures.
+XFSTESTS_EXCLUDE=(
+  # Its helper (aio-dio-write-verify) writes up to the client's available
+  # memory at once: OOM-killed on an 8 GB client (2 of 2 runs), passed on
+  # 11 GB, so its verdict is the machine's size; and it writes about
+  # 200 GiB a run.
+  generic/551
+  # It takes the machine's CPUs offline and online in a loop under fsstress
+  # (the client container is privileged, so they are the host's CPUs): a
+  # test of the client's kernel, not of the server, and on 2026-12-07 a
+  # Linux 7.0 VM stopped answering 20 s into it and had to be restarted.
+  generic/650
+)
+
+build_xfstests() {
+  build_client || return
+  log "Build the xfstests client image"
+  local start="${SECONDS}"
+  docker build -t "${XFSTESTS_IMAGE}" --build-arg BASE="${NFSTEST_CLIENT_IMAGE}" \
+    -f "${REPO_ROOT}/nfstest/client/xfstests.Dockerfile" "${REPO_ROOT}/nfstest/client" || return
+  echo "TIME xfstests image: $((SECONDS - start))s"
+}
+
+# /data and /scratch for the server: each an ext4 filesystem on a loop
+# device, mounted on ${XFSTESTS_DIR}/exp/<name>, made afresh.
+xfstests_fs_up() {
+  local name need avail
+  need=$(( 2 * $(numfmt --from=iec "${XFSTESTS_FS_SIZE}") ))
+  sudo mkdir -p "${XFSTESTS_DIR}/img"
+  avail=$(( $(df --output=avail -k "${XFSTESTS_DIR}/img" | tail -n 1) * 1024 ))
+  if [ "${avail}" -lt "${need}" ]; then
+    echo "FAILURE: ${XFSTESTS_DIR} has $(numfmt --to=iec "${avail}") free;" \
+      "the two filesystems may take $(numfmt --to=iec "${need}")" >&2
+    return 1
+  fi
+  for name in data scratch; do
+    sudo mkdir -p "${XFSTESTS_DIR}/exp/${name}"
+    sudo rm -f "${XFSTESTS_DIR}/img/${name}.img"
+    sudo truncate -s "${XFSTESTS_FS_SIZE}" "${XFSTESTS_DIR}/img/${name}.img"
+    sudo mkfs.ext4 -q -F "${XFSTESTS_DIR}/img/${name}.img"
+    sudo mount -o loop,discard "${XFSTESTS_DIR}/img/${name}.img" "${XFSTESTS_DIR}/exp/${name}"
+  done
+  findmnt -T "${XFSTESTS_DIR}/exp/data"
+  findmnt -T "${XFSTESTS_DIR}/exp/scratch"
+}
+
+xfstests_fs_down() {
+  local name
+  for name in data scratch; do
+    if mountpoint -q "${XFSTESTS_DIR}/exp/${name}"; then
+      sudo umount "${XFSTESTS_DIR}/exp/${name}"
+    fi
+    sudo rm -f "${XFSTESTS_DIR}/img/${name}.img"
+    [ ! -d "${XFSTESTS_DIR}/exp/${name}" ] || sudo rmdir "${XFSTESTS_DIR}/exp/${name}"
+  done
+  for name in exp img; do
+    [ ! -d "${XFSTESTS_DIR}/${name}" ] || sudo rmdir "${XFSTESTS_DIR}/${name}"
+  done
+  if sudo losetup -a | grep -F "${XFSTESTS_DIR}/img/"; then
+    echo "FAILURE: loop devices of ${XFSTESTS_DIR}/img are left" >&2
+    return 1
+  fi
+}
+
+xfstests_manifest() {
+  render_manifest |
+    "${REPO_ROOT}/ci/xfstests-manifest.py" "${XFSTESTS_DIR}/exp/data" "${XFSTESTS_DIR}/exp/scratch"
+}
+
+cmd_xfstests_deploy() {
+  xfstests_fs_up
+  cmd_deploy xfstests_manifest
+}
+
+cmd_xfstests() {
+  build_xfstests || return 1
+  local results="${XFSTESTS_DIR}/results" which subset=()
+  sudo rm -rf "${results}"
+  sudo mkdir -p "${results}"
+  sudo chown "$(id -u):$(id -g)" "${results}"
+  date -u '+%F %T UTC' >"${results}/started"
+  if [ -n "${XFSTESTS_TESTS}" ]; then
+    which="${XFSTESTS_TESTS}"
+    subset=(--subset)
+  else
+    which="-g auto"
+  fi
+  # ./check takes its options before the tests it is given.
+  if [ "${#XFSTESTS_EXCLUDE[@]}" -gt 0 ]; then
+    which="-e $(IFS=,; echo "${XFSTESTS_EXCLUDE[*]}") ${which}"
+  fi
+  log "Run xfstests (${which}) against /data and /scratch"
+  SUITE_IMAGE="${XFSTESTS_IMAGE}" SUITE_RESULTS="${results}" \
+    run_suite xfstests "${REPO_ROOT}/ci/xfstests.known-failures" "${XFSTESTS_MINUTES}" \
+    "xfstests-run.sh /results ${XFSTESTS_TEST_SECONDS} ${which}" "${subset[@]}"
+}
+
+cmd_xfstests_logs() {
+  local results="${XFSTESTS_DIR}/results"
+  cmd_logs
+  sudo mkdir -p "${results}"
+  sudo chown -R "$(id -u):$(id -g)" "${results}"
+  kc logs deploy/arcticwolf --all-containers >"${results}/server.log" 2>&1 || true
+  kc logs deploy/arcticwolf --all-containers --previous >"${results}/server-previous.log" 2>/dev/null ||
+    rm -f "${results}/server-previous.log"
+  if [ -s "${results}/started" ]; then
+    sudo journalctl -k --no-pager --since "$(cat "${results}/started")" >"${results}/kernel.log" 2>&1 ||
+      sudo dmesg >"${results}/kernel.log" 2>&1 || true
+  fi
+  # ./check leaves links to files of the run that are gone; an upload of
+  # the directory fails on them.
+  find "${results}" -xtype l -delete
+  echo "xfstests results: ${results} ($(du -sh "${results}" | cut -f1))"
+}
+
+cmd_xfstests_cleanup() {
+  # A run in another process (a workflow step) named its container with
+  # its own pid.
+  kill_suites 'arcticwolf-suite-xfstests-[0-9]+'
+  cmd_cleanup
+  xfstests_fs_down
+}
+
+cmd_xfstests_all() {
+  cmd_selftest
+  cmd_setup
+  cmd_xfstests_cleanup
+  trap 'kill_suites; cmd_xfstests_logs; cmd_xfstests_cleanup' EXIT
+  cmd_xfstests_deploy
+  cmd_xfstests
+}
+
 cmd_logs() {
   log "Pod status"
   kc get pods -l app=arcticwolf -o wide || true
@@ -1021,7 +1218,7 @@ cmd_all() {
   # Start from a clean slate so reruns in a long-lived VM don't reuse
   # the previous run's PVC contents or pod.
   cmd_cleanup
-  trap 'cmd_logs; cmd_cleanup' EXIT
+  trap 'kill_suites; cmd_logs; cmd_cleanup' EXIT
   cmd_deploy
   cmd_verify
   # Every suite runs, whichever failed before it, so that one run gives
@@ -1035,8 +1232,10 @@ cmd_all() {
 
 case "${1:-}" in
   selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all) "cmd_$1" ;;
+  xfstests-deploy|xfstests|xfstests-logs|xfstests-cleanup|xfstests-all) "cmd_${1//-/_}" ;;
   *)
     echo "usage: $0 <selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all>" >&2
+    echo "       $0 <xfstests-deploy|xfstests|xfstests-logs|xfstests-cleanup|xfstests-all>" >&2
     exit 2
     ;;
 esac
