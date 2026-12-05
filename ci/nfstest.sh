@@ -527,6 +527,42 @@ cmd_verify() {
   test "$(sudo cat "${d2}/mine4")" = "replaced"
   sudo umount /mnt/nfs_data2
 
+  # The owner of a file in a directory it may not write appends to it. A
+  # client from 6.10 on opens a name it has not cached with O_CREAT by a
+  # CREATE (UNCHECKED), with no LOOKUP first (fs/nfs/dir.c,
+  # `nfs_atomic_open_v23`); the server answers that by the file, as nfsd
+  # does, not by the directory's write permission (`nfsd3_create_file`).
+  # A 6.8 client has no atomic_open for NFSv3: it sends LOOKUP, finds the
+  # file and opens it, so on 6.8 this passes without a CREATE. Through a
+  # mount of its own, whose cache has not seen the name; the CREATEs it
+  # sent (/proc/self/mountstats) must be one or more where the kernel is
+  # 6.10 or later, or this step proves nothing.
+  log "Verify a file's owner appends to it in a directory it may not write"
+  sudo mkdir -m 0755 "${d}/appendto"
+  sudo bash -c "echo one > ${d}/appendto/own && chown 1000 ${d}/appendto/own"
+  sudo mkdir -p /mnt/nfs_append
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache "${ip}:/data" /mnt/nfs_append
+  # The mount goes, whether the append worked or not; then the verdict.
+  local appended=0 creates
+  as_user sh -c "echo two >> /mnt/nfs_append/perm/appendto/own" || appended=$?
+  creates="$(awk '$1 == "device" { here = ($5 == "/mnt/nfs_append") }
+    here && $1 == "CREATE:" { print $2 }' /proc/self/mountstats)"
+  sudo umount /mnt/nfs_append
+  sudo rmdir /mnt/nfs_append
+  if [ "${appended}" -ne 0 ]; then
+    echo "FAILURE: the owner of ${d}/appendto/own could not append to it (exit ${appended})" >&2
+    exit 1
+  fi
+  test "$(sudo cat "${d}/appendto/own")" = "$(printf 'one\ntwo')"
+  echo "kernel $(uname -r): ${creates} CREATE sent for the append"
+  local kmajor kminor
+  IFS=. read -r kmajor kminor _ <<< "$(uname -r)"
+  if [ $((kmajor * 100 + kminor)) -ge 610 ] && [ "${creates:-0}" -lt 1 ]; then
+    echo "FAILURE: a ${creates:-0}-CREATE append on kernel $(uname -r): the client did not send the CREATE this step is for" >&2
+    exit 1
+  fi
+  sudo rm -r "${d}/appendto"
+
   # A readable directory without search permission lists names only: the
   # client gets no handles from READDIRPLUS, so reading an entry still has
   # to go through LOOKUP, which denies it.
@@ -972,6 +1008,8 @@ cmd_cleanup() {
   sudo umount /mnt/nfs_data5 2>/dev/null || true
   sudo umount /mnt/nfs_backup 2>/dev/null || true
   sudo umount /mnt/nfs_scratch 2>/dev/null || true
+  sudo umount /mnt/nfs_append 2>/dev/null || true
+  sudo rmdir /mnt/nfs_append 2>/dev/null || true
   # Only this run's namespace goes, PVC included; anything deployed from
   # the manifest elsewhere on the cluster is not ours to touch.
   kc_cluster delete namespace "${NS}" --ignore-not-found --wait --timeout=120s || true
