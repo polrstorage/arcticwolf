@@ -241,6 +241,41 @@ cmd_verify() {
   showmount -e "${ip}" | grep -E '^/backup\b'
   showmount -e "${ip}" | grep -E '^/scratch\b'
 
+  # The tools an operator reaches for first. `rpcinfo -p` lists the
+  # mappings (PMAPPROC_DUMP); `rpcinfo -t` finds a program's port
+  # (rpcbind v4 and v3 are answered PROG_MISMATCH 2..2, and libtirpc
+  # steps down to PMAP v2, src/rpcb_clnt.c) and calls its NULL. Without a
+  # version it calls version 0 and is told the range served, which needs
+  # GETPORT to answer for a version not registered, as rpcbind does
+  # (src/pmap_svc.c, `find_service_pmap`). A version not served is told
+  # the range. `showmount -a` and `-d` call MOUNTPROC_DUMP, an empty list
+  # here (README.md).
+  log "Verify rpcinfo and showmount"
+  local listed want out
+  listed="$(rpcinfo -p "${ip}")"
+  echo "${listed}"
+  for want in '100000 +2 +tcp +111 ' '100003 +3 +tcp +2049 ' '100005 +3 +tcp +[0-9]+ '; do
+    if ! grep -qE "^ *${want}" <<<"${listed} "; then
+      echo "FAILURE: rpcinfo -p does not list ${want}" >&2
+      exit 1
+    fi
+  done
+  rpcinfo -t "${ip}" nfs 3 | grep -x 'program 100003 version 3 ready and waiting'
+  rpcinfo -t "${ip}" mountd 3 | grep -x 'program 100005 version 3 ready and waiting'
+  rpcinfo -t "${ip}" nfs | grep -x 'program 100003 version 3 ready and waiting'
+  if out="$(rpcinfo -t "${ip}" nfs 4 2>&1)"; then
+    echo "FAILURE: rpcinfo -t ${ip} nfs 4 succeeded: ${out}" >&2
+    exit 1
+  fi
+  echo "${out}"
+  if ! grep -q 'low version = 3, high version = 3' <<<"${out}"; then
+    echo "FAILURE: NFS v4 is not told the versions served, 3 to 3" >&2
+    exit 1
+  fi
+  showmount -a "${ip}"
+  showmount -d "${ip}"
+  echo "rpcinfo lists and reaches every service; showmount -a and -d answer"
+
   # Mounts that name no version, as a user types them: README.md's
   # command (tcp,nolock) and the barest one (nolock). mount.nfs tries
   # NFSv4 first, and steps down to v3 when the server answers

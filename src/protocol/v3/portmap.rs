@@ -49,6 +49,18 @@ impl PortmapMessage {
         Ok(BytesMut::from(&buf[..]))
     }
 
+    /// `pmaplist` (RFC 1833 section 3.2, PMAPPROC_DUMP): for each
+    /// mapping a TRUE "more follows" and the mapping, then FALSE.
+    pub fn serialize_pmaplist(mappings: &[mapping]) -> Result<BytesMut> {
+        let mut buf = Vec::new();
+        for map in mappings {
+            true.pack(&mut buf)?;
+            map.pack(&mut buf)?;
+        }
+        false.pack(&mut buf)?;
+        Ok(BytesMut::from(&buf[..]))
+    }
+
     /// Create a mapping entry
     pub fn create_mapping(prog: u32, vers: u32, prot: u32, port: u32) -> mapping {
         mapping {

@@ -1356,6 +1356,53 @@ mod tests {
         assert_eq!(entries, 0, "nothing was made");
     }
 
+    /// The procedures served for `rpcinfo -p` and `showmount -a`, through
+    /// the server's own dispatch: PMAPPROC_DUMP lists the registry,
+    /// MOUNTPROC_DUMP is the empty list, MOUNTPROC_UMNTALL is void.
+    #[tokio::test]
+    async fn dump_and_umntall_are_answered_through_the_server() {
+        let (_tmp, filesystem) = empty_backend();
+        let (registry, metrics) = (Registry::new(), Metrics::new());
+        registry.set(&crate::protocol::v3::portmap::mapping {
+            prog: 100003,
+            vers: 3,
+            prot: 6,
+            port: 2049,
+        });
+        let answered = |prog: u32, vers: u32, proc_: u32| {
+            let (registry, filesystem, metrics) = (&registry, &filesystem, &metrics);
+            async move {
+                let words = [27u32, 0, 2, prog, vers, proc_, 0, 0, 0, 0];
+                let record: Bytes = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+                let reply = super::handle_rpc_message(
+                    &record,
+                    registry,
+                    filesystem.as_ref(),
+                    &[prog],
+                    metrics,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                reply
+                    .chunks_exact(4)
+                    .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+                    .collect::<Vec<u32>>()
+            }
+        };
+        let header = [27, 1, 0, 0, 0, 0];
+        // PMAP DUMP: one mapping, then the end of the list.
+        let dump = answered(100000, 2, 4).await;
+        assert_eq!(dump[..6], header);
+        assert_eq!(dump[6..], [1, 100003, 3, 6, 2049, 0]);
+        // MOUNT DUMP: the end of the list at once.
+        let mounts = answered(100005, 3, 2).await;
+        assert_eq!(mounts[..6], header);
+        assert_eq!(mounts[6..], [0]);
+        // MOUNT UMNTALL: void.
+        assert_eq!(answered(100005, 3, 4).await, header);
+    }
+
     /// The credential is checked before the program and version, as nfsd
     /// checks it (`svc_process_common`): a call of NFSv4 with a
     /// credential of a flavor not served is denied, not told the range.
