@@ -1,0 +1,188 @@
+# The fixture log's list: xfstests.log (auto group, Linux 6.8 client)
+# fails these, does not run these for a reason of ours, and runs these.
+generic/023
+generic/245
+generic/193
+generic/355
+generic/363
+generic/504
+notrun generic/026  # ACLs not supported (no NFSACL)
+notrun generic/053  # ACLs not supported (no NFSACL)
+notrun generic/099  # ACLs not supported (no NFSACL)
+notrun generic/105  # ACLs not supported (no NFSACL)
+notrun generic/237  # ACLs not supported (no NFSACL)
+notrun generic/307  # ACLs not supported (no NFSACL)
+notrun generic/318  # ACLs not supported (no NFSACL)
+notrun generic/319  # ACLs not supported (no NFSACL)
+notrun generic/375  # ACLs not supported (no NFSACL)
+notrun generic/444  # ACLs not supported (no NFSACL)
+notrun generic/449  # ACLs not supported (no NFSACL)
+notrun generic/529  # ACLs not supported (no NFSACL)
+notrun generic/633  # ACLs not supported (no NFSACL)
+notrun generic/697  # ACLs not supported (no NFSACL)
+notrun generic/694  # needs 4 GB free on TEST_DIR
+notrun generic/701  # needs 5 GB free on TEST_DIR
+notrun generic/596  # accton not installed
+notrun generic/751  # debugfs not mounted in the client container
+notrun generic/772  # xfstests' src/file_attr not built in this image
+notrun generic/774  # fio 3.33, needs 3.38
+notrun generic/803  # debugfs not mounted in the client container
+notrun generic/804  # debugfs not mounted in the client container
+ran generic/001
+ran generic/002
+ran generic/005
+ran generic/006
+ran generic/007
+ran generic/010
+ran generic/011
+ran generic/013
+ran generic/014
+ran generic/023
+ran generic/028
+ran generic/029
+ran generic/030
+ran generic/035
+ran generic/036
+ran generic/069
+ran generic/074
+ran generic/075
+ran generic/080
+ran generic/084
+ran generic/087
+ran generic/088
+ran generic/089
+ran generic/091
+ran generic/095
+ran generic/098
+ran generic/100
+ran generic/109
+ran generic/112
+ran generic/113
+ran generic/123
+ran generic/124
+ran generic/125
+ran generic/126
+ran generic/127
+ran generic/128
+ran generic/129
+ran generic/130
+ran generic/131
+ran generic/132
+ran generic/133
+ran generic/135
+ran generic/141
+ran generic/169
+ran generic/184
+ran generic/193
+ran generic/198
+ran generic/207
+ran generic/208
+ran generic/209
+ran generic/210
+ran generic/212
+ran generic/215
+ran generic/221
+ran generic/236
+ran generic/239
+ran generic/240
+ran generic/241
+ran generic/245
+ran generic/246
+ran generic/247
+ran generic/248
+ran generic/249
+ran generic/257
+ran generic/263
+ran generic/285
+ran generic/306
+ran generic/308
+ran generic/309
+ran generic/310
+ran generic/313
+ran generic/314
+ran generic/317
+ran generic/323
+ran generic/339
+ran generic/340
+ran generic/344
+ran generic/345
+ran generic/346
+ran generic/354
+ran generic/355
+ran generic/360
+ran generic/363
+ran generic/364
+ran generic/378
+ran generic/393
+ran generic/394
+ran generic/401
+ran generic/406
+ran generic/412
+ran generic/423
+ran generic/426
+ran generic/428
+ran generic/430
+ran generic/431
+ran generic/432
+ran generic/433
+ran generic/434
+ran generic/437
+ran generic/438
+ran generic/443
+ran generic/448
+ran generic/450
+ran generic/451
+ran generic/452
+ran generic/460
+ran generic/464
+ran generic/467
+ran generic/471
+ran generic/472
+ran generic/476
+ran generic/477
+ran generic/478
+ran generic/490
+ran generic/504
+ran generic/524
+ran generic/532
+ran generic/538
+ran generic/551
+ran generic/554
+ran generic/564
+ran generic/591
+ran generic/597
+ran generic/598
+ran generic/604
+ran generic/609
+ran generic/615
+ran generic/616
+ran generic/617
+ran generic/632
+ran generic/634
+ran generic/636
+ran generic/637
+ran generic/638
+ran generic/639
+ran generic/642
+ran generic/643
+ran generic/647
+ran generic/650
+ran generic/676
+ran generic/678
+ran generic/680
+ran generic/696
+ran generic/706
+ran generic/707
+ran generic/708
+ran generic/729
+ran generic/736
+ran generic/750
+ran generic/754
+ran generic/755
+ran generic/759
+ran generic/760
+ran generic/761
+ran generic/763
+ran generic/795
+ran generic/799
+ran generic/800

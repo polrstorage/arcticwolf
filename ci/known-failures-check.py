@@ -3,10 +3,12 @@
 
 Usage: known-failures-check.py <suite> <log> <known-failures> [kernel] [--subset]
 
-<suite> is nfstest_posix, cthon04 or pjdfstest; [kernel] is the release of
-the kernel whose NFS client ran the suite (default: this host's, `uname -r`,
-which a client container shares). --subset (nfstest_posix only) says the run
-was asked for some test cases only (NFSTEST_CASES): its floor is not held.
+<suite> is nfstest_posix, cthon04, pjdfstest or xfstests; [kernel] is the
+release of the kernel whose NFS client ran the suite (default: this host's,
+`uname -r`, which a client container shares). --subset (nfstest_posix and
+xfstests) says the run was asked for some test cases or tests only
+(NFSTEST_CASES, XFSTESTS_TESTS): its floor is not held, and only the listed
+tests that ran are compared.
 
 The run passes when its failures are exactly the known ones and it ran what
 its list says it runs. It fails on a failure that is not listed (a
@@ -24,6 +26,8 @@ The lists:
                  (`chmod/12.t 3`): the names inside the tests are random per
                  run, so the number is the key. A file that exits non-zero
                  is `<dir>/<file.t> exit`.
+  xfstests       one test per line, `<test>` (`generic/023`), that ran and
+                 failed. A test xfstests did not run is not a failure.
 
 Each list states its floor, what a whole run runs, in lines that begin with
 `ran`, and the run is held to it exactly: fewer fails, and so does more,
@@ -32,16 +36,33 @@ until the floor is changed in the change that says why.
   nfstest_posix  `ran units=<test cases> results=<assertions>`
   cthon04        `ran <dir>/<program>`, one line per program
   pjdfstest      `ran files=<test files> results=<assertions>`
+  xfstests       `ran <test>`, one line per test that runs, by name: a
+                 count would let one test stop running unseen while
+                 another starts. And `notrun <test>  # <reason>` for a test
+                 that does not run for a reason of ours (a protocol the
+                 server does not have, a tool the client image lacks),
+                 saying which: the run fails when such a test runs (make
+                 its line `ran`), or is not in the log. The reason is for
+                 the reader: it is not compared with the one in the log.
 
-In the cthon04 and pjdfstest lists a `#` starts a comment, on a line of its
-own (the cause of the lines under it) or after a key. A key followed by
+In the cthon04, pjdfstest and xfstests lists a `#` starts a comment, on a
+line of its own (the cause of the lines under it) or after a key. A key
+(in the xfstests list, any of its lines) followed by
 `kernel=<release>` is known only on a client kernel whose release starts
 with <release> (`kernel=6.8` matches 6.8.0-151-generic); several such words
-mean any of them. Every listed program or file must have run.
+mean any of them, and come before the line's `#` (the xfstests list
+refuses one after it). Every listed program or file must have run.
 
 A pjdfstest failure counts unless it is pjdfstest's own TODO, which its
 misc.sh prints as exactly `not ok <n> # TODO <reason>`: a `# TODO` inside
 a failure's description does not hide it.
+
+An xfstests test fails when its result is anything but a time: an output
+mismatch, an exit status. A test the watchdog stopped (nfstest/client/
+xfstests-run.sh adds `XFSTESTS WATCHDOG ... stopped <test> after <n> s`)
+makes the run BROKEN, whatever its result and whether it is listed.
+./check's own summary (`Ran:`, `Not run:`, `Failures:`, the count) has to
+agree with the lines of the tests.
 
 ci/nfstest.sh adds `SUITE TIMED OUT ...` to a log whose suite it stopped.
 """
@@ -224,6 +245,89 @@ def unit_of_pjdfstest(key):
     return key.rpartition(" ")[0]
 
 
+# xfstests' ./check (nfstest/client/xfstests-run.sh) --------------------------
+
+XFS_TEST = re.compile(r"^((?:generic|nfs|shared)/\d+)(?:\s+(.*))?$")
+# `generic/001        3s`, or with the time of the run before it,
+# `generic/001 4s ...  3s`.
+XFS_PASS = re.compile(r"^(?:\d+s \.\.\.\s+)?\d+s$")
+XFS_NOT_RUN = re.compile(r"^\[not run\]\s*(.*)$")
+XFS_SUMMARY = re.compile(r"^(Ran|Not run|Failures):(.*)$")
+XFS_COUNT = re.compile(r"^(?:Failed (\d+) of (\d+) tests|Passed all (\d+) tests)$")
+XFS_STOPPED = re.compile(r"^XFSTESTS WATCHDOG \S+ stopped (\S+) after (\d+) s$")
+
+
+def parse_xfstests(lines):
+    """./check prints a line per test, `<test> <result>`, then the lists
+    of what it ran (`Ran:`, which names the tests not run as well), did not
+    run and saw fail, and the count (`Failed <n> of <m> tests`, `Passed all
+    <m> tests`). A test that ran is one with a result other than `[not
+    run]` or `[expunged]`; any result but a time is a failure. The lists
+    and the count have to agree with the lines."""
+    run = Run()
+    run.not_run = {}
+    seen = []
+    summary, count = {}, None
+    for line in lines:
+        if match := XFS_TEST.match(line):
+            test, result = match.group(1), (match.group(2) or "").strip()
+            if not result:
+                # Named, never given a result: the run ended inside it.
+                run.broken.append(f"{test}: no result")
+                continue
+            if test in seen:
+                run.broken.append(f"{test}: two results")
+            seen.append(test)
+            if result == "[expunged]":
+                continue
+            if not_run := XFS_NOT_RUN.match(result):
+                run.not_run[test] = not_run.group(1)
+                continue
+            run.ran.add(test)
+            if not XFS_PASS.match(result):
+                run.failures[test] += 1
+                run.texts[test] = result
+        elif match := XFS_SUMMARY.match(line):
+            if match.group(1) in summary:
+                run.broken.append(f"two '{match.group(1)}:' lines")
+            summary[match.group(1)] = set(match.group(2).split())
+        elif match := XFS_COUNT.match(line):
+            if count is not None:
+                run.broken.append("two counts")
+            failed, of, passed = match.groups()
+            count = (int(failed), int(of)) if failed else (0, int(passed))
+        elif match := XFS_STOPPED.match(line):
+            # Whatever the test's result: one that had to be stopped is
+            # not a result to compare, listed failure or not.
+            test = match.group(1)
+            run.broken.append(f"the watchdog stopped {test} after {match.group(2)} s")
+            run.texts[test] = f"stopped by the watchdog after {match.group(2)} s; {run.texts.get(test, '')}"
+    run.total = len(run.ran)
+    if count is None or "Ran" not in summary:
+        run.broken.append("no summary from ./check; the run did not finish")
+        return run
+    named = run.ran | set(run.not_run)
+    if summary["Ran"] != named:
+        run.broken.append(f"'Ran:' names {len(summary['Ran'])} tests, the log shows {len(named)}")
+    if summary.get("Not run", set()) != set(run.not_run):
+        run.broken.append(
+            f"'Not run:' names {len(summary.get('Not run', set()))} tests, the log shows {len(run.not_run)}"
+        )
+    if summary.get("Failures", set()) != set(run.failures):
+        run.broken.append(
+            f"'Failures:' names {len(summary.get('Failures', set()))} tests, the log shows {len(run.failures)}"
+        )
+    if count != (len(run.failures), len(named)):
+        run.broken.append(
+            f"./check counts {count[0]} failed of {count[1]}, the log shows {len(run.failures)} of {len(named)}"
+        )
+    return run
+
+
+def unit_of_xfstests(key):
+    return key
+
+
 # The lists -----------------------------------------------------------------
 
 
@@ -316,6 +420,52 @@ def applies(release, kernel):
     )
 
 
+XFS_KEY = re.compile(r"^(?:generic|nfs|shared)/\d+$")
+
+
+def parse_known_xfstests(path, kernel):
+    """`ran <test>`, `notrun <test>  # <reason>` and `<test>` (a known
+    failure), each with any `kernel=<release>` words after the test."""
+    listing = Listing()
+    listing.not_run = {}
+    seen = set()
+    with open(path) as lines:
+        for number, line in enumerate(lines, 1):
+            text, _, comment = line.partition("#")
+            words = text.split()
+            if not words:
+                continue
+            if "kernel=" in comment:
+                refuse(path, number, "a 'kernel=' after the '#' is a comment: put it before")
+            kind = words[0] if words[0] in ("ran", "notrun") else "fails"
+            rest = words[1:] if kind != "fails" else words
+            if not rest or not XFS_KEY.match(rest[0]):
+                refuse(path, number, "expected '[ran|notrun] <test>' (generic/001)")
+            test, kernels = rest[0], []
+            for word in rest[1:]:
+                if not word.startswith("kernel=") or word == "kernel=":
+                    refuse(path, number, f"unexpected {word!r} after the test")
+                kernels.append(word.removeprefix("kernel="))
+            if (kind, test) in seen:
+                refuse(path, number, f"{kind} {test} is listed twice")
+            seen.add((kind, test))
+            here = not kernels or any(applies(k, kernel) for k in kernels)
+            if kind == "ran":
+                if here:
+                    listing.floor_units.add(test)
+            elif kind == "notrun":
+                if not comment.strip():
+                    refuse(path, number, f"notrun {test}: say why after a '#'")
+                if here:
+                    listing.not_run[test] = comment.strip()
+            else:
+                listing.known[test] += 1 if here else 0
+    if not set(listing.not_run).isdisjoint(listing.floor_units):
+        both = sorted(set(listing.not_run) & listing.floor_units)
+        refuse(path, 0, f"listed as both ran and notrun: {' '.join(both)}")
+    return listing
+
+
 def floor_broken(listing, run, counts):
     """How the run differs from the floor its list states."""
     why = []
@@ -367,7 +517,15 @@ SUITES = {
         True,
         lambda run: {"files": len(run.ran), "results": run.total},
     ),
+    "xfstests": (
+        parse_xfstests,
+        parse_known_xfstests,
+        unit_of_xfstests,
+        True,
+        None,
+    ),
 }
+SUBSETS = ("nfstest_posix", "xfstests")
 
 
 def main():
@@ -378,8 +536,8 @@ def main():
     suite, log_path, known_path = args[:3]
     kernel = args[3] if len(args) == 4 else os.uname().release
     parse_log, parse_known, unit_of, every_unit_runs, counted = SUITES[suite]
-    if subset and suite != "nfstest_posix":
-        sys.exit("--subset is for nfstest_posix only")
+    if subset and suite not in SUBSETS:
+        sys.exit(f"--subset is for {' and '.join(SUBSETS)} only")
 
     lines = read_lines(log_path)
     run = parse_log(lines)
@@ -391,7 +549,17 @@ def main():
         counts = counted(run) if counted else None
         for why in floor_broken(listing, run, counts):
             run.broken.append(f"floor: {why}")
+    for test, reason in sorted(getattr(listing, "not_run", {}).items()):
+        if test in run.ran:
+            run.broken.append(
+                f"notrun: {test} ran, and the list says it does not run ({reason}):"
+                f" make its line 'ran {test}'"
+            )
+        elif not subset and test not in run.not_run:
+            run.broken.append(f"notrun: {test} is not in the log, and the list says it does not run")
     listed = listing.known
+    if subset:
+        listed = Counter({k: n for k, n in listed.items() if unit_of(k) in run.ran})
     if every_unit_runs:
         not_run = sorted(k for k in listed if unit_of(k) not in run.ran)
     else:
@@ -413,6 +581,8 @@ def main():
     for why in run.broken:
         print(f"BROKEN: {why}")
 
+    if hasattr(run, "not_run"):
+        print(f"{suite}: {len(run.ran) + len(run.not_run)} selected, {len(run.not_run)} not run")
     print(
         f"{suite}: {run.total} results in {len(run.ran)} units, "
         f"{sum(run.failures.values())} failed "

@@ -4,8 +4,9 @@
 Usage: ci/known-failures-tests/run.py
 
 Each case makes a log and a list from the logs of whole runs kept here
-(nfstest_posix, cthon04 and pjdfstest against /data, Linux 7.0) and their
-lists, runs the checker on them, and holds it to a verdict, pass or fail,
+(nfstest_posix, cthon04 and pjdfstest against /data, Linux 7.0; xfstests'
+auto group, whose log is ./check's output as nfstest/client/xfstests-run.sh
+prints it) and their lists, runs the checker on them, and holds it to a verdict, pass or fail,
 and for a failure to a line it has to print, so that a case fails for the
 reason it is about. Prints one line per case; exits 1 if any case is not
 as expected. ci/nfstest.sh runs it before the suites (`selftest`).
@@ -29,11 +30,14 @@ def read(name):
         return file.read()
 
 
-POSIX, CTHON, PJD = (read(f).split("\n") for f in ("posix.log", "cthon04.log", "pjdfstest.log"))
+POSIX, CTHON, PJD, XFS = (
+    read(f).split("\n") for f in ("posix.log", "cthon04.log", "pjdfstest.log", "xfstests.log")
+)
 LISTS = {
     "nfstest_posix": read("nfstest-posix.known-failures"),
     "cthon04": read("cthon04.known-failures"),
     "pjdfstest": read("pjdfstest.known-failures"),
+    "xfstests": read("xfstests.known-failures"),
 }
 failed = []
 
@@ -261,6 +265,149 @@ case("half the test cases asked for (--subset)", "nfstest_posix", POSIX[: len(PO
      "pass", extra=("--subset",))
 case("the floor says another count", "nfstest_posix", POSIX, "fail", "more than the 460",
      known="ran units=33 results=460\n")
+
+# xfstests --------------------------------------------------------------------
+
+XFS_LINE = re.compile(r"^((?:generic|nfs|shared)/\d+)\s+(.*)$")
+XFS_SUMMARY = ("Ran:", "Not run:", "Failures:", "Failed ", "Passed all ")
+
+
+def check_log(lines):
+    """`lines` with ./check's summary made again from its test lines, as
+    ./check would print it for them."""
+    body = [l for l in lines if not l.startswith(XFS_SUMMARY)]
+    ran, not_run, failures = [], [], []
+    for line in body:
+        if match := XFS_LINE.match(line):
+            test, result = match.groups()
+            if result == "[expunged]":
+                continue
+            ran.append(test)
+            if result.startswith("[not run]"):
+                not_run.append(test)
+            elif not re.fullmatch(r"(\d+s \.\.\.\s+)?\d+s", result):
+                failures.append(test)
+    end = next(i for i, l in enumerate(body) if l.startswith("XFSTESTS CHECK EXIT"))
+    summary = [f"Ran: {' '.join(ran)}", f"Not run: {' '.join(not_run)}"]
+    if failures:
+        summary += [f"Failures: {' '.join(failures)}", f"Failed {len(failures)} of {len(ran)} tests"]
+    else:
+        summary += [f"Passed all {len(ran)} tests"]
+    return body[:end] + summary + [""] + body[end:]
+
+
+def result_of(lines, test, result):
+    """`lines` with the result of `test` made `result`, and the summary
+    made again."""
+    out = [f"{test}        {result}" if XFS_LINE.match(l) and l.split()[0] == test else l
+           for l in lines]
+    return check_log(out)
+
+
+XLIST = LISTS["xfstests"]
+KINDS = {"ran": [], "notrun": [], "fails": []}
+for words in (l.partition("#")[0].split() for l in XLIST.split("\n")):
+    if words:
+        KINDS[words[0] if words[0] in KINDS else "fails"].append(words[-1])
+# A listed failure, a test that runs and passes, a test listed as not run.
+FAILS = KINDS["fails"][0]
+PASSES = next(t for t in KINDS["ran"] if t not in KINDS["fails"])
+NOTRUN = KINDS["notrun"][0]
+
+case("whole xfstests run", "xfstests", XFS, "pass")
+case("the summary made again is the same", "xfstests", check_log(XFS), "pass")
+case("a failure not listed", "xfstests", result_of(XFS, PASSES, "- output mismatch (see x)"),
+     "fail", f"REGRESSION x1: {PASSES}  (- output mismatch")
+case("a test fails with an exit status", "xfstests",
+     result_of(XFS, PASSES, "[failed, exit status 1]- output mismatch (see x)"), "fail",
+     f"REGRESSION x1: {PASSES}")
+case("a listed failure passes", "xfstests", result_of(XFS, FAILS, "3s"), "fail", f"FIXED x1: {FAILS}")
+case("a listed failure passes, with the time of the run before", "xfstests",
+     result_of(XFS, FAILS, "4s ...  3s"), "fail", f"FIXED x1: {FAILS}")
+case("a test that ran does not run", "xfstests",
+     result_of(XFS, PASSES, "[not run] something is missing"), "fail",
+     f"floor: {PASSES} did not run")
+case("a listed failure does not run", "xfstests",
+     result_of(XFS, FAILS, "[not run] something is missing"), "fail", f"NOT RUN: {FAILS}")
+case("a test that ran is expunged", "xfstests", result_of(XFS, PASSES, "[expunged]"), "fail",
+     f"floor: {PASSES} did not run")
+case("a test listed as not run runs", "xfstests", result_of(XFS, NOTRUN, "3s"), "fail",
+     f"notrun: {NOTRUN} ran")
+case("a test listed as not run is not in the log", "xfstests",
+     check_log([l for l in XFS if not l.startswith(NOTRUN + " ")]), "fail",
+     f"notrun: {NOTRUN} is not in the log")
+case("a test not listed at all leaves the log", "xfstests",
+     check_log([l for l in XFS if not l.startswith(PASSES + " ")]), "fail",
+     f"floor: {PASSES} did not run")
+stopped = result_of(XFS, PASSES, "[failed, exit status 137]- output mismatch (see x)")
+end = next(i for i, l in enumerate(stopped) if l.startswith("XFSTESTS CHECK EXIT"))
+stopped.insert(end, f"XFSTESTS WATCHDOG 2026-12-05T01:02:03Z stopped {PASSES} after 735 s")
+case("a test the watchdog stopped", "xfstests", stopped, "fail", "stopped by the watchdog after 735 s")
+case("a test the watchdog stopped is BROKEN", "xfstests", stopped, "fail",
+     f"BROKEN: the watchdog stopped {PASSES} after 735 s")
+stopped = result_of(XFS, FAILS, "[failed, exit status 137]- output mismatch (see x)")
+stopped.insert(end, f"XFSTESTS WATCHDOG 2026-12-05T01:02:03Z stopped {FAILS} after 735 s")
+case("the watchdog stopped a listed failure", "xfstests", stopped, "fail",
+     f"BROKEN: the watchdog stopped {FAILS} after 735 s")
+case("a watchdog line, and its test then passed", "xfstests",
+     XFS[:end] + [f"XFSTESTS WATCHDOG 2026-12-05T01:02:03Z stopped {PASSES} after 735 s"] + XFS[end:],
+     "fail", f"BROKEN: the watchdog stopped {PASSES}")
+case("'Not run:' leaves a test out", "xfstests",
+     [l.replace(f" {NOTRUN}", "") if l.startswith("Not run:") else l for l in XFS], "fail",
+     "'Not run:' names")
+ran_line = next(l for l in XFS if l.startswith("Ran:"))
+case("two 'Ran:' lines", "xfstests", XFS[:end] + [ran_line] + XFS[end:], "fail", "two 'Ran:' lines")
+count_line = next(l for l in XFS if l.startswith(("Failed ", "Passed all ")))
+case("two counts", "xfstests", XFS[:end] + [count_line] + XFS[end:], "fail", "two counts")
+at = next(i for i, l in enumerate(XFS) if l.startswith(PASSES + " "))
+case("the run ends inside a test", "xfstests", XFS[:at] + [PASSES], "fail", f"{PASSES}: no result")
+case("the log stops half-way", "xfstests", XFS[: len(XFS) // 2], "fail", "no summary from ./check")
+case("an empty log", "xfstests", [], "fail", "no summary from ./check")
+case("the summary alone", "xfstests", [l for l in XFS if l.startswith(XFS_SUMMARY)], "fail",
+     "'Ran:' names")
+case("'Failures:' leaves a failure out", "xfstests",
+     [l.replace(f" {FAILS}", "") if l.startswith("Failures:") else l for l in XFS], "fail",
+     "'Failures:' names")
+case("the count says one failure fewer", "xfstests",
+     [re.sub(r"^Failed (\d+)", lambda m: f"Failed {int(m.group(1)) - 1}", l) for l in XFS], "fail",
+     "./check counts")
+case("a result twice", "xfstests", XFS[: at + 1] + XFS[at:], "fail", f"{PASSES}: two results")
+case("the suite timed out", "xfstests", XFS + ["SUITE TIMED OUT after 120 min"], "fail",
+     "BROKEN: the suite timed out")
+case("carriage returns (docker run -t)", "xfstests", [l + "\r" for l in XFS], "pass")
+few = [l for l in XFS if not XFS_LINE.match(l) or l.split()[0] in (FAILS, PASSES)]
+case("two tests asked for (--subset)", "xfstests", check_log(few), "pass", extra=("--subset",))
+case("two tests asked for, one failing not listed (--subset)", "xfstests",
+     result_of(few, PASSES, "- output mismatch (see x)"), "fail", f"REGRESSION x1: {PASSES}",
+     extra=("--subset",))
+case("two tests asked for, without --subset", "xfstests", check_log(few), "fail",
+     "did not run, and the list says it runs")
+
+# xfstests lists ----------------------------------------------------------------
+
+case("the listed failure for another kernel", "xfstests", XFS, "fail", f"REGRESSION x1: {FAILS}",
+     known=XLIST.replace(f"\n{FAILS}", f"\n{FAILS} kernel=6.8", 1))
+case("a test that ran, listed for another kernel only", "xfstests", XFS, "fail",
+     f"floor: {PASSES} ran, and the list does not say",
+     known=XLIST.replace(f"ran {PASSES}\n", f"ran {PASSES} kernel=6.8\n", 1))
+case("a test that runs, listed as not run on another kernel only", "xfstests", XFS, "pass",
+     known=XLIST + f"notrun {PASSES} kernel=6.8  # not on 6.8\n")
+case("a 'kernel=' after the '#'", "xfstests", XFS, "fail", "after the '#' is a comment",
+     known=XLIST.replace(f"\n{FAILS}\n", f"\n{FAILS}  # fails kernel=6.8\n", 1))
+case("a notrun line without its reason", "xfstests", XFS, "fail", "say why",
+     known=XLIST + f"notrun generic/999\n")
+case("a test listed as both ran and notrun", "xfstests", XFS, "fail", "both ran and notrun",
+     known=XLIST + f"notrun {PASSES}  # why\n")
+case("a line listed twice", "xfstests", XFS, "fail", "listed twice", known=XLIST + f"{FAILS}\n")
+case("a key that is not a test", "xfstests", XFS, "fail", "expected '[ran|notrun] <test>'",
+     known=XLIST + "basic/test6\n")
+case("junk after a test", "xfstests", XFS, "fail", "unexpected 'flaky'",
+     known=XLIST + f"{PASSES} flaky\n")
+case("a listed failure that does not exist", "xfstests", XFS, "fail", "NOT RUN: generic/999",
+     known=XLIST + "generic/999\n")
+case("a listed failure for another kernel that does not exist", "xfstests", XFS, "fail",
+     "NOT RUN: generic/999", known=XLIST + "generic/999 kernel=6.8\n")
+case("an empty list", "xfstests", XFS, "fail", "states no floor", known="")
 
 if failed:
     print(f"known-failures-tests: {len(failed)} cases not as expected")
