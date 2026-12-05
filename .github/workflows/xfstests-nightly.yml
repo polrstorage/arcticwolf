@@ -1,0 +1,78 @@
+name: xfstests nightly
+
+# xfstests' auto group against NFSv3 mounts of the server, held to
+# ci/xfstests.known-failures (ci/nfstest.sh, xfstests; `make xfstests` runs
+# the same on a Linux host with k3s). It takes most of an hour, so it is not
+# run on pull requests: every night, and on demand.
+on:
+  schedule:
+    # GitHub's cron is UTC: 17:23 UTC is 01:23 in Asia/Taipei (UTC+8, no
+    # daylight saving), every day.
+    - cron: '23 17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time; a run asked for while one is going waits for it.
+concurrency:
+  group: xfstests-nightly
+  cancel-in-progress: false
+
+jobs:
+  xfstests:
+    name: xfstests (auto group, NFSv3)
+    runs-on: ubuntu-latest
+    # The run itself has its own limit in ci/nfstest.sh (XFSTESTS_MINUTES);
+    # this one is for the rest (the images, k3s), and for a step that hangs
+    # outside it.
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The checker that judges the run, against its own tests.
+      - name: Test the known-failures checker
+        run: ./ci/nfstest.sh selftest
+
+      # The same image, k3s and deployment as the per-pull-request run
+      # (nfstest-factory.yml), through the same ci/nfstest.sh; only the
+      # deployment's exports differ (ci/xfstests-manifest.py).
+      - name: Setup Earthly
+        uses: earthly/actions-setup@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Docker image
+        run: |
+          make image
+          docker tag freezevicente/arcticwolf:latest arcticwolf:test
+
+      - name: Set up k3s and NFS client
+        run: ./ci/nfstest.sh setup
+
+      - name: Deploy arcticwolf with /data and /scratch on filesystems of their own
+        run: ./ci/nfstest.sh xfstests-deploy
+
+      # Held to ci/xfstests.known-failures: a failure not listed, a listed
+      # one that passes, and a test that starts or stops running (the list
+      # names every test that runs) each fail this step.
+      - name: Run xfstests (auto group) against /data and /scratch
+        run: ./ci/nfstest.sh xfstests
+
+      - name: Collect the server's and the kernel's logs into the results
+        if: always()
+        run: ./ci/nfstest.sh xfstests-logs
+
+      - name: Upload the results and the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xfstests-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /var/tmp/arcticwolf-xfstests/results
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Cleanup
+        if: always()
+        run: ./ci/nfstest.sh xfstests-cleanup

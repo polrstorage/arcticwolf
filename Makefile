@@ -25,7 +25,7 @@ help:
 	@echo "  test            - Run unit tests (Earthly)"
 	@echo "  lint            - Run clippy and rustfmt checks (Earthly)"
 	@echo "  verify          - lint + test + NFS integration test, one verdict per stage"
-	@echo "  xfstests        - xfstests' auto group over NFSv3 (most of an hour)"
+	@echo "  xfstests        - xfstests' auto group over NFSv3 (the nightly run; most of an hour)"
 	@echo "  guards          - list what the current change does to the checks themselves"
 	@echo "  mutants         - list changes to the code that no unit test would notice"
 	@echo "  measure         - time READ, WRITE, COMMIT and a large listing; count system calls"
@@ -62,8 +62,9 @@ verify:
 	@./ci/verify.sh $(STAGES)
 
 # xfstests' auto group against NFSv3 mounts of the server, held to
-# ci/xfstests.known-failures. Like the nfstest stage of verify, it needs a
-# Linux host that already has k3s. See ci/nfstest.sh (xfstests).
+# ci/xfstests.known-failures: what .github/workflows/xfstests-nightly.yml
+# runs every night. Like the nfstest stage of verify, it needs a Linux host
+# that already has k3s. See ci/nfstest.sh (xfstests).
 xfstests:
 	@./ci/verify.sh xfstests
 

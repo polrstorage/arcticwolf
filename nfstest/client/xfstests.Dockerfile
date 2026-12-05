@@ -1,5 +1,5 @@
-# xfstests (fstests) client for an NFSv3 mount of the server
-# (ci/nfstest.sh xfstests).
+# xfstests (fstests) client for an NFSv3 mount of the server: the nightly
+# run (ci/nfstest.sh xfstests, .github/workflows/xfstests-nightly.yml).
 #
 # Built on the CI client image (Dockerfile here), which already has
 # nfs-common, gcc, make, autoconf and fetch.sh:
