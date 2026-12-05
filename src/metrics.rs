@@ -115,10 +115,12 @@ impl Metrics {
 ///   This is the denominator for "requests the server understood enough to
 ///   route", regardless of whether routing or the handler then succeeded.
 /// - `rpc_errors_total` — decoded RPCs that were *accepted but failed*
-///   downstream (unknown program, malformed auth, handler `Err`). A request
-///   counted here was always first counted in `rpc_requests_total`.
+///   downstream (a program, version or procedure not served, malformed
+///   auth, handler `Err`). A request counted here was always first
+///   counted in `rpc_requests_total`.
 /// - `rpc_decode_errors_total` — frames dropped *before* decode, i.e. the
-///   call header itself was undecodable. These never reach
+///   call header itself was undecodable, the record was not a CALL, or
+///   its RPC version was not 2. These never reach
 ///   `rpc_requests_total` (we never learned program/proc) and are therefore
 ///   tracked separately rather than folded into `rpc_errors_total`.
 #[derive(Debug, Default)]
@@ -132,14 +134,17 @@ pub struct ServerMetrics {
     /// Every decoded RPC whose routing or handler returned an error to the
     /// client. Does NOT include logical NFS errors returned in-band as
     /// `nfsstat3` codes (NFS3ERR_PERM, NFS3ERR_NOENT, etc.); only RPC-layer
-    /// errors (unknown program, malformed auth, handler `Err`). The
+    /// errors (PROG_UNAVAIL, PROG_MISMATCH, PROC_UNAVAIL, GARBAGE_ARGS,
+    /// malformed auth, handler `Err`). The
     /// pre-decode case is covered by
     /// [`rpc_decode_errors_total`](Self::rpc_decode_errors_total), which
     /// applies before this counter could.
     pub rpc_errors_total: AtomicU64,
     /// Every inbound frame whose RPC call header failed to deserialize, so
     /// the server never learned which program/procedure it targeted (and
-    /// replied PROG_UNAVAIL). Disjoint from `rpc_requests_total` (which only
+    /// replied PROG_UNAVAIL); that was not a CALL (not answered); or that
+    /// was a call of an RPC version other than 2 (answered RPC_MISMATCH).
+    /// Disjoint from `rpc_requests_total` (which only
     /// counts successful decodes) and from `rpc_errors_total` (which counts
     /// decoded-but-failed requests).
     pub rpc_decode_errors_total: AtomicU64,
@@ -244,35 +249,35 @@ pub struct NfsOpsMetrics {
 }
 
 impl NfsOpsMetrics {
-    /// Bump the counter for NFSv3 procedure number `proc_`. Procedure
-    /// numbers outside the dispatched set (RFC 1813 §3) are ignored — the
-    /// dispatcher answers those with `NFS3ERR_NOTSUPP` and they have no
-    /// counter of their own.
-    pub fn record(&self, proc_: u32) {
-        let counter = match proc_ {
-            0 => &self.null,
-            1 => &self.getattr,
-            2 => &self.setattr,
-            3 => &self.lookup,
-            4 => &self.access,
-            5 => &self.readlink,
-            6 => &self.read,
-            7 => &self.write,
-            8 => &self.create,
-            9 => &self.mkdir,
-            10 => &self.symlink,
-            11 => &self.mknod,
-            12 => &self.remove,
-            13 => &self.rmdir,
-            14 => &self.rename,
-            15 => &self.link,
-            16 => &self.readdir,
-            17 => &self.readdirplus,
-            18 => &self.fsstat,
-            19 => &self.fsinfo,
-            20 => &self.pathconf,
-            21 => &self.commit,
-            _ => return,
+    /// Bump the counter of NFSv3 procedure `procedure`. Every procedure
+    /// has one: a number that is no procedure is answered PROC_UNAVAIL
+    /// before the dispatcher (`crate::rpc::programs`) and counted nowhere
+    /// here.
+    pub fn record(&self, procedure: crate::nfs::Procedure) {
+        use crate::nfs::Procedure;
+        let counter = match procedure {
+            Procedure::Null => &self.null,
+            Procedure::Getattr => &self.getattr,
+            Procedure::Setattr => &self.setattr,
+            Procedure::Lookup => &self.lookup,
+            Procedure::Access => &self.access,
+            Procedure::Readlink => &self.readlink,
+            Procedure::Read => &self.read,
+            Procedure::Write => &self.write,
+            Procedure::Create => &self.create,
+            Procedure::Mkdir => &self.mkdir,
+            Procedure::Symlink => &self.symlink,
+            Procedure::Mknod => &self.mknod,
+            Procedure::Remove => &self.remove,
+            Procedure::Rmdir => &self.rmdir,
+            Procedure::Rename => &self.rename,
+            Procedure::Link => &self.link,
+            Procedure::Readdir => &self.readdir,
+            Procedure::Readdirplus => &self.readdirplus,
+            Procedure::Fsstat => &self.fsstat,
+            Procedure::Fsinfo => &self.fsinfo,
+            Procedure::Pathconf => &self.pathconf,
+            Procedure::Commit => &self.commit,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -513,9 +518,9 @@ mod tests {
         let m = Metrics::new();
         m.server.rpc_requests_total.fetch_add(10, Ordering::Relaxed);
         m.server.rpc_errors_total.fetch_add(2, Ordering::Relaxed);
-        m.nfs_ops.record(1); // getattr
-        m.nfs_ops.record(1);
-        m.nfs_ops.record(6); // read
+        m.nfs_ops.record(crate::nfs::Procedure::Getattr);
+        m.nfs_ops.record(crate::nfs::Procedure::Getattr);
+        m.nfs_ops.record(crate::nfs::Procedure::Read);
 
         let exports = vec![ExportMetricsSnapshot {
             uid: 1,
@@ -543,14 +548,22 @@ mod tests {
         assert_eq!(snap["exports"][0]["listing_looks_failed"], 4);
     }
 
+    /// Each procedure bumps its own counter, the one named after it, and
+    /// no other. (Numbers that are no procedure never get here: they are
+    /// answered PROC_UNAVAIL by the RPC layer.)
     #[test]
-    fn record_ignores_unknown_procedure_numbers() {
+    fn each_procedure_bumps_its_own_counter() {
         let m = Metrics::new();
-        m.nfs_ops.record(999);
+        for (times, &procedure) in (1u64..).zip(crate::nfs::Procedure::ALL) {
+            for _ in 0..times {
+                m.nfs_ops.record(procedure);
+            }
+        }
         let snap = m.nfs_ops.to_json();
-        // Nothing bumped; spot-check a couple of fields stay zero.
-        assert_eq!(snap["getattr"], 0);
-        assert_eq!(snap["commit"], 0);
+        for (times, &procedure) in (1u64..).zip(crate::nfs::Procedure::ALL) {
+            let name = format!("{procedure:?}").to_lowercase();
+            assert_eq!(snap[&name], times, "{name}");
+        }
     }
 
     #[test]

@@ -82,18 +82,15 @@ enum reply_stat {
     MSG_DENIED   = 1
 };
 
-/* RPC Call Body */
-struct call_body {
-    unsigned int rpcvers;
-    unsigned int prog;
-    unsigned int vers;
-    unsigned int proc;
-    opaque_auth cred;
-    opaque_auth verf;
-};
-
 /* ===== RPC Call Message ===== */
 
+/*
+ * The call header, flattened: RFC 5531 section 9 has `rpc_msg` as the
+ * xid and a union on `msg_type` whose CALL arm is `call_body`. A record
+ * whose `mtype` is not CALL, or whose `rpcvers` is not 2, is told apart
+ * from its first three words before this is decoded
+ * (`protocol::v3::rpc::Header`).
+ */
 struct rpc_call_msg {
     unsigned int xid;
     msg_type mtype;          /* Must be CALL (0) */
@@ -105,44 +102,53 @@ struct rpc_call_msg {
     opaque_auth verf;
 };
 
-/* ===== RPC Reply Messages ===== */
+/* ===== RPC Reply Message (RFC 5531 section 9) ===== */
 
-/* Accepted reply for successful calls */
-struct accepted_reply_success {
-    opaque_auth verf;
-    opaque result_data<RPC_MAXRECORD>;
-};
-
-/* Accepted reply for program mismatch */
-struct accepted_reply_mismatch {
-    opaque_auth verf;
-    mismatch_info mismatch_info;
-};
-
-/* Accepted reply for other errors (no additional data) */
-struct accepted_reply_error {
-    opaque_auth verf;
-};
-
-/* Rejected reply for RPC version mismatch */
-struct rejected_reply_mismatch {
-    mismatch_info mismatch_info;
-};
-
-/* Rejected reply for auth error */
-struct rejected_reply_auth {
-    auth_stat auth_stat;
-};
-
-/* ===== Complete RPC Reply Message ===== */
 /*
- * This is a flattened version since fastxdr has limited union support.
- * In practice, you need to interpret the message based on reply_stat and accept_stat.
+ * `accepted_reply`'s `reply_data`, every arm written out: xdrgen cannot
+ * encode a `default` arm. The SUCCESS arm's results are the procedure's,
+ * which its handler appends after the header.
+ */
+union reply_data switch (accept_stat stat) {
+    case SUCCESS:
+        void;
+    case PROG_UNAVAIL:
+        void;
+    case PROG_MISMATCH:
+        mismatch_info mismatch_info;   /* the lowest and highest versions served */
+    case PROC_UNAVAIL:
+        void;
+    case GARBAGE_ARGS:
+        void;
+    case SYSTEM_ERR:
+        void;
+};
+
+struct accepted_reply {
+    opaque_auth verf;
+    reply_data reply_data;
+};
+
+union rejected_reply switch (reject_stat stat) {
+    case RPC_MISMATCH:
+        mismatch_info mismatch_info;   /* the lowest and highest RPC versions */
+    case AUTH_ERROR:
+        auth_stat auth_stat;
+};
+
+union reply_body switch (reply_stat stat) {
+    case MSG_ACCEPTED:
+        accepted_reply areply;
+    case MSG_DENIED:
+        rejected_reply rreply;
+};
+
+/*
+ * The reply header: RFC 5531's `rpc_msg` with its REPLY arm, flattened
+ * as the call is. What follows it, on SUCCESS, is the procedure's.
  */
 struct rpc_reply_msg {
     unsigned int xid;
     msg_type mtype;            /* Must be REPLY (1) */
-    reply_stat stat;           /* MSG_ACCEPTED or MSG_DENIED */
-    opaque_auth verf;          /* Verifier (for MSG_ACCEPTED) */
-    accept_stat accept_stat;   /* Accept status (for MSG_ACCEPTED with SUCCESS) */
+    reply_body body;
 };

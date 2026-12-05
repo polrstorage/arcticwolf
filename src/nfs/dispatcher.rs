@@ -51,10 +51,53 @@ pub async fn dispatch(
     dispatch_record(call, &shared, backend, metrics, cred).await
 }
 
+/// The NFS program number (RFC 1813 section 1.4).
+pub const NFS_PROGRAM: u32 = 100003;
+
+/// NFS version 3, the one served (`crate::rpc::programs`).
+pub const NFS_V3: u32 = 3;
+
+crate::rpc::programs::procedure_enum! {
+/// The procedures of NFS version 3 (RFC 1813 section 3), under their
+/// numbers: every one is served. Any other number is answered PROC_UNAVAIL
+/// before the dispatcher is called (`crate::rpc::programs`), as nfsd
+/// answers a procedure past its table (net/sunrpc/svc.c,
+/// `svc_generic_init_request`: `vs_nproc`, 22 for NFSv3).
+pub enum Procedure {
+    Null = 0,
+    Getattr = 1,
+    Setattr = 2,
+    Lookup = 3,
+    Access = 4,
+    Readlink = 5,
+    Read = 6,
+    Write = 7,
+    Create = 8,
+    Mkdir = 9,
+    Symlink = 10,
+    Mknod = 11,
+    Remove = 12,
+    Rmdir = 13,
+    Rename = 14,
+    Link = 15,
+    Readdir = 16,
+    Readdirplus = 17,
+    Fsstat = 18,
+    Fsinfo = 19,
+    Pathconf = 20,
+    Commit = 21,
+}
+}
+
 /// [`dispatch`], for arguments that are a share of the record the request
-/// came in: what the server calls. A WRITE's data is then taken from the
-/// record to the call that writes it without a copy, where `dispatch`,
-/// for a caller that holds the arguments by itself, copies them once.
+/// came in. A WRITE's data is then taken from the record to the call that
+/// writes it without a copy, where `dispatch`, for a caller that holds
+/// the arguments by itself, copies them once.
+///
+/// The call's version and procedure are checked here as the server checks
+/// them (`crate::rpc::programs`); one it would not execute is an error.
+/// The server itself calls [`dispatch_procedure`] with the procedure it
+/// has checked.
 pub async fn dispatch_record(
     call: &rpc_call_msg,
     args: &Bytes,
@@ -62,20 +105,34 @@ pub async fn dispatch_record(
     metrics: &Metrics,
     cred: &Credentials,
 ) -> Result<BytesMut> {
+    match crate::rpc::programs::resolve(&[NFS_PROGRAM], call.prog, call.vers, call.proc_)? {
+        crate::rpc::programs::Procedure::Nfs3(procedure) => {
+            dispatch_procedure(procedure, call, args, backend, metrics, cred).await
+        }
+        // Not reached: on a port that serves NFS alone, the table maps
+        // every call it does not refuse to an NFSv3 procedure. A client
+        // never gets here either way: the server calls
+        // `dispatch_procedure`; this function is for tests and
+        // `crate::measure`.
+        other => Err(anyhow!("not an NFSv3 procedure: {other:?}")),
+    }
+}
+
+/// Executes `procedure`, of NFS version 3, the call `call`, whose
+/// arguments are `args`: what the server calls once the RPC layer has
+/// found the call to be one (`crate::rpc::programs`).
+pub async fn dispatch_procedure(
+    procedure: Procedure,
+    call: &rpc_call_msg,
+    args: &Bytes,
+    backend: &dyn NfsBackend,
+    metrics: &Metrics,
+    cred: &Credentials,
+) -> Result<BytesMut> {
     let args_data: &[u8] = args;
-    let procedure = call.proc_;
     let xid = call.xid;
 
-    debug!(
-        "NFS dispatcher: procedure={}, xid={}, version={}",
-        procedure, xid, call.vers
-    );
-
-    // Verify NFS version
-    if call.vers != 3 {
-        debug!("Unsupported NFS version: {}", call.vers);
-        return Err(anyhow!("NFS version {} not supported", call.vers));
-    }
+    debug!("NFS dispatcher: procedure={:?}, xid={}", procedure, xid);
 
     // Count the op on entry, before the handler runs — an op that the
     // handler later rejects (bad args, stale handle) still counts as a
@@ -88,120 +145,45 @@ pub async fn dispatch_record(
     let watched = super::stale::Watched::new(backend, args_data);
     let backend: &dyn NfsBackend = &watched;
 
-    // Dispatch based on procedure number
     let reply = match procedure {
-        0 => {
-            // NULL - test procedure
-            null::handle_null(xid).await
-        }
-        1 => {
-            // GETATTR - get file attributes
-            getattr::handle_getattr(xid, args_data, backend, cred).await
-        }
-        2 => {
-            // SETATTR - set file attributes
-            setattr::handle_setattr(xid, args_data, backend, cred).await
-        }
-        3 => {
-            // LOOKUP - lookup filename
-            lookup::handle_lookup(xid, args_data, backend, cred).await
-        }
-        4 => {
-            // ACCESS - check file access permissions
-            access::handle_access(xid, args_data, backend, cred).await
-        }
-        5 => {
-            // READLINK - read symbolic link
-            readlink::handle_readlink(xid, args_data, backend, cred).await
-        }
-        6 => {
-            // READ - read from file
-            read::handle_read(xid, args_data, backend, cred).await
-        }
-        16 => {
-            // READDIR - read directory entries
-            readdir::handle_readdir(xid, args_data, backend, cred).await
-        }
-        18 => {
-            // FSSTAT - get filesystem statistics
-            fsstat::handle_fsstat(xid, args_data, backend, cred).await
-        }
-        19 => {
-            // FSINFO - get filesystem information
-            fsinfo::handle_fsinfo(xid, args_data, backend, cred).await
-        }
-        20 => {
-            // PATHCONF - get filesystem path configuration
-            pathconf::handle_pathconf(xid, args_data, backend, cred).await
-        }
-        17 => {
-            // READDIRPLUS - read directory entries with attributes
-            readdirplus::handle_readdirplus(xid, args_data, backend, cred).await
-        }
-        7 => {
-            // WRITE - write to file
-            write::handle_write(xid, args, backend, cred).await
-        }
-        8 => {
-            // CREATE - create file
-            create::handle_create(xid, args_data, backend, cred).await
-        }
-        9 => {
-            // MKDIR - create directory
-            mkdir::handle_mkdir(xid, args_data, backend, cred).await
-        }
-        10 => {
-            // SYMLINK - create symbolic link
-            symlink::handle_symlink(xid, args_data, backend, cred).await
-        }
-        11 => {
-            // MKNOD - create special file
-            mknod::handle_mknod(xid, args_data, backend, cred).await
-        }
-        12 => {
-            // REMOVE - remove file
+        Procedure::Null => null::handle_null(xid).await,
+        Procedure::Getattr => getattr::handle_getattr(xid, args_data, backend, cred).await,
+        Procedure::Setattr => setattr::handle_setattr(xid, args_data, backend, cred).await,
+        Procedure::Lookup => lookup::handle_lookup(xid, args_data, backend, cred).await,
+        Procedure::Access => access::handle_access(xid, args_data, backend, cred).await,
+        Procedure::Readlink => readlink::handle_readlink(xid, args_data, backend, cred).await,
+        Procedure::Read => read::handle_read(xid, args_data, backend, cred).await,
+        Procedure::Write => write::handle_write(xid, args, backend, cred).await,
+        Procedure::Create => create::handle_create(xid, args_data, backend, cred).await,
+        Procedure::Mkdir => mkdir::handle_mkdir(xid, args_data, backend, cred).await,
+        Procedure::Symlink => symlink::handle_symlink(xid, args_data, backend, cred).await,
+        Procedure::Mknod => mknod::handle_mknod(xid, args_data, backend, cred).await,
+        Procedure::Remove => {
             let args = NfsMessage::deserialize_remove3args(args_data)?;
             let reply = remove::handle_remove(&args, backend, cred).await;
             to_rpc_reply(xid, &reply)
         }
-        13 => {
-            // RMDIR - remove directory
+        Procedure::Rmdir => {
             let args = NfsMessage::deserialize_rmdir3args(args_data)?;
             let reply = rmdir::handle_rmdir(&args, backend, cred).await;
             to_rpc_reply(xid, &reply)
         }
-        14 => {
-            // RENAME - rename file or directory
-            rename::handle_rename(xid, args_data, backend, cred).await
+        Procedure::Rename => rename::handle_rename(xid, args_data, backend, cred).await,
+        Procedure::Link => link::handle_link(xid, args_data, backend, cred).await,
+        Procedure::Readdir => readdir::handle_readdir(xid, args_data, backend, cred).await,
+        Procedure::Readdirplus => {
+            readdirplus::handle_readdirplus(xid, args_data, backend, cred).await
         }
-        15 => {
-            // LINK - create hard link
-            link::handle_link(xid, args_data, backend, cred).await
-        }
-        21 => {
-            // COMMIT - commit cached writes to stable storage.
-            // Intentionally not refused on a read-only export (its gate
-            // is told `ReadOnly::Serves`): Linux nfs-utils serves COMMIT
-            // on read-only exports too, so writes that race with an
-            // export flip don't surface as ROFS at sync time.
-            commit::handle_commit(xid, args_data, backend, cred).await
-        }
-        _ => {
-            debug!("Unknown NFS procedure: {}", procedure);
-            create_notsupp_response(xid)
-        }
+        Procedure::Fsstat => fsstat::handle_fsstat(xid, args_data, backend, cred).await,
+        Procedure::Fsinfo => fsinfo::handle_fsinfo(xid, args_data, backend, cred).await,
+        Procedure::Pathconf => pathconf::handle_pathconf(xid, args_data, backend, cred).await,
+        // Intentionally not refused on a read-only export (its gate is
+        // told `ReadOnly::Serves`): Linux nfs-utils serves COMMIT on
+        // read-only exports too, so writes that race with an export flip
+        // don't surface as ROFS at sync time.
+        Procedure::Commit => commit::handle_commit(xid, args_data, backend, cred).await,
     };
     reply.map(|reply| watched.answer(reply))
-}
-
-/// Create a NFS3ERR_NOTSUPP error response
-fn create_notsupp_response(xid: u32) -> Result<BytesMut> {
-    use xdr_codec::Pack;
-
-    let mut buf = Vec::new();
-    (crate::protocol::v3::nfs::nfsstat3::NFS3ERR_NOTSUPP as i32).pack(&mut buf)?;
-    let res_data = BytesMut::from(&buf[..]);
-    crate::protocol::v3::rpc::RpcMessage::create_success_reply_with_data(xid, res_data)
 }
 
 #[cfg(test)]
@@ -261,6 +243,18 @@ mod tests {
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build backend");
         (fs, dir)
+    }
+
+    /// Each procedure is found under its RFC 1813 number, all 22 of them
+    /// in order, and no number past them finds one.
+    #[test]
+    fn each_procedure_is_found_under_its_number() {
+        assert_eq!(Procedure::ALL.len(), 22);
+        for (number, &procedure) in Procedure::ALL.iter().enumerate() {
+            assert_eq!(procedure as usize, number);
+            assert_eq!(Procedure::from_number(number as u32), Some(procedure));
+        }
+        assert_eq!(Procedure::from_number(22), None);
     }
 
     #[tokio::test]

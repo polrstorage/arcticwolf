@@ -153,17 +153,23 @@ pub(crate) struct Key {
 
 impl Key {
     /// The key of `record`, if it is a call of one of the procedures
-    /// filtered: an NFSv3 call (program 100003, version 3) of SETATTR,
-    /// WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME or
-    /// LINK.
+    /// filtered: an NFSv3 call (`programs::nfs3_procedure_of`: the whole
+    /// header, version included) of SETATTR, WRITE, CREATE, MKDIR,
+    /// SYMLINK, MKNOD, REMOVE, RMDIR, RENAME or LINK.
     pub(crate) fn of(record: &[u8]) -> Option<Self> {
         let word = |at: usize| {
             let bytes = record.get(at..at + 4)?;
             Some(u32::from_be_bytes(bytes.try_into().ok()?))
         };
-        let call = word(4)? == 0 && word(12)? == 100003 && word(16)? == 3;
-        let filtered = matches!(word(20)?, 2 | 7..=15);
-        if !(call && filtered) {
+        use crate::nfs::Procedure::{
+            Create, Link, Mkdir, Mknod, Remove, Rename, Rmdir, Setattr, Symlink, Write,
+        };
+        let procedure = crate::rpc::programs::nfs3_procedure_of(record)?;
+        let filtered = matches!(
+            procedure,
+            Setattr | Write | Create | Mkdir | Symlink | Mknod | Remove | Rmdir | Rename | Link
+        );
+        if !filtered {
             return None;
         }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -375,6 +381,7 @@ mod tests {
         assert!(Key::of(&with(4, 1)).is_none(), "a reply");
         assert!(Key::of(&with(12, 100005)).is_none(), "MOUNT");
         assert!(Key::of(&with(16, 4)).is_none(), "version 4");
+        assert!(Key::of(&with(8, 3)).is_none(), "RPC version 3");
         assert!(Key::of(&write[..23]).is_none(), "cut short");
         assert!(Key::of(&write[..24]).is_some());
     }

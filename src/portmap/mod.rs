@@ -12,7 +12,7 @@ pub mod registry;
 pub mod set;
 pub mod unset;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
@@ -35,99 +35,63 @@ pub mod procedures {
     pub const CALLIT: u32 = 5;
 }
 
-/// Dispatch Portmapper procedure call to appropriate handler
+crate::rpc::programs::procedure_enum! {
+/// The procedures of PORTMAP version 2 the server serves (RFC 1833
+/// section 3.2), under their numbers. Any other number is answered
+/// PROC_UNAVAIL before this module is called (`crate::rpc::programs`).
+///
+/// CALLIT is not served: rpcbind answers it PROC_UNAVAIL too, unless
+/// built with `--enable-rmtcalls`, which is off by default (rpcbind
+/// configure.ac; src/pmap_svc.c, `pmap_service`: `svcerr_noproc`).
+pub enum Procedure {
+    Null = procedures::NULL,
+    Set = procedures::SET,
+    Unset = procedures::UNSET,
+    Getport = procedures::GETPORT,
+}
+}
+
+/// Dispatch a Portmapper procedure call to its handler. The program,
+/// version and procedure were checked by the RPC layer
+/// (`crate::rpc::programs`), which answers any other.
 pub fn handle_portmap_call(
+    procedure: Procedure,
     call: &rpc_call_msg,
     args_data: &[u8],
     registry: &Registry,
 ) -> Result<BytesMut> {
     debug!(
-        "Dispatching PORTMAP call: proc={}, prog={}, vers={}",
-        call.proc_, call.prog, call.vers
+        "Dispatching PORTMAP call: proc={:?}, xid={}",
+        procedure, call.xid
     );
-
-    // Verify this is actually a PORTMAP call
-    if call.prog != PORTMAP_PROGRAM {
-        debug!(
-            "Expected PORTMAP program {}, got {}",
-            PORTMAP_PROGRAM, call.prog
-        );
-        return Err(anyhow!(
-            "Wrong program number: expected {}, got {}",
-            PORTMAP_PROGRAM,
-            call.prog
-        ));
-    }
-
-    // Verify version 2
-    if call.vers != PORTMAP_V2 {
-        debug!("Expected PORTMAP version {}, got {}", PORTMAP_V2, call.vers);
-        return Err(anyhow!(
-            "Unsupported PORTMAP version: expected {}, got {}",
-            PORTMAP_V2,
-            call.vers
-        ));
-    }
-
-    // Dispatch to handler based on procedure number
-    match call.proc_ {
-        procedures::NULL => {
-            debug!("Routing to PORTMAP NULL handler");
-            null::handle(call)
-        }
-        procedures::SET => {
-            debug!("Routing to PORTMAP SET handler");
-            set::handle(call, args_data)
-        }
-        procedures::UNSET => {
-            debug!("Routing to PORTMAP UNSET handler");
-            unset::handle(call, args_data)
-        }
-        procedures::GETPORT => {
-            debug!("Routing to PORTMAP GETPORT handler");
-            getport::handle(call, args_data, registry)
-        }
-        procedures::DUMP => {
-            debug!("PORTMAP DUMP not yet implemented");
-            Err(anyhow!("PORTMAP DUMP procedure not implemented"))
-        }
-        procedures::CALLIT => {
-            debug!("PORTMAP CALLIT not supported");
-            Err(anyhow!("PORTMAP CALLIT procedure not supported"))
-        }
-        _ => {
-            debug!("Unknown PORTMAP procedure: {}", call.proc_);
-            Err(anyhow!("Unknown PORTMAP procedure: {}", call.proc_))
-        }
+    match procedure {
+        Procedure::Null => null::handle(call),
+        Procedure::Set => set::handle(call, args_data),
+        Procedure::Unset => unset::handle(call, args_data),
+        Procedure::Getport => getport::handle(call, args_data, registry),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::v3::rpc::RpcMessage;
 
-    fn call(vers: u32, proc_: u32) -> rpc_call_msg {
-        let mut bytes = Vec::new();
-        for word in [5u32, 0, 2, PORTMAP_PROGRAM, vers, proc_, 0, 0, 0, 0] {
-            bytes.extend_from_slice(&word.to_be_bytes());
-        }
-        RpcMessage::deserialize_call(&bytes).unwrap()
-    }
-
-    /// Calls it does not serve are errors, each saying which; logged at
-    /// debug only, so a flood of them is no flood of log lines.
+    /// Each procedure is found under its RFC 1833 number, and no other
+    /// number finds one.
     #[test]
-    fn calls_it_does_not_serve_are_errors() {
-        let registry = Registry::new();
-        let error = |vers, proc_| {
-            handle_portmap_call(&call(vers, proc_), &[], &registry)
-                .unwrap_err()
-                .to_string()
-        };
-        assert!(error(3, 0).contains("Unsupported PORTMAP version"));
-        assert!(error(2, procedures::DUMP).contains("DUMP procedure not implemented"));
-        assert!(error(2, procedures::CALLIT).contains("CALLIT procedure not supported"));
-        assert!(error(2, 9).contains("Unknown PORTMAP procedure"));
+    fn each_procedure_is_found_under_its_number() {
+        for &procedure in Procedure::ALL {
+            assert_eq!(Procedure::from_number(procedure as u32), Some(procedure));
+        }
+        assert_eq!(
+            Procedure::from_number(procedures::NULL),
+            Some(Procedure::Null)
+        );
+        assert_eq!(
+            Procedure::from_number(procedures::GETPORT),
+            Some(Procedure::Getport)
+        );
+        assert_eq!(Procedure::from_number(procedures::DUMP), None);
+        assert_eq!(Procedure::from_number(procedures::CALLIT), None);
     }
 }

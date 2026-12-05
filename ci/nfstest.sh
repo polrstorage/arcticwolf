@@ -241,6 +241,33 @@ cmd_verify() {
   showmount -e "${ip}" | grep -E '^/backup\b'
   showmount -e "${ip}" | grep -E '^/scratch\b'
 
+  # Mounts that name no version, as a user types them: README.md's
+  # command (tcp,nolock) and the barest one (nolock). mount.nfs tries
+  # NFSv4 first, and steps down to v3 when the server answers
+  # PROG_MISMATCH (nfs-utils utils/mount/stropts.c, `nfs_autonegotiate`:
+  # EPROTONOSUPPORT); PROG_UNAVAIL made it give up ("Protocol family not
+  # supported"). nolock: the server serves no lock manager (README.md).
+  # Without tcp, MOUNT is looked up over UDP first (utils/mount/network.c,
+  # `nfs_probe_mntport`: `probe_udp_first`), which this host refuses at
+  # once (dropped, it costs 3 s a mount); the time each mount takes is
+  # printed.
+  log "Verify mounts with no vers= negotiate NFSv3"
+  sudo mkdir -p /mnt/nfs_plain
+  local plain_opts options started
+  for options in tcp,nolock nolock; do
+    started="${SECONDS}"
+    sudo mount -t nfs -o "${options}" "${ip}:/data" /mnt/nfs_plain
+    plain_opts=$(awk '$2 == "/mnt/nfs_plain" { print $4 }' /proc/mounts)
+    echo "-o ${options}, mounted in $((SECONDS - started))s: ${plain_opts}"
+    case ",${plain_opts}," in
+      *,vers=3,*) ;;
+      *) echo "FAILURE: a mount with -o ${options} did not come up as vers=3" >&2; exit 1 ;;
+    esac
+    sudo ls /mnt/nfs_plain >/dev/null
+    sudo umount /mnt/nfs_plain
+  done
+  echo "mounts with no vers= are NFSv3"
+
   log "Mount /data export"
   sudo mkdir -p /mnt/nfs_data
   sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/data" /mnt/nfs_data

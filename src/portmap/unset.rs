@@ -47,6 +47,7 @@ mod tests {
         registry.set(&nfs);
 
         let reply = crate::portmap::handle_portmap_call(
+            crate::portmap::Procedure::Unset,
             &call(procedures::UNSET),
             &mapping_args(100003, 0),
             &registry,
