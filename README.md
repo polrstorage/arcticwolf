@@ -44,3 +44,15 @@ not have, and logs nothing. The process can be killed.
 
 You do not need to set `rsize` or `wsize`: the client uses the transfer
 sizes the server advertises.
+
+## Looking at the server
+
+`rpcinfo -p <server>` lists the programs the server's portmapper knows:
+itself (100000, version 2), NFS (100003, version 3) and MOUNT (100005,
+version 3), all TCP. `rpcinfo -t <server> nfs` (with or without a
+version) and `showmount -e <server>` answer as they do against a Linux
+NFS server: checked with the Linux tools.
+
+`showmount -a <server>` and `showmount -d <server>` succeed and list no
+mount: the server keeps no record of who has mounted what, and its
+MOUNT DUMP answers an empty list.

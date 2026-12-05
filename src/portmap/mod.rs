@@ -6,6 +6,7 @@
 // The portmapper is a service discovery mechanism for RPC services.
 // Services register themselves (SET) and clients query for service ports (GETPORT).
 
+pub mod dump;
 pub mod getport;
 pub mod null;
 pub mod registry;
@@ -48,6 +49,7 @@ pub enum Procedure {
     Set = procedures::SET,
     Unset = procedures::UNSET,
     Getport = procedures::GETPORT,
+    Dump = procedures::DUMP,
 }
 }
 
@@ -69,6 +71,7 @@ pub fn handle_portmap_call(
         Procedure::Set => set::handle(call, args_data),
         Procedure::Unset => unset::handle(call, args_data),
         Procedure::Getport => getport::handle(call, args_data, registry),
+        Procedure::Dump => dump::handle(call, registry),
     }
 }
 
@@ -91,7 +94,10 @@ mod tests {
             Procedure::from_number(procedures::GETPORT),
             Some(Procedure::Getport)
         );
-        assert_eq!(Procedure::from_number(procedures::DUMP), None);
+        assert_eq!(
+            Procedure::from_number(procedures::DUMP),
+            Some(Procedure::Dump)
+        );
         assert_eq!(Procedure::from_number(procedures::CALLIT), None);
     }
 }

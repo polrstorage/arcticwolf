@@ -7,10 +7,12 @@
 // Clients must first mount a directory path to obtain a file handle before
 // they can perform NFS operations.
 
+pub mod dump;
 pub mod export;
 pub mod mnt;
 pub mod null;
 pub mod umnt;
+pub mod umntall;
 
 use anyhow::Result;
 use bytes::BytesMut;
@@ -37,12 +39,15 @@ pub mod procedures {
 
 crate::rpc::programs::procedure_enum! {
 /// The procedures of MOUNT version 3 the server serves (RFC 1813
-/// section 5.2), under their numbers. Any other number is answered
-/// PROC_UNAVAIL before this module is called (`crate::rpc::programs`).
+/// section 5.2), under their numbers: all of them. Any other number is
+/// answered PROC_UNAVAIL before this module is called
+/// (`crate::rpc::programs`).
 pub enum Procedure {
     Null = procedures::NULL,
     Mnt = procedures::MNT,
+    Dump = procedures::DUMP,
     Umnt = procedures::UMNT,
+    Umntall = procedures::UMNTALL,
     Export = procedures::EXPORT,
 }
 }
@@ -53,7 +58,7 @@ pub enum Procedure {
 ///
 /// MOUNT only needs the `ExportRegistry` slice of the backend: MNT resolves
 /// a dirpath to a root handle, EXPORT enumerates configured exports, and
-/// NULL/UMNT don't touch the backend at all. The NFS dispatcher
+/// NULL/DUMP/UMNT/UMNTALL don't touch the backend at all. The NFS dispatcher
 /// uses the wider `NfsBackend` (Filesystem + ExportRegistry) so write-class
 /// handlers can consult export metadata; keeping MOUNT on `ExportRegistry`
 /// stops new `Filesystem` methods from accidentally widening MOUNT's surface.
@@ -70,7 +75,9 @@ pub async fn handle_mount_call(
     match procedure {
         Procedure::Null => null::handle(call),
         Procedure::Mnt => mnt::handle(call, args_data, registry).await,
+        Procedure::Dump => dump::handle(call),
         Procedure::Umnt => umnt::handle(call, args_data),
+        Procedure::Umntall => umntall::handle(call),
         Procedure::Export => export::handle(call, registry),
     }
 }
@@ -104,8 +111,14 @@ mod tests {
             Procedure::from_number(procedures::EXPORT),
             Some(Procedure::Export)
         );
-        assert_eq!(Procedure::from_number(procedures::DUMP), None);
-        assert_eq!(Procedure::from_number(procedures::UMNTALL), None);
+        assert_eq!(
+            Procedure::from_number(procedures::DUMP),
+            Some(Procedure::Dump)
+        );
+        assert_eq!(
+            Procedure::from_number(procedures::UMNTALL),
+            Some(Procedure::Umntall)
+        );
         assert_eq!(Procedure::from_number(6), None);
     }
 

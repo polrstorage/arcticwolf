@@ -72,6 +72,12 @@ impl MountMessage {
         BytesMut::from(&status.to_be_bytes()[..])
     }
 
+    /// An empty `mountlist` (RFC 1813 section 5.2.2, MOUNTPROC_DUMP): the
+    /// FALSE that ends the list, and nothing before it.
+    pub fn serialize_empty_mountlist() -> BytesMut {
+        BytesMut::from(&0u32.to_be_bytes()[..])
+    }
+
     /// Serialize MOUNT EXPORT result — an XDR linked list of `exportnode`
     /// (RFC 1813 §5.2.5, Appendix I `exports`).
     ///

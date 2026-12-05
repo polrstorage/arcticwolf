@@ -364,10 +364,10 @@ mod tests {
         let nfs: Vec<u32> = (0..22).collect();
         let rows: [(u32, u32, &[u32], &[u32]); 3] = [
             (100003, 3, &nfs, &[22, 23, u32::MAX]),
-            // MOUNT: NULL, MNT, UMNT, EXPORT; not DUMP (2) or UMNTALL (4).
-            (100005, 3, &[0, 1, 3, 5], &[2, 4, 6, u32::MAX]),
-            // PORTMAP: NULL, SET, UNSET, GETPORT; not DUMP (4) or CALLIT.
-            (100000, 2, &[0, 1, 2, 3], &[4, 5, 6, u32::MAX]),
+            // MOUNT: all six, NULL to EXPORT.
+            (100005, 3, &[0, 1, 2, 3, 4, 5], &[6, u32::MAX]),
+            // PORTMAP: NULL to DUMP; not CALLIT (5).
+            (100000, 2, &[0, 1, 2, 3, 4], &[5, 6, u32::MAX]),
         ];
         for (prog, vers, served, not_served) in rows {
             for &proc_ in served {
