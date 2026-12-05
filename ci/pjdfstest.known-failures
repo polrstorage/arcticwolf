@@ -25,16 +25,6 @@ chmod/12.t 8
 chmod/12.t 11
 chmod/12.t 12
 
-# RENAME onto a non-empty directory answers NFS3ERR_IO, not NOTEMPTY or
-# EXIST: rename(2)'s errors are mapped by their words (issue #28).
-rename/20.t 4
-rename/20.t 7
-rename/20.t 10
-rename/20.t 13
-rename/20.t 16
-rename/20.t 19
-rename/20.t 22
-
 # The client's silly rename: a file removed while open stays as .nfsXXXX
 # until closed, so its link count is still 1. The client's, as with nfsd.
 unlink/14.t 4
