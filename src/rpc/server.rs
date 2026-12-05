@@ -1492,46 +1492,59 @@ mod tests {
         }
 
         /// Small fragments without end close the connection once the
-        /// record would pass `limits::MAX_RECORD`.
+        /// record would pass `limits::MAX_RECORD`: the server takes the
+        /// fragments that fit and the mark of the one that does not
+        /// (`record::read_record`), and no more.
+        ///
+        /// The connection is an in-memory one that buffers one fragment,
+        /// so what the writer gets written is what the server took and
+        /// that buffer, which the test bounds from both sides. It used to
+        /// be loopback TCP, bounding what the writer got written before
+        /// a write failed: that counts what the kernel's socket buffers
+        /// took after the server stopped reading, until the reset came
+        /// back, which autotuning lets grow to tcp_wmem's and tcp_rmem's
+        /// maxima (4 MiB and 6 MiB on Ubuntu 24.04, 4 MiB and 32 MiB on
+        /// 26.04), and it failed once at 4259840 bytes under a parallel
+        /// run.
         #[tokio::test]
         async fn a_record_of_endless_small_fragments_closes_the_connection() {
-            let (_export, server) = nfs_server(ConnectionLimits::default()).await;
-            let port = server.local_port().unwrap();
-            let shutdown = CancellationToken::new();
-            let serving = {
-                let shutdown = shutdown.clone();
-                tokio::spawn(async move { server.serve(shutdown, Arc::new(InFlight::new())).await })
-            };
-
-            let client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let (mut reader, mut writer) = client.into_split();
-            let fragment = vec![0u8; 64 * 1024];
+            const FRAGMENT: usize = 64 * 1024;
+            let server = served(ConnectionLimits::default()).await;
+            let client = server.connect_buffered(FRAGMENT);
+            let (mut reader, mut writer) = tokio::io::split(client);
             let writing = tokio::spawn(async move {
-                let mut sent = 0;
-                while sent <= 4 * crate::limits::MAX_RECORD {
-                    let header = (fragment.len() as u32).to_be_bytes();
-                    if writer.write_all(&header).await.is_err()
-                        || writer.write_all(&fragment).await.is_err()
-                    {
+                let header = (FRAGMENT as u32).to_be_bytes();
+                let fragment = vec![0u8; FRAGMENT];
+                let mut written = 0;
+                loop {
+                    if writer.write_all(&header).await.is_err() {
                         break;
                     }
-                    sent += fragment.len();
+                    written += header.len();
+                    if writer.write_all(&fragment).await.is_err() {
+                        break;
+                    }
+                    written += FRAGMENT;
                 }
-                (sent, writer)
+                written
             });
 
             assert!(closed(&mut reader).await, "the connection is closed");
-            let (sent, _writer) = tokio::time::timeout(CEILING, writing)
+            let written = tokio::time::timeout(CEILING, writing)
                 .await
-                .expect("the writer is stopped")
+                .expect("the close stops the writer")
                 .unwrap();
+            // The fragments that fit, each with its mark, and the mark of
+            // the one that does not: all a record may hold and less than
+            // one fragment more.
+            let fit = crate::limits::MAX_RECORD / FRAGMENT;
+            let took = fit * (4 + FRAGMENT) + 4;
             assert!(
-                sent < 4 * crate::limits::MAX_RECORD,
-                "{sent} bytes were taken"
+                (took..=took + FRAGMENT).contains(&written),
+                "{written} bytes written: the server took {took}, and \
+                 the connection buffers {FRAGMENT}"
             );
-            shutdown.cancel();
-            let drained = tokio::time::timeout(CEILING, serving).await;
-            drained.expect("the drain ends").unwrap().unwrap();
+            server.stop().await;
         }
 
         /// A connection with no whole request for the idle timeout is
