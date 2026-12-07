@@ -355,8 +355,13 @@ Optional fields:
 - a relative `handle_key_file`
 - `server.max_connections` below 3, or above what the descriptor limit allows
 
-and the server then refuses to start when the handle key cannot be read, or
-an export's handles cannot be served.
+and the server then refuses to start when the handle key cannot be read, an
+export's handles cannot be served, or two exports would report one `fsid`
+for two filesystems: a volume and its block-level copy (a disk snapshot,
+`dd`), which keep one UUID; the message names both exports and the remedy
+(`tune2fs -U random <device>`, `xfs_admin -U generate <device>`). One
+filesystem exported twice, or mounted at two places, is not refused. An
+export added at run time is refused the same way.
 
 ### Every export is synchronous
 

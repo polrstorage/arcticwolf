@@ -125,6 +125,34 @@ fn build_backend(
     }
 }
 
+/// That the export `name`, served by `fs`, reports no `fsid` another
+/// export of `others` (each by its name) reports for another space of
+/// inode numbers ([`LocalFilesystem::one_fsid_for_two`]): a volume and its
+/// block-level copy, which a client would take for one filesystem. The
+/// one place this is decided: refused, at startup and when an export is
+/// added, with both exports named and the remedy.
+fn refuse_one_fsid<'a>(
+    name: &str,
+    fs: &LocalFilesystem,
+    others: impl IntoIterator<Item = (&'a str, &'a LocalFilesystem)>,
+) -> Result<()> {
+    for (other, other_fs) in others {
+        if let Some(fsid) = fs.one_fsid_for_two(other_fs) {
+            bail!(
+                "The exports '{other}' and '{name}' cannot both be served: they are on two \
+                 filesystems with one identity, so both would report the fsid \
+                 {:016x}:{:016x} and a client would take the files of one for the other's. \
+                 One is a block-level copy of the other (a disk snapshot, dd), which keeps \
+                 its UUID. Give the copy a UUID of its own, unmounted: `tune2fs -U random \
+                 <device>` for ext4, `xfs_admin -U generate <device>` for XFS",
+                fsid.major,
+                fsid.minor
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Internal record for one configured export.
 ///
 /// `Clone` so `add_export`/`remove_export`/`update_export` can build a fresh
@@ -378,6 +406,13 @@ impl MultiExportFilesystem {
             }
 
             let fs = build_backend(export, &key, &shared)?;
+            refuse_one_fsid(
+                &export.name,
+                &fs,
+                by_uid
+                    .values()
+                    .map(|entry| (entry.name.as_str(), entry.fs.as_ref())),
+            )?;
 
             let entry = ExportEntry {
                 name: export.name.clone(),
@@ -560,6 +595,14 @@ impl MultiExportFilesystem {
         // surfaces with the operator's input still rejected and the live
         // snapshot unchanged.
         let fs = build_backend(config, &self.key, &self.shared)?;
+        refuse_one_fsid(
+            &config.name,
+            &fs,
+            current
+                .by_uid
+                .values()
+                .map(|entry| (entry.name.as_str(), entry.fs.as_ref())),
+        )?;
 
         let entry = ExportEntry {
             name: config.name.clone(),
@@ -663,9 +706,17 @@ impl MultiExportFilesystem {
         }
         // Exercise the same backend-init path `add_export` will take. The
         // returned `LocalFilesystem` is dropped immediately; only the
-        // existence/dir checks inside `LocalFilesystem::new` matter here.
-        let _ = build_backend(config, &self.key, &self.shared)?;
-        Ok(())
+        // existence/dir checks inside `LocalFilesystem::new` matter here,
+        // and that it reports no other export's fsid.
+        let fs = build_backend(config, &self.key, &self.shared)?;
+        refuse_one_fsid(
+            &config.name,
+            &fs,
+            current
+                .by_uid
+                .values()
+                .map(|entry| (entry.name.as_str(), entry.fs.as_ref())),
+        )
     }
 
     /// Dry-run counterpart to [`remove_export`]. Same TOCTOU caveat as
@@ -1089,6 +1140,84 @@ mod tests {
                 handles: crate::config::Handles::Kernel,
             },
         }
+    }
+
+    crate::test_volumes::volume_test! {
+    /// On ext4 and on XFS (the copy mounted `nouuid`, as XFS asks for a
+    /// second volume of one UUID): two exports of a volume and of its
+    /// block-level copy are refused, at startup and when the second is
+    /// added (the dry run too), naming both and the remedy for each
+    /// filesystem; nothing is added. One volume exported twice, and the
+    /// same volume mounted at a second place, start: one space of inode
+    /// numbers, one device number.
+    fn a_volume_and_its_copy_are_refused_one_volume_twice_is_not() {
+        use crate::test_volumes::Volume;
+        let base = TempDir::new().unwrap();
+        for kind in ["ext4", "xfs"] {
+            let mut live = Volume::make(kind, base.path(), &format!("{kind}-live"));
+            std::fs::create_dir(live.at.join("d")).unwrap();
+            std::fs::create_dir(live.at.join("e")).unwrap();
+            live.unmount();
+            let copy = live.copy(base.path(), &format!("{kind}-copy"));
+            live.mount_with(if kind == "xfs" { "nouuid" } else { "defaults" });
+            let live_d = export("/live", 1, live.at.join("d"), false);
+            let copy_d = export("/copy", 2, copy.at.join("d"), false);
+
+            let refused = MultiExportFilesystem::build_from_config(
+                &[live_d.clone(), copy_d.clone()],
+                HandleKey::for_test(),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(
+                refused.starts_with("The exports '/live' and '/copy' cannot both be served: "),
+                "{kind}: {refused}"
+            );
+            for remedy in [
+                "`tune2fs -U random <device>` for ext4",
+                "`xfs_admin -U generate <device>` for XFS",
+            ] {
+                assert!(refused.contains(remedy), "{kind}: {refused}");
+            }
+            let router = MultiExportFilesystem::build_from_config(
+                std::slice::from_ref(&live_d),
+                HandleKey::for_test(),
+            )
+            .unwrap();
+            let dry = router.dry_run_add(&copy_d).err().unwrap().to_string();
+            assert!(dry.starts_with("The exports '/live' and '/copy'"), "{dry}");
+            let added = router.add_export(&copy_d).err().unwrap().to_string();
+            assert_eq!(added, dry);
+            assert_eq!(router.list_exports().len(), 1, "{kind}: nothing added");
+            drop(router);
+
+            let second = base.path().join(format!("{kind}-second"));
+            std::fs::create_dir(&second).unwrap();
+            let mounted = std::process::Command::new("mount")
+                .args(["-t", kind])
+                .arg(&live.device.node)
+                .arg(&second)
+                .status()
+                .unwrap();
+            assert!(mounted.success(), "{kind}: a second mount");
+            let twice = MultiExportFilesystem::build_from_config(
+                &[
+                    live_d,
+                    export("/e", 3, live.at.join("e"), false),
+                    export("/second", 4, second.join("d"), false),
+                ],
+                HandleKey::for_test(),
+            );
+            assert!(twice.is_ok(), "{kind}: {:#}", twice.err().unwrap());
+            drop(twice);
+            let unmounted = std::process::Command::new("umount")
+                .arg(&second)
+                .status()
+                .unwrap();
+            assert!(unmounted.success());
+        }
+    }
     }
 
     /// Build a router with two exports rooted at fresh temp dirs.
