@@ -15,7 +15,7 @@ struct Rule {
 
 const RULES: &[Rule] = &[
     Rule {
-        layers: &["nfs", "mount", "portmap", "protocol", "rpc"],
+        layers: &["nfs", "nlm", "mount", "portmap", "protocol", "rpc"],
         forbidden: &[
             "std::fs",
             "tokio::fs",
@@ -33,6 +33,7 @@ const RULES: &[Rule] = &[
         layers: &["fsal"],
         forbidden: &[
             "crate::nfs",
+            "crate::nlm",
             "crate::mount",
             "crate::portmap",
             "crate::rpc",

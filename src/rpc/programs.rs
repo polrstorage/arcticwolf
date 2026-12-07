@@ -74,6 +74,7 @@ pub enum Procedure {
     Portmap2(crate::portmap::Procedure),
     Mount3(crate::mount::Procedure),
     Nfs3(crate::nfs::Procedure),
+    Nlm4(crate::nlm::Procedure),
 }
 
 /// Why a call is not executed, and what it is answered.
@@ -144,7 +145,11 @@ struct Program {
 /// `rpcb_getmaps` goes from 4 to 3 only, and then fails); `rpcinfo`
 /// lists the mappings through PMAPPROC_DUMP when told the highest
 /// version is 2 (rpcbind src/rpcinfo.c, `rpcbdump`).
-const PROGRAMS: [Program; 3] = [
+///
+/// NLM is served at version 4 only, NFSv3's lock manager; versions 1 and
+/// 3 (NFSv2's) are answered PROG_MISMATCH 4..4, which no Linux client
+/// can be sent (`crate::nlm`, "Versions 1 and 3").
+const PROGRAMS: [Program; 4] = [
     Program {
         number: crate::portmap::PORTMAP_PROGRAM,
         versions: &[Version {
@@ -166,6 +171,13 @@ const PROGRAMS: [Program; 3] = [
             procedure: nfs_v3,
         }],
     },
+    Program {
+        number: crate::nlm::NLM_PROGRAM,
+        versions: &[Version {
+            number: crate::nlm::NLM_V4,
+            procedure: nlm_v4,
+        }],
+    },
 ];
 
 fn portmap_v2(number: u32) -> Option<Procedure> {
@@ -178,6 +190,10 @@ fn mount_v3(number: u32) -> Option<Procedure> {
 
 fn nfs_v3(number: u32) -> Option<Procedure> {
     crate::nfs::Procedure::from_number(number).map(Procedure::Nfs3)
+}
+
+fn nlm_v4(number: u32) -> Option<Procedure> {
+    crate::nlm::Procedure::from_number(number).map(Procedure::Nlm4)
 }
 
 /// The procedure a call of `prog`, `vers`, `proc_` is, on a port that
@@ -265,7 +281,7 @@ mod tests {
         assert_eq!(nfs3_procedure_of(&record(&[1, 0, 2, 100003, 3])), None);
     }
 
-    const ALL: [u32; 3] = [100000, 100005, 100003];
+    const ALL: [u32; 4] = [100000, 100005, 100003, 100021];
 
     /// The versions served, program by program: what a PROG_MISMATCH
     /// says, and so what a client steps down to.
@@ -278,6 +294,9 @@ mod tests {
             (100005, 2, 3, 3),
             (100000, 3, 2, 2),
             (100000, 4, 2, 2),
+            (100021, 1, 4, 4),
+            (100021, 3, 4, 4),
+            (100021, 2, 4, 4),
         ] {
             assert_eq!(
                 resolve(&ALL, prog, vers, 0),
@@ -348,13 +367,15 @@ mod tests {
     }
 
     /// A program the port does not serve, known or not, is PROG_UNAVAIL:
-    /// NLM, NSM, NFSACL, and NFS on the MOUNT port.
+    /// NSM, NFSACL, NFS on the MOUNT port, and NLM on the NFS port (it
+    /// has a listener of its own).
     #[test]
     fn a_program_not_served_on_the_port_is_unavailable() {
-        for prog in [100021, 100024, 100227, 0, u32::MAX] {
+        for prog in [100024, 100227, 0, u32::MAX] {
             assert_eq!(resolve(&ALL, prog, 1, 0), Err(Refusal::ProgUnavail));
         }
         assert_eq!(resolve(&[100005], 100003, 3, 0), Err(Refusal::ProgUnavail));
+        assert_eq!(resolve(&[100003], 100021, 4, 2), Err(Refusal::ProgUnavail));
     }
 
     /// The procedures served, version by version; any other is
@@ -362,8 +383,12 @@ mod tests {
     #[test]
     fn procedures_not_served_are_unavailable() {
         let nfs: Vec<u32> = (0..22).collect();
-        let rows: [(u32, u32, &[u32], &[u32]); 3] = [
+        let nlm: Vec<u32> = (0..16).chain(20..24).collect();
+        let rows: [(u32, u32, &[u32], &[u32]); 4] = [
             (100003, 3, &nfs, &[22, 23, u32::MAX]),
+            // NLM: NULL to GRANTED_RES and SHARE to FREE_ALL; not the four
+            // numbers the RFC leaves out between them.
+            (100021, 4, &nlm, &[16, 17, 18, 19, 24, u32::MAX]),
             // MOUNT: all six, NULL to EXPORT.
             (100005, 3, &[0, 1, 2, 3, 4, 5], &[6, u32::MAX]),
             // PORTMAP: NULL to DUMP; not CALLIT (5).

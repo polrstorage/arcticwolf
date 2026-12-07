@@ -10,6 +10,9 @@ data:
     bind_address = "0.0.0.0"
     nfs_port = 2049
     mount_port = 0
+    # The lock manager answers every request for a lock "no locks available"
+    # (ENOLCK at once); clients mount with nolock (README.md).
+    nlm_port = 4045
     # Every file handle is signed with the key in this file, which the
     # Secret `arcticwolf-handle-key` provides (see the Deployment below).
     handle_key_file = "/run/secrets/arcticwolf/handle.key"
@@ -115,6 +118,9 @@ spec:
               protocol: TCP
             - containerPort: 2049
               name: nfs
+              protocol: TCP
+            - containerPort: 4045
+              name: nlm
               protocol: TCP
           securityContext:
             # DAC_READ_SEARCH: to open files by their kernel handles. The

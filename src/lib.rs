@@ -14,6 +14,7 @@ mod measure;
 pub mod metrics;
 pub mod mount;
 pub mod nfs;
+pub mod nlm;
 pub mod portmap;
 pub mod protocol;
 pub mod rpc;

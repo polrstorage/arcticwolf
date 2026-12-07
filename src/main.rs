@@ -18,7 +18,7 @@ use arcticwolf::rpc;
 use arcticwolf::shutdown::{self, Signal};
 
 /// Portmapper port is fixed at 111 per RFC 1833
-const PORTMAP_PORT: u16 = 111;
+const PORTMAP_PORT: u16 = arcticwolf::config::PORTMAP_PORT;
 
 /// Register all RPC services in the portmapper registry
 ///
@@ -28,6 +28,7 @@ fn register_services(
     portmap_port: u32,
     mount_port: u32,
     nfs_port: u32,
+    nlm_port: u32,
 ) {
     const IPPROTO_TCP: u32 = 6;
 
@@ -63,9 +64,23 @@ fn register_services(
     registry.set(&nfs_tcp);
     println!("  NFS v3 (TCP) on port {}", nfs_port);
 
-    // No NLM or NSM (programs 100021 and 100024): locks between clients
-    // are not offered (upstream issue #3, README.md).
-    println!("  NLM (file locking between clients): not served; clients mount with nolock");
+    // NLM (program 100021), version 4: served, and every request for a
+    // lock is answered "no locks available" (`arcticwolf::nlm`), which a client
+    // turns into ENOLCK at once. Locks between clients are not offered
+    // yet (upstream issue #3, README.md).
+    let nlm_tcp = mapping {
+        prog: arcticwolf::nlm::NLM_PROGRAM,
+        vers: arcticwolf::nlm::NLM_V4,
+        prot: IPPROTO_TCP,
+        port: nlm_port,
+    };
+    registry.set(&nlm_tcp);
+    println!(
+        "  NLM v4 (TCP) on port {nlm_port}: every request for a lock answered \"no locks available\" \
+         (ENOLCK); clients mount with nolock to lock for themselves"
+    );
+    // No NSM (program 100024): GETPORT for it is answered 0.
+    println!("  NSM (status monitor): not served");
 
     println!();
 }
@@ -230,7 +245,7 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
     // behind. (Fix 3)
     //
     // We deliberately do *not* try to abort init when a signal lands mid-init:
-    // init runs to completion, the four server tasks are spawned as usual, and
+    // init runs to completion, the five server tasks are spawned as usual, and
     // each one observes the already-cancelled token on its first select! and
     // breaks out of its accept loop before taking a single connection. The
     // drain then joins them immediately (0 in-flight), and the normal
@@ -239,7 +254,7 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
     // is no early-exit path that could reach cleanup before `audit` is built,
     // so no guarding is required.
     //
-    // A single `CancellationToken` fans the signal out to all four accept
+    // A single `CancellationToken` fans the signal out to all five accept
     // loops. We chose `tokio_util::sync::CancellationToken` over a
     // `tokio::sync::watch`: it is already on the dependency tree, its
     // `cancelled()` future is exactly the shape each accept loop's
@@ -285,7 +300,7 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
         });
     }
 
-    // Process-wide in-flight handler counter, shared by all four servers so
+    // Process-wide in-flight handler counter, shared by all five servers so
     // the drain-timeout warn can report the aggregate still-running count.
     // (Fix 9)
     let in_flight = Arc::new(shutdown::InFlight::new());
@@ -304,6 +319,14 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
         }
     );
     println!("  NFS port: {}", config.server.nfs_port);
+    println!(
+        "  NLM port: {}",
+        if config.server.nlm_port == 0 {
+            "dynamic".to_string()
+        } else {
+            config.server.nlm_port.to_string()
+        }
+    );
     println!("  Log level: {}", effective_log_filter);
     println!();
 
@@ -349,7 +372,8 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
         vec![100000], // PORTMAP only
         metrics.clone(),
     )
-    .await?;
+    .await
+    .with_context(|| format!("the portmapper's port, {PORTMAP_PORT}, could not be listened on"))?;
 
     let mount_server = rpc::server::RpcServer::bind(
         &config.bind_addr_for(config.server.mount_port),
@@ -358,7 +382,13 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
         vec![100005], // MOUNT only
         metrics.clone(),
     )
-    .await?;
+    .await
+    .with_context(|| {
+        format!(
+            "[server] mount_port = {} could not be listened on",
+            config.server.mount_port
+        )
+    })?;
 
     // Get the actual mount port (may be dynamically assigned)
     let actual_mount_port = mount_server.local_port()? as u32;
@@ -370,7 +400,32 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
         vec![100003], // NFS only
         metrics.clone(),
     )
-    .await?;
+    .await
+    .with_context(|| {
+        format!(
+            "[server] nfs_port = {} could not be listened on",
+            config.server.nfs_port
+        )
+    })?;
+
+    // The lock manager, on a listener of its own: its connections are to
+    // be served one request at a time, in order, once it keeps locks
+    // (the design, section 3).
+    let nlm_server = rpc::server::RpcServer::bind(
+        &config.bind_addr_for(config.server.nlm_port),
+        registry.clone(),
+        filesystem.clone(),
+        vec![arcticwolf::nlm::NLM_PROGRAM], // NLM only
+        metrics.clone(),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "[server] nlm_port = {} could not be listened on",
+            config.server.nlm_port
+        )
+    })?;
+    let actual_nlm_port = nlm_server.local_port()? as u32;
 
     // Register services with their actual ports
     register_services(
@@ -378,6 +433,7 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
         PORTMAP_PORT as u32,
         actual_mount_port,
         config.server.nfs_port as u32,
+        actual_nlm_port,
     );
 
     // Admin Unix-domain-socket server (issue #25).
@@ -453,7 +509,7 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
         });
     }
 
-    // How many connections the three listeners may hold together, and how
+    // How many connections the four listeners may hold together, and how
     // many requests they may have in flight beyond one each: the smaller
     // of what the descriptor limit (raised to its hard value) leaves
     // beside what the backend needs and what the memory the process may
@@ -492,30 +548,32 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
         anyhow::bail!("the connection plan was set twice");
     }
     let budget = connections;
-    let portmap_server = portmap_server.with_budget(budget.clone());
-    let mount_server = mount_server.with_budget(budget.clone());
-    let nfs_server = nfs_server.with_budget(budget);
 
-    // Spawn all four servers, each holding a clone of the shutdown token (set
-    // up early, above) and the shared in-flight counter. If a signal already
-    // fired during init the token is cancelled, so each server breaks out of
-    // its accept loop on the first select! without taking a connection.
-    let portmap_handle = {
-        let token = shutdown_token.clone();
-        let in_flight = in_flight.clone();
-        tokio::spawn(async move { portmap_server.serve(token, in_flight).await })
-    };
-    let mount_handle = {
-        let token = shutdown_token.clone();
-        let in_flight = in_flight.clone();
-        tokio::spawn(async move { mount_server.serve(token, in_flight).await })
-    };
-    let nfs_handle = {
-        let token = shutdown_token.clone();
-        let in_flight = in_flight.clone();
-        tokio::spawn(async move { nfs_server.serve(token, in_flight).await })
-    };
-    let admin_handle = tokio::spawn(admin_future);
+    // Every RPC listener is given the one budget and spawned here, from
+    // this one list: a listener bound above and left out of it is not
+    // served at all (CI's `rpcinfo -t` and lock checks then fail), so none
+    // can be served outside the budget. Each holds a clone of the
+    // shutdown token (set up early, above) and the shared in-flight
+    // counter. If a signal already fired during init the token is
+    // cancelled, so each server breaks out of its accept loop on the
+    // first select! without taking a connection.
+    let rpc_servers = [
+        ("portmap", portmap_server),
+        ("mount", mount_server),
+        ("nfs", nfs_server),
+        ("nlm", nlm_server),
+    ];
+    let mut handles: Vec<(&str, tokio::task::JoinHandle<Result<()>>)> = rpc_servers
+        .into_iter()
+        .map(|(label, server)| {
+            let server = server.with_budget(budget.clone());
+            let token = shutdown_token.clone();
+            let in_flight = in_flight.clone();
+            let serving = tokio::spawn(async move { server.serve(token, in_flight).await });
+            (label, serving)
+        })
+        .collect();
+    handles.push(("admin", tokio::spawn(admin_future)));
 
     // Block until the shutdown signal fires (the signal task cancels the
     // token). Until then every server is busy in its own task.
@@ -523,7 +581,7 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
     let drain_start_instant = Instant::now();
     tracing::info!("shutdown signal received, draining in-flight requests");
 
-    // Drain every server, bounded by the configured timeout. The join
+    // Drain every server, bounded by the configured timeout. The wait
     // collects each server's exit status; errors are logged (not
     // propagated) because we're already shutting down and want the other
     // servers to finish regardless. If the timeout fires, `drain` is dropped
@@ -531,15 +589,9 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
     // exits anyway with status 0.
     let drain_timeout = Duration::from_secs(config.shutdown.drain_timeout_seconds);
     let drain = async {
-        let (portmap_res, mount_res, nfs_res, admin_res) =
-            tokio::join!(portmap_handle, mount_handle, nfs_handle, admin_handle);
-        for (label, res) in [
-            ("portmap", portmap_res),
-            ("mount", mount_res),
-            ("nfs", nfs_res),
-            ("admin", admin_res),
-        ] {
-            match res {
+        // The tasks run side by side; they are only waited for in turn.
+        for (label, handle) in handles {
+            match handle.await {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     tracing::warn!(
@@ -588,4 +640,32 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
         "shutdown complete"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every listener is registered with the portmapper, at the port it
+    /// was given, over TCP: a client finds the lock manager (100021,
+    /// version 4) where it listens, as it finds NFS and MOUNT. A GETPORT
+    /// for the status monitor (100024), not served, is answered 0.
+    #[test]
+    fn every_listener_is_registered_with_the_portmapper() {
+        let registry = portmap::Registry::new();
+        register_services(&registry, 111, 20048, 2049, 4045);
+        let port = |prog, vers| {
+            registry.getport(&mapping {
+                prog,
+                vers,
+                prot: 6,
+                port: 0,
+            })
+        };
+        assert_eq!(port(100000, 2), 111);
+        assert_eq!(port(100005, 3), 20048);
+        assert_eq!(port(100003, 3), 2049);
+        assert_eq!(port(100021, 4), 4045);
+        assert_eq!(port(100024, 1), 0);
+    }
 }

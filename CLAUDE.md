@@ -294,6 +294,19 @@ What clients' handles survive:
   arithmetic is then (… − 8) / 5 − 8 and
   memory / 2 / `CONNECTION_MEMORY` − 8.
 
+### `[server]`: the lock manager's port
+
+- `nlm_port` — the port the lock manager (NLM, program 100021 version 4)
+  listens on, registered with the portmapper. Default 4045, so that a
+  firewall rule can name it; `0` lets the kernel choose, as `mount_port = 0`
+  does. It grants no lock yet: a request for a lock is answered "no locks
+  available" (ENOLCK on the client, at once), a cancel or an unlock is
+  granted, as nothing is held. Clients still mount with `nolock` to lock,
+  each for itself (issue #3).
+
+No two of 111 (the portmapper), `nfs_port`, `mount_port` and `nlm_port` may
+be equal (`0` excepted): the server refuses to start.
+
 ### `[[exports]]`
 
 Each NFS export is one entry in the `exports` array. At least one entry is required.

@@ -86,7 +86,7 @@ impl Registry {
     /// Query the port for a service (PMAPPROC_GETPORT): that of the
     /// program, version and protocol asked for; else that of another
     /// version of the program on the protocol; else 0, "the program has
-    /// not been registered" (RFC 1833 section 3.2), as for NLM and NSM.
+    /// not been registered" (RFC 1833 section 3.2), as for NSM.
     ///
     /// Another version's port is what rpcbind answers, "so that the port
     /// number is now returned to the caller. The caller when makes a call

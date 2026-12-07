@@ -258,7 +258,8 @@ cmd_verify() {
   local listed want out
   listed="$(rpcinfo -p "${ip}")"
   echo "${listed}"
-  for want in '100000 +2 +tcp +111 ' '100003 +3 +tcp +2049 ' '100005 +3 +tcp +[0-9]+ '; do
+  for want in '100000 +2 +tcp +111 ' '100003 +3 +tcp +2049 ' '100005 +3 +tcp +[0-9]+ ' \
+    '100021 +4 +tcp +4045 '; do
     if ! grep -qE "^ *${want}" <<<"${listed} "; then
       echo "FAILURE: rpcinfo -p does not list ${want}" >&2
       exit 1
@@ -285,7 +286,7 @@ cmd_verify() {
   # NFSv4 first, and steps down to v3 when the server answers
   # PROG_MISMATCH (nfs-utils utils/mount/stropts.c, `nfs_autonegotiate`:
   # EPROTONOSUPPORT); PROG_UNAVAIL made it give up ("Protocol family not
-  # supported"). nolock: the server serves no lock manager (README.md).
+  # supported"). nolock: the server grants no locks (README.md).
   # Without tcp, MOUNT is looked up over UDP first (utils/mount/network.c,
   # `nfs_probe_mntport`: `probe_udp_first`), which this host refuses at
   # once (dropped, it costs 3 s a mount); the time each mount takes is
@@ -856,38 +857,70 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   sudo rm -r /mnt/nfs_data/restart
   echo "handles outlive a server restart and a rename"
 
-  # The server serves no NLM, so clients mount with nolock (README.md,
-  # "Mounting from a Linux client"). This pins what README.md says a
-  # client sees without nolock: a client with its own rpcbind and
-  # rpc.statd mounts, but a lock request, even a non-blocking one, never
-  # returns. Its lockd asks the server's portmapper for NLM (100021), gets
-  # port 0, and asks again: lockd's calls to a server are hard RPCs
-  # (fs/lockd/host.c, `nlm_bind_host`), and an unregistered program is
-  # retried after 3 seconds (net/sunrpc/clnt.c, `call_bind_status`).
-  # Measured: still waiting after 300 s on Linux 7.0 and 60 s on 6.8,
-  # with nothing in the kernel log.
+  # The server serves NLM version 4 and answers every request for a
+  # lock NLM4_DENIED_NOLOCKS (src/nlm/mod.rs), so clients still mount with
+  # nolock to lock (README.md, "Mounting from a Linux client"). This pins
+  # what README.md says a client sees without nolock: a client with its
+  # own rpcbind and rpc.statd mounts, and every kind of lock call fails
+  # with ENOLCK at once (`nlm_stat_to_errno`, fs/lockd/clntproc.c). Before
+  # NLM was served, each never returned: the client's lockd asked the
+  # portmapper again every 3 seconds (fs/lockd/host.c, `nlm_bind_host`),
+  # and every call it gave up on left a task retrying in the client's
+  # kernel. lockd reports one left when the client's last mount of the
+  # server goes ("lockd: couldn't shutdown host module for net <n>",
+  # fs/lockd/host.c, `nlm_complain_hosts`). None may be left now: the
+  # kernel log of the run must not say so, nor "not responding". (The
+  # same words without "for net" count every network namespace, so they
+  # also count what runs before this one left: not checked.) And the
+  # same calls on a mount with nolock succeed: the client locks for
+  # itself.
   # The client runs in a container of its own, so it has its own network
   # namespace and its own port 111; the server's portmapper holds port 111
   # on this host. If this fails, locking changed: update README.md.
-  log "Verify a lock through a mount without nolock never returns"
+  log "Verify a lock through a mount without nolock fails at once with ENOLCK"
   build_client
-  local lock_result
-  lock_result=$(docker run --rm --privileged "${NFSTEST_CLIENT_IMAGE}" \
-    "rpcbind -w && rpc.statd && mkdir -p /mnt/lock \
+  rpcinfo -t "${ip}" 100021 4 | grep -x 'program 100021 version 4 ready and waiting'
+  local lock_result lock_started
+  lock_started="$(date +%s)"
+  lock_result=$(docker run --rm --privileged -v "${REPO_ROOT}/ci:/ci:ro" \
+    "${NFSTEST_CLIENT_IMAGE}" \
+    "rpcbind -w && rpc.statd && mkdir -p /mnt/lock /mnt/nolock \
       && mount -t nfs -o nfsvers=3,tcp ${ip}:/data /mnt/lock \
       && grep ' /mnt/lock ' /proc/mounts \
-      && : > /mnt/lock/nolock-check \
-      && { timeout 10 flock -n -x /mnt/lock/nolock-check true; echo \"flock rc=\$?\"; \
-           rm -f /mnt/lock/nolock-check; umount /mnt/lock; }" 2>&1) || true
+      && : > /mnt/lock/nlm-check \
+      && { python3 /ci/nlm-check.py enolck /mnt/lock/nlm-check; echo \"without nolock rc=\$?\"; \
+           rm -f /mnt/lock/nlm-check; umount /mnt/lock; } \
+      && mount -t nfs -o nfsvers=3,tcp,nolock ${ip}:/data /mnt/nolock \
+      && grep ' /mnt/nolock ' /proc/mounts \
+      && : > /mnt/nolock/nlm-check \
+      && { python3 /ci/nlm-check.py granted /mnt/nolock/nlm-check; echo \"with nolock rc=\$?\"; \
+           rm -f /mnt/nolock/nlm-check; umount /mnt/nolock; }" 2>&1) || true
   echo "${lock_result}"
+  # The client's network namespace is taken down after the container
+  # ends, and lockd's complaint, if any, comes then.
+  sleep 3
+  # A kernel log that cannot be read says nothing: that fails, rather
+  # than passing as a log without complaints.
+  local kernel_log kernel_said
+  if ! kernel_log="$(sudo journalctl -k --no-pager --since "@${lock_started}")"; then
+    echo "FAILURE: the kernel log could not be read, so what lockd left is unknown" >&2
+    exit 1
+  fi
+  kernel_said="$(grep -E 'lockd: (couldn.t shutdown host module for net|server .* not responding)' \
+    <<<"${kernel_log}" || true)"
+  echo "kernel log since the lock check, lockd's complaints: ${kernel_said:-none}"
   case "${lock_result}" in
-    *local_lock=none*"flock rc=124"*) ;;
+    *local_lock=none*"without nolock rc=0"*local_lock=all*"with nolock rc=0"*) ;;
     *)
-      echo "FAILURE: a lock without nolock did not wait as README.md says; if locking changed, update README.md" >&2
+      echo "FAILURE: a lock without nolock did not fail at once with ENOLCK, or one with nolock failed, as README.md says; if locking changed, update README.md" >&2
       exit 1
       ;;
   esac
-  echo "a lock without nolock waits, as README.md says"
+  if [ -n "${kernel_said}" ]; then
+    echo "FAILURE: a lock call left lockd retrying in the client's kernel" >&2
+    exit 1
+  fi
+  echo "a lock without nolock fails at once with ENOLCK and leaves nothing behind, as README.md says"
 }
 
 # The client image is built here instead of pulled: its recipe is in this
@@ -1002,8 +1035,8 @@ cmd_selftest() {
   "${REPO_ROOT}/ci/known-failures-tests/run.py"
 }
 
-# Connectathon basic, general and special (not lock: the server has no
-# NLM, and clients mount nolock), one result per program
+# Connectathon basic, general and special (not lock: the server grants no
+# locks, and clients mount nolock), one result per program
 # (nfstest/client/cthon04-run.sh).
 cmd_cthon04() {
   build_client || return 1

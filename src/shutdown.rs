@@ -3,7 +3,7 @@
 //!
 //! The daemon coordinates shutdown with a single
 //! [`tokio_util::sync::CancellationToken`] threaded into every accept loop
-//! (the three RPC servers and the admin server). The token is cancelled
+//! (the four RPC servers and the admin server). The token is cancelled
 //! once, on the first `SIGTERM`/`SIGINT`; each loop stops accepting new
 //! connections and drains its in-flight tasks. This module holds the two
 //! pieces of that flow that are worth unit-testing in isolation:
@@ -21,9 +21,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Process-wide count of in-flight per-connection handler tasks across every
-/// accept loop (the three RPC servers and the admin server).
+/// accept loop (the four RPC servers and the admin server).
 ///
-/// A single `Arc<InFlight>` is shared by all four servers (constructed in
+/// A single `Arc<InFlight>` is shared by all five servers (constructed in
 /// `main.rs`): each bumps the counter just before spawning a connection
 /// handler and decrements it when that handler finishes (via [`InFlightGuard`],
 /// which decrements on drop so a panicking handler still settles the count).
@@ -166,7 +166,7 @@ pub async fn drain_with_timeout(
         }
         Err(_) => {
             let elapsed = started.elapsed();
-            // Report the aggregate in-flight handler count across all four
+            // Report the aggregate in-flight handler count across all five
             // servers so the operator sees *how much* work was abandoned, not
             // just that the ceiling fired. (Fix 9)
             tracing::warn!(

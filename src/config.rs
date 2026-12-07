@@ -38,6 +38,12 @@ pub struct ServerConfig {
     pub bind_address: String,
     pub nfs_port: u16,
     pub mount_port: u16,
+    /// The port the lock manager (NLM, program 100021 version 4) listens
+    /// on, registered with the portmapper: [`crate::nlm::DEFAULT_NLM_PORT`]
+    /// unless set, so that a firewall rule can name it; `0` lets the
+    /// kernel choose, as `mount_port = 0` does. It answers every request for a lock
+    /// "no locks available" (`crate::nlm`).
+    pub nlm_port: u16,
     /// The file the key every file handle is signed with is read from, at
     /// startup: [`DEFAULT_HANDLE_KEY_FILE`] when not given. Every handle is
     /// signed: the server does not start without the key.
@@ -59,7 +65,32 @@ pub struct ServerConfig {
 /// Where the handle key is read from when `handle_key_file` is not given.
 pub const DEFAULT_HANDLE_KEY_FILE: &str = "/etc/arcticwolf/handle.key";
 
+/// The portmapper's port, fixed by RFC 1833.
+pub const PORTMAP_PORT: u16 = 111;
+
 impl ServerConfig {
+    /// Refuses two listeners on one port: the portmapper's (111),
+    /// `nfs_port`, and `mount_port` and `nlm_port` unless they are `0`
+    /// (the kernel then picks a free one). The second bind would fail at
+    /// startup anyway; this names the keys.
+    fn validate_ports(&self) -> anyhow::Result<()> {
+        let mut taken: Vec<(&str, u16)> = vec![("the portmapper (fixed)", PORTMAP_PORT)];
+        for (key, port) in [
+            ("server.nfs_port", self.nfs_port),
+            ("server.mount_port", self.mount_port),
+            ("server.nlm_port", self.nlm_port),
+        ] {
+            if port == 0 {
+                continue;
+            }
+            if let Some((other, _)) = taken.iter().find(|(_, held)| *held == port) {
+                bail!("{key} = {port} is the port of {other}: each listener needs its own");
+            }
+            taken.push((key, port));
+        }
+        Ok(())
+    }
+
     /// The key file in effect: the one named, or the default.
     pub fn handle_key_path(&self) -> PathBuf {
         self.handle_key_file
@@ -375,6 +406,7 @@ impl Default for ServerConfig {
             bind_address: "0.0.0.0".to_string(),
             nfs_port: 2049,
             mount_port: 0, // 0 = dynamic (OS-assigned)
+            nlm_port: crate::nlm::DEFAULT_NLM_PORT,
             handle_key_file: None,
             max_connections: None,
             max_shared_requests: None,
@@ -492,12 +524,14 @@ impl Config {
             );
         }
 
+        self.server.validate_ports()?;
+
         if let Some(max) = self.server.max_connections
             && max < crate::startup::FEWEST_CONNECTIONS
         {
             bail!(
                 "server.max_connections = {max} is too few: the server needs at least {}, one \
-                 for each of its listeners (portmap, MOUNT, NFS)",
+                 for each listener a client mounting uses (portmap, MOUNT, NFS)",
                 crate::startup::FEWEST_CONNECTIONS
             );
         }
@@ -599,6 +633,49 @@ mod tests {
         assert_eq!(config.bind_address, "0.0.0.0");
         assert_eq!(config.nfs_port, 2049);
         assert_eq!(config.mount_port, 0);
+        assert_eq!(config.nlm_port, 4045);
+    }
+
+    /// `nlm_port` is read, `0` among its values; a port two listeners
+    /// would share is refused, naming both, and `0` is never a clash.
+    #[test]
+    fn nlm_port_is_read_and_ports_are_not_shared() {
+        let with = |server: &str| {
+            let toml = format!(
+                "[server]\n{server}\n[[exports]]\nname = \"/data\"\nuid = 1\n\
+                 backend = \"local\"\npath = \"/srv/data\"\n"
+            );
+            let config: Config = toml::from_str(&toml).unwrap();
+            config.validate().map(|()| config.server.nlm_port)
+        };
+        assert_eq!(with("nlm_port = 4001").unwrap(), 4001);
+        assert_eq!(with("").unwrap(), 4045);
+        assert_eq!(with("nlm_port = 0\nmount_port = 0").unwrap(), 0);
+        for (server, said) in [
+            (
+                "nlm_port = 2049",
+                "server.nlm_port = 2049 is the port of server.nfs_port",
+            ),
+            (
+                "nlm_port = 111",
+                "server.nlm_port = 111 is the port of the portmapper",
+            ),
+            (
+                "mount_port = 4045",
+                "server.nlm_port = 4045 is the port of server.mount_port",
+            ),
+            (
+                "nfs_port = 111",
+                "server.nfs_port = 111 is the port of the portmapper",
+            ),
+            (
+                "mount_port = 2049",
+                "server.mount_port = 2049 is the port of server.nfs_port",
+            ),
+        ] {
+            let refused = with(server).unwrap_err().to_string();
+            assert!(refused.starts_with(said), "{server}: {refused}");
+        }
     }
 
     #[test]

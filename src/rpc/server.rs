@@ -92,6 +92,7 @@ impl RpcServer {
             Some(100000) => "portmap",
             Some(100005) => "mount",
             Some(100003) => "nfs",
+            Some(100021) => "nlm",
             _ => "rpc",
         }
     }
@@ -113,7 +114,7 @@ impl RpcServer {
     /// `accept` does: `crate::rpc::connections`. A failed accept never ends
     /// this loop.
     ///
-    /// `in_flight` is the process-wide handler counter shared by all four
+    /// `in_flight` is the process-wide handler counter shared by all five
     /// servers; each spawned handler holds a [`crate::shutdown::InFlightGuard`] so the
     /// drain-timeout warn can report the aggregate still-running count, and
     /// each request in flight is counted in it as well. (Fix 9)
@@ -971,6 +972,16 @@ async fn route_rpc_call(
         Procedure::Nfs3(procedure) => {
             crate::nfs::dispatch_procedure(procedure, call, &args, filesystem, metrics, &cred).await
         }
+        // Lock calls are decided by an arbiter that keeps no locks: each
+        // is answered NLM4_DENIED_NOLOCKS. The only error is arguments
+        // that do not decode, answered GARBAGE_ARGS below; nothing else
+        // can become the PROG_UNAVAIL a handler's error is answered
+        // (`crate::nlm`, "No RPC-level refusal").
+        Procedure::Nlm4(procedure) => {
+            let arbiter = crate::nlm::arbiter::NoLocks;
+            crate::nlm::handle_nlm_call(procedure, call, args_data, &arbiter, metrics)
+                .map_err(anyhow::Error::from)
+        }
     };
     reply.map(Routed::Answered)
 }
@@ -1244,6 +1255,96 @@ mod tests {
         (words, counted)
     }
 
+    /// A listener's name in the shutdown log is its program's, the lock
+    /// manager's among them.
+    #[tokio::test]
+    async fn each_listener_is_named_after_its_program() {
+        let (_tmp, filesystem) = empty_backend();
+        for (programs, label) in [
+            (vec![100000], "portmap"),
+            (vec![100005], "mount"),
+            (vec![100003], "nfs"),
+            (vec![100021], "nlm"),
+            (vec![100024], "rpc"),
+        ] {
+            let server = RpcServer::bind(
+                "127.0.0.1:0",
+                Registry::new(),
+                filesystem.clone(),
+                programs,
+                Arc::new(Metrics::new()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(server.service_label(), label);
+        }
+    }
+
+    /// What the server answers on the NLM port a call of `procedure`
+    /// with arguments `args`, as words, and what it counted.
+    async fn nlm_answer(procedure: u32, args: &[u8]) -> (Vec<u32>, [u64; 3]) {
+        let (_tmp, filesystem) = empty_backend();
+        let (registry, metrics) = (Registry::new(), Metrics::new());
+        let mut record: Vec<u8> = [31u32, 0, 2, 100021, 4, procedure, 0, 0, 0, 0]
+            .iter()
+            .flat_map(|w| w.to_be_bytes())
+            .collect();
+        record.extend_from_slice(args);
+        let reply = super::handle_rpc_message(
+            &Bytes::from(record),
+            &registry,
+            filesystem.as_ref(),
+            &[100021],
+            &metrics,
+        )
+        .await
+        .expect("a reply, not an error")
+        .expect("a reply, not none");
+        let words = reply
+            .chunks_exact(4)
+            .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+            .collect();
+        let counted = [
+            metrics.server.rpc_requests_total.load(Relaxed),
+            metrics.server.rpc_errors_total.load(Relaxed),
+            metrics.server.rpc_decode_errors_total.load(Relaxed),
+        ];
+        (words, counted)
+    }
+
+    /// Through the server, on the NLM port: every procedure of NLM
+    /// version 4 that decodes is answered SUCCESS and its result, the
+    /// lock calls as the table in `crate::nlm` says, and is
+    /// not counted as an RPC error; the same arguments cut short are
+    /// GARBAGE_ARGS. Only numbers that are no procedure of the version,
+    /// and the NFSv2 lock manager's versions, are refused at the RPC
+    /// level. Before, the port did not exist, and a GETPORT for NLM was
+    /// answered 0.
+    #[tokio::test]
+    async fn nlm_calls_that_decode_are_answered_with_an_nlm_status() {
+        for &procedure in crate::nlm::Procedure::ALL {
+            let (args, expected) = crate::nlm::as_a_client_sends(procedure);
+            let (reply, counted) = nlm_answer(procedure as u32, &args).await;
+            assert_eq!(reply[..6], [31, 1, 0, 0, 0, 0], "{procedure:?}");
+            assert_eq!(reply[6..], expected[..], "{procedure:?}");
+            assert_eq!(counted, [1, 0, 0], "{procedure:?}");
+            if let Some(short) = args.len().checked_sub(1) {
+                let (reply, counted) = nlm_answer(procedure as u32, &args[..short]).await;
+                assert_eq!(reply, [31, 1, 0, 0, 0, 4], "{procedure:?} cut short");
+                assert_eq!(counted, [1, 1, 0], "{procedure:?} cut short");
+            }
+        }
+        for procedure in [16, 17, 18, 19, 24, u32::MAX] {
+            let (reply, _) = nlm_answer(procedure, &[]).await;
+            assert_eq!(reply, [31, 1, 0, 0, 0, 3], "procedure {procedure}");
+        }
+        for vers in [1, 3] {
+            let words = [32, 0, 2, 100021, vers, 2, 0, 0, 0, 0];
+            let (reply, _) = answered_words(&[100021], &words).await;
+            assert_eq!(reply, Some(vec![32, 1, 0, 0, 0, 2, 4, 4]), "v{vers}");
+        }
+    }
+
     /// A call of a version of a program the port serves, that is not
     /// served: PROG_MISMATCH with the lowest and highest versions that
     /// are (RFC 5531 section 9), after the empty verifier, and nothing
@@ -1290,8 +1391,9 @@ mod tests {
         }
     }
 
-    /// A program the port does not serve: PROG_UNAVAIL. NLM and NSM, of
-    /// which there are none, and NFS on the MOUNT port.
+    /// A program the port does not serve: PROG_UNAVAIL. NLM on the NFS
+    /// port (it has a port of its own), NSM, which is not served, and NFS
+    /// on the MOUNT port.
     #[tokio::test]
     async fn a_program_not_served_on_the_port_is_answered_prog_unavail() {
         for (port, prog, vers) in [
