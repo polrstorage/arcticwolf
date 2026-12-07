@@ -123,7 +123,7 @@ pub async fn handle_rename(
     // the check on a directory moved to another parent needs it.
     let who = super::access_check::identity_for(filesystem, &args.from_dir.0, cred);
     let source = if super::access_check::sticky_needs_entry(&from_attrs, &who)
-        || super::access_check::moved_needs_entry(&from_attrs, &to_attrs, &who)
+        || super::access_check::moved_needs_entry(&args.from_dir.0, &args.to_dir.0, &who)
     {
         super::access_check::entry_attrs(filesystem, &args.from_dir.0, &from_name).await
     } else {
@@ -145,12 +145,10 @@ pub async fn handle_rename(
     // (`access_check::check_moved_directory`, which says when and why).
     let from = super::access_check::RenameEnd {
         dir: &args.from_dir.0,
-        attrs: &from_attrs,
         name: &from_name,
     };
     let to = super::access_check::RenameEnd {
         dir: &args.to_dir.0,
-        attrs: &to_attrs,
         name: &to_name,
     };
     if let Err(status) =
@@ -1061,6 +1059,94 @@ mod tests {
         // SAFETY: the descriptor is open for the call, and the argument
         // points at an int, as FS_IOC_SETFLAGS reads.
         unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) == 0 }
+    }
+
+    crate::test_volumes::volume_test! {
+    /// Whether a directory moves to another parent is judged by the
+    /// handles of the two parents, not by the attributes reported of
+    /// them: on btrfs, a subvolume of root's (0755) moved by uid 2000
+    /// from `a/parent` to `b/parent`, two directories of two subvolumes
+    /// that have one inode number, is NFS3ERR_ACCES and stays where it
+    /// was. So it is with the attributes the backend reports, and so it
+    /// stays when they are changed to give both parents one `fsid` (as a
+    /// first attempt at a stable `fsid` did, measured): `(fsid, fileid)`
+    /// is then one pair for the two, and a check that compared it would
+    /// let the move through (it did).
+    fn a_move_between_subvolumes_is_judged_by_handles_not_attributes() {
+        use crate::fsal::Filesystem;
+        use crate::fsal::faulty::FaultyBackend;
+        use crate::test_volumes::Volume;
+        use std::os::unix::fs::MetadataExt;
+        let base = tempfile::TempDir::new().unwrap();
+        let volume = Volume::make("btrfs", base.path(), "v");
+        let top = volume.at.clone();
+        let subvolume = |at: &str| {
+            let out = std::process::Command::new("btrfs")
+                .args(["subvolume", "create"])
+                .arg(top.join(at))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let mode = |at: &str, mode: u32, uid: u32| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(top.join(at), PermissionsExt::from_mode(mode)).unwrap();
+            std::os::unix::fs::chown(top.join(at), Some(uid), Some(uid)).unwrap();
+        };
+        mode("", 0o755, 0);
+        for at in ["a", "b"] {
+            subvolume(at);
+            mode(at, 0o755, 0);
+            made(&top.join(at).join("parent"), Some(0o777), 2000);
+        }
+        subvolume("a/parent/moved");
+        mode("a/parent/moved", 0o755, 0);
+        let ino = |at: &str| fs::metadata(top.join(at)).unwrap().ino();
+        assert_eq!(ino("a/parent"), ino("b/parent"), "one inode number");
+
+        let local = LocalFilesystem::new(&top, 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let backend = FaultyBackend::new(local);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let at = |path: &'static str| {
+                let backend = &backend;
+                async move {
+                    let mut handle = backend.inner().root_file_handle();
+                    for part in path.split('/') {
+                        let name = crate::fsal::name::checked_lookup(part);
+                        handle = backend.lookup(&handle, &name).await.unwrap();
+                    }
+                    handle
+                }
+            };
+            let (from, to) = (at("a/parent").await, at("b/parent").await);
+            let user = Credentials::sys(2000, 2000);
+            let reported = |handle: crate::fsal::FileHandle| {
+                let backend = &backend;
+                async move {
+                    let attrs = backend.getattr(&handle).await.unwrap();
+                    (attrs.fsid, attrs.fileid)
+                }
+            };
+            for one_fsid in [false, true] {
+                if one_fsid {
+                    backend.attributes_as(|attrs| attrs.fsid = 7);
+                    assert_eq!(reported(from.clone()).await, reported(to.clone()).await);
+                }
+                let args = rename_between(&from, "moved", &to, "moved");
+                let reply = handle_rename(1, &args, &backend, &user).await.unwrap();
+                assert_eq!(
+                    status_of(&reply),
+                    nfsstat3::NFS3ERR_ACCES as i32,
+                    "one fsid reported: {one_fsid}"
+                );
+                assert!(top.join("a/parent/moved").is_dir());
+                assert!(!top.join("b/parent/moved").exists());
+            }
+        });
+        drop(backend);
+        drop(volume);
+    }
     }
 
     /// Under `squash = "root"` a root caller is the anonymous id, and

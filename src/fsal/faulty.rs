@@ -112,6 +112,9 @@ impl DirSink for Watched {
 /// What to change in what the backend says of its filesystem.
 type StatsAs = Box<dyn Fn(&mut FsStats) + Send>;
 
+/// What to change in the attributes the backend gives.
+type AttributesAs = Box<dyn Fn(&mut FileAttributes) + Send>;
+
 /// The calls of an operation a test holds at the door
 /// ([`FaultyBackend::hold`]): each waits there, before it reaches the
 /// backend, until the test lets it go.
@@ -167,6 +170,7 @@ pub struct FaultyBackend<B> {
     after: Mutex<Option<After>>,
     as_listed: Mutex<Option<AsListed>>,
     stats_as: Mutex<Option<StatsAs>>,
+    attributes_as: Mutex<Option<AttributesAs>>,
     held: Mutex<HashMap<Op, Held>>,
 }
 
@@ -178,6 +182,7 @@ impl<B> FaultyBackend<B> {
             after: Mutex::new(None),
             as_listed: Mutex::new(None),
             stats_as: Mutex::new(None),
+            attributes_as: Mutex::new(None),
             held: Mutex::new(HashMap::new()),
         }
     }
@@ -187,6 +192,13 @@ impl<B> FaultyBackend<B> {
     /// whose limits are not those of the one the test runs on.
     pub fn stats_as(&self, change: impl Fn(&mut FsStats) + Send + 'static) {
         *self.stats_as.lock().unwrap() = Some(Box::new(change));
+    }
+
+    /// From now on, the attributes GETATTR gives are changed by `change`
+    /// before they are answered: to report what another backend would
+    /// (another `fsid`, say), and see that nothing but the report changes.
+    pub fn attributes_as(&self, change: impl Fn(&mut FileAttributes) + Send + 'static) {
+        *self.attributes_as.lock().unwrap() = Some(Box::new(change));
     }
 
     /// From now on every call of `op` waits, before it reaches the
@@ -313,8 +325,13 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
 
     async fn getattr(&self, handle: &FileHandle) -> Result<FileAttributes> {
         self.enter(Op::Getattr).await?;
-        let answer = self.inner.getattr(handle).await;
+        let mut answer = self.inner.getattr(handle).await;
         self.done(Op::Getattr);
+        if let (Ok(attributes), Some(change)) =
+            (answer.as_mut(), self.attributes_as.lock().unwrap().as_ref())
+        {
+            change(attributes);
+        }
         answer
     }
 
