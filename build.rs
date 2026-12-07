@@ -53,6 +53,7 @@ fn generate_xdr_types() -> Result<(), Box<dyn std::error::Error>> {
         ("portmap.x", "portmap_generated.rs"),
         ("mount.x", "mount_generated.rs"),
         ("nfs.x", "nfs_generated.rs"),
+        ("nlm4.x", "nlm4_generated.rs"),
     ];
 
     for (spec_file, output_file) in xdr_specs {

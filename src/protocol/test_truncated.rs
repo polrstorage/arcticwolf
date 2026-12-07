@@ -24,6 +24,11 @@ use xdr_codec::Pack;
 
 use super::v3::mount::{MountMessage, dirpath};
 use super::v3::nfs::*;
+use super::v3::nlm::{
+    NlmMessage, fsh4_access, fsh4_mode, lm_name, netobj, nlm4_cancargs, nlm4_holder, nlm4_lock,
+    nlm4_lockargs, nlm4_notify, nlm4_res, nlm4_share, nlm4_shareargs, nlm4_stat, nlm4_stats,
+    nlm4_testargs, nlm4_testres, nlm4_testrply, nlm4_unlockargs,
+};
 use super::v3::portmap::{PortmapMessage, mapping};
 use super::v3::rpc::{
     GarbageArgs, RpcMessage, auth_flavor, auth_sys_params, msg_type, opaque_auth, rpc_call_msg,
@@ -615,6 +620,191 @@ fn other_cases() -> Vec<Case> {
     ]
 }
 
+/// An `nlm4_lock` as the Linux client sends one (`caller_name` its
+/// hostname, `oh` "<svid>@<hostname>"), with a padded handle; and one
+/// whose fields are each of a whole number of words.
+fn nlm_lock() -> nlm4_lock {
+    nlm4_lock {
+        caller_name: lm_name(b"client-a".to_vec()),
+        fh: netobj((1..=30).collect()),
+        oh: netobj(b"3@client-a".to_vec()),
+        svid: 3,
+        l_offset: 0,
+        l_len: 0,
+    }
+}
+fn nlm_lock_of_words() -> nlm4_lock {
+    nlm4_lock {
+        caller_name: lm_name(b"host".to_vec()),
+        fh: netobj((1..=28).collect()),
+        oh: netobj(b"1@hostx_".to_vec()),
+        svid: -1,
+        l_offset: u64::MAX,
+        l_len: 100,
+    }
+}
+
+fn cookie() -> netobj {
+    netobj(vec![0x34, 0x12, 0, 0])
+}
+
+fn nlm_cases() -> Vec<Case> {
+    vec![
+        case(
+            "deserialize_testargs",
+            "NLM TEST, TEST_MSG, GRANTED, GRANTED_MSG",
+            &nlm4_testargs {
+                cookie: cookie(),
+                exclusive: true,
+                alock: nlm_lock(),
+            },
+            |d| {
+                NlmMessage::deserialize_testargs(d)
+                    .map(drop)
+                    .map_err(Into::into)
+            },
+        ),
+        case(
+            "deserialize_lockargs",
+            "NLM LOCK, LOCK_MSG, NM_LOCK",
+            &nlm4_lockargs {
+                cookie: cookie(),
+                block: true,
+                exclusive: true,
+                alock: nlm_lock(),
+                reclaim: false,
+                state: 3,
+            },
+            |d| {
+                NlmMessage::deserialize_lockargs(d)
+                    .map(drop)
+                    .map_err(Into::into)
+            },
+        ),
+        case(
+            "deserialize_lockargs",
+            "NLM LOCK, a reclaim of fields of whole words",
+            &nlm4_lockargs {
+                cookie: netobj(Vec::new()),
+                block: false,
+                exclusive: false,
+                alock: nlm_lock_of_words(),
+                reclaim: true,
+                state: 0,
+            },
+            |d| {
+                NlmMessage::deserialize_lockargs(d)
+                    .map(drop)
+                    .map_err(Into::into)
+            },
+        ),
+        case(
+            "deserialize_cancargs",
+            "NLM CANCEL, CANCEL_MSG",
+            &nlm4_cancargs {
+                cookie: cookie(),
+                block: true,
+                exclusive: false,
+                alock: nlm_lock(),
+            },
+            |d| {
+                NlmMessage::deserialize_cancargs(d)
+                    .map(drop)
+                    .map_err(Into::into)
+            },
+        ),
+        case(
+            "deserialize_unlockargs",
+            "NLM UNLOCK, UNLOCK_MSG",
+            &nlm4_unlockargs {
+                cookie: cookie(),
+                alock: nlm_lock(),
+            },
+            |d| {
+                NlmMessage::deserialize_unlockargs(d)
+                    .map(drop)
+                    .map_err(Into::into)
+            },
+        ),
+        case(
+            "deserialize_shareargs",
+            "NLM SHARE, UNSHARE",
+            &nlm4_shareargs {
+                cookie: cookie(),
+                share: nlm4_share {
+                    caller_name: lm_name(b"pc".to_vec()),
+                    fh: netobj((1..=30).collect()),
+                    oh: netobj(b"owner".to_vec()),
+                    mode: fsh4_mode::fsm_DW,
+                    access: fsh4_access::fsa_RW,
+                },
+                reclaim: false,
+            },
+            |d| {
+                NlmMessage::deserialize_shareargs(d)
+                    .map(drop)
+                    .map_err(Into::into)
+            },
+        ),
+        case(
+            "deserialize_notify",
+            "NLM FREE_ALL",
+            &nlm4_notify {
+                name: b"client-a".to_vec(),
+                state: 5,
+            },
+            |d| {
+                NlmMessage::deserialize_notify(d)
+                    .map(drop)
+                    .map_err(Into::into)
+            },
+        ),
+        case(
+            "deserialize_testres",
+            "NLM TEST_RES, a holder",
+            &nlm4_testres {
+                cookie: cookie(),
+                test_stat: nlm4_testrply::NLM4_DENIED(nlm4_holder {
+                    exclusive: true,
+                    svid: 2,
+                    oh: netobj(b"2@client-b".to_vec()),
+                    l_offset: 10,
+                    l_len: 100,
+                }),
+            },
+            |d| {
+                NlmMessage::deserialize_testres(d)
+                    .map(drop)
+                    .map_err(Into::into)
+            },
+        ),
+        case(
+            "deserialize_testres",
+            "NLM TEST_RES, granted",
+            &nlm4_testres {
+                cookie: cookie(),
+                test_stat: nlm4_testrply::NLM4_GRANTED,
+            },
+            |d| {
+                NlmMessage::deserialize_testres(d)
+                    .map(drop)
+                    .map_err(Into::into)
+            },
+        ),
+        case(
+            "deserialize_res",
+            "NLM LOCK_RES, CANCEL_RES, UNLOCK_RES, GRANTED_RES",
+            &nlm4_res {
+                cookie: cookie(),
+                stat: nlm4_stat {
+                    stat: nlm4_stats::NLM4_DENIED_NOLOCKS,
+                },
+            },
+            |d| NlmMessage::deserialize_res(d).map(drop).map_err(Into::into),
+        ),
+    ]
+}
+
 /// What is wrong with `case`: its whole arguments not decoded, any
 /// shorter prefix decoded, or refused other than as [`GarbageArgs`]
 /// when it must be, or a decode that did not answer within
@@ -676,7 +866,7 @@ fn check(case: &Case) -> Vec<String> {
 #[test]
 fn arguments_cut_short_are_refused_promptly() {
     let mut wrong = Vec::new();
-    for case in nfs_cases().iter().chain(&other_cases()) {
+    for case in nfs_cases().iter().chain(&other_cases()).chain(&nlm_cases()) {
         wrong.extend(check(case));
     }
     assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
@@ -762,10 +952,11 @@ fn every_arm_has_a_case() {
 /// The modules of `src/protocol/v3/`, by name, and their source. A
 /// module `v3/mod.rs` declares that is not here fails
 /// [`every_decoder_has_a_case`].
-const V3: [(&str, &str); 6] = [
+const V3: [(&str, &str); 7] = [
     ("filename", include_str!("v3/filename.rs")),
     ("mount", include_str!("v3/mount.rs")),
     ("nfs", include_str!("v3/nfs.rs")),
+    ("nlm", include_str!("v3/nlm.rs")),
     ("portmap", include_str!("v3/portmap.rs")),
     ("reply", include_str!("v3/reply.rs")),
     ("rpc", include_str!("v3/rpc.rs")),
@@ -777,6 +968,7 @@ fn every_decoder_has_a_case() {
     let cases: Vec<&str> = nfs_cases()
         .iter()
         .chain(&other_cases())
+        .chain(&nlm_cases())
         .map(|case| case.decoder)
         .collect();
     for declared in include_str!("v3/mod.rs").split("pub mod ").skip(1) {
