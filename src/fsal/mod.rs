@@ -437,6 +437,21 @@ impl SetAttributes {
 /// is on stable storage before it returns, as RFC 1813 has every modifying
 /// procedure (1.6, 4.7). A sync that fails after the change was made is the
 /// method's error, and the change stays made (see [`durable`]).
+///
+/// A backend never gives two objects one handle (RFC 1813 2.5, Basic
+/// Data Types, `nfs_fh3`: "If two file handles from the same server are
+/// equal, they must refer to the same file, but if they are not equal, no
+/// conclusions can be drawn"), and gives an object one handle whatever
+/// name or way it was reached by (hard links, `.`, `..`, a rename in
+/// between) while its filesystem stays mounted as it was. One exception
+/// is known: an XFS mounted again with `inode32` gives a directory a
+/// handle of another type and length (33 bytes, where it was 37), and both
+/// open it (measured). Equal handles of one export are one object, then;
+/// unequal ones almost always two. That is how the NFS layer tells
+/// whether two handles are one object where a permission decision rests
+/// on it (`crate::nfs::access_check`), erring towards refusing in the
+/// exception, and not by the attributes it reports, `fsid` and `fileid`,
+/// which are chosen for the client.
 #[async_trait]
 pub trait Filesystem: Send + Sync {
     /// Look up a name in a directory

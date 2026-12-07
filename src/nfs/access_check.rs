@@ -444,16 +444,26 @@ pub async fn entry_attrs(
     dir: &FileHandle,
     name: &EntryName,
 ) -> Option<FileAttributes> {
-    let entry = LookupName::Entry(name.clone());
-    let handle = backend.lookup(dir, &entry).await.ok()?;
-    backend.getattr(&handle).await.ok()
+    entry(backend, dir, name).await.map(|(_, attrs)| attrs)
 }
 
-/// One end of a RENAME: the directory's handle, its attributes (as
-/// [`require`] fetched them) and the entry's name.
+/// The handle and the attributes of the entry `name` of `dir`, or `None`
+/// where it cannot be looked up: [`entry_attrs`], with the handle that
+/// says which object the entry is ([`same_object`]).
+async fn entry(
+    backend: &dyn NfsBackend,
+    dir: &FileHandle,
+    name: &EntryName,
+) -> Option<(FileHandle, FileAttributes)> {
+    let entry = LookupName::Entry(name.clone());
+    let handle = backend.lookup(dir, &entry).await.ok()?;
+    let attrs = backend.getattr(&handle).await.ok()?;
+    Some((handle, attrs))
+}
+
+/// One end of a RENAME: the directory's handle and the entry's name.
 pub struct RenameEnd<'a> {
     pub dir: &'a FileHandle,
-    pub attrs: &'a FileAttributes,
     pub name: &'a EntryName,
 }
 
@@ -467,8 +477,8 @@ pub struct RenameEnd<'a> {
 /// becoming `nfserr_acces`. RFC 1813 3.3.14 does not say it.
 ///
 /// When the kernel asks it: only when the parents differ (compared here
-/// as objects, by filesystem and file id, as the kernel compares inodes),
-/// only for a directory, and never for the target, which only an exchange
+/// as objects, by their handles, as the kernel compares inodes:
+/// [`same_object`]), only for a directory, and never for the target, which only an exchange
 /// (`RENAME_EXCHANGE`, which NFSv3 has not) checks. What nfsd answers
 /// first, in its order, and how this check stands with each:
 ///
@@ -517,7 +527,7 @@ pub async fn check_moved_directory(
     moved: Option<&FileAttributes>,
     who: &Identity,
 ) -> Result<(), nfsstat3> {
-    if !moved_needs_entry(from.attrs, to.attrs, who) {
+    if !moved_needs_entry(from.dir, to.dir, who) {
         return Ok(());
     }
     let Some(moved) = moved else {
@@ -530,8 +540,8 @@ pub async fn check_moved_directory(
         return Ok(());
     }
     // Refused: unless the kernel would answer for the target first.
-    if let Some(target) = entry_attrs(backend, to.dir, to.name).await
-        && (target.ftype != FileType::Directory || same_object(&target, from.attrs))
+    if let Some((handle, target)) = entry(backend, to.dir, to.name).await
+        && (target.ftype != FileType::Directory || same_object(&handle, from.dir))
     {
         return Ok(());
     }
@@ -543,14 +553,29 @@ pub async fn check_moved_directory(
 /// may write any directory, as the kernel's `CAP_DAC_OVERRIDE` lets it).
 /// The RENAME handler looks the entry up once, for this and for
 /// [`sticky_rule`].
-pub fn moved_needs_entry(from: &FileAttributes, to: &FileAttributes, who: &Identity) -> bool {
-    !same_object(from, to) && !who.is_superuser()
+pub fn moved_needs_entry(from_dir: &FileHandle, to_dir: &FileHandle, who: &Identity) -> bool {
+    !same_object(from_dir, to_dir) && !who.is_superuser()
 }
 
-/// Whether two attributes are of one object: the same filesystem and file
-/// id, as the kernel compares inodes.
-fn same_object(a: &FileAttributes, b: &FileAttributes) -> bool {
-    (a.fsid, a.fileid) == (b.fsid, b.fileid)
+/// Whether two handles of one export name one object, as the kernel
+/// compares inodes: whether they are equal. A backend never gives two
+/// objects one handle, and gives an object one however it was reached,
+/// with one known exception below ([`crate::fsal::Filesystem`];
+/// `nfs::handle_promises` holds both), and the router has already found both handles to be of
+/// one export (RENAME's NFS3ERR_XDEV comes first).
+///
+/// Never by the attributes the server reports, `(fsid, fileid)`: those
+/// are what a client is told of an object, chosen for the client (an
+/// `fsid` per inode-number space), and a permission decision must not
+/// change when what is reported changes. Measured on btrfs: two
+/// subvolumes' directories have one inode number, and an `fsid` that did
+/// not tell the subvolumes apart turned this check's ACCES into a move
+/// of another user's directory. Where a backend gives one object two
+/// handles (an XFS mounted again with `inode32`, [`crate::fsal::Filesystem`]
+/// says), this takes two parents for two and asks the write permission
+/// the kernel would not: it errs towards refusing.
+fn same_object(a: &FileHandle, b: &FileHandle) -> bool {
+    a == b
 }
 
 #[cfg(test)]
