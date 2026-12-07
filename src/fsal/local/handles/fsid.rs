@@ -57,8 +57,11 @@
 // btrfs and another btrfs or an XFS whose UUIDs share their first 8
 // bytes (2^-60 for random ones, and then `minor` must match too); a UUID
 // set by hand (`xfs_admin -U`, `tune2fs -U`), anything. A block-level
-// copy of a volume (a disk snapshot, `dd`) keeps its UUID, and is the same
-// volume to handles as well.
+// copy of a volume (a disk snapshot, `dd`) keeps its UUID, and so the
+// `fsid` of the original: two exports of the two are refused when the
+// server starts, or when the second is added
+// (`LocalFilesystem::one_fsid_for_two`); btrfs refuses such a copy itself
+// (a temporary identity, `super::volume`).
 //
 // Which subvolume an object is in, and what is kept. A btrfs object's
 // `st_dev` is the anonymous device its subvolume was given when it was
@@ -163,6 +166,12 @@ impl Fsids {
                 btrfs: None,
             })
         }
+    }
+
+    /// The `fsid` kept and the device number it is kept with: the export
+    /// root's, for an export's own (not one [`anchored_at`](Self::anchored_at)).
+    pub(in crate::fsal::local) fn anchor(&self) -> (Fsid, u64) {
+        (self.anchor, self.anchor_dev)
     }
 
     /// The `fsid` of the object held by `object`.

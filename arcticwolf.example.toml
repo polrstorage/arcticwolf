@@ -110,7 +110,10 @@ mount_port = 0
 # securityContext.capabilities.add: [DAC_READ_SEARCH]) and exports on a
 # filesystem that decodes handles and has a stable identity (ext4, XFS,
 # btrfs, tmpfs; not a container's overlayfs). The server refuses to start,
-# saying why, when either is missing.
+# saying why, when either is missing; and when two exports are on a volume
+# and its block-level copy (a disk snapshot, dd), which share a UUID and so
+# would report one fsid for two filesystems: give the copy a UUID of its
+# own (tune2fs -U random <device>, xfs_admin -U generate <device>).
 #
 # The server makes each new object as the client that asked for it (the
 # client's uid, gid and groups on the thread that makes it), which takes

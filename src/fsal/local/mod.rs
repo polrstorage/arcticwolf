@@ -512,6 +512,24 @@ impl LocalFilesystem {
         self.open_files.retire(&self.export);
     }
 
+    /// The `fsid` this export and `other` would both report for two spaces
+    /// of inode numbers, if they would: their roots have one `fsid` and
+    /// are on two devices. That is a volume and its block-level copy (a
+    /// disk snapshot, `dd`, an XFS copy mounted `nouuid`), which keep the
+    /// UUID the `fsid` is made from (`handles::fsid`); a client would take
+    /// their files for one another (one superblock for both exports, `cp`
+    /// between them "the same file"). Never for one filesystem exported
+    /// twice, or mounted at two places, which is one superblock and one
+    /// device number. On btrfs one `fsid` is one subvolume, which has one
+    /// device number while the exports hold it; a copy of a btrfs is
+    /// refused before this (a temporary identity, `handles::volume`). No
+    /// system call: both were had when the exports were made.
+    pub fn one_fsid_for_two(&self, other: &LocalFilesystem) -> Option<Fsid> {
+        let (fsid, device) = self.handles.fsids().anchor();
+        let (other_fsid, other_device) = other.handles.fsids().anchor();
+        (fsid == other_fsid && device != other_device).then_some(fsid)
+    }
+
     /// The handle scheme, for work on the blocking pool.
     fn scheme(&self) -> Arc<dyn HandleScheme> {
         Arc::clone(&self.handles)
