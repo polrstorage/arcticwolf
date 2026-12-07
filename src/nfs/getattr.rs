@@ -269,6 +269,11 @@ mod tests {
         };
         let fs = config.create_filesystem(1).unwrap();
         let root = fs.root_file_handle();
+        // Every object of the export is told one `fsid`: the test's
+        // directory is on a tmpfs or an ext4, whose identity is its
+        // `statfs` `f_fsid`, and whose NFSv3 `fsid` is that
+        // (`fsal::local::handles::fsid`); never an object's `st_dev`.
+        let fsid = rustix::fs::statvfs(temp_dir.path()).unwrap().f_fsid;
 
         // Each with its type, its device, and the mode it was made with,
         // set-id and sticky bits included (a socket's is the umask's).
@@ -311,7 +316,7 @@ mod tests {
                 size: meta.size(),
                 used: meta.blocks() * 512,
                 rdev: (u64::from(major) << 32) | u64::from(minor),
-                fsid: meta.dev(),
+                fsid,
                 fileid: meta.ino(),
                 atime: time(meta.atime(), meta.atime_nsec()),
                 mtime: time(meta.mtime(), meta.mtime_nsec()),

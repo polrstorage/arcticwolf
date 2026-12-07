@@ -24,6 +24,7 @@
 pub(super) mod as_caller;
 pub(super) mod calls;
 pub(super) mod fh;
+pub(super) mod fsid;
 mod journal;
 pub(super) mod kernel;
 pub(super) mod open_files;
@@ -426,6 +427,12 @@ pub(super) trait HandleScheme: Send + Sync {
     /// when the scheme knows none; the export then has a verifier of its
     /// own.
     fn filesystem(&self) -> Option<Vec<u8>>;
+
+    /// How the `fsid` of the export's objects is had ([`fsid::Fsids`]):
+    /// from the identity of the filesystem, by the space of inode numbers
+    /// an object is in. Worked out when the scheme is made, from the root
+    /// it holds.
+    fn fsids(&self) -> fsid::Fsids;
 }
 
 /// An OS error with what was being done when it came: what `anyhow`'s
@@ -1308,6 +1315,10 @@ mod tests {
             None
         }
 
+        fn fsids(&self) -> fsid::Fsids {
+            self.inner.fsids()
+        }
+
         fn volume_warning(&self) -> Option<String> {
             self.inner.volume_warning()
         }
@@ -2033,6 +2044,10 @@ mod tests {
 
         fn filesystem(&self) -> Option<Vec<u8>> {
             None
+        }
+
+        fn fsids(&self) -> fsid::Fsids {
+            self.0.fsids()
         }
 
         fn volume_warning(&self) -> Option<String> {

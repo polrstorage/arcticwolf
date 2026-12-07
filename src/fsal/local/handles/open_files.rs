@@ -207,6 +207,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tracing::error;
 
+use super::fsid::Fsids;
 use super::proc_fd::{self, Access};
 use super::{ObjectId, Pinned, ftype_of};
 use crate::fsal::durable::{self, Canary, Covering, Synced, SyncsFailed, WriteSynced};
@@ -231,6 +232,9 @@ pub(in crate::fsal::local) const UNUSED_SWEEPS: u64 = 6;
 /// and whether the export is still served.
 pub(in crate::fsal::local) struct Export {
     canary: Arc<Canary>,
+    /// How the `fsid` its files' attributes carry is had: the same for
+    /// an object whichever export of its filesystem holds it open.
+    fsids: Fsids,
     /// Set once the export is removed ([`OpenFiles::retire`]): no file of
     /// it is kept from then on.
     retired: AtomicBool,
@@ -249,10 +253,12 @@ pub(in crate::fsal::local) struct Export {
 }
 
 impl Export {
-    /// The export whose filesystem `canary` confirms the syncs of.
-    pub(in crate::fsal::local) fn of(canary: Arc<Canary>) -> Self {
+    /// The export whose filesystem `canary` confirms the syncs of, and
+    /// whose objects' `fsid` `fsids` tells.
+    pub(in crate::fsal::local) fn of(canary: Arc<Canary>, fsids: Fsids) -> Self {
         Self {
             canary,
+            fsids,
             retired: AtomicBool::new(false),
             #[cfg(test)]
             before_write: Mutex::new(None),
@@ -486,8 +492,15 @@ impl OpenFile {
     /// (`fstat(2)`): what READ and WRITE answer with their data, about the
     /// very file the data came from or went to.
     pub(in crate::fsal::local) fn attributes(&self) -> io::Result<FileAttributes> {
-        let meta = self.file()?.metadata()?;
-        Ok(crate::fsal::local::LocalFilesystem::metadata_to_attr(&meta))
+        let file = self.file()?;
+        let meta = file.metadata()?;
+        let fsid = self
+            .export
+            .fsids
+            .of_fd(std::os::fd::AsFd::as_fd(file), &meta)?;
+        Ok(crate::fsal::local::LocalFilesystem::metadata_to_attr(
+            &meta, fsid,
+        ))
     }
 
     /// Its data and attributes to stable storage: `fsync(2)` of this
@@ -1389,7 +1402,8 @@ mod tests {
         let verifier = Arc::new(WriteVerifier::starting_at(1));
         let canary = Arc::new(Canary::in_dir(Arc::new(root), verifier));
         canary.make_now().unwrap();
-        (Arc::new(Export::of(Arc::clone(&canary))), canary)
+        let fsids = crate::fsal::local::handles::fsid::Fsids::of_dir(dir);
+        (Arc::new(Export::of(Arc::clone(&canary), fsids)), canary)
     }
 
     /// The identity of the file `name` of `dir`, as the record of syncs
@@ -2159,7 +2173,8 @@ mod tests {
         // Made now, as an export's is: not by a test's first sync, which
         // would count its descriptor.
         canary.make_now().unwrap();
-        Arc::new(Export::of(Arc::new(canary)))
+        let fsids = crate::fsal::local::handles::fsid::Fsids::of_dir(dir);
+        Arc::new(Export::of(Arc::new(canary), fsids))
     }
 
     /// A directory of files `0` to `count - 1`, each holding its name.

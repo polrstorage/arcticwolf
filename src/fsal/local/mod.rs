@@ -51,7 +51,7 @@ use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
     Applied, Boundary, Caller, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats,
-    ReadRange, Requires, SetAttributes, Stability, Synced, Verifier, WriteAt, Written,
+    Fsid, ReadRange, Requires, SetAttributes, Stability, Synced, Verifier, WriteAt, Written,
     durable::{self, Canary, NotSynced, WriteVerifier, WriteVerifiers},
     listing::{
         CookieRefused, DirCookie, DirSink, Ended, Entry, Listing, Looked, NotLooked, Taken, Which,
@@ -70,6 +70,7 @@ pub const DESCRIPTORS_PER_EXPORT: usize = 2;
 
 mod handles;
 use handles::calls::{self, Access, Exclusive, Sync};
+use handles::fsid::Fsids;
 use handles::kernel::KernelHandles;
 use handles::open_files::{Export, OpenFiles};
 pub use handles::wire::{HandleKey, MIN_KEY_LEN};
@@ -389,9 +390,10 @@ impl LocalFilesystem {
         debug!("LocalFilesystem created with root: {:?}", root_path);
 
         let canary = Arc::new(canary);
+        let fsids = handles.fsids();
         Ok(Self {
             handles,
-            export: Arc::new(Export::of(Arc::clone(&canary))),
+            export: Arc::new(Export::of(Arc::clone(&canary), fsids)),
             canary,
             open_files: Arc::clone(&shared.open_files),
             #[cfg(test)]
@@ -465,6 +467,30 @@ impl LocalFilesystem {
         Ok(pinned)
     }
 
+    /// [`pin`](Self::pin), and the `fsid` of the object held, worked out
+    /// with it on the blocking pool (which on btrfs can take a system
+    /// call: `handles::fsid`).
+    async fn pin_with_fsid(
+        &self,
+        handle: &FileHandle,
+        requires: Requires,
+    ) -> Result<(Pinned, Fsid)> {
+        let handles = Arc::clone(&self.handles);
+        let handle = handle.clone();
+        let (pinned, fsid) = tokio::task::spawn_blocking(move || {
+            let pinned = handles.open(&handle, requires).map_err(unopened)?;
+            let fsid = handles.fsids().of(&pinned)?;
+            Ok::<_, anyhow::Error>((pinned, fsid))
+        })
+        .await
+        .context("spawn_blocking failed")??;
+
+        #[cfg(test)]
+        self.just_pinned(pinned.id());
+
+        Ok((pinned, fsid))
+    }
+
     /// The canary, for work on the blocking pool.
     fn canary(&self) -> Arc<Canary> {
         Arc::clone(&self.canary)
@@ -491,8 +517,9 @@ impl LocalFilesystem {
         Arc::clone(&self.handles)
     }
 
-    /// Convert std::fs::Metadata to FileAttributes
-    fn metadata_to_attr(metadata: &fs::Metadata) -> FileAttributes {
+    /// Convert std::fs::Metadata to FileAttributes, for an object whose
+    /// `fsid` is `fsid` (`handles::fsid`: never its device number).
+    fn metadata_to_attr(metadata: &fs::Metadata, fsid: Fsid) -> FileAttributes {
         let ftype = ftype_of(metadata.file_type());
 
         // `st_rdev` is one `dev_t`, which glibc and the kernel pack in
@@ -510,7 +537,7 @@ impl LocalFilesystem {
             size: metadata.len(),
             used: metadata.blocks() * 512, // blocks are typically 512 bytes
             rdev: (rustix::fs::major(rdev), rustix::fs::minor(rdev)),
-            fsid: metadata.dev(),
+            fsid,
             fileid: metadata.ino(),
             atime: FileTime {
                 seconds: metadata.atime(),
@@ -576,9 +603,9 @@ impl Filesystem for LocalFilesystem {
         // a symlink handle describes the link itself (NF3LNK), as READDIR
         // already reports it, and a dangling link still has attributes to
         // check SETATTR against.
-        let object = self.pin(handle, Requires::Any).await?;
+        let (object, fsid) = self.pin_with_fsid(handle, Requires::Any).await?;
 
-        Ok(Self::metadata_to_attr(object.meta()))
+        Ok(Self::metadata_to_attr(object.meta(), fsid))
     }
 
     async fn read(
@@ -638,6 +665,7 @@ impl Filesystem for LocalFilesystem {
             let id = dir.id();
             let mut offer = Offer {
                 handles: handles.as_ref(),
+                fsids: Anchor::Root(handles.fsids()),
                 dir: &dir,
                 at_root: handles.is_root(&dir),
                 sink: sink.as_mut(),
@@ -1235,6 +1263,8 @@ fn not_listed(unlisted: calls::Unlisted, from: DirCookie) -> anyhow::Error {
 /// asking.
 struct Offer<'a> {
     handles: &'a dyn HandleScheme,
+    /// How the `fsid` of what is looked at is had.
+    fsids: Anchor,
     dir: &'a Pinned,
     /// Whether `dir` is the export root, whose `..` is not told.
     at_root: bool,
@@ -1268,10 +1298,10 @@ impl calls::Reader for Offer<'_> {
             fileid,
             next: DirCookie::from_wire(listed.next),
         };
-        let (handles, dir) = (self.handles, self.dir);
+        let (handles, dir, fsids) = (self.handles, self.dir, &mut self.fsids);
         let failed = &mut self.looks_failed;
         let mut look = || {
-            let looked = look(handles, dir, which, listed);
+            let looked = look(handles, fsids, dir, which, listed);
             *failed += usize::from(matches!(looked, Err(NotLooked::Failed(_))));
             looked
         };
@@ -1296,6 +1326,7 @@ impl calls::Reader for Offer<'_> {
 /// ([`NotLooked::Parent`] says why).
 fn look(
     handles: &dyn HandleScheme,
+    fsids: &mut Anchor,
     dir: &Pinned,
     which: Which,
     listed: &calls::Listed<'_>,
@@ -1316,10 +1347,32 @@ fn look(
     if object.meta().ino() != listed.ino {
         return Err(NotLooked::Another);
     }
+    let fsid = fsids.at(dir).and_then(|fsids| fsids.of(object));
     Ok(Looked {
         handle,
-        attributes: LocalFilesystem::metadata_to_attr(object.meta()),
+        attributes: LocalFilesystem::metadata_to_attr(object.meta(), fsid.map_err(not_looked)?),
     })
+}
+
+/// How a listing has the `fsid` of what it looks at: from the export
+/// root's, until the first look, then from its directory's, asked once
+/// for all its entries while it holds the directory
+/// ([`Fsids::anchored_at`]).
+enum Anchor {
+    Root(Fsids),
+    Dir(Fsids),
+}
+
+impl Anchor {
+    /// Anchored at `dir`, the directory listed.
+    fn at(&mut self, dir: &Pinned) -> io::Result<Fsids> {
+        let anchored = match self {
+            Anchor::Dir(fsids) => return Ok(*fsids),
+            Anchor::Root(fsids) => fsids.anchored_at(dir)?,
+        };
+        *self = Anchor::Dir(anchored);
+        Ok(anchored)
+    }
 }
 
 /// Why a look that failed with `error` gave nothing.
@@ -4576,6 +4629,9 @@ mod tests {
         fn filesystem(&self) -> Option<Vec<u8>> {
             None
         }
+        fn fsids(&self) -> handles::fsid::Fsids {
+            self.0.fsids()
+        }
 
         fn volume_warning(&self) -> Option<String> {
             self.0.volume_warning()
@@ -4641,6 +4697,9 @@ mod tests {
         }
         fn filesystem(&self) -> Option<Vec<u8>> {
             None
+        }
+        fn fsids(&self) -> handles::fsid::Fsids {
+            self.0.fsids()
         }
 
         fn volume_warning(&self) -> Option<String> {

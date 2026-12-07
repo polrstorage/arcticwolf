@@ -1130,7 +1130,9 @@ mod tests {
             };
             for one_fsid in [false, true] {
                 if one_fsid {
-                    backend.attributes_as(|attrs| attrs.fsid = 7);
+                    backend.attributes_as(|attrs| {
+                        attrs.fsid = crate::fsal::Fsid { major: 7, minor: 0 }
+                    });
                     assert_eq!(reported(from.clone()).await, reported(to.clone()).await);
                 }
                 let args = rename_between(&from, "moved", &to, "moved");
