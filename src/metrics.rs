@@ -51,6 +51,8 @@ pub struct Metrics {
     pub server: ServerMetrics,
     /// Per-NFSv3-procedure invocation counters.
     pub nfs_ops: NfsOpsMetrics,
+    /// Per-NLM-procedure invocation counters.
+    pub nlm_ops: NlmOpsMetrics,
     /// Admin-command counters.
     pub admin: AdminMetrics,
 }
@@ -68,6 +70,7 @@ impl Metrics {
     /// {
     ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .., "requests_in_flight": .., ... },
     ///   "nfs_ops": { "getattr": .., "read": .., ... },
+    ///   "nlm_ops": { "test": .., "lock": .., ... },
     ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .., "listing_looks_failed": .. } ],
     ///   "admin":   { "commands_total": .., "by_command": { "status": .., ... } }
     /// }
@@ -100,6 +103,7 @@ impl Metrics {
                 "records_too_short_total": self.server.records_too_short_total.load(Ordering::Relaxed),
             },
             "nfs_ops": self.nfs_ops.to_json(),
+            "nlm_ops": self.nlm_ops.to_json(),
             "exports": exports,
             "admin": self.admin.to_json(),
         })
@@ -309,6 +313,47 @@ impl NfsOpsMetrics {
             "pathconf": self.pathconf.load(Ordering::Relaxed),
             "commit": self.commit.load(Ordering::Relaxed),
         })
+    }
+}
+
+/// One [`AtomicU64`] per procedure of NLM version 4, in the order of
+/// [`crate::nlm::Procedure::ALL`], so that every procedure has one by
+/// construction: the array's length is that list's.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct NlmOpsMetrics {
+    counters: [AtomicU64; crate::nlm::Procedure::ALL.len()],
+}
+
+impl NlmOpsMetrics {
+    /// Bump the counter of NLM procedure `procedure`. A number that is no
+    /// procedure is answered PROC_UNAVAIL before the dispatcher
+    /// (`crate::rpc::programs`) and counted nowhere here.
+    pub fn record(&self, procedure: crate::nlm::Procedure) {
+        let at = crate::nlm::Procedure::ALL
+            .iter()
+            .position(|p| *p == procedure);
+        if let Some(counter) = at.and_then(|at| self.counters.get(at)) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// What procedure `procedure` has been called, so far.
+    pub fn count(&self, procedure: crate::nlm::Procedure) -> u64 {
+        crate::nlm::Procedure::ALL
+            .iter()
+            .zip(&self.counters)
+            .find(|(p, _)| **p == procedure)
+            .map_or(0, |(_, counter)| counter.load(Ordering::Relaxed))
+    }
+
+    /// Every procedure's counter, keyed by its lowercase name.
+    fn to_json(&self) -> Value {
+        let counts: serde_json::Map<String, Value> = crate::nlm::Procedure::ALL
+            .iter()
+            .map(|p| (p.name().to_string(), Value::from(self.count(*p))))
+            .collect();
+        Value::Object(counts)
     }
 }
 
@@ -566,6 +611,36 @@ mod tests {
         }
     }
 
+    /// The same for NLM: each procedure's counter under its RFC name,
+    /// every one of them in the snapshot, starting at zero.
+    #[test]
+    fn each_nlm_procedure_bumps_its_own_counter() {
+        use crate::nlm::Procedure;
+        let m = Metrics::new();
+        let zero = m.snapshot_json(0, Vec::new());
+        for &procedure in Procedure::ALL {
+            assert_eq!(zero["nlm_ops"][procedure.name()], 0, "{procedure:?}");
+        }
+        for (times, &procedure) in (1u64..).zip(Procedure::ALL) {
+            for _ in 0..times {
+                m.nlm_ops.record(procedure);
+            }
+        }
+        let snap = m.snapshot_json(0, Vec::new());
+        let ops = snap["nlm_ops"].as_object().unwrap();
+        assert_eq!(ops.len(), Procedure::ALL.len());
+        for (times, &procedure) in (1u64..).zip(Procedure::ALL) {
+            let name = format!("{procedure:?}")
+                .to_lowercase()
+                .replace("msg", "_msg");
+            let name = name.replace("res", "_res").replace("nmlock", "nm_lock");
+            let name = name.replace("freeall", "free_all");
+            assert_eq!(procedure.name(), name);
+            assert_eq!(ops[procedure.name()], times, "{name}");
+            assert_eq!(m.nlm_ops.count(procedure), times, "{name}");
+        }
+    }
+
     #[test]
     fn by_command_bumps_known_tags_in_prepopulated_map() {
         let admin = AdminMetrics::default();
@@ -757,6 +832,28 @@ mod tests {
                     "fsinfo": 0,
                     "pathconf": 0,
                     "commit": 0,
+                },
+                "nlm_ops": {
+                    "null": 0,
+                    "test": 0,
+                    "lock": 0,
+                    "cancel": 0,
+                    "unlock": 0,
+                    "granted": 0,
+                    "test_msg": 0,
+                    "lock_msg": 0,
+                    "cancel_msg": 0,
+                    "unlock_msg": 0,
+                    "granted_msg": 0,
+                    "test_res": 0,
+                    "lock_res": 0,
+                    "cancel_res": 0,
+                    "unlock_res": 0,
+                    "granted_res": 0,
+                    "share": 0,
+                    "unshare": 0,
+                    "nm_lock": 0,
+                    "free_all": 0,
                 },
                 "exports": [],
                 "admin": {

@@ -238,7 +238,7 @@ def run_test(testcase="read,write"):
     remove_container(CLIENT_CONTAINER)
 
     # nfstest_posix handles mount/unmount itself; it just needs the server
-    # address, the export, and a mount point. nolock avoids NLM (we mount
+    # address, the export, and a mount point. nolock: the server grants no locks (we mount
     # nolock); noresvport avoids requiring a privileged source port.
     nfstest_cmd = (
         "nfstest_posix "

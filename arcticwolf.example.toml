@@ -9,13 +9,23 @@ nfs_port = 2049
 # Mount daemon port (default: 0 = dynamic, OS-assigned)
 # Portmapper is always on port 111 (RFC 1833)
 mount_port = 0
+# Lock manager (NLM v4) port (default: 4045, the port Solaris and illumos
+# give lockd; 0 = dynamic). It answers every request for a lock "no
+# locks available", which a client's application sees as ENOLCK at once:
+# locks between clients are not served yet (README.md). A firewall in
+# front of the server opens it beside 111, 2049 and mount_port. No two of
+# the ports may be the same. With 0, a restart can leave a Linux client
+# asking the old port, now another listener's or none, for up to a minute
+# (its lockd looks the port up again at most every 60 s, fs/lockd/host.c,
+# NLM_HOST_REBIND); the fixed default avoids that.
+nlm_port = 4045
 
 # Request sizes and the limit on unproven connections are not
 # configuration; they follow Linux nfsd (src/limits.rs and
 # src/rpc/connections.rs give the basis):
 # - a record (one request) of more than 1 MiB + 4 KiB closes the
 #   connection; READ and WRITE move at most 1 MiB (FSINFO rtmax/wtmax);
-# - each listener (portmap, MOUNT, NFS) keeps at most 64 connections whose
+# - each listener (portmap, MOUNT, NFS, NLM) keeps at most 64 connections whose
 #   client has not yet made an NFS call answered OK, closing the oldest
 #   of them past that; a connection with no whole request for six minutes
 #   is closed.

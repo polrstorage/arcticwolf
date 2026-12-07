@@ -158,8 +158,10 @@ pub const ADMIN_CONNECTIONS: usize = 4;
 /// again with those counted ([`ConnectionPlan`]).
 pub const DESCRIPTOR_HEADROOM: usize = ADMIN_CONNECTIONS + 4;
 
-/// The fewest connections the server can serve with: one for each of its
-/// three listeners (portmap, MOUNT, NFS), which a client mounting uses.
+/// The fewest connections the server can serve with: one for each of the
+/// three listeners a client mounting uses (portmap, MOUNT, NFS). The
+/// fourth, the lock manager's, is used only by a client that locks, and
+/// is answered "no locks available" today.
 pub const FEWEST_CONNECTIONS: usize = 3;
 
 /// The share of the memory the process may use that connections may
