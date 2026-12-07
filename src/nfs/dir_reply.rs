@@ -461,7 +461,7 @@ mod tests {
             size: 5,
             used: 6,
             rdev: (0, 0),
-            fsid: 7,
+            fsid: crate::fsal::Fsid { major: 7, minor: 0 },
             fileid,
             atime: time,
             mtime: time,

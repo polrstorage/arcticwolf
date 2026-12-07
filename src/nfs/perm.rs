@@ -409,7 +409,7 @@ mod tests {
             size: 0,
             used: 0,
             rdev: (0, 0),
-            fsid: 0,
+            fsid: crate::fsal::Fsid { major: 0, minor: 0 },
             fileid: 1,
             atime: t,
             mtime: t,

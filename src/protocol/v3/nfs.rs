@@ -638,7 +638,8 @@ impl NfsMessage {
             size: attrs.size,
             used: attrs.used,
             rdev,
-            fsid: attrs.fsid,
+            // NFSv3's one word: the fold of NFSv4's two (`fsal::Fsid`).
+            fsid: attrs.fsid.major ^ attrs.fsid.minor,
             fileid: attrs.fileid,
             atime: Self::fsal_to_nfstime3(attrs.atime),
             mtime: Self::fsal_to_nfstime3(attrs.mtime),
@@ -757,6 +758,54 @@ impl NfsMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NFSv3's `fsid` is the fold of the FSAL's two words, `major ^
+    /// minor`, at bytes 44 to 52 of the `fattr3` (after type, mode,
+    /// nlink, uid, gid, size, used and rdev), big-endian, with `fileid`
+    /// after it: for a pair whose halves differ, one with a zero
+    /// `minor` (ext4's, tmpfs's), and one whose halves are equal.
+    #[test]
+    fn the_v3_fsid_is_the_fold_of_the_two_words_on_the_wire() {
+        use crate::fsal::{FileAttributes, FileTime, FileType, Fsid};
+        let time = FileTime {
+            seconds: 1,
+            nseconds: 2,
+        };
+        for (major, minor, folded) in [
+            (
+                0x0102_0304_0506_0708u64,
+                0x1020_3040_5060_7080u64,
+                [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            ),
+            (
+                0x14fa_486c_8c7a_2470,
+                0,
+                0x14fa_486c_8c7a_2470u64.to_be_bytes(),
+            ),
+            (0xdead_beef, 0xdead_beef, [0; 8]),
+        ] {
+            let attrs = FileAttributes {
+                ftype: FileType::RegularFile,
+                mode: 0o644,
+                nlink: 1,
+                uid: 3,
+                gid: 4,
+                size: 5,
+                used: 6,
+                rdev: (0, 0),
+                fsid: Fsid { major, minor },
+                fileid: 0x0a0b_0c0d,
+                atime: time,
+                mtime: time,
+                ctime: time,
+            };
+            let mut wire = Vec::new();
+            NfsMessage::fsal_to_fattr3(&attrs).pack(&mut wire).unwrap();
+            assert_eq!(wire.len(), 84);
+            assert_eq!(wire[44..52], folded, "{major:#x} {minor:#x}");
+            assert_eq!(wire[52..60], [0, 0, 0, 0, 0x0a, 0x0b, 0x0c, 0x0d]);
+        }
+    }
 
     /// Every shape a `sattr3` has: each of mode, uid, gid and size set or
     /// not, each time left, the server's or the client's (2^4 * 3^2).

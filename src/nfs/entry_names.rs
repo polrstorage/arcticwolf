@@ -535,6 +535,27 @@ mod tests {
     }
 
     impl Fixture {
+        /// `numbers`, which [`Snapshot::of`] took by `st_dev`, by the
+        /// `fsid` the server reports instead (`fsal::local::handles::fsid`):
+        /// every object of the fixture, in the export or beside it, is on
+        /// the export's filesystem, which has one space of inode numbers
+        /// (a tmpfs or an ext4) and so one `fsid`, the export root's, as
+        /// a `fattr3` carries it. A reply that named a trap would carry
+        /// that. What is on another device keeps its `st_dev`.
+        async fn as_reported(
+            &self,
+            numbers: BTreeMap<PathBuf, Identity>,
+        ) -> BTreeMap<PathBuf, Identity> {
+            let device = fs::metadata(self.base.path()).unwrap().dev();
+            let root = self.backend.getattr(&self.root).await.unwrap();
+            let fsid = crate::protocol::v3::nfs::NfsMessage::fsal_to_fattr3(&root).fsid;
+            let reported = |dev: u64| if dev == device { fsid } else { dev };
+            numbers
+                .into_iter()
+                .map(|(path, (dev, ino))| (path, (reported(dev), ino)))
+                .collect()
+        }
+
         /// The fixture for `row` and `caller`: what each name leads to is
         /// there when the request takes an entry of that name, and is not
         /// when it makes or puts one, so that following the name would
@@ -735,7 +756,9 @@ mod tests {
 
     /// An object as a reply can name it: the filesystem it is on and its
     /// number there, which is what a `fattr3` carries as `fsid` and
-    /// `fileid`, and what `stat(2)` gives as `st_dev` and `st_ino`.
+    /// `fileid`: `stat(2)`'s `st_ino`, and for the filesystem the `fsid`
+    /// the server reports for it, which is not `st_dev`
+    /// ([`Fixture::as_reported`]).
     type Identity = (u64, u64);
 
     /// What a reply carries that names an object, read by the structure of
@@ -890,7 +913,9 @@ mod tests {
         let mut named = carried.attributes.clone();
         for handle in &carried.handles {
             if let Ok(attributes) = backend.getattr(handle).await {
-                named.push((attributes.fsid, attributes.fileid));
+                // As a `fattr3` would carry them, as the traps are known.
+                let wire = crate::protocol::v3::nfs::NfsMessage::fsal_to_fattr3(&attributes);
+                named.push((wire.fsid, wire.fileid));
             }
         }
         traps
@@ -991,6 +1016,7 @@ mod tests {
         let fixture = Fixture::new(row, caller).await;
         let base = fixture.base.path();
         let (before, numbers) = Snapshot::of(base);
+        let numbers = fixture.as_reported(numbers).await;
         let arguments = request(row, &fixture, &name.text(base));
         let reply = dispatch(
             &call(row.procedure),
@@ -1575,6 +1601,7 @@ mod tests {
         let fixture = Fixture::new(row, Caller::Owner).await;
         let base = fixture.base.path();
         let (_, numbers) = Snapshot::of(base);
+        let numbers = fixture.as_reported(numbers).await;
         let traps: Vec<(PathBuf, Identity)> = traps(row.under, base)
             .into_iter()
             .filter_map(|trap| numbers.get(&trap).map(|identity| (trap, *identity)))

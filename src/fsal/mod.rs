@@ -130,6 +130,31 @@ pub fn applied(error: &anyhow::Error) -> Option<SetAttributes> {
     error.downcast_ref::<Applied>().map(|applied| applied.0)
 }
 
+/// The filesystem an object is on, as a client is told it: NFSv4's
+/// `fsid4` (RFC 8881 5.8.1.9, RFC 7530 5.8.1.9: "unique file system
+/// identifier for the file system holding this object", two `uint64`,
+/// `major` then `minor`), which is the form the FSAL keeps. NFSv3's
+/// `fattr3.fsid` is one `uint64`: the fold `major ^ minor`, made only
+/// where a `fattr3` is encoded
+/// (`crate::protocol::v3::nfs::NfsMessage::fsal_to_fattr3`), as nfsd folds
+/// the 16 bytes it sends NFSv4 into the 8 it sends NFSv3 (fs/nfsd/nfs3xdr.c,
+/// `svcxdr_encode_fattr3`). An NFSv4 front end sends both halves, and nothing
+/// here changes for it.
+///
+/// What it promises: one value for each space of inode numbers, so that
+/// `(fsid, fileid)` names one object to a client (an ext4 or XFS volume,
+/// whatever exports it; on btrfs a subvolume or a snapshot, each having
+/// numbers of its own); the same value after a restart, a reboot, or the
+/// volume attached to another node. How a backend makes it is the
+/// backend's (the local one: `local::handles::fsid`). What it is not: an
+/// identity the server may decide anything by. Two handles are compared
+/// for that ([`Filesystem`]), never `(fsid, fileid)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fsid {
+    pub major: u64,
+    pub minor: u64,
+}
+
 /// File attributes
 ///
 /// Represents metadata about a file or directory.
@@ -160,8 +185,9 @@ pub struct FileAttributes {
     /// carries them as `specdata1` and `specdata2`, nfsd as `MAJOR(rdev)`
     /// and `MINOR(rdev)`; NFSv4 as `rawdev`'s `specdata1` and `specdata2`.
     pub rdev: (u32, u32),
-    /// Filesystem ID
-    pub fsid: u64,
+    /// The filesystem the object is on, as a client is told it
+    /// ([`Fsid`]).
+    pub fsid: Fsid,
     /// File ID (inode number)
     pub fileid: u64,
     /// Last access time

@@ -11,6 +11,7 @@ use anyhow::anyhow;
 use rustix::fs::{Mode, OFlags};
 
 use super::fh::{self, KernelFh};
+use super::fsid::Fsids;
 use super::volume::{self, Volume};
 use super::wire::{self, Export, HandleKey, MAX_KERNEL_LEN, TooLong};
 use super::{HOLD, HandleScheme, ObjectId, Pinned, Reached, Unopened, Within, journal, startup};
@@ -215,26 +216,18 @@ pub(in crate::fsal::local) const MAX_STEPS_UP: usize = 2048;
 ///   export mounted there (RFC 8881 7.7) instead of NFSv3's ACCES. The
 ///   scheme and its format need not change.
 /// - The `fsid` attribute (RFC 8881 5.8.1.9: "unique file system
-///   identifier for the file system holding this object", two `uint64`).
-///   NFSv3's `fattr3.fsid` is today the object's `st_dev`
-///   (`metadata_to_attr`), which can change at a reboot or on another
-///   node. nfsd picks its v4 `fsid` from the export (`nfs4xdr.c`
-///   `nfsd4_encode_fattr4_fsid`, `nfsfh.c` `set_version_and_fsid_type`):
-///   the number given with `fsid=` (exports(5)), else the export's UUID
-///   (which mountd supplies), else the device number. The identity
-///   handles are bound to is that UUID for XFS and btrfs, and fits the
-///   two words; for ext4 it is 8 bytes, the kernel's fold of the UUID (its
-///   `f_fsid`, the same on every kernel), which fits as well and is as
-///   stable, being made from the UUID alone, but would need a second word
-///   (zero, or the inode number nfsd mixes in) to fill `fsid4`, as nfsd
-///   fills it from `fsid=`; for tmpfs it is 8 bytes, a new value at each
-///   mount, which is what a tmpfs is. So the same value could serve `fsid` for
-///   both protocols, with two cautions: two exports of one filesystem
-///   would share it, where an NFSv4 client sees an export boundary by a
-///   change of `fsid` (nfsd uses the UUID alone only for an export of a
-///   filesystem's root, `is_root_export`, and mixes in the inode number
-///   otherwise); and changing NFSv3's `fsid` changes what mounted clients
-///   see. Not changed here.
+///   identifier for the file system holding this object", two `uint64`):
+///   made from the identity handles are bound to, one per space of inode
+///   numbers (`super::fsid`: on btrfs, per subvolume), and kept by the
+///   FSAL as NFSv4's two words (`crate::fsal::Fsid`), which NFSv3 folds.
+///   An NFSv4 client takes a change of `fsid` for a filesystem boundary,
+///   as NFSv3's Linux client does: it meets one at a btrfs subvolume
+///   inside an export, where NFSv4 also needs `mounted_on_fileid` (the
+///   number the parent lists the entry under, which btrfs gives as the
+///   subvolume's id), and not between two exports of one filesystem,
+///   which share the `fsid` as they do with nfsd (`nfsd4_encode_fattr4_fsid`
+///   sends the export's UUID, which is the filesystem's). A pseudo root
+///   above the exports would need an `fsid` of its own.
 /// - LOOKUPP: [`HandleScheme::parent`] serves it, with the bound on its
 ///   walk. At an export root it answers [`Boundary::ExportRoot`]: NFSv3's
 ///   LOOKUP turns that into the root's own handle, and NFSv4's LOOKUPP
@@ -269,6 +262,9 @@ pub(in crate::fsal::local) struct KernelHandles {
     /// The identity of the filesystem the root is on, which signatures
     /// cover.
     volume: Volume,
+    /// How the `fsid` of the export's objects is had, from that identity
+    /// and the root held.
+    fsids: Fsids,
     /// What to warn of where it could not be told that an ext4 has a
     /// journal (`journal::required`).
     journal_unchecked: Option<String>,
@@ -329,6 +325,13 @@ impl KernelHandles {
             root: &root_fh,
         };
         let root_handle = confirm(root, mount.as_fd(), export, &key)?;
+        let fsids = Fsids::of_root(mount.as_fd(), &volume).map_err(|error| {
+            anyhow!(
+                "The export {} cannot be served: the fsid of its objects cannot be told \
+                 ({error})",
+                root.display()
+            )
+        })?;
         let root_id = ObjectId::of(&fs::File::from(mount.try_clone()?).metadata()?);
         Ok(Self {
             export_uid,
@@ -337,6 +340,7 @@ impl KernelHandles {
             root_id,
             root_fh,
             volume,
+            fsids,
             journal_unchecked,
             root_mount_id,
             root_handle,
@@ -547,6 +551,10 @@ impl HandleScheme for KernelHandles {
 
     fn volume(&self) -> String {
         self.volume.to_string()
+    }
+
+    fn fsids(&self) -> Fsids {
+        self.fsids
     }
 
     fn volume_warning(&self) -> Option<String> {
