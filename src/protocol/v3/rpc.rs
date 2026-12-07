@@ -208,8 +208,34 @@ pub fn decode_args<T>(data: &[u8]) -> Result<T>
 where
     T: for<'a> Unpack<Cursor<&'a [u8]>>,
 {
+    Ok(decode(data)?)
+}
+
+/// [`decode_args`], whose failure can be nothing but [`GarbageArgs`]: for
+/// a caller whose type must say so (`crate::nlm`).
+pub fn decode<T>(data: &[u8]) -> std::result::Result<T, GarbageArgs>
+where
+    T: for<'a> Unpack<Cursor<&'a [u8]>>,
+{
     let (args, _bytes_read) = T::unpack(&mut Cursor::new(data)).map_err(GarbageArgs::new)?;
     Ok(args)
+}
+
+/// The header of an accepted reply to `xid` whose procedure ran, its
+/// results to follow: xid, REPLY, MSG_ACCEPTED, the empty AUTH_NONE
+/// verifier, SUCCESS. The words [`RpcMessage::create_null_reply`] encodes
+/// to, written without an encoder that could fail: for a reply that must
+/// be made whatever happens (`crate::nlm`).
+pub fn success_header(xid: u32) -> BytesMut {
+    let words = [
+        xid,
+        msg_type::REPLY as u32,
+        reply_stat::MSG_ACCEPTED as u32,
+        auth_flavor::AUTH_NONE as u32,
+        0,
+        accept_stat::SUCCESS as u32,
+    ];
+    words.iter().flat_map(|word| word.to_be_bytes()).collect()
 }
 
 #[cfg(test)]
@@ -252,6 +278,16 @@ mod tests {
         assert_eq!(words(&reply.unwrap()), [11, 1, 0, 0, 0, 2, 3, 4]);
         let header = RpcMessage::serialize_reply(&RpcMessage::create_null_reply(12)).unwrap();
         assert_eq!(words(&header), [12, 1, 0, 0, 0, 0]);
+    }
+
+    /// The header written by hand is the one the encoder writes, for any
+    /// xid.
+    #[test]
+    fn the_success_header_is_the_encoded_one() {
+        for xid in [0, 12, 0x8000_0001, u32::MAX] {
+            let encoded = RpcMessage::serialize_reply(&RpcMessage::create_null_reply(xid));
+            assert_eq!(success_header(xid), encoded.unwrap(), "xid {xid}");
+        }
     }
 
     /// What the first words of a record say it is.
