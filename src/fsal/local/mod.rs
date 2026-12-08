@@ -543,33 +543,8 @@ impl Filesystem for LocalFilesystem {
         // kind the OS gave it, in words the handler finds nothing in.
         self.on_pool(move |pool| {
             let dir = pool.open(&dir_handle, Requires::Directory)?;
-            let handles = pool.scheme();
-            let found = match &name {
-                LookupName::Itself => calls::itself(&dir).and_then(|fd| handles.reached(fd)),
-                LookupName::Parent => handles.parent(&dir),
-                LookupName::Entry(entry) => {
-                    calls::hold(&dir, entry).and_then(|fd| handles.reached(fd))
-                }
-            };
-            // For `..`, the scheme answers from the directory held: the
-            // root's parent is the export root's boundary, and the parent
-            // of a directory not
-            // under the root is refused with the boundary met, as is an entry
-            // across a mount point when its handle is asked for. Those
-            // keep their kind and words, which the LOOKUP handler answers
-            // ACCES by, but for the export root's own, which it answers with
-            // the root (`fsal::boundary`).
-            let object = found.map_err(|error| {
-                let shown = format!("{name:?}");
-                let failed = if error.kind() == io::ErrorKind::NotFound {
-                    format!("File not found in {}", dir.id())
-                } else {
-                    format!("Could not hold an entry of {}", dir.id())
-                };
-                anyhow::Error::from(error).context(shown).context(failed)
-            })?;
-            debug!("LOOKUP: {:?} in {} -> {}", name, dir.id(), object.id());
-            Ok(handles.handle(&object)?)
+            let object = look_up_held(pool.scheme(), &dir, &name)?;
+            Ok(pool.scheme().handle(&object)?)
         })
         .await?
     }
@@ -1231,6 +1206,69 @@ impl Filesystem for LocalFilesystem {
         trip.await
             .unwrap_or_else(|error| Err(Stopped::Failed(error)))
     }
+
+    async fn lookup_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &LookupName,
+    ) -> Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped> {
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
+        let trip = self.on_pool(move |pool| {
+            // The directory's attributes the gate judges, whole, as GETATTR
+            // reads them: what a look that answers with the directory
+            // itself answers with.
+            let (dir, attrs) = judged(pool, &dir_handle, &gate, |dir| attributes(pool, dir))?;
+            let fsid = attrs.fsid;
+            let handles = pool.scheme();
+            let done = look_up_held(handles, &dir, &name).and_then(|object| {
+                let handle = handles.handle(&object)?;
+                let object_fsid = handles.fsids().of(&object)?;
+                let object_attrs = Self::metadata_to_attr(object.meta(), object_fsid);
+                // The directory after the look, from the descriptor held;
+                // the same object, and so the same `fsid`.
+                let after = dir.meta_now().ok();
+                let dir_after = after.map(|meta| Self::metadata_to_attr(&meta, fsid));
+                Ok((handle, object_attrs, dir_after))
+            });
+            Ok(Checked { attrs, done })
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+}
+
+/// LOOKUP's work in the directory `dir` holds: what `name` names, held.
+///
+/// The name is resolved once, to a descriptor of what it names, without
+/// following it: a dangling symlink is still an entry the client may
+/// READLINK, chown or remove. That there is no such entry is "not found",
+/// which the LOOKUP handler answers NOENT by; any other failure keeps the
+/// kind the OS gave it, in words the handler finds nothing in.
+///
+/// For `..`, the scheme answers from the directory held: the root's parent
+/// is the export root's boundary, and the parent of a directory not under
+/// the root is refused with the boundary met, as is an entry across a
+/// mount point when its handle is asked for. Those keep their kind and
+/// words, which the LOOKUP handler answers ACCES by, but for the export
+/// root's own, which it answers with the root (`fsal::boundary`).
+fn look_up_held(handles: &dyn HandleScheme, dir: &Pinned, name: &LookupName) -> Result<Pinned> {
+    let found = match name {
+        LookupName::Itself => calls::itself(dir).and_then(|fd| handles.reached(fd)),
+        LookupName::Parent => handles.parent(dir),
+        LookupName::Entry(entry) => calls::hold(dir, entry).and_then(|fd| handles.reached(fd)),
+    };
+    let object = found.map_err(|error| {
+        let shown = format!("{name:?}");
+        let failed = if error.kind() == io::ErrorKind::NotFound {
+            format!("File not found in {}", dir.id())
+        } else {
+            format!("Could not hold an entry of {}", dir.id())
+        };
+        anyhow::Error::from(error).context(shown).context(failed)
+    })?;
+    debug!("LOOKUP: {:?} in {} -> {}", name, dir.id(), object.id());
+    Ok(object)
 }
 
 /// The object `handle` names, held, once `gate` lets the request act on
@@ -2142,6 +2180,29 @@ mod tests {
         assert_eq!(fs.open_files.kept_now(), 0, "a file was opened and kept");
         assert_eq!(record::since(mark, &[id]), vec![], "a change or a sync");
         assert_eq!(std::fs::read(&path).unwrap(), b"content");
+    }
+
+    /// A LOOKUP answers the attributes of its directory as they are after
+    /// the look, read from the directory held, and those the gate judged
+    /// beside them: a directory given a subdirectory once it is held, and
+    /// before it is looked in, is answered with one more link.
+    #[tokio::test]
+    async fn a_lookup_answers_the_attributes_of_its_directory_after_the_look() {
+        let (fs, temp_dir) = create_test_fs();
+        let dir = temp_dir.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("entry"), b"").unwrap();
+        let root = fs.root_file_handle();
+        let handle = fs.lookup(&root, &checked_lookup("dir")).await.unwrap();
+        let made = dir.join("made");
+        fs.once_held(move || std::fs::create_dir(&made).unwrap());
+        let gate = Gate::without_permission(Requires::Directory, false);
+        let entry = checked_lookup("entry");
+        let checked = fs.lookup_checked(&handle, gate, &entry).await.unwrap();
+        let (_, entry, after) = checked.done.unwrap();
+        assert_eq!(entry.ftype, FileType::RegularFile, "the entry's");
+        assert_eq!(checked.attrs.nlink, 2, "the gate's");
+        assert_eq!(after.map(|after| after.nlink), Some(3), "after the look");
     }
 
     /// A COMMIT answers the attributes of its file once its sync is made,
@@ -4284,7 +4345,8 @@ mod tests {
             | Op::Rmdir
             | Op::Rename
             | Op::Symlink
-            | Op::Mknod => Held::Dir,
+            | Op::Mknod
+            | Op::LookupChecked => Held::Dir,
             Op::Link if second => Held::Dir,
             Op::Readlink => Held::Link,
             Op::Link
@@ -4519,6 +4581,15 @@ mod tests {
             let pipe = FileType::NamedPipe;
             let outcome = match op {
                 Op::Lookup => handle(fs.lookup(dir, &checked_lookup("held-only")).await),
+                Op::LookupChecked => {
+                    let gate = Gate::without_permission(Requires::Directory, false);
+                    let name = checked_lookup("held-only");
+                    let looked = fs.lookup_checked(dir, gate, &name);
+                    let looked = looked
+                        .await
+                        .map(|checked| checked.done.map(|found| found.0));
+                    handle(unchecked(looked))
+                }
                 Op::Getattr => said(fs.getattr(file).await.map(|is| {
                     let whose = format!("{}:{}", is.uid, is.gid);
                     format!(
@@ -4822,8 +4893,8 @@ mod tests {
             }
         }
 
-        // Twenty-one operations, two of them with two handles.
-        assert_eq!(cases, 23);
+        // Twenty-two operations, two of them with two handles.
+        assert_eq!(cases, 24);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -5167,6 +5238,12 @@ pub(crate) mod descriptors_per_request {
                 Op::CommitChecked => {
                     fs.commit_checked(file, any_file(), 0, 0).await?.done?;
                 }
+                Op::LookupChecked => {
+                    let gate = Gate::without_permission(Requires::Directory, false);
+                    fs.lookup_checked(dir, gate, &checked_lookup("f"))
+                        .await?
+                        .done?;
+                }
                 Op::Mknod => {
                     let fifo = FileType::NamedPipe;
                     fs.mknod(
@@ -5364,7 +5441,7 @@ pub(crate) mod descriptors_per_request {
                 }
                 done += 1;
             }
-            assert_eq!(done, 21, "every operation of the backend");
+            assert_eq!(done, 22, "every operation of the backend");
             assert!(failed.is_empty(), "\n{}\n", failed.join("\n"));
         });
     }
@@ -5410,7 +5487,8 @@ mod trips {
             | Op::FsStats
             | Op::ReadChecked
             | Op::WriteChecked
-            | Op::CommitChecked => 1,
+            | Op::CommitChecked
+            | Op::LookupChecked => 1,
             // The FIFO, and the export root it is synced through; the two
             // directories; the file and the directory of its new name.
             Op::Setattr | Op::Rename | Op::Link => 2,
@@ -5575,6 +5653,12 @@ mod trips {
                 Op::CommitChecked => {
                     fs.commit_checked(file, any_file(), 0, 0).await?.done?;
                 }
+                Op::LookupChecked => {
+                    let gate = Gate::without_permission(Requires::Directory, false);
+                    fs.lookup_checked(dir, gate, &checked_lookup("f"))
+                        .await?
+                        .done?;
+                }
                 Op::Mknod => {
                     let fifo = FileType::NamedPipe;
                     fs.mknod(dir, &entry("fifo"), fifo, 0o644, (0, 0), daemon)
@@ -5606,7 +5690,7 @@ mod trips {
             .map(|&(op, _, _)| (op, TRIPS, opened(op)))
             .collect();
         assert_eq!(made, stated);
-        assert_eq!(made.len(), 21, "every operation of the backend");
+        assert_eq!(made.len(), 22, "every operation of the backend");
 
         // The forms that take another way through their call: a WRITE
         // answered unsynced, through the descriptor kept since the calls

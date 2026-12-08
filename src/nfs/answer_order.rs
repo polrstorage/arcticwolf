@@ -68,6 +68,7 @@ mod tests {
             6 => Op::ReadChecked,
             7 => Op::WriteChecked,
             21 => Op::CommitChecked,
+            3 => Op::LookupChecked,
             _ => Op::Getattr,
         }
     }
@@ -429,7 +430,7 @@ mod tests {
 
     /// An object whose last name goes the moment the request has opened
     /// it is still the request's: READ reads it, WRITE writes it, COMMIT
-    /// commits it, and each answers NFS3_OK, as nfsd does once
+    /// commits it, LOOKUP looks in it, and each answers NFS3_OK, as nfsd does once
     /// `fh_verify` holds the object's dentry. When the gate was a call of
     /// its own, the operation opened the handle a second time, found the
     /// object gone and answered NFS3ERR_STALE; the check and the act are
@@ -437,22 +438,34 @@ mod tests {
     #[tokio::test]
     async fn an_object_removed_once_opened_is_still_acted_on() {
         use crate::fsal::LocalFilesystem;
-        let cases: [(&str, u32, fn(&[u8]) -> Wire); 3] = [
+        let cases: [(&str, u32, fn(&[u8]) -> Wire); 4] = [
             ("READ", 6, read),
             ("WRITE", 7, |handle| write(handle, 0)),
             ("COMMIT", 21, commit),
+            // A directory, looked up in by its own name.
+            ("LOOKUP", 3, |handle| fh(handle).text(".")),
         ];
         let mut wrong = Vec::new();
         for (what, procedure, arguments) in cases {
             let data = TempDir::new().unwrap();
             let victim = data.path().join("victim");
-            std::fs::write(&victim, b"content").unwrap();
+            if procedure == 3 {
+                std::fs::create_dir(&victim).unwrap();
+            } else {
+                std::fs::write(&victim, b"content").unwrap();
+            }
             let fs =
                 LocalFilesystem::new(data.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
             let root = fs.root_file_handle();
             let handle = fs.lookup(&root, &checked_lookup("victim")).await.unwrap();
             let removed = victim.clone();
-            fs.once_held(move || std::fs::remove_file(&removed).unwrap());
+            fs.once_held(move || {
+                if removed.is_dir() {
+                    std::fs::remove_dir(&removed).unwrap();
+                } else {
+                    std::fs::remove_file(&removed).unwrap();
+                }
+            });
 
             let words = [7u32, 0, 2, 100003, 3, procedure, 0, 0, 0, 0];
             let header: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();

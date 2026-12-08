@@ -157,7 +157,8 @@ fn steps_of(op: Op) -> &'static [Step] {
         | Op::Readdir
         | Op::Readlink
         | Op::FsStats
-        | Op::ReadChecked => &[],
+        | Op::ReadChecked
+        | Op::LookupChecked => &[],
         Op::Create => &[Step::Create, Step::CreateWithAttributes],
         Op::CreateExclusive => &[Step::CreateExclusive],
         Op::Write => &[Step::Write],
