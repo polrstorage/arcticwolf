@@ -21,6 +21,9 @@ exclude_re = [
     # The same two bits, WRITE | EXEC, asked of the directory by CREATE's
     # second gate: `^` gives the same value as `|`.
     'src/nfs/access_check\.rs:\d+:\d+: replace \| with \^ in may_make_in$',
+    # The same two bits, WRITE | EXEC, that deleting an entry of a
+    # directory takes, in what ACCESS grants: `^` gives the same value.
+    'src/fsal/access\.rs:\d+:\d+: replace \| with \^ in granted$',
     # READ's reply keeps room for what READ3resok says before its data
     # (`BEFORE_DATA`), and what is packed there afterwards is of that
     # length, the fields being of fixed sizes: the guard that compares the

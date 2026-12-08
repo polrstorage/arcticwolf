@@ -11,8 +11,9 @@
 //   intentionally not gated — see the dispatcher for the rationale;
 // - POSIX permissions for the caller: [`identity_for`] applies the export's
 //   squash policy to the RPC credential, and [`require`] / [`require_io`]
-//   compare the resulting identity against the object's mode bits (see
-//   [`super::perm`]) before the backend call, returning `NFS3ERR_ACCES`.
+//   judge a [`Gate`] of the resulting identity against the object's mode
+//   bits (the rules are the FSAL's, `crate::fsal::access`) before the
+//   backend call, returning `NFS3ERR_ACCES`.
 //
 // A handle argument is for one kind of object, and every gate that looks
 // at one is told which: [`require`], [`require_io`] and [`attributes`] take
@@ -29,6 +30,7 @@
 // its regular files `NFS3ERR_NOTDIR`: what is wrong with the request
 // whatever the export allows.
 
+use crate::fsal::access::{Gate, Identity, Subject, Want};
 use crate::fsal::{
     Caller, Durable, EntryName, ExportRegistry, FileAttributes, FileHandle, FileType, LookupName,
     NfsBackend, Requires, SetAttributes,
@@ -36,8 +38,8 @@ use crate::fsal::{
 use crate::protocol::v3::nfs::nfsstat3;
 use crate::rpc::auth::Credentials;
 
-use super::error::classify_handle_error;
-use super::perm::{self, Identity};
+use super::error::{classify_handle_error, refused_status};
+use super::perm;
 
 /// Whether a read-only export stands in the way of a request. Every gate
 /// is told, so that it asks at the right moment: after the kind of the
@@ -50,22 +52,6 @@ pub enum ReadOnly {
     /// A read-only export serves the request too: whatever only reads,
     /// and COMMIT (see the dispatcher).
     Serves,
-}
-
-/// Return `Err(NFS3ERR_ROFS)` if `handle` belongs to a read-only export.
-///
-/// Private: handlers say [`ReadOnly::Refuses`] to their gate, which asks
-/// here once the kind of the object is settled.
-///
-/// Handles with an unknown / missing export-uid prefix are treated as
-/// writable here; such a handle has failed the gate's `getattr` with
-/// `NFS3ERR_STALE` before this is asked.
-fn check_writable(registry: &dyn ExportRegistry, handle: &FileHandle) -> Result<(), nfsstat3> {
-    if registry.is_read_only(handle) {
-        Err(nfsstat3::NFS3ERR_ROFS)
-    } else {
-        Ok(())
-    }
 }
 
 /// The identity `cred` acts as inside the export that owns `handle`.
@@ -93,36 +79,35 @@ pub fn identity_for(
 
     let policy = registry.squash_policy(handle);
     let (anonuid, anongid) = (policy.anonuid.get(), policy.anongid.get());
-    let anonymous = || Identity {
-        uid: anonuid,
-        gid: anongid,
-        gids: Vec::new(),
-    };
-    let sent = match cred {
+    let anonymous = || Identity::new(anonuid, anongid, []);
+    let (uid, gid, gids) = match cred {
         Credentials::Anonymous => return anonymous(),
-        Credentials::Sys { uid, gid, gids } => match policy.squash {
-            Squash::All => return anonymous(),
-            Squash::None => Identity {
-                uid: *uid,
-                gid: *gid,
-                gids: gids.clone(),
-            },
-            Squash::Root => {
-                let map_uid = |id: u32| if id == 0 { anonuid } else { id };
-                let map_gid = |id: u32| if id == 0 { anongid } else { id };
-                Identity {
-                    uid: map_uid(*uid),
-                    gid: map_gid(*gid),
-                    gids: gids.iter().copied().map(map_gid).collect(),
-                }
-            }
-        },
+        Credentials::Sys { uid, gid, gids } => (*uid, *gid, gids),
     };
+    // The groups are held in place, with no allocation: `fsal::access`
+    // holds sixteen, which is all AUTH_SYS sends.
     let or_anonymous = |id: u32, anonymous: u32| if id == NO_ID { anonymous } else { id };
-    Identity {
-        uid: or_anonymous(sent.uid, anonuid),
-        gid: or_anonymous(sent.gid, anongid),
-        gids: sent.gids.into_iter().filter(|gid| *gid != NO_ID).collect(),
+    let sent = gids.iter().copied().filter(|gid| *gid != NO_ID);
+    match policy.squash {
+        Squash::All => anonymous(),
+        Squash::None => Identity::new(or_anonymous(uid, anonuid), or_anonymous(gid, anongid), sent),
+        Squash::Root => {
+            let map_uid = |id: u32| {
+                if id == 0 {
+                    anonuid
+                } else {
+                    or_anonymous(id, anonuid)
+                }
+            };
+            let map_gid = |id: u32| {
+                if id == 0 {
+                    anongid
+                } else {
+                    or_anonymous(id, anongid)
+                }
+            };
+            Identity::new(map_uid(uid), map_gid(gid), sent.map(map_gid))
+        }
     }
 }
 
@@ -131,6 +116,54 @@ pub fn identity_for(
 /// `setresuid(2)`) and gives no object. A caller that sends it acts as
 /// the anonymous id ([`identity_for`]).
 pub const NO_ID: u32 = u32::MAX;
+
+/// The [`Gate`] of a request by `cred` on the object `handle` names: an
+/// object of the kind `kind`, an export that takes the request (the
+/// export of `handle` refuses what `read_only` says, as the registry
+/// tells, with no I/O), and the permission `want`. What a backend's
+/// checked call is handed, and what the gates below judge on what a
+/// GETATTR read: one decision, in one place (`crate::fsal::access`).
+pub fn gate(
+    registry: &dyn ExportRegistry,
+    handle: &FileHandle,
+    cred: &Credentials,
+    kind: Requires,
+    read_only: ReadOnly,
+    want: Want,
+) -> Gate {
+    Gate {
+        kind,
+        read_only: refuses(registry, handle, read_only),
+        who: identity_for(registry, handle, cred),
+        want,
+    }
+}
+
+/// Whether the export of `handle` refuses a request that `read_only`
+/// says is a change. A handle whose export is not known is taken as
+/// writable here: such a handle fails the object's open, which is asked
+/// before the export is.
+fn refuses(registry: &dyn ExportRegistry, handle: &FileHandle, read_only: ReadOnly) -> bool {
+    read_only == ReadOnly::Refuses && registry.is_read_only(handle)
+}
+
+/// The attributes of the object `handle` names, once `gate` lets the
+/// request through on them: a handle the backend cannot resolve maps
+/// through [`classify_handle_error`] (usually `NFS3ERR_STALE`); then the
+/// gate's refusal, in its order (the kind, the export, the permission),
+/// is answered by [`refused_status`].
+async fn judged(
+    backend: &dyn NfsBackend,
+    handle: &FileHandle,
+    gate: &Gate,
+) -> Result<FileAttributes, nfsstat3> {
+    let attrs = backend
+        .getattr(handle)
+        .await
+        .map_err(|e| classify_handle_error(&e))?;
+    gate.judge(&Subject::from(&attrs)).map_err(refused_status)?;
+    Ok(attrs)
+}
 
 /// Fetch the attributes of the object `handle` names, which has to be of
 /// the kind `kind`, in an export that takes the request.
@@ -149,16 +182,8 @@ pub async fn attributes(
     kind: Requires,
     read_only: ReadOnly,
 ) -> Result<FileAttributes, nfsstat3> {
-    let attrs = backend
-        .getattr(handle)
-        .await
-        .map_err(|e| classify_handle_error(&e))?;
-    perm::of_kind(&attrs, kind)?;
-    match read_only {
-        ReadOnly::Refuses => check_writable(backend, handle)?,
-        ReadOnly::Serves => {}
-    }
-    Ok(attrs)
+    let refused = refuses(backend, handle, read_only);
+    judged(backend, handle, &Gate::without_permission(kind, refused)).await
 }
 
 /// Fetch `handle`'s attributes, require an object of the kind `kind` in
@@ -177,10 +202,8 @@ pub async fn require(
     read_only: ReadOnly,
     want: u32,
 ) -> Result<FileAttributes, nfsstat3> {
-    let attrs = attributes(backend, handle, kind, read_only).await?;
-    let who = identity_for(backend, handle, cred);
-    perm::permit(&attrs, &who, kind, want)?;
-    Ok(attrs)
+    let gate = gate(backend, handle, cred, kind, read_only, Want::Bits(want));
+    judged(backend, handle, &gate).await
 }
 
 /// The second half of CREATE's gate: whether `cred` may make an entry in
@@ -202,18 +225,15 @@ pub fn may_make_in(
     dir_attrs: &FileAttributes,
     cred: &Credentials,
 ) -> Result<(), nfsstat3> {
-    check_writable(backend, handle)?;
-    let who = identity_for(backend, handle, cred);
-    perm::permit(
-        dir_attrs,
-        &who,
-        Requires::Directory,
-        perm::WRITE | perm::EXEC,
-    )
+    let want = Want::Bits(perm::WRITE | perm::EXEC);
+    let directory = Requires::Directory;
+    let gate = gate(backend, handle, cred, directory, ReadOnly::Refuses, want);
+    gate.judge(&Subject::from(dir_attrs))
+        .map_err(refused_status)
 }
 
-/// [`require`] for READ / WRITE / COMMIT, with the owner override of
-/// [`perm::permit_io`].
+/// [`require`] for WRITE / COMMIT, with the owner override
+/// ([`Want::Io`]).
 pub async fn require_io(
     backend: &dyn NfsBackend,
     handle: &FileHandle,
@@ -222,24 +242,21 @@ pub async fn require_io(
     read_only: ReadOnly,
     want: u32,
 ) -> Result<FileAttributes, nfsstat3> {
-    let attrs = attributes(backend, handle, kind, read_only).await?;
-    let who = identity_for(backend, handle, cred);
-    perm::permit_io(&attrs, &who, kind, want)?;
-    Ok(attrs)
+    let gate = gate(backend, handle, cred, kind, read_only, Want::Io(want));
+    judged(backend, handle, &gate).await
 }
 
-/// The gate of READ: [`attributes`] for a regular file, then
-/// [`perm::permit_read`], which lets a caller read a file it may only
-/// execute.
+/// The gate of READ: [`attributes`] for a regular file, then READ's
+/// permission ([`Want::Read`]), which lets a caller read a file it may
+/// only execute.
 pub async fn require_read(
     backend: &dyn NfsBackend,
     handle: &FileHandle,
     cred: &Credentials,
 ) -> Result<FileAttributes, nfsstat3> {
-    let attrs = attributes(backend, handle, Requires::RegularFile, ReadOnly::Serves).await?;
-    let who = identity_for(backend, handle, cred);
-    perm::permit_read(&attrs, &who)?;
-    Ok(attrs)
+    let file = Requires::RegularFile;
+    let gate = gate(backend, handle, cred, file, ReadOnly::Serves, Want::Read);
+    judged(backend, handle, &gate).await
 }
 
 /// Who an object the caller is about to create is made as: the caller, as
@@ -267,7 +284,7 @@ pub fn caller_for_new(
     cred: &Credentials,
 ) -> Caller {
     let who = identity_for(backend, dir_handle, cred);
-    Caller::client(who.uid, who.gid, who.gids)
+    Caller::client(who.uid, who.gid, who.groups.as_slice().to_vec())
 }
 
 /// Mode for an object the caller is about to create (CREATE UNCHECKED and
@@ -536,7 +553,7 @@ pub async fn check_moved_directory(
     if moved.ftype != FileType::Directory {
         return Ok(());
     }
-    if perm::permit(moved, who, Requires::Directory, perm::WRITE).is_ok() {
+    if crate::fsal::access::allows(&Subject::from(moved), who, perm::WRITE) {
         return Ok(());
     }
     // Refused: unless the kernel would answer for the target first.
@@ -643,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn check_writable_allows_rw_handle() {
+    fn a_writable_export_refuses_nothing() {
         let data = TempDir::new().unwrap();
         let backup = TempDir::new().unwrap();
         let router = MultiExportFilesystem::build_from_config(
@@ -656,11 +673,11 @@ mod tests {
         .unwrap();
 
         let rw = router.root_handle_for("/data").unwrap();
-        assert!(check_writable(&router, &rw).is_ok());
+        assert!(!refuses(&router, &rw, ReadOnly::Refuses));
     }
 
     #[test]
-    fn check_writable_rejects_ro_handle_with_rofs() {
+    fn a_read_only_export_refuses_a_change_and_serves_the_rest() {
         let data = TempDir::new().unwrap();
         let backup = TempDir::new().unwrap();
         let router = MultiExportFilesystem::build_from_config(
@@ -673,12 +690,12 @@ mod tests {
         .unwrap();
 
         let ro = router.root_handle_for("/backup").unwrap();
-        let err = check_writable(&router, &ro).expect_err("must reject");
-        assert_eq!(err, nfsstat3::NFS3ERR_ROFS);
+        assert!(refuses(&router, &ro, ReadOnly::Refuses));
+        assert!(!refuses(&router, &ro, ReadOnly::Serves));
     }
 
     #[test]
-    fn check_writable_allows_unknown_uid() {
+    fn an_unknown_export_refuses_nothing() {
         // The handler will fail this handle with NFS3ERR_STALE downstream
         // when the backend can't resolve it; the read-only gate should not
         // also masquerade an unknown handle as NFS3ERR_ROFS.
@@ -690,7 +707,7 @@ mod tests {
         .unwrap();
 
         let bogus: FileHandle = vec![0xff; 32];
-        assert!(check_writable(&router, &bogus).is_ok());
+        assert!(!refuses(&router, &bogus, ReadOnly::Refuses));
     }
 
     #[test]
@@ -721,39 +738,23 @@ mod tests {
             gid: 100,
             gids: vec![24],
         };
-        let anon = Identity {
-            uid: 4000,
-            gid: 4001,
-            gids: vec![],
-        };
+        let anon = Identity::new(4000, 4001, []);
 
         // root squash: only the zero ids move.
         assert_eq!(
             identity_for(&router, &root_h, &root_cred),
-            Identity {
-                uid: 4000,
-                gid: 4001,
-                gids: vec![4001, 10]
-            }
+            Identity::new(4000, 4001, [4001, 10])
         );
         assert_eq!(
             identity_for(&router, &root_h, &user_cred),
-            Identity {
-                uid: 1000,
-                gid: 100,
-                gids: vec![24]
-            }
+            Identity::new(1000, 100, [24])
         );
         // all squash: everyone is anonymous.
         assert_eq!(identity_for(&router, &all_h, &user_cred), anon);
         // no squash: root stays root.
         assert_eq!(
             identity_for(&router, &none_h, &root_cred),
-            Identity {
-                uid: 0,
-                gid: 0,
-                gids: vec![0, 10]
-            }
+            Identity::new(0, 0, [0, 10])
         );
         // AUTH_NONE is anonymous under every policy.
         for h in [&root_h, &all_h, &none_h] {
@@ -785,7 +786,7 @@ mod tests {
                     gids: gids.to_vec(),
                 };
                 let who = identity_for(&router, &handle, &cred);
-                (who.uid, who.gid, who.gids)
+                (who.uid, who.gid, who.groups.as_slice().to_vec())
             };
             assert_eq!(sent(NO_ID, NO_ID, &[]), (4000, 4001, vec![]), "{export}");
             assert_eq!(sent(NO_ID, 100, &[]), (4000, 100, vec![]), "{export}");
