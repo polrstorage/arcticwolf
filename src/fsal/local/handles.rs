@@ -36,6 +36,7 @@ pub(super) mod wire;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::marker::PhantomData;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 #[cfg(test)]
@@ -194,6 +195,11 @@ pub(super) struct Pinned {
     file: fs::File,
     /// What the descriptor says the object is.
     meta: fs::Metadata,
+    /// Neither `Send` nor `Sync`: an object is held, acted on and let go
+    /// on the one thread of the blocking pool its call runs on
+    /// (`crate::fsal::local::pool`), never opened on a runtime's thread
+    /// and moved into a trip, nor handed out of one.
+    on_this_thread: PhantomData<*const ()>,
 }
 
 impl Pinned {
@@ -201,7 +207,11 @@ impl Pinned {
     fn from_fd(fd: OwnedFd) -> io::Result<Self> {
         let file = fs::File::from(fd);
         let meta = file.metadata()?;
-        Ok(Self { file, meta })
+        Ok(Self {
+            file,
+            meta,
+            on_this_thread: PhantomData,
+        })
     }
 
     /// The descriptor, for the calls of this module and those below it:
