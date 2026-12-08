@@ -70,7 +70,8 @@ pub async fn handle_readdirplus(
         }
     };
     let who = super::access_check::identity_for(filesystem, &args.dir.0, cred);
-    let looks = super::perm::permit(&dir, &who, Requires::Directory, super::perm::EXEC).is_ok();
+    let on = crate::fsal::Subject::from(&dir);
+    let looks = crate::fsal::access::allows(&on, &who, super::perm::EXEC);
 
     // `args.dircount` bounds nothing: `dir_reply` says why.
     let Some(reply) = DirReply::plus(xid, args.maxcount, &dir, looks)? else {

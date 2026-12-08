@@ -166,6 +166,19 @@ pub(crate) fn creating_error_status(e: &anyhow::Error) -> Option<nfsstat3> {
     })
 }
 
+/// The NFSv3 status of a gate's refusal (`crate::fsal::Gate::judge`):
+/// an object of another kind by its kind ([`status_for_kind`]:
+/// NFS3ERR_NOTDIR, NFS3ERR_ISDIR, NFS3ERR_INVAL, RFC 1813 2.6), a change
+/// a read-only export refuses NFS3ERR_ROFS, a caller without the
+/// permission NFS3ERR_ACCES.
+pub(crate) fn refused_status(refused: crate::fsal::Refused) -> nfsstat3 {
+    match refused {
+        crate::fsal::Refused::Kind(kind, _) => status_for_kind(kind),
+        crate::fsal::Refused::ReadOnly => nfsstat3::NFS3ERR_ROFS,
+        crate::fsal::Refused::Denied => nfsstat3::NFS3ERR_ACCES,
+    }
+}
+
 /// The NFSv3 status that stands for an OS error of `kind`.
 pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
     match kind {

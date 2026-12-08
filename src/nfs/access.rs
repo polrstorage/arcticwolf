@@ -11,8 +11,9 @@ use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
 
+use crate::fsal::access::{Subject, granted};
+
 use super::access_check::identity_for;
-use super::perm::access_bits;
 
 /// Handle NFS ACCESS procedure (procedure 4)
 ///
@@ -71,7 +72,7 @@ pub async fn handle_access(
     // read-only exports instead of letting the client discover ROFS later.
     let who = identity_for(filesystem, &args.object.0, cred);
     let read_only = filesystem.is_read_only(&args.object.0);
-    let granted_access = access_bits(&file_attrs, &who, args.access, read_only);
+    let granted_access = granted(&Subject::from(&file_attrs), &who, args.access, read_only);
 
     debug!(
         "ACCESS success: requested={:#06x}, granted={:#06x}",
@@ -104,8 +105,11 @@ pub async fn handle_access(
 
 #[cfg(test)]
 mod tests {
-    use super::super::perm::{ACCESS3_LOOKUP, ACCESS3_MODIFY, ACCESS3_READ};
     use super::*;
+    use crate::fsal::access::{
+        ACCESS_LOOKUP as ACCESS3_LOOKUP, ACCESS_MODIFY as ACCESS3_MODIFY,
+        ACCESS_READ as ACCESS3_READ,
+    };
     use crate::fsal::name::checked_lookup;
     use crate::fsal::{BackendConfig, Filesystem};
     use std::fs;

@@ -38,10 +38,12 @@ const RULES: &[Rule] = &[
             "crate::portmap",
             "crate::rpc",
             "crate::admin",
+            "crate::protocol",
         ],
         instead: "the FSAL sits below the protocol layers and knows nothing \
-                  about them: move the shared type into src/fsal/ and let the \
-                  upper layer import it",
+                  about them (src/fsal/access.rs, the permission decision, is \
+                  what NFSv3 and NFSv4 both judge with): move the shared type \
+                  into src/fsal/ and let the upper layer import it",
     },
 ];
 

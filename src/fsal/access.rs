@@ -1,0 +1,607 @@
+// Who asks, and what a request requires of the object it acts on
+//
+// The permission decision, as data: who asks ([`Identity`], once the
+// export's squash policy is applied), the kind of object the request is
+// for, whether the export refuses it as a change, and the permission it
+// needs ([`Want`]). A [`Gate`] is judged on the attributes of the object
+// ([`Gate::judge`]), and the rules it is judged by are here and nowhere
+// else: the NFSv3 gates (`crate::nfs::access_check`) judge one on what a
+// GETATTR read, and a backend's checked calls judge one on what they read
+// in the same trip as their operation (`Filesystem::read_checked` and the
+// rest), so that a request's check and its act are one look at the object.
+//
+// Nothing here is of a protocol: a front end makes a `Gate` from what it
+// was sent and maps a [`Refused`] to its own status. NFSv3 maps the kind
+// to NFS3ERR_NOTDIR, NFS3ERR_ISDIR or NFS3ERR_INVAL, the export to
+// NFS3ERR_ROFS, the permission to NFS3ERR_ACCES; NFSv4 has its own of
+// each (NFS4ERR_NOTDIR, NFS4ERR_ISDIR, NFS4ERR_SYMLINK or NFS4ERR_INVAL,
+// NFS4ERR_ROFS, NFS4ERR_ACCESS), and a refusal of the kind carries the
+// type found, so that NFSv4 can tell a symbolic link (NFS4ERR_SYMLINK)
+// from anything else (NFS4ERR_INVAL). Its ACCESS asks the same six bits
+// NFSv3's does, by the same values (RFC 8881 18.1.3, RFC 1813 3.3.4),
+// which [`granted`] answers. Its READ and WRITE ask what NFSv3's do
+// ([`Want::Read`], [`Want::Io`] for write), on every call, under a
+// stateid too: "The OPEN operation (Section 18.16.4) does not impose any
+// requirement that I/O operations on an open file have the same
+// credentials as the OPEN itself ... and so it requires the server's
+// READ and WRITE operations to perform appropriate access checking"
+// (RFC 8881 13.9.2.3; 18.16.4 says the same), as nfsd checks them with
+// the owner override (`nfs4_check_file`, fs/nfsd/nfs4state.c). A plain
+// OPEN asks read (or execute) and write without the override
+// (`do_open_permission`, fs/nfsd/nfs4proc.c, which adds the override
+// only for a file the OPEN created and for a delegation's claim): [`Want`]
+// has no variant for it yet, and gets one with OPEN.
+//
+// These reproduce `generic_permission()` against the mode bits: owner,
+// group and other, supplementary groups, the superuser's bypass. The
+// server makes its calls as itself but for the creating ones
+// (`crate::fsal::Caller`), so the kernel does not ask them.
+
+use super::{FileAttributes, FileType, Requires};
+
+/// Permission bits in the low octal digit, as `access(2)` uses them.
+pub const READ: u32 = 0o4;
+pub const WRITE: u32 = 0o2;
+pub const EXEC: u32 = 0o1;
+
+// What ACCESS can ask, by the values NFSv3's ACCESS3 (RFC 1813 3.3.4) and
+// NFSv4's ACCESS4 (RFC 8881 18.1.3) both give them.
+pub const ACCESS_READ: u32 = 0x0001;
+pub const ACCESS_LOOKUP: u32 = 0x0002;
+pub const ACCESS_MODIFY: u32 = 0x0004;
+pub const ACCESS_EXTEND: u32 = 0x0008;
+pub const ACCESS_DELETE: u32 = 0x0010;
+pub const ACCESS_EXECUTE: u32 = 0x0020;
+
+/// The most supplementary groups held in place, with no allocation:
+/// AUTH_SYS sends no more (RFC 5531 Appendix A). More (a server-side
+/// lookup of an NFSv4 principal's groups) are held on the heap.
+const IN_PLACE: usize = 16;
+
+/// The supplementary groups of an [`Identity`].
+#[derive(Clone, Debug)]
+pub struct Groups(Held);
+
+#[derive(Clone, Debug)]
+enum Held {
+    InPlace { count: u8, ids: [u32; IN_PLACE] },
+    Heap(Vec<u32>),
+}
+
+impl Groups {
+    /// No group.
+    pub const NONE: Groups = Groups(Held::InPlace {
+        count: 0,
+        ids: [0; IN_PLACE],
+    });
+
+    /// The groups `ids` gives, in its order: in place when they are no
+    /// more than AUTH_SYS sends, so that a request makes no allocation for
+    /// its caller's groups.
+    pub fn of(ids: impl IntoIterator<Item = u32>) -> Groups {
+        let mut held = [0; IN_PLACE];
+        let mut count = 0;
+        let mut ids = ids.into_iter();
+        for id in ids.by_ref() {
+            match held.get_mut(count) {
+                Some(slot) => {
+                    *slot = id;
+                    count += 1;
+                }
+                None => {
+                    let mut all: Vec<u32> = held.to_vec();
+                    all.push(id);
+                    all.extend(ids);
+                    return Groups(Held::Heap(all));
+                }
+            }
+        }
+        Groups(Held::InPlace {
+            count: count as u8,
+            ids: held,
+        })
+    }
+
+    /// The groups, in their order.
+    pub fn as_slice(&self) -> &[u32] {
+        match &self.0 {
+            Held::InPlace { count, ids } => ids.get(..usize::from(*count)).unwrap_or(&[]),
+            Held::Heap(ids) => ids,
+        }
+    }
+}
+
+impl PartialEq for Groups {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Groups {}
+
+/// Who asks: a caller's uid, gid and supplementary groups, as the export's
+/// squash policy leaves them (for NFSv3, `crate::nfs::access_check::identity_for`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Groups,
+}
+
+impl Identity {
+    /// The caller whose ids these are.
+    pub fn new(uid: u32, gid: u32, groups: impl IntoIterator<Item = u32>) -> Self {
+        Identity {
+            uid,
+            gid,
+            groups: Groups::of(groups),
+        }
+    }
+
+    pub fn is_superuser(&self) -> bool {
+        self.uid == 0
+    }
+
+    /// Whether `gid` is the primary group or one of the supplementary ones.
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.gid == gid || self.groups.as_slice().contains(&gid)
+    }
+
+    /// The permission-bit triplet that applies to this caller for `on`.
+    fn class_bits(&self, on: &Subject) -> u32 {
+        let mode = on.mode & 0o777;
+        if on.uid == self.uid {
+            (mode >> 6) & 0o7
+        } else if self.in_group(on.gid) {
+            (mode >> 3) & 0o7
+        } else {
+            mode & 0o7
+        }
+    }
+}
+
+/// What of an object a permission is decided by: its type, its mode, its
+/// owner and its group. A backend has them from the one `fstat` it opened
+/// the object with; a front end, from the attributes it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subject {
+    pub ftype: FileType,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl From<&FileAttributes> for Subject {
+    fn from(attrs: &FileAttributes) -> Self {
+        Subject {
+            ftype: attrs.ftype,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+        }
+    }
+}
+
+/// Does `who` hold every bit in `want` on `on`?
+///
+/// uid 0 passes read and write unconditionally; execute still needs at
+/// least one x bit on anything that is not a directory, so root cannot
+/// "execute" a plain data file.
+pub fn allows(on: &Subject, who: &Identity, want: u32) -> bool {
+    if who.is_superuser() {
+        if want & EXEC != 0 && on.ftype != FileType::Directory && on.mode & 0o111 == 0 {
+            return false;
+        }
+        return true;
+    }
+    who.class_bits(on) & want == want
+}
+
+/// [`allows`] with the owner override RFC 1813 4.4 recommends for READ,
+/// WRITE and COMMIT: a client checks permissions at `open(2)` time, so a
+/// later `chmod` by the owner must not break I/O on the already-open file.
+/// nfsd's `NFSD_MAY_OWNER_OVERRIDE` (fs/nfsd/vfs.c, `nfsd_permission`).
+pub fn io_allows(on: &Subject, who: &Identity, want: u32) -> bool {
+    on.uid == who.uid || allows(on, who, want)
+}
+
+/// The permission a request needs on its object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// None: the kind of the object and the export are all that is asked
+    /// (LINK's file, SETATTR's object, whose rules are its own).
+    Nothing,
+    /// Every one of these bits ([`allows`]).
+    Bits(u32),
+    /// Every one of these bits, with the owner override ([`io_allows`]):
+    /// WRITE and COMMIT.
+    Io(u32),
+    /// READ's: read with the owner override, or execute. RFC 1813 4.4:
+    /// "the server should allow a client to read a file with execute
+    /// permission ... so that it can be executed"; so does nfsd ("Allow
+    /// read access to binaries even when mode 111", `nfsd_permission`).
+    Read,
+}
+
+impl Want {
+    /// Whether `who` has this on `on`.
+    pub fn allowed(self, on: &Subject, who: &Identity) -> bool {
+        match self {
+            Want::Nothing => true,
+            Want::Bits(want) => allows(on, who, want),
+            Want::Io(want) => io_allows(on, who, want),
+            Want::Read => io_allows(on, who, READ) || allows(on, who, EXEC),
+        }
+    }
+}
+
+/// Why a [`Gate`] refused, in the order it asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The object is not of the kind the request is for: the OS error
+    /// kind [`Requires::check`] names (`NotADirectory`, `IsADirectory`,
+    /// `InvalidInput`), and the type of the object found, for a protocol
+    /// whose status says more than the kind does (NFSv4's NFS4ERR_SYMLINK).
+    Kind(std::io::ErrorKind, FileType),
+    /// The export refuses the request as a change.
+    ReadOnly,
+    /// The caller has not the permission the request needs.
+    Denied,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Kind(kind, _) => write!(f, "Refused an object of another kind: {kind}"),
+            Refused::ReadOnly => f.write_str("Refused a change of a read-only export"),
+            Refused::Denied => f.write_str("Refused the caller the permission it asked"),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// What a request requires before it may act on an object: an object of
+/// the kind `kind`, an export that takes it (`read_only` says the export
+/// refuses it as a change: a front end works that out from its registry,
+/// with no I/O), and the permission `want` for `who`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gate {
+    pub kind: Requires,
+    pub read_only: bool,
+    pub who: Identity,
+    pub want: Want,
+}
+
+impl Gate {
+    /// A gate that asks no permission: who asks does not matter, and is
+    /// nobody.
+    pub fn without_permission(kind: Requires, read_only: bool) -> Self {
+        Gate {
+            kind,
+            read_only,
+            who: Identity::new(u32::MAX, u32::MAX, []),
+            want: Want::Nothing,
+        }
+    }
+
+    /// Whether the request may act on the object `on` describes. Asked in
+    /// the order of Linux nfsd, which RFC 1813 leaves open: the kind of the
+    /// object, then the read-only export, then the caller's permission.
+    /// `__fh_verify` (fs/nfsd/nfsfh.c) runs `nfsd_mode_check` before
+    /// `nfsd_permission`, and `nfsd_permission` (fs/nfsd/vfs.c) answers
+    /// `nfserr_rofs` before it looks at a mode bit. So what is wrong with
+    /// the request whatever the export allows, and whoever asks, is said
+    /// first.
+    pub fn judge(&self, on: &Subject) -> Result<(), Refused> {
+        self.kind
+            .check(on.ftype)
+            .map_err(|kind| Refused::Kind(kind, on.ftype))?;
+        if self.read_only {
+            return Err(Refused::ReadOnly);
+        }
+        if self.want.allowed(on, &self.who) {
+            Ok(())
+        } else {
+            Err(Refused::Denied)
+        }
+    }
+}
+
+/// Answer an ACCESS request: the subset of `asked` that `who` holds on
+/// `on`.
+///
+/// LOOKUP applies to directories and EXECUTE to everything else, both
+/// backed by the x bit. MODIFY, EXTEND and DELETE map to the w bit (DELETE
+/// on a directory also needs x, like `unlink(2)` of an entry) and are
+/// withheld entirely on a read-only export, so that a client that caches
+/// the answer does not find the export read-only later.
+pub fn granted(on: &Subject, who: &Identity, asked: u32, read_only: bool) -> u32 {
+    let is_dir = on.ftype == FileType::Directory;
+    let mut granted = 0;
+    if asked & ACCESS_READ != 0 && allows(on, who, READ) {
+        granted |= ACCESS_READ;
+    }
+    if asked & ACCESS_LOOKUP != 0 && is_dir && allows(on, who, EXEC) {
+        granted |= ACCESS_LOOKUP;
+    }
+    if asked & ACCESS_EXECUTE != 0 && !is_dir && allows(on, who, EXEC) {
+        granted |= ACCESS_EXECUTE;
+    }
+    if !read_only {
+        if asked & ACCESS_MODIFY != 0 && allows(on, who, WRITE) {
+            granted |= ACCESS_MODIFY;
+        }
+        if asked & ACCESS_EXTEND != 0 && allows(on, who, WRITE) {
+            granted |= ACCESS_EXTEND;
+        }
+        let delete_want = if is_dir { WRITE | EXEC } else { WRITE };
+        if asked & ACCESS_DELETE != 0 && allows(on, who, delete_want) {
+            granted |= ACCESS_DELETE;
+        }
+    }
+    granted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind::{InvalidInput, IsADirectory, NotADirectory};
+
+    fn on(ftype: FileType, mode: u32, uid: u32, gid: u32) -> Subject {
+        Subject {
+            ftype,
+            mode,
+            uid,
+            gid,
+        }
+    }
+
+    fn who(uid: u32, gid: u32, groups: &[u32]) -> Identity {
+        Identity::new(uid, gid, groups.iter().copied())
+    }
+
+    fn gate(who: &Identity, kind: Requires, want: Want) -> Gate {
+        Gate {
+            kind,
+            read_only: false,
+            who: who.clone(),
+            want,
+        }
+    }
+
+    #[test]
+    fn owner_group_other_classes() {
+        let f = on(FileType::RegularFile, 0o640, 1000, 100);
+        assert!(allows(&f, &who(1000, 1, &[]), READ | WRITE));
+        assert!(allows(&f, &who(2000, 100, &[]), READ));
+        assert!(!allows(&f, &who(2000, 100, &[]), WRITE));
+        assert!(allows(&f, &who(2000, 1, &[100]), READ), "supplementary gid");
+        assert!(!allows(&f, &who(2000, 1, &[]), READ));
+    }
+
+    #[test]
+    fn owner_class_wins_even_when_more_restrictive() {
+        // 0o077: owner has nothing, everyone else has everything.
+        let f = on(FileType::RegularFile, 0o077, 1000, 100);
+        assert!(!allows(&f, &who(1000, 100, &[]), READ));
+        assert!(allows(&f, &who(2000, 100, &[]), READ | WRITE | EXEC));
+    }
+
+    #[test]
+    fn root_bypasses_rw_but_not_exec_on_files() {
+        let f = on(FileType::RegularFile, 0o000, 1000, 100);
+        assert!(allows(&f, &who(0, 0, &[]), READ | WRITE));
+        assert!(!allows(&f, &who(0, 0, &[]), EXEC));
+        let x = on(FileType::RegularFile, 0o100, 1000, 100);
+        assert!(allows(&x, &who(0, 0, &[]), EXEC));
+        let d = on(FileType::Directory, 0o000, 1000, 100);
+        assert!(allows(&d, &who(0, 0, &[]), EXEC));
+    }
+
+    #[test]
+    fn io_owner_override() {
+        let f = on(FileType::RegularFile, 0o000, 1000, 100);
+        assert!(io_allows(&f, &who(1000, 100, &[]), WRITE));
+        assert!(!io_allows(&f, &who(2000, 100, &[]), READ));
+    }
+
+    #[test]
+    fn the_kind_is_settled_before_the_export_and_the_permission() {
+        let owner = who(1000, 100, &[]);
+        let stranger = who(2000, 200, &[]);
+        let root = who(0, 0, &[]);
+
+        // A file nobody else may touch, given where a directory is
+        // required: not a directory for everyone, its owner and root
+        // included, rather than no access for some; on a read-only export
+        // as well.
+        let file = on(FileType::RegularFile, 0o600, 1000, 100);
+        for caller in [&owner, &stranger, &root] {
+            let mut gate = gate(caller, Requires::Directory, Want::Bits(EXEC));
+            assert_eq!(
+                gate.judge(&file),
+                Err(Refused::Kind(NotADirectory, FileType::RegularFile))
+            );
+            gate.read_only = true;
+            assert_eq!(
+                gate.judge(&file),
+                Err(Refused::Kind(NotADirectory, FileType::RegularFile))
+            );
+        }
+
+        // A link's own mode grants everything, and still it is no file.
+        let link = on(FileType::SymbolicLink, 0o777, 1000, 100);
+        for caller in [&owner, &stranger, &root] {
+            let gate = gate(caller, Requires::RegularFile, Want::Io(READ));
+            assert_eq!(
+                gate.judge(&link),
+                Err(Refused::Kind(InvalidInput, FileType::SymbolicLink))
+            );
+        }
+        let dir = on(FileType::Directory, 0o777, 1000, 100);
+        let of_write = gate(&stranger, Requires::RegularFile, Want::Io(WRITE));
+        assert_eq!(
+            of_write.judge(&dir),
+            Err(Refused::Kind(IsADirectory, FileType::Directory))
+        );
+
+        // The export before the permission: a stranger who may not write
+        // is told the export is read-only.
+        let mut of_write = gate(&stranger, Requires::RegularFile, Want::Io(WRITE));
+        of_write.read_only = true;
+        assert_eq!(of_write.judge(&file), Err(Refused::ReadOnly));
+    }
+
+    #[test]
+    fn the_right_kind_still_needs_the_permission() {
+        let owner = who(1000, 100, &[]);
+        let stranger = who(2000, 200, &[]);
+
+        let dir = on(FileType::Directory, 0o700, 1000, 100);
+        let search = Want::Bits(EXEC);
+        assert_eq!(
+            gate(&owner, Requires::Directory, search).judge(&dir),
+            Ok(())
+        );
+        assert_eq!(
+            gate(&stranger, Requires::Directory, search).judge(&dir),
+            Err(Refused::Denied)
+        );
+
+        // The owner override is for I/O only.
+        let file = on(FileType::RegularFile, 0o000, 1000, 100);
+        let of_file = |caller, want| gate(caller, Requires::RegularFile, want).judge(&file);
+        assert_eq!(of_file(&owner, Want::Io(WRITE)), Ok(()));
+        assert_eq!(of_file(&owner, Want::Bits(WRITE)), Err(Refused::Denied));
+        assert_eq!(of_file(&stranger, Want::Io(WRITE)), Err(Refused::Denied));
+
+        // Nothing asked: whoever asks.
+        let nobody = Gate::without_permission(Requires::RegularFile, false);
+        assert_eq!(nobody.judge(&file), Ok(()));
+    }
+
+    /// READ: read permission, the owner override, or execute permission.
+    #[test]
+    fn a_file_that_may_be_executed_may_be_read() {
+        let owner = who(1000, 100, &[]);
+        let stranger = who(2000, 200, &[]);
+        let root = who(0, 0, &[]);
+        let read = |caller: &Identity, mode: u32| {
+            let file = on(FileType::RegularFile, mode, 1000, 100);
+            gate(caller, Requires::RegularFile, Want::Read).judge(&file)
+        };
+        assert_eq!(read(&stranger, 0o711), Ok(()));
+        assert_eq!(read(&stranger, 0o644), Ok(()));
+        assert_eq!(read(&stranger, 0o700), Err(Refused::Denied));
+        assert_eq!(read(&owner, 0o000), Ok(()));
+        assert_eq!(read(&root, 0o000), Ok(()));
+        assert_eq!(read(&stranger, 0o000), Err(Refused::Denied));
+        let dir = on(FileType::Directory, 0o755, 1000, 100);
+        let of_read = gate(&owner, Requires::RegularFile, Want::Read);
+        assert_eq!(
+            of_read.judge(&dir),
+            Err(Refused::Kind(IsADirectory, FileType::Directory))
+        );
+    }
+
+    #[test]
+    fn access_bits_follow_mode_and_type() {
+        let all = ACCESS_READ
+            | ACCESS_LOOKUP
+            | ACCESS_MODIFY
+            | ACCESS_EXTEND
+            | ACCESS_DELETE
+            | ACCESS_EXECUTE;
+
+        let dir = on(FileType::Directory, 0o750, 1000, 100);
+        assert_eq!(
+            granted(&dir, &who(1000, 100, &[]), all, false),
+            ACCESS_READ | ACCESS_LOOKUP | ACCESS_MODIFY | ACCESS_EXTEND | ACCESS_DELETE
+        );
+        assert_eq!(
+            granted(&dir, &who(2000, 100, &[]), all, false),
+            ACCESS_READ | ACCESS_LOOKUP
+        );
+        assert_eq!(granted(&dir, &who(2000, 1, &[]), all, false), 0);
+
+        let file = on(FileType::RegularFile, 0o755, 1000, 100);
+        assert_eq!(
+            granted(&file, &who(2000, 1, &[]), all, false),
+            ACCESS_READ | ACCESS_EXECUTE
+        );
+        // Read-only export withholds every write-class bit, even for the owner.
+        assert_eq!(
+            granted(&file, &who(1000, 100, &[]), all, true),
+            ACCESS_READ | ACCESS_EXECUTE
+        );
+    }
+
+    /// ACCESS grants no bit it was not asked: asked one, it answers that
+    /// one, where the caller holds it, and nothing else; asked none,
+    /// nothing.
+    #[test]
+    fn access_grants_no_more_than_it_is_asked() {
+        let root = who(0, 0, &[]);
+        let bits = [
+            ACCESS_READ,
+            ACCESS_LOOKUP,
+            ACCESS_MODIFY,
+            ACCESS_EXTEND,
+            ACCESS_DELETE,
+            ACCESS_EXECUTE,
+        ];
+        for ftype in [FileType::Directory, FileType::RegularFile] {
+            let open = on(ftype, 0o777, 1000, 100);
+            let all = granted(&open, &root, 0x3f, false);
+            assert_eq!(all.count_ones(), 5, "{ftype:?}");
+            for bit in bits {
+                let alone = granted(&open, &root, bit, false);
+                assert_eq!(alone, all & bit, "{ftype:?} asked {bit:#x}");
+            }
+            assert_eq!(granted(&open, &root, 0, false), 0, "{ftype:?}");
+        }
+    }
+
+    /// A refusal says what it refused.
+    #[test]
+    fn a_refusal_says_what_it_refused() {
+        let said = [
+            Refused::Kind(NotADirectory, FileType::RegularFile),
+            Refused::ReadOnly,
+            Refused::Denied,
+        ]
+        .map(|refused| refused.to_string());
+        assert_eq!(
+            said,
+            [
+                "Refused an object of another kind: not a directory",
+                "Refused a change of a read-only export",
+                "Refused the caller the permission it asked",
+            ]
+        );
+    }
+
+    /// Up to sixteen groups are held in place, more on the heap: either
+    /// way the same groups in the same order, and equal by them.
+    #[test]
+    fn groups_are_held_in_place_up_to_sixteen() {
+        let sixteen: Vec<u32> = (1..=16).collect();
+        let seventeen: Vec<u32> = (1..=17).collect();
+        assert!(matches!(
+            Groups::of(sixteen.clone()).0,
+            Held::InPlace { .. }
+        ));
+        assert!(matches!(Groups::of(seventeen.clone()).0, Held::Heap(_)));
+        assert_eq!(Groups::of(sixteen.clone()).as_slice(), sixteen.as_slice());
+        assert_eq!(
+            Groups::of(seventeen.clone()).as_slice(),
+            seventeen.as_slice()
+        );
+        assert_eq!(Groups::of([]).as_slice(), &[] as &[u32]);
+        assert_eq!(Groups::of([]), Groups::NONE);
+        assert_ne!(Groups::of([1, 2]), Groups::of([2, 1]));
+        let caller = Identity::new(1, 1, seventeen);
+        assert!(caller.in_group(17) && caller.in_group(1) && !caller.in_group(18));
+    }
+}

@@ -41,7 +41,7 @@ pub async fn handle_read(
     );
 
     // A regular file, and read permission on it, with the owner override
-    // of RFC 1813 §4.4, or execute permission (`perm::permit_read`).
+    // of RFC 1813 §4.4, or execute permission (`fsal::access::Want::Read`).
     if let Err(status) = super::access_check::require_read(filesystem, &args.file.0, cred).await {
         debug!("READ denied: {:?}", status);
         let res_data = NfsMessage::create_read_error_response(status)?;

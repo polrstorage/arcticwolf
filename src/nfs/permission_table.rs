@@ -9,10 +9,11 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::fsal::access::{self, EXEC, Gate, Identity, READ, Subject, WRITE, Want};
     use crate::fsal::{FileAttributes, FileTime, FileType, Fsid, Requires};
     use crate::protocol::v3::nfs::nfsstat3;
 
-    use super::super::perm::{self, Identity};
+    use super::super::error::refused_status;
 
     /// The object's owner and group in every row.
     const OWNER: (u32, u32) = (1000, 100);
@@ -43,11 +44,7 @@ mod tests {
     /// object's group by its gid, one in it by a supplementary group, and
     /// one in neither.
     fn callers() -> [(&'static str, Identity); 5] {
-        let who = |uid, gid, gids: &[u32]| Identity {
-            uid,
-            gid,
-            gids: gids.to_vec(),
-        };
+        let who = |uid, gid, gids: &[u32]| Identity::new(uid, gid, gids.iter().copied());
         [
             ("root", who(0, 0, &[])),
             ("owner", who(1000, 100, &[])),
@@ -91,32 +88,45 @@ mod tests {
         }
     }
 
+    /// What `who` is answered by the gate of a request that requires
+    /// `kind` and asks `want`, on an export that refuses it as a change or
+    /// not (`read_only`).
+    fn judged(
+        attrs: &FileAttributes,
+        who: &Identity,
+        kind: Requires,
+        read_only: bool,
+        want: Want,
+    ) -> Result<(), nfsstat3> {
+        let gate = Gate {
+            kind,
+            read_only,
+            who: who.clone(),
+            want,
+        };
+        gate.judge(&Subject::from(attrs)).map_err(refused_status)
+    }
+
     /// The gate of a request that requires `kind`, on an export that
     /// refuses it or not (`read_only`), asking write permission: the kind,
     /// then the export, then the permission.
     fn gate(attrs: &FileAttributes, who: &Identity, kind: Requires, read_only: bool) -> char {
-        cell(perm::of_kind(attrs, kind).and_then(|()| {
-            if read_only {
-                Err(nfsstat3::NFS3ERR_ROFS)
-            } else {
-                perm::permit(attrs, who, kind, perm::WRITE)
-            }
-        }))
+        cell(judged(attrs, who, kind, read_only, Want::Bits(WRITE)))
     }
 
     /// What each permission a procedure asks is answered, by `who` on
     /// `attrs`: search, read, write, write and search, read and write with
     /// the owner override, and READ's.
     fn wants(attrs: &FileAttributes, who: &Identity) -> String {
-        let any = Requires::Any;
+        let any = |want| judged(attrs, who, Requires::Any, false, want);
         [
-            perm::permit(attrs, who, any, perm::READ),
-            perm::permit(attrs, who, any, perm::WRITE),
-            perm::permit(attrs, who, any, perm::EXEC),
-            perm::permit(attrs, who, any, perm::WRITE | perm::EXEC),
-            perm::permit_io(attrs, who, any, perm::READ),
-            perm::permit_io(attrs, who, any, perm::WRITE),
-            perm::permit_read(attrs, who),
+            any(Want::Bits(READ)),
+            any(Want::Bits(WRITE)),
+            any(Want::Bits(EXEC)),
+            any(Want::Bits(WRITE | EXEC)),
+            any(Want::Io(READ)),
+            any(Want::Io(WRITE)),
+            judged(attrs, who, Requires::RegularFile, false, Want::Read),
         ]
         .into_iter()
         .map(cell)
@@ -126,11 +136,11 @@ mod tests {
     /// What ACCESS grants `who` on `attrs` of everything it can be asked,
     /// on an export that takes changes and on a read-only one.
     fn granted(attrs: &FileAttributes, who: &Identity) -> String {
-        let all = 0x3f;
+        let (all, on) = (0x3f, Subject::from(attrs));
         format!(
             "{:02x} {:02x}",
-            perm::access_bits(attrs, who, all, false),
-            perm::access_bits(attrs, who, all, true)
+            access::granted(&on, who, all, false),
+            access::granted(&on, who, all, true)
         )
     }
 
