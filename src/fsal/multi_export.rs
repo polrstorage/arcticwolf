@@ -1153,6 +1153,7 @@ impl Filesystem for MultiExportFilesystem {
     ) -> Result<Result<Written>, Stopped> {
         use std::sync::atomic::Ordering::Relaxed;
         let (inner, metrics) = self.inner_for_handle(handle).map_err(Stopped::Failed)?;
+        let gate = self.refusing_on_read_only(handle, gate);
         let answer = inner.write_checked(handle, gate, at).await;
         match &answer {
             Ok(Ok(written)) => {
@@ -1209,6 +1210,7 @@ impl Filesystem for MultiExportFilesystem {
         name: &EntryName,
     ) -> Result<Changed<Durable<()>>, Stopped> {
         let (inner, metrics) = self.inner_for_handle(dir_handle).map_err(Stopped::Failed)?;
+        let gate = self.refusing_on_read_only(dir_handle, gate);
         let answer = inner.remove_checked(dir_handle, gate, name).await;
         count_changed(&metrics, &answer);
         answer
@@ -1221,9 +1223,25 @@ impl Filesystem for MultiExportFilesystem {
         name: &EntryName,
     ) -> Result<Changed<Durable<()>>, Stopped> {
         let (inner, metrics) = self.inner_for_handle(dir_handle).map_err(Stopped::Failed)?;
+        let gate = self.refusing_on_read_only(dir_handle, gate);
         let answer = inner.rmdir_checked(dir_handle, gate, name).await;
         count_changed(&metrics, &answer);
         answer
+    }
+}
+
+impl MultiExportFilesystem {
+    /// `gate`, refusing the change on a read-only export: the router adds
+    /// the read-only flag of the export `handle` names to the gate a
+    /// changing checked call is handed (WRITE, REMOVE, RMDIR), so that a
+    /// front end that forgot to ask [`ExportRegistry::is_read_only`] still
+    /// cannot change a read-only export. Never taken away: a gate that
+    /// already refuses keeps refusing. Not for READ and LOOKUP, which
+    /// change nothing, nor for COMMIT, which a read-only export serves
+    /// (`crate::nfs::dispatcher` says why).
+    fn refusing_on_read_only(&self, handle: &FileHandle, mut gate: Gate) -> Gate {
+        gate.read_only |= self.is_read_only(handle);
+        gate
     }
 }
 
@@ -1425,6 +1443,53 @@ mod tests {
         assert_eq!(sticky_refusal, Some(crate::fsal::Refused::Sticky));
         // The lookup is a request of its own; the refusal no error.
         assert_eq!(delta(counted()), (7, 2));
+    }
+
+    /// The router refuses a change of a read-only export whatever the gate
+    /// it is handed says: a gate that says "writable" is answered
+    /// [`Refused::ReadOnly`](crate::fsal::Refused::ReadOnly) for WRITE,
+    /// REMOVE and RMDIR, and nothing is changed; READ, LOOKUP and COMMIT
+    /// are served.
+    #[tokio::test]
+    async fn a_read_only_export_refuses_a_change_whatever_the_gate_says() {
+        use crate::fsal::{ReadRange, Refused, Requires, WriteAt, any_file};
+        let (router, _data, backup) = build_two_export_router();
+        std::fs::write(backup.path().join("f"), b"content").unwrap();
+        std::fs::create_dir(backup.path().join("d")).unwrap();
+        let root = router.root_handle_for("/backup").unwrap();
+        let file = router.lookup(&root, &checked_lookup("f")).await.unwrap();
+        let writable = || Gate::without_permission(Requires::Directory, false);
+        let read_only = |stopped: &Result<_, Stopped>| {
+            matches!(
+                stopped,
+                Err(Stopped::Refused {
+                    refused: Refused::ReadOnly,
+                    ..
+                })
+            )
+        };
+
+        let at = WriteAt::new(0, b"CO").unwrap();
+        let written = router.write_checked(&file, any_file(), at).await;
+        assert!(read_only(&written.map(|_| ())));
+        let removed = router
+            .remove_checked(&root, writable(), &checked_entry("f"))
+            .await;
+        assert!(read_only(&removed.map(|_| ())));
+        let removed = router
+            .rmdir_checked(&root, writable(), &checked_entry("d"))
+            .await;
+        assert!(read_only(&removed.map(|_| ())));
+        assert_eq!(std::fs::read(backup.path().join("f")).unwrap(), b"content");
+        assert!(backup.path().join("d").exists());
+
+        let read = router.read_checked(&file, any_file(), ReadRange::clamped(0, 4), Vec::new());
+        assert!(read.await.unwrap().is_ok());
+        let name = checked_lookup("f");
+        let looked = router.lookup_checked(&root, writable(), &name);
+        assert!(looked.await.unwrap().done.is_ok());
+        let committed = router.commit_checked(&file, any_file(), 0, 0).await;
+        assert!(committed.unwrap().done.is_ok());
     }
 
     /// A checked call is one request of its export, and an error of it
