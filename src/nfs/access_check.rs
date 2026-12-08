@@ -285,8 +285,7 @@ pub fn caller_for_new(
     dir_handle: &FileHandle,
     cred: &Credentials,
 ) -> Caller {
-    let who = identity_for(backend, dir_handle, cred);
-    Caller::client(who.uid, who.gid, who.groups.as_slice().to_vec())
+    Caller::of(&identity_for(backend, dir_handle, cred))
 }
 
 /// Mode for an object the caller is about to create (CREATE UNCHECKED and
@@ -304,8 +303,9 @@ pub fn caller_for_new(
 /// that wants another mode sends it, or a SETATTR after.
 ///
 /// The set-gid bit is dropped where Linux drops it for the caller
-/// (`perm::mode_for_new`): a group-executable set-gid mode in a set-gid
-/// directory `dir_attrs` describes, from a caller outside its group.
+/// (`crate::fsal::access::mode_for_new`): a group-executable set-gid mode
+/// in a set-gid directory `dir_attrs` describes, from a caller outside
+/// its group.
 pub fn mode_for_new(
     backend: &dyn NfsBackend,
     dir_handle: &FileHandle,
@@ -314,7 +314,7 @@ pub fn mode_for_new(
     sent: &SetAttributes,
 ) -> u32 {
     let who = identity_for(backend, dir_handle, cred);
-    perm::mode_for_new(sent.mode.unwrap_or(0), &who, dir_attrs)
+    crate::fsal::access::mode_for_new(sent.mode.unwrap_or(0), &who, &Subject::from(dir_attrs))
 }
 
 /// Set on `new`, the object a creating procedure (CREATE UNCHECKED and
@@ -353,17 +353,7 @@ pub async fn set_on_new(
 ) -> Result<Durable<FileHandle>, NotSet> {
     let new: &FileHandle = &made;
     let who = identity_for(backend, new, cred);
-    let (uid, gid) = if who.is_superuser() {
-        (sent.uid, sent.gid)
-    } else {
-        (None, None)
-    };
-    let rest = SetAttributes {
-        mode: None,
-        uid,
-        gid,
-        ..sent
-    };
+    let rest = crate::fsal::access::rest_on_new(&who, &sent);
     if rest.is_empty() {
         return Ok(made);
     }

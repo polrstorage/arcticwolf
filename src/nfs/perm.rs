@@ -7,8 +7,9 @@
 //! (`super::access_check`) or in the backend's own trip
 //! (`Filesystem::read_checked` and the rest). What stays here is NFSv3's:
 //! the status an object of another kind is answered ([`of_kind`]),
-//! SETATTR's whole decision, which takes an NFSv3 guard
-//! ([`check_setattr`]), and the set-gid bit a caller may give.
+//! and the statuses SETATTR's decision is answered with
+//! ([`check_setattr`], whose rules, the set-gid bit a caller may give
+//! among them, are the FSAL's too: `access::may_set`).
 //!
 //! This is check-then-act where the gate and the act are two calls: a
 //! concurrent chmod between the check and the backend call is not caught,
@@ -16,8 +17,8 @@
 //! again as the object is made, and by the procedures whose backend call
 //! judges the gate on the object it acts on, in one trip.
 
-use crate::fsal::access::{Identity, Subject, io_allows};
-use crate::fsal::{FileAttributes, FileType, Requires, SetAttributes, SetTime};
+use crate::fsal::access::Identity;
+use crate::fsal::{FileAttributes, FileTime, Requires, SetAttributes};
 use crate::protocol::v3::nfs::{nfsstat3, nfstime3};
 
 use super::error::status_for_kind;
@@ -36,207 +37,33 @@ pub fn of_kind(attrs: &FileAttributes, kind: Requires) -> Result<(), nfsstat3> {
 }
 
 /// Whether `who` may set `wanted` on the object described by `attrs`, and
-/// whether the object is still as the client saw it: the whole decision
-/// of a SETATTR, and what is then to be set (`wanted`, its mode without a
-/// set-gid bit `who` may not give: [`keep_setgid`]). The statuses come in
-/// the order nfsd answers them (`nfsd_setattr` in fs/nfsd/vfs.c:
-/// `fh_verify` with what the request needs, then the guard, then
-/// `notify_change`, whose `setattr_prepare` is fs/attr.c), all of them
-/// before anything is set, where nfsd truncates before `notify_change`
-/// (`handle_setattr` says why). RFC 1813 gives the statuses no
-/// precedence.
-///
-/// NFSv3 only as it stands: it takes an NFSv3 guard and answers
-/// `nfsstat3`. NFSv4 has no guard in SETATTR (a client sends VERIFY
-/// before it in the COMPOUND), and its size change also needs a stateid
-/// that lets it write (RFC 8881 18.30.3); the rules on bits and ownership
-/// carry over.
-///
-/// 1. The kind: a size is set on a regular file, and on nothing else:
-///    `NFS3ERR_ISDIR` for a directory, `NFS3ERR_INVAL` for anything else,
-///    as [`of_kind`] has it. nfsd asks for a regular file when, and only
-///    when, a size is set.
-/// 2. Write permission, with the owner override of WRITE
-///    ([`io_allows`](crate::fsal::access::io_allows)),
-///    or `NFS3ERR_ACCES`: for a size (`truncate(2)` needs it), and for
-///    times set to the server's time when none is set to the client's.
-///    nfsd asks `NFSD_MAY_WRITE | NFSD_MAY_OWNER_OVERRIDE` for both; the
-///    second is the rule of `utimes(2)` with no times, which is how a
-///    client's `touch` arrives (fs/attr.c `may_setattr`, `ATTR_TOUCH`: "we
-///    need to check for write permission"). So `touch` of a file anyone
-///    may write works for anyone, and a squashed root is anyone.
-/// 3. The guard, when the request has one: the object's ctime has to be
-///    `guard`, or nothing is set and the answer is `NFS3ERR_NOT_SYNC` (RFC
-///    1813 3.3.2). Compared as nfsd compares it: the seconds as 32 bits,
-///    and the nanoseconds.
-///    Then a size larger than a file can be: `NFS3ERR_FBIG`.
-/// 4. Ownership, or `NFS3ERR_PERM`, which is what `notify_change` answers
-///    (EPERM) and nfsd passes on; the superuser, as the export's squash
-///    leaves it, may do all of it (nfsd keeps `CAP_FOWNER` and
-///    `CAP_CHOWN` for uid 0 alone, fs/nfsd/auth.c):
-///    - a mode, a uid or a gid takes the owner (`setattr_prepare`);
-///    - a uid that changes takes the superuser (`chown_ok`,
-///      `_POSIX_CHOWN_RESTRICTED`);
-///    - a gid that changes takes a group the owner is in (`chgrp_ok`);
-///    - a time set to the client's takes the owner: "Check for setting
-///      the inode time" (`ATTR_TIMES_SET`), and nfsd leaves
-///      `NFSD_MAY_WRITE` out then so that the answer is EPERM, not EACCES.
+/// whether the object is still as the client saw it (`guard`, the ctime
+/// of NFSv3's `sattrguard3`): the whole decision of a SETATTR, and what is
+/// then to be set. The rules, and the order they are asked in, are the
+/// FSAL's ([`may_set`](crate::fsal::access::may_set)); a refusal is
+/// answered with its NFSv3 status
+/// ([`refused_status`](super::error::refused_status)): a size on what is no
+/// regular file `NFS3ERR_ISDIR` or `NFS3ERR_INVAL` ([`of_kind`]), no write
+/// permission `NFS3ERR_ACCES`, a guard that does not match
+/// `NFS3ERR_NOT_SYNC` (RFC 1813 3.3.2), a size past the largest file
+/// `NFS3ERR_FBIG`, a change only the owner may make `NFS3ERR_PERM`.
 pub fn check_setattr(
     attrs: &FileAttributes,
     who: &Identity,
     wanted: &SetAttributes,
     guard: Option<&nfstime3>,
 ) -> Result<SetAttributes, nfsstat3> {
-    let SetAttributes {
-        mode,
-        uid,
-        gid,
-        size,
-        atime,
-        mtime,
-    } = *wanted;
-    if size.is_some() {
-        of_kind(attrs, Requires::RegularFile)?;
-    }
-    let client_time = atime.is_client_time() || mtime.is_client_time();
-    let server_time = atime == SetTime::ServerTime || mtime == SetTime::ServerTime;
-    let needs_write = size.is_some() || (server_time && !client_time);
-    if needs_write && !io_allows(&Subject::from(attrs), who, WRITE) {
-        return Err(nfsstat3::NFS3ERR_ACCES);
-    }
-    if let Some(guard) = guard
-        && (guard.seconds != attrs.ctime.seconds as u32 || guard.nseconds != attrs.ctime.nseconds)
-    {
-        return Err(nfsstat3::NFS3ERR_NOT_SYNC);
-    }
-    // A size `off_t` cannot hold, which nfsd asks right after the guard
-    // ("if (iap->ia_size < 0) return -EFBIG", the first thing
-    // `__nfsd_setattr` does): `limits::MAX_FILE_SIZE`, i64::MAX, the
-    // largest file size, which FSINFO advertises and WRITE enforces.
-    if size.is_some_and(|size| size > crate::limits::MAX_FILE_SIZE) {
-        return Err(nfsstat3::NFS3ERR_FBIG);
-    }
-    let set = SetAttributes {
-        mode: mode_to_set(attrs, who, wanted),
-        ..*wanted
-    };
-    if who.is_superuser() {
-        return Ok(set);
-    }
-    let owner = attrs.uid == who.uid;
-    if (mode.is_some() || uid.is_some() || gid.is_some() || client_time) && !owner {
-        return Err(nfsstat3::NFS3ERR_PERM);
-    }
-    if let Some(uid) = uid
-        && uid != attrs.uid
-    {
-        return Err(nfsstat3::NFS3ERR_PERM);
-    }
-    if let Some(gid) = gid
-        && gid != attrs.gid
-        && !who.in_group(gid)
-    {
-        return Err(nfsstat3::NFS3ERR_PERM);
-    }
-    Ok(set)
-}
-
-// The set-gid bit a caller may give
-//
-// Linux gives an object the set-gid bit of a mode only from a caller in
-// the group the object has, or with CAP_FSETID; from anyone else it drops
-// the bit and sets the rest of the mode. "In the group" is the caller's
-// fsgid or one of its supplementary groups (`in_group_or_capable`,
-// fs/inode.c; `in_group_p`, kernel/groups.c). Two places ask:
-//
-// - a change of mode, of any object, directories included: "Also check
-//   the setgid bit!" (`setattr_prepare`, fs/attr.c), against the group
-//   the same request gives the object, or the one it has;
-// - a new object that is not a directory, made group-executable and
-//   set-gid in a set-gid directory, whose group it takes:
-//   `mode_strip_sgid` (fs/inode.c, through `vfs_prepare_mode` in
-//   fs/namei.c for `vfs_create` and `vfs_mknod`). In any other directory
-//   the new object takes the caller's own group, so the caller is in it.
-//   A new directory never takes the set-gid bit it is asked for:
-//   `vfs_mkdir` masks it off and `inode_init_owner` gives it the parent's.
-//
-// nfsd has both from the kernel: it acts as the caller, its fsgid and
-// supplementary groups the credential's, and with CAP_FSETID dropped for
-// anyone but uid 0 (`nfsd_setuser`, fs/nfsd/auth.c). This server changes
-// a mode as root, which the kernel lets keep the bit, so the rule is
-// asked here, of the caller as the export's squash leaves it: the
-// superuser keeps the bit, as nfsd's uid 0 does with its CAP_FSETID. A
-// new object it makes as the caller (`crate::fsal::Caller`), so there the
-// kernel applies the second rule itself; `mode_for_new` asks it as well,
-// to the same answer, and is kept until the first is the kernel's too.
-
-/// The set-gid bit of `mode`.
-const SETGID: u32 = 0o2000;
-
-/// Whether `who` may give an object of group `gid` the set-gid bit.
-fn may_set_gid(who: &Identity, gid: u32) -> bool {
-    who.is_superuser() || who.in_group(gid)
-}
-
-/// `mode`, as `who` may set it on an object whose group is to be `gid`:
-/// without the set-gid bit when `who` is outside that group.
-fn keep_setgid(mode: u32, who: &Identity, gid: u32) -> u32 {
-    if may_set_gid(who, gid) {
-        mode
-    } else {
-        mode & !SETGID
-    }
-}
-
-/// The mode a SETATTR of `wanted` by `who` sets on the object `attrs`
-/// describes, the set-gid bit as Linux leaves it:
-///
-/// - with a mode in the request, the bit is dropped from it when `who` is
-///   outside the group the object is to have (`setattr_prepare`);
-/// - with an owner or a group and no mode, on anything but a directory,
-///   the bit the object has is dropped when `who` is outside the group
-///   the object has now: `nfsd_sanitize_attrs` asks for
-///   `setattr_should_drop_sgid` (fs/attr.c), which drops it from a
-///   group-executable object always, and from any other one for a caller
-///   neither in its group nor with CAP_FSETID; `notify_change` then takes
-///   it away (`ATTR_KILL_SGID`). The daemon's own chown, as root, drops it
-///   from a group-executable object and keeps it on the rest, so for
-///   those this sets the mode the object has, less the bit, before the
-///   chown. The set-uid bit the chown drops itself (`ATTR_KILL_SUID`,
-///   `chown_common` in fs/open.c, for nfsd and for the daemon alike).
-fn mode_to_set(attrs: &FileAttributes, who: &Identity, wanted: &SetAttributes) -> Option<u32> {
-    match wanted.mode {
-        Some(mode) => Some(keep_setgid(mode, who, wanted.gid.unwrap_or(attrs.gid))),
-        // A mode only when the bit is to go: an object without it, or a
-        // caller who may keep it, gives back the mode the object has.
-        None if (wanted.uid.is_some() || wanted.gid.is_some())
-            && attrs.ftype != FileType::Directory =>
-        {
-            Some(keep_setgid(attrs.mode, who, attrs.gid)).filter(|mode| *mode != attrs.mode)
-        }
-        None => None,
-    }
-}
-
-/// The mode `who` makes an object with, when it asks for `mode` in the
-/// directory described by `dir`: without the set-gid bit when the mode is
-/// group-executable and set-gid, the directory set-gid (so the object
-/// takes its group), and `who` outside that group (`mode_strip_sgid`).
-/// For a directory the kernel drops the bit itself, whatever this gives.
-pub fn mode_for_new(mode: u32, who: &Identity, dir: &FileAttributes) -> u32 {
-    // `S_ISGID | S_IXGRP`.
-    const SETGID_EXECUTABLE: u32 = 0o2010;
-    if mode & SETGID_EXECUTABLE == SETGID_EXECUTABLE && dir.mode & SETGID != 0 {
-        keep_setgid(mode, who, dir.gid)
-    } else {
-        mode
-    }
+    let guard = guard.map(|guard| FileTime {
+        seconds: i64::from(guard.seconds),
+        nseconds: guard.nseconds,
+    });
+    crate::fsal::access::may_set(attrs, who, wanted, guard).map_err(super::error::refused_status)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fsal::FileTime;
+    use crate::fsal::{FileType, SetTime};
 
     fn attrs(ftype: FileType, mode: u32, uid: u32, gid: u32) -> FileAttributes {
         let t = FileTime {
@@ -262,6 +89,12 @@ mod tests {
 
     fn who(uid: u32, gid: u32, gids: &[u32]) -> Identity {
         Identity::new(uid, gid, gids.iter().copied())
+    }
+
+    /// The mode `who` makes an object with in the directory `dir`
+    /// describes (`access::mode_for_new`).
+    fn mode_for_new(mode: u32, who: &Identity, dir: &FileAttributes) -> u32 {
+        crate::fsal::access::mode_for_new(mode, who, &crate::fsal::Subject::from(dir))
     }
 
     /// A size up to `limits::MAX_FILE_SIZE` passes; one past it is FBIG.

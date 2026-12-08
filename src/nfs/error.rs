@@ -190,13 +190,18 @@ pub(crate) fn creating_error_status(e: &anyhow::Error) -> Option<nfsstat3> {
 /// a read-only export refuses NFS3ERR_ROFS, a caller without the
 /// permission NFS3ERR_ACCES; and the sticky rule's NFS3ERR_PERM, what
 /// `unlink(2)` answers (EPERM), which RFC 1813 does not list for REMOVE
-/// or RMDIR.
+/// or RMDIR. Of a change of attributes (`crate::fsal::access::may_set`):
+/// a change only the owner may make NFS3ERR_PERM, a size too large
+/// NFS3ERR_FBIG, an object changed since the guard's ctime
+/// NFS3ERR_NOT_SYNC (RFC 1813 3.3.2).
 pub(crate) fn refused_status(refused: crate::fsal::Refused) -> nfsstat3 {
     match refused {
         crate::fsal::Refused::Kind(kind, _) => status_for_kind(kind),
         crate::fsal::Refused::ReadOnly => nfsstat3::NFS3ERR_ROFS,
         crate::fsal::Refused::Denied => nfsstat3::NFS3ERR_ACCES,
-        crate::fsal::Refused::Sticky => nfsstat3::NFS3ERR_PERM,
+        crate::fsal::Refused::Sticky | crate::fsal::Refused::NotOwner => nfsstat3::NFS3ERR_PERM,
+        crate::fsal::Refused::TooLarge => nfsstat3::NFS3ERR_FBIG,
+        crate::fsal::Refused::ChangedSince => nfsstat3::NFS3ERR_NOT_SYNC,
     }
 }
 
