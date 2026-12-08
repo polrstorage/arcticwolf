@@ -352,6 +352,18 @@ impl Caller {
         Self(Who::Client { uid, gid, groups })
     }
 
+    /// The client `who` is: who an object the caller makes is made as,
+    /// the caller as the export's squash leaves it, with its
+    /// supplementary groups, the way nfsd makes it under the credentials
+    /// `fh_verify` put on its thread (fs/nfsd/auth.c, `nfsd_setuser`). The
+    /// object is then the caller's from the moment it exists, and what
+    /// the filesystem decides for a new object it decides for the caller:
+    /// the group of a set-gid directory, its set-gid bit for a directory
+    /// made in it, quota.
+    pub fn of(who: &Identity) -> Self {
+        Self::client(who.uid, who.gid, who.groups.as_slice().to_vec())
+    }
+
     /// For tests: the daemon itself, for an object whose owner the test
     /// does not look at, made with no change of identity. Not in a build
     /// that ships: there every object is made as the caller that asked

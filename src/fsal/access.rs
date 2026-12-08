@@ -37,7 +37,7 @@
 // server makes its calls as itself but for the creating ones
 // (`crate::fsal::Caller`), so the kernel does not ask them.
 
-use super::{FileAttributes, FileType, Requires};
+use super::{FileAttributes, FileTime, FileType, Requires, SetAttributes, SetTime};
 
 /// Permission bits in the low octal digit, as `access(2)` uses them.
 pub const READ: u32 = 0o4;
@@ -253,6 +253,19 @@ pub enum Refused {
     /// NFS3ERR_PERM, NFSv4's NFS4ERR_PERM, as nfsd answers both from
     /// `may_delete` (fs/namei.c).
     Sticky,
+    /// A change of the mode, the owner, the group or a time to the
+    /// client's, which only the object's owner (a group change: an owner
+    /// in that group; an owner change: the superuser) may make
+    /// ([`may_set`]): what `notify_change` answers, EPERM (fs/attr.c
+    /// `setattr_prepare`), NFSv3's NFS3ERR_PERM.
+    NotOwner,
+    /// A size larger than a file can be ([`may_set`]): EFBIG, NFSv3's
+    /// NFS3ERR_FBIG.
+    TooLarge,
+    /// The object has changed since the caller looked: its ctime is not
+    /// the one the caller gave with the change ([`may_set`]'s guard,
+    /// NFSv3's `sattrguard3`, answered NFS3ERR_NOT_SYNC).
+    ChangedSince,
 }
 
 impl std::fmt::Display for Refused {
@@ -263,6 +276,11 @@ impl std::fmt::Display for Refused {
             Refused::Denied => f.write_str("Refused the caller the permission it asked"),
             Refused::Sticky => {
                 f.write_str("Refused to take away another's entry of a sticky directory")
+            }
+            Refused::NotOwner => f.write_str("Refused a change only the object's owner may make"),
+            Refused::TooLarge => f.write_str("Refused a size larger than a file can be"),
+            Refused::ChangedSince => {
+                f.write_str("Refused a change of an object changed since the caller looked")
             }
         }
     }
@@ -336,6 +354,230 @@ pub fn may_unname(dir: &Subject, entry_owner: u32, who: &Identity) -> Result<(),
         Err(Refused::Sticky)
     } else {
         Ok(())
+    }
+}
+
+/// Whether `who` may set `wanted` on the object `attrs` describes, and
+/// whether the object is still as the caller saw it: the whole decision
+/// of a change of attributes (NFSv3's SETATTR, and the rest of what a
+/// creating procedure was sent, [`rest_on_new`]), and what is then to be
+/// set (`wanted`, its mode without a set-gid bit `who` may not give:
+/// [`keep_setgid`]). The refusals come in the order nfsd answers them
+/// (`nfsd_setattr` in fs/nfsd/vfs.c: `fh_verify` with what the request
+/// needs, then the guard, then `notify_change`, whose `setattr_prepare`
+/// is fs/attr.c), all of them before anything is set. RFC 1813 gives the
+/// statuses no precedence.
+///
+/// `guard` is the ctime the caller expects the object to have, the
+/// seconds compared as 32 bits as nfsd compares NFSv3's `sattrguard3`;
+/// `None` for a change that has none (NFSv4 has no guard in SETATTR: a
+/// client sends VERIFY before it in the COMPOUND; its size change also
+/// needs a stateid that lets it write, RFC 8881 18.30.3, which is not
+/// asked here).
+///
+/// 1. The kind: a size is set on a regular file, and on nothing else
+///    ([`Refused::Kind`] of [`Requires::RegularFile`]). nfsd asks for a
+///    regular file when, and only when, a size is set.
+/// 2. Write permission, with the owner override of WRITE ([`io_allows`]),
+///    or [`Refused::Denied`]: for a size (`truncate(2)` needs it), and for
+///    times set to the server's time when none is set to the client's.
+///    nfsd asks `NFSD_MAY_WRITE | NFSD_MAY_OWNER_OVERRIDE` for both; the
+///    second is the rule of `utimes(2)` with no times, which is how a
+///    client's `touch` arrives (fs/attr.c `may_setattr`, `ATTR_TOUCH`: "we
+///    need to check for write permission"). So `touch` of a file anyone
+///    may write works for anyone, and a squashed root is anyone.
+/// 3. The guard, when there is one: the object's ctime has to be `guard`,
+///    or nothing is set ([`Refused::ChangedSince`]; RFC 1813 3.3.2). Then
+///    a size larger than a file can be, `limits::MAX_FILE_SIZE`
+///    ([`Refused::TooLarge`]): "if (iap->ia_size < 0) return -EFBIG", the
+///    first thing `__nfsd_setattr` does.
+/// 4. Ownership, or [`Refused::NotOwner`], which is what `notify_change`
+///    answers (EPERM) and nfsd passes on; the superuser, as the export's
+///    squash leaves it, may do all of it (nfsd keeps `CAP_FOWNER` and
+///    `CAP_CHOWN` for uid 0 alone, fs/nfsd/auth.c):
+///    - a mode, a uid or a gid takes the owner (`setattr_prepare`);
+///    - a uid that changes takes the superuser (`chown_ok`,
+///      `_POSIX_CHOWN_RESTRICTED`);
+///    - a gid that changes takes a group the owner is in (`chgrp_ok`);
+///    - a time set to the client's takes the owner: "Check for setting
+///      the inode time" (`ATTR_TIMES_SET`), and nfsd leaves
+///      `NFSD_MAY_WRITE` out then so that the answer is EPERM, not EACCES.
+pub fn may_set(
+    attrs: &FileAttributes,
+    who: &Identity,
+    wanted: &SetAttributes,
+    guard: Option<FileTime>,
+) -> Result<SetAttributes, Refused> {
+    let SetAttributes {
+        mode,
+        uid,
+        gid,
+        size,
+        atime,
+        mtime,
+    } = *wanted;
+    if size.is_some() {
+        Requires::RegularFile
+            .check(attrs.ftype)
+            .map_err(|kind| Refused::Kind(kind, attrs.ftype))?;
+    }
+    let client_time = atime.is_client_time() || mtime.is_client_time();
+    let server_time = atime == SetTime::ServerTime || mtime == SetTime::ServerTime;
+    let needs_write = size.is_some() || (server_time && !client_time);
+    if needs_write && !io_allows(&Subject::from(attrs), who, WRITE) {
+        return Err(Refused::Denied);
+    }
+    if let Some(guard) = guard
+        && (guard.seconds as u32 != attrs.ctime.seconds as u32
+            || guard.nseconds != attrs.ctime.nseconds)
+    {
+        return Err(Refused::ChangedSince);
+    }
+    if size.is_some_and(|size| size > crate::limits::MAX_FILE_SIZE) {
+        return Err(Refused::TooLarge);
+    }
+    let set = SetAttributes {
+        mode: mode_to_set(attrs, who, wanted),
+        ..*wanted
+    };
+    if who.is_superuser() {
+        return Ok(set);
+    }
+    let owner = attrs.uid == who.uid;
+    if (mode.is_some() || uid.is_some() || gid.is_some() || client_time) && !owner {
+        return Err(Refused::NotOwner);
+    }
+    if let Some(uid) = uid
+        && uid != attrs.uid
+    {
+        return Err(Refused::NotOwner);
+    }
+    if let Some(gid) = gid
+        && gid != attrs.gid
+        && !who.in_group(gid)
+    {
+        return Err(Refused::NotOwner);
+    }
+    Ok(set)
+}
+
+/// What of the attributes `sent` with a creating procedure (CREATE
+/// UNCHECKED and GUARDED, MKDIR, SYMLINK, MKNOD) is set on the object it
+/// has just made for `who`, as nfsd sets it (`nfsd_create_setattr`,
+/// fs/nfsd/vfs.c), judged then by [`may_set`] with no guard:
+///
+/// - not the mode, which the object was made with ("Mode has already
+///   been set by file creation");
+/// - a uid or gid only when `who` is the superuser ("Setting uid/gid
+///   works only for root"); anyone else's new object is theirs, with the
+///   group it was made with;
+/// - the size and the times as they were sent.
+///
+/// What each procedure drops before (MKDIR any size, CREATE a size of 0,
+/// which a new file has) is its own. Empty: nothing to set.
+pub fn rest_on_new(who: &Identity, sent: &SetAttributes) -> SetAttributes {
+    let (uid, gid) = if who.is_superuser() {
+        (sent.uid, sent.gid)
+    } else {
+        (None, None)
+    };
+    SetAttributes {
+        mode: None,
+        uid,
+        gid,
+        ..*sent
+    }
+}
+
+// The set-gid bit a caller may give
+//
+// Linux gives an object the set-gid bit of a mode only from a caller in
+// the group the object has, or with CAP_FSETID; from anyone else it drops
+// the bit and sets the rest of the mode. "In the group" is the caller's
+// fsgid or one of its supplementary groups (`in_group_or_capable`,
+// fs/inode.c; `in_group_p`, kernel/groups.c). Two places ask:
+//
+// - a change of mode, of any object, directories included: "Also check
+//   the setgid bit!" (`setattr_prepare`, fs/attr.c), against the group
+//   the same request gives the object, or the one it has;
+// - a new object that is not a directory, made group-executable and
+//   set-gid in a set-gid directory, whose group it takes:
+//   `mode_strip_sgid` (fs/inode.c, through `vfs_prepare_mode` in
+//   fs/namei.c for `vfs_create` and `vfs_mknod`). In any other directory
+//   the new object takes the caller's own group, so the caller is in it.
+//   A new directory never takes the set-gid bit it is asked for:
+//   `vfs_mkdir` masks it off and `inode_init_owner` gives it the parent's.
+//
+// nfsd has both from the kernel: it acts as the caller, its fsgid and
+// supplementary groups the credential's, and with CAP_FSETID dropped for
+// anyone but uid 0 (`nfsd_setuser`, fs/nfsd/auth.c). This server changes
+// a mode as root, which the kernel lets keep the bit, so the rule is
+// asked here, of the caller as the export's squash leaves it: the
+// superuser keeps the bit, as nfsd's uid 0 does with its CAP_FSETID. A
+// new object it makes as the caller (`crate::fsal::Caller`), so there the
+// kernel applies the second rule itself; `mode_for_new` asks it as well,
+// to the same answer, and is kept until the first is the kernel's too.
+
+/// The set-gid bit of `mode`.
+const SETGID: u32 = 0o2000;
+
+/// Whether `who` may give an object of group `gid` the set-gid bit.
+fn may_set_gid(who: &Identity, gid: u32) -> bool {
+    who.is_superuser() || who.in_group(gid)
+}
+
+/// `mode`, as `who` may set it on an object whose group is to be `gid`:
+/// without the set-gid bit when `who` is outside that group.
+fn keep_setgid(mode: u32, who: &Identity, gid: u32) -> u32 {
+    if may_set_gid(who, gid) {
+        mode
+    } else {
+        mode & !SETGID
+    }
+}
+
+/// The mode a change of `wanted` by `who` sets on the object `attrs`
+/// describes, the set-gid bit as Linux leaves it:
+///
+/// - with a mode in the request, the bit is dropped from it when `who` is
+///   outside the group the object is to have (`setattr_prepare`);
+/// - with an owner or a group and no mode, on anything but a directory,
+///   the bit the object has is dropped when `who` is outside the group
+///   the object has now: `nfsd_sanitize_attrs` asks for
+///   `setattr_should_drop_sgid` (fs/attr.c), which drops it from a
+///   group-executable object always, and from any other one for a caller
+///   neither in its group nor with CAP_FSETID; `notify_change` then takes
+///   it away (`ATTR_KILL_SGID`). The daemon's own chown, as root, drops it
+///   from a group-executable object and keeps it on the rest, so for
+///   those this sets the mode the object has, less the bit, before the
+///   chown. The set-uid bit the chown drops itself (`ATTR_KILL_SUID`,
+///   `chown_common` in fs/open.c, for nfsd and for the daemon alike).
+fn mode_to_set(attrs: &FileAttributes, who: &Identity, wanted: &SetAttributes) -> Option<u32> {
+    match wanted.mode {
+        Some(mode) => Some(keep_setgid(mode, who, wanted.gid.unwrap_or(attrs.gid))),
+        // A mode only when the bit is to go: an object without it, or a
+        // caller who may keep it, gives back the mode the object has.
+        None if (wanted.uid.is_some() || wanted.gid.is_some())
+            && attrs.ftype != FileType::Directory =>
+        {
+            Some(keep_setgid(attrs.mode, who, attrs.gid)).filter(|mode| *mode != attrs.mode)
+        }
+        None => None,
+    }
+}
+
+/// The mode `who` makes an object with, when it asks for `mode` in the
+/// directory `dir` describes: without the set-gid bit when the mode is
+/// group-executable and set-gid, the directory set-gid (so the object
+/// takes its group), and `who` outside that group (`mode_strip_sgid`).
+/// For a directory the kernel drops the bit itself, whatever this gives.
+pub fn mode_for_new(mode: u32, who: &Identity, dir: &Subject) -> u32 {
+    // `S_ISGID | S_IXGRP`.
+    const SETGID_EXECUTABLE: u32 = 0o2010;
+    if mode & SETGID_EXECUTABLE == SETGID_EXECUTABLE && dir.mode & SETGID != 0 {
+        keep_setgid(mode, who, dir.gid)
+    } else {
+        mode
     }
 }
 
@@ -602,6 +844,9 @@ mod tests {
             Refused::ReadOnly,
             Refused::Denied,
             Refused::Sticky,
+            Refused::NotOwner,
+            Refused::TooLarge,
+            Refused::ChangedSince,
         ]
         .map(|refused| refused.to_string());
         assert_eq!(
@@ -611,6 +856,9 @@ mod tests {
                 "Refused a change of a read-only export",
                 "Refused the caller the permission it asked",
                 "Refused to take away another's entry of a sticky directory",
+                "Refused a change only the object's owner may make",
+                "Refused a size larger than a file can be",
+                "Refused a change of an object changed since the caller looked",
             ]
         );
     }
