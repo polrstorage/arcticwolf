@@ -655,10 +655,75 @@ pub(super) fn never_on_a_worker() {
     );
 }
 
+thread_local! {
+    /// How many sections this thread holds: 0 or 1
+    /// (`local::handles::sections`, which takes no second one).
+    static SECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many sections this thread holds (`local::handles::sections`).
+pub(crate) fn sections_held() -> usize {
+    SECTIONS.get()
+}
+
+/// This thread has taken a section.
+pub(crate) fn section_taken() {
+    SECTIONS.set(SECTIONS.get().saturating_add(1));
+}
+
+/// This thread has given a section up.
+pub(crate) fn section_left() {
+    SECTIONS.set(SECTIONS.get().saturating_sub(1));
+}
+
+/// Refused: a sync, a confirmation of one or a wait for one, by a thread
+/// that holds a section (`local::handles::sections`). The section's
+/// stripes would be held for as long as the device takes, and every
+/// change of the object would wait for it; and the changes of one
+/// directory would no longer share a journal commit. Asked beside
+/// [`never_on_a_worker`], at every sync: [`fsync`], [`syncfs`],
+/// [`Canary::confirm`], and the wait for a kept file's turn to sync
+/// (`local::handles::open_files`).
+pub(crate) fn outside_sections() -> io::Result<()> {
+    if SECTIONS.get() == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other("a sync was asked for inside a section"))
+    }
+}
+
+/// For tests: what to do at the start of every sync, in [`fsync`] and
+/// [`syncfs`], on the thread that makes it. For a test that runs alone in
+/// its process (every sync of the process meets it).
+#[cfg(test)]
+pub(crate) mod at_each_sync {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// From now on, do `hook` at the start of every sync; `None`,
+    /// nothing.
+    pub(crate) fn set(hook: Option<Hook>) {
+        *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    pub(super) fn now() {
+        let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// `fsync(2)` of `file` ([`Canary::fsync`]).
 fn fsync(file: &fs::File) -> io::Result<Answered> {
     #[cfg(test)]
     never_on_a_worker();
+    outside_sections()?;
+    #[cfg(test)]
+    at_each_sync::now();
     #[cfg(test)]
     record::refuse(file)?;
     file.sync_all()?;
@@ -671,6 +736,9 @@ fn fsync(file: &fs::File) -> io::Result<Answered> {
 fn syncfs(file: &fs::File) -> io::Result<Answered> {
     #[cfg(test)]
     never_on_a_worker();
+    outside_sections()?;
+    #[cfg(test)]
+    at_each_sync::now();
     #[cfg(test)]
     record::refuse(file)?;
     rustix::fs::syncfs(file)?;
@@ -896,6 +964,7 @@ impl Canary {
     /// after it.
     pub(super) fn confirm(&self, answered: Answered) -> io::Result<Synced> {
         let Answered(()) = answered;
+        outside_sections()?;
         let mut held = self.held();
         let changed = match held.as_ref() {
             Some(file) => resize(file),
@@ -1186,6 +1255,39 @@ mod tests {
     /// A verifier of a test's own.
     fn verifier() -> Arc<WriteVerifier> {
         Arc::new(WriteVerifier::starting_at(7))
+    }
+
+    /// No sync is made by a thread that holds a section
+    /// (`local::handles::sections`): an fsync and a syncfs are refused,
+    /// and made once it is given up.
+    #[test]
+    fn no_sync_is_made_inside_a_section() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = fs::File::create(dir.path().join("f")).unwrap();
+        assert!(super::outside_sections().is_ok());
+        super::section_taken();
+        let inside = (super::fsync(&file).is_err(), super::syncfs(&file).is_err());
+        let said = super::outside_sections().map_err(|error| error.to_string());
+        super::section_left();
+        assert_eq!(inside, (true, true));
+        assert_eq!(
+            said,
+            Err("a sync was asked for inside a section".to_string())
+        );
+        assert!(super::fsync(&file).is_ok() && super::syncfs(&file).is_ok());
+
+        // Nor confirmed: a sync that answered outside is refused its
+        // confirmation inside.
+        let root = fs::File::open(dir.path()).unwrap();
+        let canary = Canary::in_dir(held(root.as_fd()), verifier());
+        canary.make_now().unwrap();
+        let answered = canary.fsync(&file).unwrap();
+        super::section_taken();
+        let confirmed = canary.confirm(answered).map(|_| ());
+        super::section_left();
+        assert!(confirmed.is_err());
+        let answered = canary.fsync(&file).unwrap();
+        assert!(canary.confirm(answered).is_ok());
     }
 
     /// `dir`, held by a descriptor of its own, as a canary holds an export

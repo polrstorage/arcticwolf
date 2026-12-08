@@ -1,10 +1,16 @@
 # Settings for `make mutants` (cargo-mutants).
 #
 # exclude_re lists mutants no test can catch because they change nothing.
-# Each entry says why. `make guards` shows additions to this file.
+# Each entry says why. `make guards` shows additions to this file. A second
+# kind of entry is a mutant the tests do catch, but only in a run longer
+# than the timeout below, which cargo-mutants reports as TIMEOUT: its
+# comment says what was measured (how many tests fail, how long).
 
-# The test timeout of a mutant is the unmutated run's test time (1s) times
-# five, and never less than this. cargo-mutants' own minimum, 20s, is too
+# The test timeout of a mutant is the unmutated run's test time times five,
+# and never less than this: on 2026-12-09 the unmutated unit tests took 19 s
+# under `make mutants` (two mutants at a time), so the timeout applied was
+# 97 s ("Auto-set test timeout to 97s"), and this minimum did not bind; it
+# did when the tests took 1 s. cargo-mutants' own minimum, 20s, is too
 # tight on a busy machine: in three runs made two at a time (up to four
 # builds and four test runs on four CPUs) the unit tests of mutants that
 # each take 1s alone took up to 35s, and three such mutants were reported
@@ -31,4 +37,27 @@ exclude_re = [
     # the reply that forgets the constant fails the request, where an
     # unguarded copy would panic.
     'src/nfs/read\.rs:\d+:\d+: replace match guard room\.len\(\) == buf\.len\(\) with true in handle_read$',
+    # Not equivalent, and caught only by a hang: each makes `once_each`, the
+    # one check that keeps a section from taking one stripe twice, answer
+    # one stripe twice, so the first section of the suite waits for itself
+    # (`RwLock` taken by the thread that holds it). Nothing but a hang can
+    # show a mutant that removes the guard against hanging; `once_each`'s
+    # own test (`sections::tests::an_order_that_takes_a_stripe_twice_is_refused`)
+    # fails at once, and the run then hangs (TIMEOUT at 97 s, 2026-12-09).
+    'src/fsal/local/handles/sections\.rs:\d+:\d+: replace once_each -> io::Result<\(usize, Option<usize>\)> with Ok\(\(0, Some\(0\)\)\)$',
+    'src/fsal/local/handles/sections\.rs:\d+:\d+: replace once_each -> io::Result<\(usize, Option<usize>\)> with Ok\(\(1, Some\(1\)\)\)$',
+    # Caught, slowly (the second kind above). The first refuses every sync
+    # made outside a section, so every change of the suite is answered an
+    # error: 178 tests fail, the unit tests take 93 s. The second makes the
+    # stripe index too large (`SHIFT` 6 instead of 54), so no section can
+    # be had and every change fails before it is made: 213 tests fail, and
+    # the run outlasted the review's limit of 330 s for a whole `make
+    # test`. The tests that hold each fail at once
+    # (`durable::tests::no_sync_is_made_inside_a_section`,
+    # `sections::tests::every_object_has_a_stripe`); the tests that wait
+    # for a change to be answered wait out their deadlines (20 s:
+    # `within_a_while`, `open_files`' `A_WHILE`, `section_tests`'
+    # `DEADLINE`) (the review's runs, 2026-12-09).
+    'src/fsal/durable\.rs:\d+:\d+: replace == with != in outside_sections$',
+    'src/fsal/local/handles/sections\.rs:\d+:\d+: replace - with /$',
 ]

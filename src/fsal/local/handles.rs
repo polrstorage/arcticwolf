@@ -29,6 +29,7 @@ mod journal;
 pub(super) mod kernel;
 pub(super) mod open_files;
 mod proc_fd;
+pub(super) mod sections;
 pub(super) mod startup;
 mod volume;
 pub(super) mod wire;

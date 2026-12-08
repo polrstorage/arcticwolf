@@ -795,6 +795,10 @@ rather than another paragraph here.
 lists the edits every unit test survives; CI runs it on every pull request.
 Each line it prints is either a missing test, or an edit that makes no
 difference; record the second kind in `.cargo/mutants.toml` with the reason.
+An edit the tests do catch, but only by hanging or in a run longer than the
+time limit, is printed as TIMEOUT and fails the run like a missed one: record
+it there too, marked as that kind, with what was measured (how many tests
+fail, how long).
 CI runs it in four shards, each mutant in one; `make mutants SHARD=k/n`
 (k from 0) runs one shard locally.
 
