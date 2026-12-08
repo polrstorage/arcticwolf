@@ -548,6 +548,12 @@ pub trait Filesystem: Send + Sync {
     ///
     /// # Returns
     /// File handle of the found entry
+    ///
+    /// Judges no gate: who may search the directory is not asked. LOOKUP
+    /// calls [`lookup_checked`](Self::lookup_checked); this is for a
+    /// handler that has judged its caller on the directory already (the
+    /// look CREATE makes of a name, the entries of the sticky rule) and
+    /// for what has no caller (the backend's own tests, a measure).
     async fn lookup(&self, dir_handle: &FileHandle, name: &LookupName) -> Result<FileHandle>;
 
     /// Get file attributes
@@ -883,6 +889,20 @@ pub trait Filesystem: Send + Sync {
         offset: u64,
         count: u32,
     ) -> Result<Checked<(Durable<Verifier>, Option<FileAttributes>)>, Stopped>;
+
+    /// [`lookup`](Self::lookup), once `gate` lets it through, with what a
+    /// reply carries of the two objects: the handle of the object reached
+    /// and its attributes, read from it as it is held, and the directory's
+    /// attributes after the look, from the directory held (`None` when they
+    /// cannot be had then). The [`Checked`] attributes are the directory's
+    /// as the gate judged them: for a look that answers with the directory
+    /// itself (`..` of the export root, [`Boundary::ExportRoot`]).
+    async fn lookup_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &LookupName,
+    ) -> Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped>;
 }
 
 /// Metadata describing a single configured export.

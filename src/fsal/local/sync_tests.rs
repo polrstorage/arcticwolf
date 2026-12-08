@@ -263,6 +263,14 @@ async fn every_change_is_synced_before_it_is_answered() {
                 let committed = fs.commit(file, 0, 0);
                 holds_as(s, "COMMIT", Changes::Nothing, &[("file", Fsync)], committed).await;
             }
+            Op::LookupChecked => {
+                let directory = crate::fsal::Requires::Directory;
+                let gate = crate::fsal::Gate::without_permission(directory, false);
+                let name = checked_lookup("file");
+                let looked = fs.lookup_checked(root, gate, &name);
+                let looked = async { unchecked(looked.await.map(|checked| checked.done)) };
+                holds(s, "LOOKUP, checked", &[], looked).await
+            }
             Op::ReadChecked => {
                 let read = fs.read_checked(file, any_file(), ReadRange::clamped(0, 10), Vec::new());
                 holds(s, "READ, checked", &[], async { unchecked(read.await) }).await
@@ -419,7 +427,8 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
             | Op::Readdir
             | Op::Readlink
             | Op::FsStats
-            | Op::ReadChecked => {}
+            | Op::ReadChecked
+            | Op::LookupChecked => {}
             Op::Write => {
                 let _failing = failing("file");
                 eio(fs

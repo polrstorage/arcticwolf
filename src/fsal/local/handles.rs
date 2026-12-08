@@ -225,6 +225,12 @@ impl Pinned {
         &self.meta
     }
 
+    /// What the descriptor says the object is now (`fstat(2)`): the
+    /// attributes of an object held across a call, after it.
+    pub(super) fn meta_now(&self) -> io::Result<fs::Metadata> {
+        self.file.metadata()
+    }
+
     /// The identity of the object.
     pub(super) fn id(&self) -> ObjectId {
         ObjectId::of(&self.meta)
@@ -1461,6 +1467,21 @@ mod tests {
                 t.worked(fs.lookup(root, &checked_lookup("file")).await)?,
                 t.failed(fs.lookup(root, &checked_lookup("missing")).await)?,
             ),
+            Op::LookupChecked => {
+                let (there, missing) = (checked_lookup("file"), checked_lookup("missing"));
+                let look = |name| {
+                    let gate = crate::fsal::Gate::without_permission(Requires::Directory, false);
+                    fs.lookup_checked(root, gate, name)
+                };
+                let done = |answer: std::result::Result<crate::fsal::Checked<_>, _>| {
+                    crate::fsal::unchecked(answer.map(|checked| checked.done))
+                };
+                (
+                    nothing,
+                    t.worked(done(look(&there).await))?,
+                    t.failed(done(look(&missing).await))?,
+                )
+            }
             Op::Getattr => (
                 nothing,
                 t.worked(fs.getattr(file).await)?,
@@ -1830,7 +1851,7 @@ mod tests {
             }
         }
 
-        assert_eq!(cases, 21);
+        assert_eq!(cases, 22);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -1866,7 +1887,8 @@ mod tests {
             | Op::FsStats
             | Op::ReadChecked
             | Op::WriteChecked
-            | Op::CommitChecked => return Ok(None),
+            | Op::CommitChecked
+            | Op::LookupChecked => return Ok(None),
             Op::Create => {
                 let told = t.worked(
                     fs.create(

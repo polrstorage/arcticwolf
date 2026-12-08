@@ -6,7 +6,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{Boundary, NfsBackend, Requires};
+use crate::fsal::{Boundary, NfsBackend, Requires, Want};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -54,31 +54,42 @@ pub async fn handle_lookup(
         }
     };
 
-    // A directory, and search permission on it (POSIX: x bit).
-    if let Err(status) = super::access_check::require(
+    // A directory, and search permission on it (POSIX: x bit): judged by
+    // the backend on the directory it looks in, in the same call, which
+    // answers the attributes of the object reached and of the directory.
+    let gate = super::access_check::gate(
         filesystem,
         &args.what_dir.0,
         cred,
         Requires::Directory,
         ReadOnly::Serves,
-        super::perm::EXEC,
-    )
-    .await
+        Want::Bits(super::perm::EXEC),
+    );
+    let checked = match filesystem
+        .lookup_checked(&args.what_dir.0, gate, &name)
+        .await
     {
-        debug!("LOOKUP denied: {:?}", status);
-        let res_data = NfsMessage::create_lookup_error_response(status)?;
-        return RpcMessage::create_success_reply_with_data(xid, res_data);
-    }
-
-    // Look up the file in the directory. `..` of the export root is the
-    // root itself: NFSv3's convention, as nfsd's LOOKUP of `..` at an
-    // export root answers. The backend says only that it is the root
-    // (`Boundary::ExportRoot`); the answer is this protocol's.
-    let file_handle = match filesystem.lookup(&args.what_dir.0, &name).await {
-        Ok(handle) => handle,
-        Err(e) if crate::fsal::boundary(&e) == Some(Boundary::ExportRoot) => {
-            args.what_dir.0.clone()
+        Ok(checked) => checked,
+        Err(stopped) => {
+            let status = super::access_check::stopped_status(&stopped);
+            debug!("LOOKUP denied: {:?}", status);
+            let res_data = NfsMessage::create_lookup_error_response(status)?;
+            return RpcMessage::create_success_reply_with_data(xid, res_data);
         }
+    };
+
+    // `..` of the export root is the root itself: NFSv3's convention, as
+    // nfsd's LOOKUP of `..` at an export root answers. The backend says
+    // only that it is the root (`Boundary::ExportRoot`); the answer is
+    // this protocol's, with the root's attributes as the gate read them,
+    // for the object and for the directory.
+    let (file_handle, obj_attrs, dir_attrs) = match checked.done {
+        Ok(found) => found,
+        Err(e) if crate::fsal::boundary(&e) == Some(Boundary::ExportRoot) => (
+            args.what_dir.0.clone(),
+            checked.attrs.clone(),
+            Some(checked.attrs),
+        ),
         Err(e) => {
             debug!("LOOKUP failed: {}", e);
             // Return appropriate NFS error. What the export does not let
@@ -110,28 +121,6 @@ pub async fn handle_lookup(
 
             let res_data = NfsMessage::create_lookup_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    };
-
-    // Get attributes for the found file
-    let obj_attrs = match filesystem.getattr(&file_handle).await {
-        Ok(attrs) => attrs,
-        Err(e) => {
-            debug!("LOOKUP: failed to get attributes for found file: {}", e);
-            let error_status = nfsstat3::NFS3ERR_IO;
-            let res_data = NfsMessage::create_lookup_error_response(error_status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    };
-
-    // The directory's attributes, which are a `post_op_attr` (RFC 1813
-    // 3.3.3): when they cannot be had, the reply says there are none, and
-    // never sends another object's in their place.
-    let dir_attrs = match filesystem.getattr(&args.what_dir.0).await {
-        Ok(attrs) => Some(attrs),
-        Err(e) => {
-            debug!("LOOKUP: failed to get directory attributes: {}", e);
-            None
         }
     };
 
@@ -502,14 +491,16 @@ mod tests {
         );
     }
 
-    /// The reply's `dir_attributes` are the directory's, or none when the
-    /// directory cannot be described by then: never the object's in their
-    /// place. The directory is taken away right after the name is looked
-    /// up, its entry moved out first, so the entry is still there.
+    /// The reply's `dir_attributes` are the directory's own, never the
+    /// object's in their place, and as the directory is after the look: a
+    /// subdirectory made in it once it is held, before the look, is in
+    /// the link count answered. They are none only where the `fstat` of
+    /// the directory held fails after the look, which no test here can
+    /// make happen.
     #[tokio::test]
-    async fn the_directorys_attributes_are_its_own_or_none() {
+    async fn the_directorys_attributes_are_its_own_after_the_look() {
         use crate::fsal::Filesystem;
-        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::fsal::faulty::FaultyBackend;
         use crate::fsal::name::checked_lookup;
         use crate::protocol::v3::nfs::{LOOKUP3args, fattr3, fhandle3, filename3};
         use std::os::unix::fs::MetadataExt;
@@ -560,17 +551,18 @@ mod tests {
         assert_eq!(object.map(|object| object.fileid), Some(ino("dir/entry")));
         assert_eq!(attributes.map(|dir| dir.fileid), Some(ino("dir")));
 
-        let entry = ino("dir/entry");
-        let (from, to, gone) = (path("dir/entry"), path("moved"), path("dir"));
-        backend.after_next(Op::Lookup, move || {
-            fs::rename(&from, &to).unwrap();
-            fs::remove_dir(&gone).unwrap();
-        });
+        assert_eq!(attributes.map(|dir| dir.nlink), Some(2));
+
+        let made = path("dir/made");
+        backend
+            .inner()
+            .once_held(move || fs::create_dir(&made).unwrap());
         let reply = handle_lookup(2, &args, &backend, &Credentials::root())
             .await
             .unwrap();
         let (object, attributes) = answered(&reply);
-        assert_eq!(object.map(|object| object.fileid), Some(entry));
-        assert_eq!(attributes, None);
+        assert_eq!(object.map(|object| object.fileid), Some(ino("dir/entry")));
+        let dir = attributes.map(|dir| (dir.fileid, dir.nlink));
+        assert_eq!(dir, Some((ino("dir"), 3)));
     }
 }

@@ -970,6 +970,7 @@ const READING: &[&str] = &[
     "readlink",
     "fs_stats",
     "read_checked",
+    "lookup_checked",
 ];
 
 /// The methods of `Filesystem` that change something.
@@ -1142,8 +1143,20 @@ fn operation_answer_reads_a_checked_call_as_its_operation() {
 /// checked call, which judges the caller on the object it acts on
 /// (`read_checked` and the others). The forwarders of `stale.rs`, which
 /// pass every call of the trait on, are not handlers.
-const UNCHECKED: &[(&str, &[(&str, usize)])] =
-    &[(".read(", &[]), (".write(", &[]), (".commit(", &[])];
+///
+/// `.lookup(` is still made where the handler has judged its caller on
+/// the directory already: CREATE's looks at the name it makes (twice),
+/// and the entry the sticky rule and RENAME look at
+/// (`access_check::entry`).
+const UNCHECKED: &[(&str, &[(&str, usize)])] = &[
+    (".read(", &[]),
+    (".write(", &[]),
+    (".commit(", &[]),
+    (
+        ".lookup(",
+        &[("src/nfs/create.rs", 2), ("src/nfs/access_check.rs", 1)],
+    ),
+];
 
 /// No shipped line of the NFS layer makes an unchecked call of the
 /// backend but where [`UNCHECKED`] lists it: a handler added or changed
@@ -1213,6 +1226,11 @@ fn the_checked_procedures_call_only_the_checked_operation() {
             "src/nfs/commit.rs",
             ".commit_checked(",
             &[".commit(", ".getattr("],
+        ),
+        (
+            "src/nfs/lookup.rs",
+            ".lookup_checked(",
+            &[".lookup(", ".getattr("],
         ),
     ];
     let gates = ["require(", "require_io(", "attributes(", "require_read("];

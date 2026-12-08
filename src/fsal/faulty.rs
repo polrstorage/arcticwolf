@@ -45,6 +45,7 @@ pub enum Op {
     ReadChecked,
     WriteChecked,
     CommitChecked,
+    LookupChecked,
 }
 
 /// The operation of the backend that comes after `op`: the first when
@@ -74,7 +75,8 @@ pub fn operation_after(op: Option<Op>) -> Option<Op> {
         Some(Op::FsStats) => Some(Op::ReadChecked),
         Some(Op::ReadChecked) => Some(Op::WriteChecked),
         Some(Op::WriteChecked) => Some(Op::CommitChecked),
-        Some(Op::CommitChecked) => None,
+        Some(Op::CommitChecked) => Some(Op::LookupChecked),
+        Some(Op::LookupChecked) => None,
     }
 }
 
@@ -580,6 +582,25 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         }
         let answer = self.inner.commit_checked(handle, gate, offset, count).await;
         self.done(Op::Commit);
+        answer
+    }
+
+    async fn lookup_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &LookupName,
+    ) -> std::result::Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped>
+    {
+        let entered = self.enter_checked(Op::LookupChecked, Op::Lookup, dir_handle, &gate);
+        if let Some((attrs, failure)) = entered.await? {
+            return Ok(Checked {
+                attrs,
+                done: Err(failure),
+            });
+        }
+        let answer = self.inner.lookup_checked(dir_handle, gate, name).await;
+        self.done(Op::Lookup);
         answer
     }
 }

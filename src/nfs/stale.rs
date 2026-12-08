@@ -345,6 +345,16 @@ impl Filesystem for Watched<'_> {
             .await;
         self.checked(answer, handle, |checked| checked.done.as_ref().err())
     }
+
+    async fn lookup_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &LookupName,
+    ) -> Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped> {
+        let answer = self.backend.lookup_checked(dir_handle, gate, name).await;
+        self.checked(answer, dir_handle, |checked| checked.done.as_ref().err())
+    }
 }
 
 impl Watched<'_> {
@@ -591,7 +601,7 @@ mod tests {
         let (file, dir, link) = (&s.file, &s.dir, &s.link);
         let w = Wire::default;
         let (procedure, wire, object) = match op {
-            Op::Lookup => (3, w().fh(dir).name("entry"), "dir"),
+            Op::Lookup | Op::LookupChecked => (3, w().fh(dir).name("entry"), "dir"),
             Op::Getattr => (1, w().fh(file), "file"),
             Op::Read | Op::ReadChecked => (6, w().fh(file).long(0).word(100), "file"),
             Op::Readdir => (16, w().fh(dir).long(0).long(0).word(4096), "dir"),
@@ -648,8 +658,8 @@ mod tests {
     /// own ESTALE; and every request whose object is removed between the
     /// handler's gate and the operation itself, by a real removal, is
     /// NFS3ERR_STALE. A request whose operation judges its gate on the
-    /// object it holds (READ, WRITE, COMMIT: `Filesystem::read_checked`
-    /// and the others) has no moment between them: its object, removed
+    /// object it holds (READ, WRITE, COMMIT, LOOKUP:
+    /// `Filesystem::read_checked` and the others) has no moment between them: its object, removed
     /// once held, is still acted on (`nfs::answer_order`).
     #[tokio::test]
     async fn a_gone_object_is_stale_whatever_call_meets_it() {
@@ -700,6 +710,8 @@ mod tests {
                     | Op::WriteChecked
                     | Op::Commit
                     | Op::CommitChecked
+                    | Op::Lookup
+                    | Op::LookupChecked
             ) {
                 continue;
             }
@@ -718,7 +730,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(cases, 21);
+        assert_eq!(cases, 22);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -727,10 +739,13 @@ mod tests {
     /// entry's handle is not answered STALE, since the directory handle
     /// the client sent is good (and a client told STALE drops it). Each
     /// request answers what its handler answers of such a failure, as it
-    /// did before the dispatcher watched the backend: LOOKUP IO, REMOVE
-    /// and RENAME by someone who does not own the entry in a sticky
-    /// directory NOENT, READDIRPLUS the listing (the entry without its
-    /// handle). The directory handle sent still names its directory.
+    /// did before the dispatcher watched the backend: REMOVE and RENAME by
+    /// someone who does not own the entry in a sticky directory NOENT,
+    /// READDIRPLUS the listing (the entry without its handle). LOOKUP
+    /// holds the entry it reaches and reads its attributes from it in one
+    /// call, which leaves no moment between: its entry removed after it
+    /// is answered as it was found, NFS3_OK. The directory handle sent
+    /// still names its directory.
     #[tokio::test]
     async fn a_handle_the_handler_made_is_not_the_clients() {
         use crate::rpc::auth::Credentials;
@@ -738,7 +753,7 @@ mod tests {
         let stranger = Credentials::sys(1000, 1000);
         let root = Credentials::root();
         let cases: [(&str, u32, nfsstat3, &Credentials); 4] = [
-            ("LOOKUP victim", 3, nfsstat3::NFS3ERR_IO, &root),
+            ("LOOKUP victim", 3, nfsstat3::NFS3_OK, &root),
             ("REMOVE victim", 12, nfsstat3::NFS3ERR_NOENT, &stranger),
             ("RENAME victim", 14, nfsstat3::NFS3ERR_NOENT, &stranger),
             ("READDIRPLUS", 17, nfsstat3::NFS3_OK, &root),

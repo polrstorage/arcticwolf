@@ -1184,6 +1184,23 @@ impl Filesystem for MultiExportFilesystem {
         }
         answer
     }
+
+    async fn lookup_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &LookupName,
+    ) -> Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (inner, metrics) = self.inner_for_handle(dir_handle).map_err(Stopped::Failed)?;
+        let answer = inner.lookup_checked(dir_handle, gate, name).await;
+        if matches!(&answer, Err(Stopped::Failed(_)))
+            || answer.as_ref().is_ok_and(|c| c.done.is_err())
+        {
+            metrics.errors.fetch_add(1, Relaxed);
+        }
+        answer
+    }
 }
 
 #[cfg(test)]
@@ -1325,6 +1342,7 @@ mod tests {
             let of = &router.export_metrics()[0];
             (of.requests, of.errors, of.bytes_read, of.bytes_written)
         };
+        let directory = || Gate::without_permission(Requires::Directory, false);
         // Refused: a stranger may not write a file of mode 0644.
         let stranger = || Gate {
             kind: Requires::RegularFile,
@@ -1372,6 +1390,27 @@ mod tests {
         let failed = router.commit_checked(&gone, any_file(), 0, 0).await;
         assert!(matches!(failed, Err(Stopped::Failed(_))));
         assert_eq!(delta(counted()), (7, 2, 4, 2));
+
+        let found = router
+            .lookup_checked(&root, directory(), &checked_lookup("f"))
+            .await;
+        assert!(found.unwrap().done.is_ok());
+        assert_eq!(delta(counted()), (8, 2, 4, 2));
+        let missing = router
+            .lookup_checked(&root, directory(), &checked_lookup("x"))
+            .await;
+        assert!(missing.unwrap().done.is_err());
+        assert_eq!(delta(counted()), (9, 3, 4, 2));
+        let refused = router
+            .lookup_checked(&file, directory(), &checked_lookup("x"))
+            .await;
+        assert!(matches!(refused, Err(Stopped::Refused(_))));
+        assert_eq!(delta(counted()), (10, 3, 4, 2));
+        let failed = router
+            .lookup_checked(&gone, directory(), &checked_lookup("x"))
+            .await;
+        assert!(matches!(failed, Err(Stopped::Failed(_))));
+        assert_eq!(delta(counted()), (11, 4, 4, 2));
     }
 
     #[test]
