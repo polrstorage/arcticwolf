@@ -21,7 +21,7 @@ TESTCASE ?= read,write
 # Show available targets and their descriptions
 help:
 	@echo "Available targets:"
-	@echo "  build           - Build release binary (Earthly)"
+	@echo "  build           - Build release binaries (Earthly)"
 	@echo "  test            - Run unit tests (Earthly)"
 	@echo "  lint            - Run clippy and rustfmt checks (Earthly)"
 	@echo "  verify          - lint + test + NFS integration test, one verdict per stage"
@@ -43,9 +43,35 @@ help:
 	@echo "  make nfstest TESTCASE=read       # Run only read test"
 	@echo "  make nfstest TESTCASE=read,write # Run read and write tests"
 
-# Build release binary
+# Configure the proxy CA for both Docker Hub pulls and Cargo in Codex Cloud.
 build:
-	$(EARTHLY) +build
+	@set -eu; \
+	if [ -n "$${CODEX_PROXY_CERT:-}" ]; then \
+		ca_bundle=/etc/ssl/certs/ca-certificates.crt; \
+		config=$$(mktemp); \
+		trap 'rm -f "$$config"' EXIT; \
+		printf '%s\n' 'global:' '  disable_analytics: true' \
+			"  buildkit_additional_args: ['-v', '$$ca_bundle:/run/build-ca.pem:ro', '-e', 'SSL_CERT_FILE=/run/build-ca.pem']" > "$$config"; \
+		set -- "$$@" --config "$$config" --secret-file "build_ca=$$ca_bundle"; \
+		case "$${HTTP_PROXY:-} $${HTTPS_PROXY:-}" in \
+			*://proxy:*) \
+				proxy_ip=$$(getent ahostsv4 proxy | awk 'NR == 1 { print $$1 }'); \
+				test -n "$$proxy_ip"; \
+				HTTP_PROXY=$$(printf '%s' "$${HTTP_PROXY:-}" | sed "s|://proxy:|://$$proxy_ip:|"); \
+				HTTPS_PROXY=$$(printf '%s' "$${HTTPS_PROXY:-}" | sed "s|://proxy:|://$$proxy_ip:|"); \
+				export HTTP_PROXY HTTPS_PROXY ;; \
+		esac; \
+		for name in HTTP_PROXY HTTPS_PROXY NO_PROXY; do \
+			if printenv "$$name" > /dev/null; then \
+				set -- "$$@" --secret "$$name"; \
+			else \
+				set -- "$$@" --secret-file "$$name=/dev/null"; \
+			fi; \
+		done; \
+		$(EARTHLY) "$$@" +build --RELEASE_TARGET=release-compile-with-proxy; \
+	else \
+		$(EARTHLY) +build; \
+	fi
 
 # Run unit tests. -P lets the test RUN be privileged (see the Earthfile).
 test:
