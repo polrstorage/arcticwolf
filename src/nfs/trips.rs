@@ -151,10 +151,11 @@ mod tests {
             ("SYMLINK, no permission", ACCES, 1),
             ("MKNOD", OK, 4),
             ("MKNOD, no permission", ACCES, 1),
-            ("REMOVE", OK, 3),
+            ("REMOVE", OK, 1),
             ("REMOVE, no permission", ACCES, 1),
             ("REMOVE, gone", STALE, 1),
-            ("RMDIR", OK, 3),
+            ("REMOVE, sticky, another's entry", PERM, 1),
+            ("RMDIR", OK, 1),
             ("RMDIR, no permission", ACCES, 1),
             ("RENAME in a directory", OK, 3),
             ("RENAME across directories", OK, 5),
@@ -193,6 +194,9 @@ mod tests {
         }
         std::fs::write(path("doomed"), b"x").unwrap();
         std::fs::create_dir(path("doomed-dir")).unwrap();
+        std::fs::create_dir(path("sticky")).unwrap();
+        std::fs::write(path("sticky/theirs"), b"t").unwrap();
+        std::fs::set_permissions(path("sticky"), PermissionsExt::from_mode(0o1777)).unwrap();
         std::fs::write(ro.path().join("file"), b"x").unwrap();
         std::fs::set_permissions(data.path(), PermissionsExt::from_mode(0o755)).unwrap();
 
@@ -213,6 +217,7 @@ mod tests {
         let dir = handle(&root, "dir").await;
         let link = handle(&root, "link").await;
         let ro_file = handle(&ro_root, "file").await;
+        let sticky = handle(&root, "sticky").await;
         let gone = handle(&root, "doomed").await;
         let gone_dir = handle(&root, "doomed-dir").await;
         std::fs::remove_file(path("doomed")).unwrap();
@@ -302,6 +307,7 @@ mod tests {
             (12, named(&root, "made"), &owner),
             (12, named(&dir, "other"), &stranger),
             (12, named(&gone_dir, "entry"), &owner),
+            (12, named(&sticky, "theirs"), &stranger),
             (13, named(&root, "made-dir"), &owner),
             (13, named(&dir, "sub"), &stranger),
             (14, rename(&root, "guarded", &root, "renamed"), &owner),

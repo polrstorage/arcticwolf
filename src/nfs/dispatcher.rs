@@ -331,8 +331,36 @@ mod tests {
         }
     }
 
+    /// The size, mtime and ctime of `path`, as a `wcc_attr` carries them
+    /// on the wire: a size of eight bytes, then two `nfstime3`.
+    fn wcc_attr_of(path: &std::path::Path) -> Vec<u8> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).unwrap();
+        let mut wire = meta.size().to_be_bytes().to_vec();
+        for (seconds, nanoseconds) in [
+            (meta.mtime(), meta.mtime_nsec()),
+            (meta.ctime(), meta.ctime_nsec()),
+        ] {
+            wire.extend_from_slice(&(seconds as u32).to_be_bytes());
+            wire.extend_from_slice(&(nanoseconds as u32).to_be_bytes());
+        }
+        wire
+    }
+
+    /// The size, mtime and ctime in the `fattr3` that starts at `at` of
+    /// `reply`, as a `wcc_attr` would carry them: after its type, mode,
+    /// nlink, uid and gid (20 bytes) the size, then `used`, `rdev`, `fsid`,
+    /// `fileid` and `atime` (40 bytes), then `mtime` and `ctime`.
+    fn wcc_attr_in_fattr3(reply: &[u8], at: usize) -> Vec<u8> {
+        let mut wire = reply[at + 20..at + 28].to_vec();
+        wire.extend_from_slice(&reply[at + 68..at + 84]);
+        wire
+    }
+
     /// REMOVE through the dispatcher: the arguments come off the wire, the
-    /// handler runs, and its typed reply goes back as bytes.
+    /// handler runs, and its typed reply goes back as bytes: the
+    /// directory before (as it was read before the request) and after (as
+    /// it is read after it).
     #[tokio::test]
     async fn remove_is_decoded_run_and_encoded() {
         use crate::fsal::ExportRegistry;
@@ -352,6 +380,7 @@ mod tests {
         }
         .pack(&mut args)
         .unwrap();
+        let before = wcc_attr_of(dir.path());
 
         let reply = dispatch(
             &make_nfs_call_with_xid(XID, 12),
@@ -365,18 +394,27 @@ mod tests {
 
         assert_eq!(reply[..4], XID.to_be_bytes(), "the xid of the call");
         assert_eq!(reply[24..28], [0, 0, 0, 0], "NFS3_OK after the RPC header");
-        assert_eq!(reply[28..32], [0, 0, 0, 0], "dir_wcc.before: absent");
-        assert_eq!(reply[32..36], [0, 0, 0, 1], "dir_wcc.after: present");
+        assert_eq!(reply[28..32], [0, 0, 0, 1], "dir_wcc.before: present");
+        assert_eq!(reply[32..56], before, "dir_wcc.before: as before the call");
+        assert_eq!(reply[56..60], [0, 0, 0, 1], "dir_wcc.after: present");
         assert_eq!(
             reply.len(),
-            36 + 84,
+            60 + 84,
             "the directory's fattr3 ends the reply"
         );
+        let after = wcc_attr_of(dir.path());
+        assert_eq!(
+            wcc_attr_in_fattr3(&reply, 60),
+            after,
+            "dir_wcc.after: as now"
+        );
+        assert_ne!(after, before, "the directory changed");
         assert!(!dir.path().join("file").exists());
     }
 
     /// RMDIR through the dispatcher: the arguments come off the wire, the
-    /// handler runs, and its typed reply goes back as bytes.
+    /// handler runs, and its typed reply goes back as bytes, the parent
+    /// before and after.
     #[tokio::test]
     async fn rmdir_is_decoded_run_and_encoded() {
         use crate::fsal::ExportRegistry;
@@ -396,6 +434,7 @@ mod tests {
         }
         .pack(&mut args)
         .unwrap();
+        let before = wcc_attr_of(dir.path());
 
         let reply = dispatch(
             &make_nfs_call_with_xid(XID, 13),
@@ -409,6 +448,15 @@ mod tests {
 
         assert_eq!(reply[..4], XID.to_be_bytes(), "the xid of the call");
         assert_eq!(reply[24..28], [0, 0, 0, 0], "NFS3_OK after the RPC header");
+        assert_eq!(reply[28..32], [0, 0, 0, 1], "dir_wcc.before: present");
+        assert_eq!(reply[32..56], before, "dir_wcc.before: as before the call");
+        assert_eq!(reply[56..60], [0, 0, 0, 1], "dir_wcc.after: present");
+        let after = wcc_attr_of(dir.path());
+        assert_eq!(
+            wcc_attr_in_fattr3(&reply, 60),
+            after,
+            "dir_wcc.after: as now"
+        );
         assert!(!dir.path().join("empty").exists());
     }
 

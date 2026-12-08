@@ -2,10 +2,10 @@
 //
 // Remove a directory from a parent directory
 
-use tracing::{debug, warn};
+use tracing::debug;
 
-use crate::fsal::{NfsBackend, Requires};
-use crate::protocol::v3::nfs::{NfsMessage, RMDIR3args, fattr3, nfsstat3};
+use crate::fsal::{NfsBackend, Requires, Want};
+use crate::protocol::v3::nfs::{RMDIR3args, nfsstat3};
 use crate::protocol::v3::reply::{RmdirReply, WccData};
 use crate::rpc::auth::Credentials;
 
@@ -13,8 +13,10 @@ use super::access_check::ReadOnly;
 
 /// Handle NFS RMDIR request
 ///
-/// Removes a directory from the specified parent directory. The directory
-/// must be empty to be removed successfully.
+/// Removes a directory from the specified parent directory, which must be
+/// empty, in one call of the backend (`Filesystem::rmdir_checked`), as
+/// REMOVE removes a file (`super::remove`): the parent's `wcc_data`
+/// before and after, from the backend's section.
 pub async fn handle_rmdir(
     args: &RMDIR3args,
     filesystem: &dyn NfsBackend,
@@ -31,81 +33,35 @@ pub async fn handle_rmdir(
         Ok(name) => name,
         Err(status) => {
             debug!("RMDIR refused the name: {:?}", status);
-            return reply(status, None);
+            return reply(status, WccData::none());
         }
     };
 
     // Removing an entry needs a directory, in an export that is not
     // read-only, write + search permission on it, asked in that order,
-    // and ownership of the entry or directory when the sticky bit is set.
-    let dir_attrs = match super::access_check::require(
+    // and ownership of the entry or directory when the sticky bit is set
+    // (the backend asks that of the entry it holds).
+    let gate = super::access_check::gate(
         filesystem,
         &args.dir.0,
         cred,
         Requires::Directory,
         ReadOnly::Refuses,
-        super::perm::MODIFY_ENTRIES,
-    )
-    .await
-    {
-        Ok(attrs) => attrs,
-        Err(status) => {
-            debug!("RMDIR denied: {:?}", status);
-            return reply(status, None);
-        }
-    };
-    if let Err(status) =
-        super::access_check::check_sticky(filesystem, &args.dir.0, &dir_attrs, &name, cred).await
-    {
-        debug!("RMDIR denied by sticky bit");
-        return reply(status, Some(NfsMessage::fsal_to_fattr3(&dir_attrs)));
-    }
-
-    // Perform rmdir operation
-    match filesystem.rmdir(&args.dir.0, &name).await {
-        Ok(done) => {
-            debug!("RMDIR OK: removed directory {}", args.name);
-
-            // Get parent directory attributes after removal
-            let dir_after = match filesystem.getattr(&args.dir.0).await {
-                Ok(attr) => NfsMessage::fsal_to_fattr3(&attr),
-                Err(e) => {
-                    warn!("Failed to get parent dir attributes after rmdir: {}", e);
-                    // Continue anyway, removal succeeded
-                    return reply(super::durable_ok(&done), None);
-                }
-            };
-
-            reply(super::durable_ok(&done), Some(dir_after))
-        }
-        Err(e) => {
-            warn!("RMDIR failed for {}: {}", args.name, e);
-
-            let status = super::error::too_long(&e)
-                .unwrap_or_else(|| super::error::backend_error_status(&e));
-
-            // Try to get current parent directory attributes for wcc_data
-            let dir_after = filesystem
-                .getattr(&args.dir.0)
-                .await
-                .ok()
-                .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-
-            reply(status, dir_after)
+        Want::Bits(super::perm::MODIFY_ENTRIES),
+    );
+    let answer = filesystem.rmdir_checked(&args.dir.0, gate, &name).await;
+    match super::remove::removed(answer) {
+        super::remove::Removed::Done(done, dir_wcc) => reply(super::durable_ok(&done), dir_wcc),
+        super::remove::Removed::Not(status, dir_wcc) => {
+            debug!("RMDIR of {}: {:?}", args.name, status);
+            reply(status, dir_wcc)
         }
     }
 }
 
-/// The reply for `status`. The directory's attributes from before the call
-/// are never reported, only those from after it when they are known.
-fn reply(status: nfsstat3, dir_after: Option<fattr3>) -> RmdirReply {
-    RmdirReply {
-        status,
-        dir_wcc: WccData {
-            before: None,
-            after: dir_after,
-        },
-    }
+/// The reply for `status`, with the parent's `wcc_data`.
+fn reply(status: nfsstat3, dir_wcc: WccData) -> RmdirReply {
+    RmdirReply { status, dir_wcc }
 }
 
 #[cfg(test)]
@@ -114,9 +70,16 @@ mod tests {
     use crate::fsal::Filesystem;
     use crate::fsal::faulty::{FaultyBackend, Op};
     use crate::fsal::local::LocalFilesystem;
-    use crate::protocol::v3::nfs::{fhandle3, filename3};
+    use crate::protocol::v3::nfs::{NfsMessage, fhandle3, filename3};
+    use crate::protocol::v3::reply::WccAttr;
     use std::fs;
     use tempfile::TempDir;
+
+    /// The parent's `wcc_attr` as it is now: what a reply vouched for
+    /// before the request is held to.
+    async fn root_before(fs: &LocalFilesystem) -> WccAttr {
+        NfsMessage::fsal_to_wcc_attr(&fs.getattr(&fs.root_file_handle()).await.unwrap())
+    }
 
     /// An export rooted in a fresh temporary directory.
     fn export() -> (TempDir, LocalFilesystem) {
@@ -147,29 +110,39 @@ mod tests {
     async fn removes_an_empty_directory() {
         let (root, fs) = export();
         fs::create_dir(root.path().join("empty")).unwrap();
+        let before = root_before(&fs).await;
 
         let reply = rmdir_in_root(&fs, "empty").await;
 
         assert_eq!(reply.status, nfsstat3::NFS3_OK);
         assert!(!root.path().join("empty").exists());
-        // The parent as it is once the entry is gone, for the client's cache.
+        // The parent as it is once the entry is gone, for the client's
+        // cache, and as it was before, vouched for: only this RMDIR came
+        // between.
         let parent = fs.getattr(&fs.root_file_handle()).await.unwrap();
         assert_eq!(
             reply.dir_wcc.after,
             Some(NfsMessage::fsal_to_fattr3(&parent))
         );
-        assert_eq!(reply.dir_wcc.before, None);
+        assert_eq!(reply.dir_wcc.before, Some(before.clone()));
     }
 
     #[tokio::test]
     async fn a_missing_directory_is_noent() {
         let (_root, fs) = export();
+        let before = root_before(&fs).await;
 
         let reply = rmdir_in_root(&fs, "does_not_exist").await;
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_NOENT);
-        // RFC 1813: wcc_data comes back on failure too.
-        assert!(reply.dir_wcc.after.is_some());
+        // RFC 1813: wcc_data comes back on failure too: the directory
+        // after, unchanged, and nothing before, as nfsd answers it.
+        assert_eq!(reply.dir_wcc.before, None);
+        let after = reply.dir_wcc.after.unwrap();
+        assert_eq!(
+            (after.size, after.mtime, after.ctime),
+            (before.size, before.mtime, before.ctime)
+        );
     }
 
     #[tokio::test]
@@ -177,10 +150,13 @@ mod tests {
         let (root, fs) = export();
         fs::create_dir(root.path().join("full")).unwrap();
         fs::write(root.path().join("full/file"), "data").unwrap();
+        let before = root_before(&fs).await;
 
         let reply = rmdir_in_root(&fs, "full").await;
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_NOTEMPTY);
+        assert_eq!(reply.dir_wcc.before, Some(before.clone()));
+        assert!(reply.dir_wcc.after.is_some());
         assert!(root.path().join("full/file").exists());
     }
 
@@ -188,10 +164,12 @@ mod tests {
     async fn a_regular_file_is_notdir_and_stays() {
         let (root, fs) = export();
         fs::write(root.path().join("file"), "data").unwrap();
+        let before = root_before(&fs).await;
 
         let reply = rmdir_in_root(&fs, "file").await;
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_NOTDIR);
+        assert_eq!(reply.dir_wcc.before, Some(before.clone()));
         assert!(root.path().join("file").exists());
     }
 
@@ -220,6 +198,14 @@ mod tests {
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_ACCES);
         assert!(root.path().join("empty").exists());
+        // Refused by the gate: the parent as the gate judged it after,
+        // nothing before.
+        let parent = fs.getattr(&fs.root_file_handle()).await.unwrap();
+        assert_eq!(reply.dir_wcc.before, None);
+        assert_eq!(
+            reply.dir_wcc.after,
+            Some(NfsMessage::fsal_to_fattr3(&parent))
+        );
     }
 
     /// RMDIR3args as a client sends them, with a name of `length` bytes,
@@ -281,6 +267,44 @@ mod tests {
         let (root, reply) = rmdir_when_the_backend_fails(std::io::ErrorKind::Other).await;
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_IO);
+        assert!(root.path().join("empty").exists());
+    }
+
+    /// An export configured read-only refuses RMDIR at the gate, before
+    /// the backend acts: NFS3ERR_ROFS, with the parent's attributes as the
+    /// gate judged them after and none before.
+    #[tokio::test]
+    async fn an_export_configured_read_only_is_rofs() {
+        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig};
+        use crate::fsal::{ExportRegistry, MultiExportFilesystem};
+
+        let root = TempDir::new().unwrap();
+        fs::create_dir(root.path().join("empty")).unwrap();
+        let backend = MultiExportFilesystem::build_from_config(
+            &[ExportConfig {
+                name: "/data".to_string(),
+                uid: 1,
+                read_only: true,
+                squash: Default::default(),
+                anonuid: DEFAULT_ANON_ID,
+                anongid: DEFAULT_ANON_ID,
+                backend: BackendConfig::Local {
+                    path: root.path().to_path_buf(),
+                    handles: crate::config::Handles::Kernel,
+                },
+            }],
+            crate::fsal::HandleKey::for_test(),
+        )
+        .unwrap();
+        let top = backend.root_handle_for("/data").unwrap();
+        let parent = NfsMessage::fsal_to_fattr3(&backend.getattr(&top).await.unwrap());
+
+        let args = rmdir_args(top, "empty");
+        let reply = handle_rmdir(&args, &backend, &Credentials::root()).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_ROFS);
+        assert_eq!(reply.dir_wcc.before, None);
+        assert_eq!(reply.dir_wcc.after, Some(parent));
         assert!(root.path().join("empty").exists());
     }
 

@@ -33,6 +33,24 @@ pub(crate) fn not_synced_status(e: &anyhow::Error) -> Option<nfsstat3> {
     crate::fsal::not_synced(e).map(status_for_kind)
 }
 
+/// The status of a REMOVE or an RMDIR whose removal, once the backend's
+/// checked call let it through its gate, came to `e`: a refusal by the
+/// sticky rule judged on the entry held ([`refused_status`]: NFS3ERR_PERM),
+/// a name too long for the filesystem ([`too_long`]), and otherwise the
+/// kind of the OS error, the removal's or its sync's
+/// ([`backend_error_status`]). A directory given to REMOVE is
+/// NFS3ERR_ISDIR, the answer of `unlink(2)`, which RFC 1813 does not list
+/// among REMOVE's errors.
+pub(crate) fn removal_status(e: &anyhow::Error) -> nfsstat3 {
+    if let Some(refused) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::fsal::Refused>())
+    {
+        return refused_status(*refused);
+    }
+    too_long(e).unwrap_or_else(|| backend_error_status(e))
+}
+
 pub(crate) fn backend_error_status(e: &anyhow::Error) -> nfsstat3 {
     e.chain()
         .find_map(|cause| cause.downcast_ref::<std::io::Error>())

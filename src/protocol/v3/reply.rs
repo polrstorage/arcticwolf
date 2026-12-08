@@ -42,6 +42,15 @@ pub struct WccData {
 }
 
 impl WccData {
+    /// Neither side: for a reply that has the object's attributes neither
+    /// before nor after.
+    pub fn none() -> Self {
+        WccData {
+            before: None,
+            after: None,
+        }
+    }
+
     fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         match &self.before {
             Some(attr) => {

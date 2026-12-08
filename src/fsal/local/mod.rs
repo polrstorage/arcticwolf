@@ -50,9 +50,9 @@ use rustix::fs::AtFlags;
 use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
-    Applied, Boundary, Caller, Checked, Durable, FileAttributes, FileTime, FileType, Filesystem,
-    FsStats, Fsid, Gate, ReadRange, Requires, SetAttributes, Stability, Stopped, Subject, Synced,
-    Verifier, WriteAt, Written,
+    Applied, Around, Before, Boundary, Caller, Changed, Checked, Durable, FileAttributes, FileTime,
+    FileType, Filesystem, FsStats, Fsid, Gate, ReadRange, Requires, SetAttributes, Stability,
+    Stopped, Subject, Synced, Verifier, WriteAt, Written,
     durable::{Canary, NotSynced, WriteVerifier, WriteVerifiers},
     listing::{
         CookieRefused, DirCookie, DirSink, Ended, Entry, Listing, Looked, NotLooked, Taken, Which,
@@ -791,7 +791,9 @@ impl Filesystem for LocalFilesystem {
                 canary: &canary,
                 open_files: &files,
             };
-            from.take_away(&dir, &name, AtFlags::empty())
+            from.take_away(&dir, &name, AtFlags::empty(), None)
+                .map_err(anyhow::Error::from)
+                .and_then(TakenAway::done)
                 .context(format!("Failed to remove file in {}", dir.id()))
         })
         .await?
@@ -845,7 +847,9 @@ impl Filesystem for LocalFilesystem {
                 canary: &canary,
                 open_files: &files,
             };
-            from.take_away(&dir, &name, AtFlags::REMOVEDIR)
+            from.take_away(&dir, &name, AtFlags::REMOVEDIR, None)
+                .map_err(anyhow::Error::from)
+                .and_then(TakenAway::done)
                 .context(format!("Failed to remove directory in {}", dir.id()))
         })
         .await?
@@ -1259,6 +1263,139 @@ impl Filesystem for LocalFilesystem {
         });
         trip.await
             .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+
+    async fn remove_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        let (canary, files) = (self.canary(), Arc::clone(&self.open_files));
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
+        let trip = self.on_pool(move |pool| {
+            let from = Removal {
+                handles: pool.scheme(),
+                canary: &canary,
+                open_files: &files,
+            };
+            let removing = (AtFlags::empty(), "Failed to remove file in");
+            take_away_checked(pool, from, &dir_handle, &gate, &name, removing)
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+
+    async fn rmdir_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        let (canary, files) = (self.canary(), Arc::clone(&self.open_files));
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
+        let trip = self.on_pool(move |pool| {
+            let from = Removal {
+                handles: pool.scheme(),
+                canary: &canary,
+                open_files: &files,
+            };
+            let removing = (AtFlags::REMOVEDIR, "Failed to remove directory in");
+            take_away_checked(pool, from, &dir_handle, &gate, &name, removing)
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+}
+
+/// REMOVE's and RMDIR's work, in one trip: the directory `dir_handle`
+/// names held, `gate` judged on what its open read, then, in the
+/// directory's section, the gate judged again and the sticky rule on the
+/// entry held, and the entry `name` taken away with `unlinkat(2)` and the
+/// flags `removing` gives ([`Removal::take_away`]); the sync after.
+///
+/// What it answers with. A handle that opens nothing is [`Stopped::Failed`].
+/// A refusal by the gate, before the section or again inside it, is
+/// [`Stopped::Refused`] with the directory's attributes as the `fstat`
+/// that was judged read them, and nothing before (nfsd's "neither"
+/// branch: `svcxdr_encode_wcc_data`, fs/nfsd/nfs3xdr.c). An entry that is
+/// not there is NOENT with the directory's attributes after and none
+/// before, as nfsd answers it: its lookup of the entry fails before
+/// `fh_fill_pre_attrs` (`nfsd_unlink`, fs/nfsd/vfs.c v6.8, lines 1958 and
+/// 1964), so its `fh_post_saved` is not set. Nothing changed then, so
+/// attributes before would equal those after and tell the client nothing
+/// more; they would only credit to a request that removed nothing a
+/// change made behind the server between the section's two `fstat`s.
+/// Anything else once the section is had is answered with both sides
+/// from it ([`around`]), as nfsd sends them: a success, a refusal by the
+/// sticky rule, NOTEMPTY, ISDIR or NOTDIR of the entry, an I/O error, a
+/// sync that failed.
+fn take_away_checked(
+    pool: &pool::Opener,
+    from: Removal<'_>,
+    dir_handle: &FileHandle,
+    gate: &Gate,
+    name: &EntryName,
+    (flags, failed): (AtFlags, &str),
+) -> Result<Changed<Durable<()>>, Stopped> {
+    let dir = pool
+        .open(dir_handle, Requires::Any)
+        .map_err(Stopped::Failed)?;
+    if let Err(refused) = gate.judge(&subject_of(dir.meta())) {
+        return Err(Stopped::Refused {
+            refused,
+            seen: attributes(pool, &dir).ok(),
+        });
+    }
+    let taken = from
+        .take_away(&dir, name, flags, Some(gate))
+        .map_err(|error| Stopped::Failed(anyhow::Error::from(error)))?;
+    match taken {
+        TakenAway::Refused(refused, seen) => {
+            let seen = pool
+                .scheme()
+                .fsids()
+                .of(&dir)
+                .ok()
+                .map(|fsid| LocalFilesystem::metadata_to_attr(&seen, fsid));
+            Err(Stopped::Refused { refused, seen })
+        }
+        TakenAway::Came {
+            done,
+            ends,
+            missing,
+        } => Ok(Changed {
+            around: around(pool, &dir, &ends, !missing),
+            done: done.with_context(|| format!("{failed} {}", dir.id())),
+        }),
+    }
+}
+
+/// The attributes a section read of `object` ([`Ends`]), as an answer
+/// carries them: the size and times before, when `vouched`, and the whole
+/// attributes after, with the object's `fsid`. Without attributes after
+/// (the `fstat` failed) nothing is vouched for, and neither side is
+/// answered, as nfsd sends attributes before only with those after
+/// (`fh_post_saved`).
+fn around(pool: &pool::Opener, object: &Pinned, ends: &Ends, vouched: bool) -> Around {
+    let fsid = pool.scheme().fsids().of(object);
+    let after = match (ends.after(), fsid) {
+        (Ok(after), Ok(fsid)) => LocalFilesystem::metadata_to_attr(after, fsid),
+        _ => return Around::default(),
+    };
+    let before = ends.before();
+    let time = |seconds: i64, nanoseconds: i64| FileTime {
+        seconds,
+        nseconds: nanoseconds as u32,
+    };
+    let before = vouched.then(|| Before {
+        size: before.len(),
+        mtime: time(before.mtime(), before.mtime_nsec()),
+        ctime: time(before.ctime(), before.ctime_nsec()),
+    });
+    Around {
+        before,
+        after: Some(after),
     }
 }
 
@@ -1714,6 +1851,32 @@ fn forget_unnamed(open_files: &OpenFiles, held: &handles::Reached) {
     }
 }
 
+/// What a removal came to, from its section ([`Removal::take_away`]).
+enum TakenAway {
+    /// Refused by the gate judged again on the directory as the section
+    /// read it: nothing done. The directory as that `fstat` read it.
+    Refused(crate::fsal::Refused, fs::Metadata),
+    /// Attempted: what it came to (the sticky rule's refusal, or a failure
+    /// to see the entry it judges, among its errors), what the section
+    /// read of the directory, and whether `unlinkat` found no entry.
+    Came {
+        done: Result<Durable<()>>,
+        ends: Ends,
+        missing: bool,
+    },
+}
+
+impl TakenAway {
+    /// What an unchecked removal answers: what it came to. It judges no
+    /// gate, so it is never refused.
+    fn done(self) -> Result<Durable<()>> {
+        match self {
+            TakenAway::Came { done, .. } => done,
+            TakenAway::Refused(refused, _) => Err(anyhow::Error::new(refused)),
+        }
+    }
+}
+
 /// What taking an entry away goes through ([`take_away`](Self::take_away)).
 #[derive(Clone, Copy)]
 struct Removal<'a> {
@@ -1731,25 +1894,108 @@ impl Removal<'_> {
     /// told, and the removal still succeeds as it did. The entry stays held
     /// across the call, to be asked after it whether that was its last name
     /// ([`forget_unnamed`]).
-    fn take_away(&self, dir: &Pinned, name: &EntryName, flags: AtFlags) -> Result<Durable<()>> {
+    ///
+    /// When `gate` is given, it is judged again, and the sticky rule with
+    /// it, on the directory as the section read it once its stripe was had
+    /// ([`Section::before`]). The caller judged the gate on what the open
+    /// read, before the section, so that a refused caller takes no stripe;
+    /// it is judged twice because a chmod or chown of the directory that
+    /// another request completes in between would otherwise not stop the
+    /// removal. nfsd's `vfs_unlink` asks the same again under the
+    /// directory's lock, as the caller: `may_delete` (fs/namei.c v6.8,
+    /// lines 2983 and 2988) calls `inode_permission(dir, MAY_WRITE |
+    /// MAY_EXEC)` and `check_sticky`, after `fh_verify` asked before the
+    /// lock. A refusal there is [`TakenAway::Refused`], nothing done.
+    ///
+    /// The sticky rule, where it has to see the entry, sees it held, and
+    /// fails closed: an entry that is not there passes on to `unlinkat`,
+    /// which answers NOENT; any other failure to see it (no descriptor,
+    /// no memory) is the removal's error, and nothing is removed, since
+    /// `unlinkat` needs no descriptor and a stranger's removal would
+    /// otherwise go through. A refusal is the removal's error
+    /// ([`Refused::Sticky`](crate::fsal::Refused::Sticky)).
+    ///
+    /// The entry is held, judged and taken away in the directory's section
+    /// (`handles::sections`), which is given up before the sync: what is
+    /// held is what the call takes away, against any other change the
+    /// server makes, as nfsd looks the entry up under the directory's lock
+    /// (`nfsd_unlink`, fs/nfsd/vfs.c). The outer error is a section that
+    /// could not be had, before anything was done.
+    fn take_away(
+        &self,
+        dir: &Pinned,
+        name: &EntryName,
+        flags: AtFlags,
+        gate: Option<&Gate>,
+    ) -> io::Result<TakenAway> {
+        let section = Section::of(dir)?;
+        let dir_now = subject_of(section.before());
+        if let Some(gate) = gate
+            && let Err(refused) = gate.judge(&dir_now)
+        {
+            return Ok(TakenAway::Refused(refused, section.before().clone()));
+        }
+        let held = calls::hold(dir, name);
+        let links = held
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
+            .and_then(calls::links_of);
+        if let Some(gate) = gate
+            && crate::fsal::access::sticky_asks_owner(&dir_now, &gate.who)
+        {
+            let judged = match &links {
+                Ok(entry) => crate::fsal::access::may_unname(&dir_now, entry.owner, &gate.who)
+                    .map_err(anyhow::Error::new),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(anyhow::Error::from(io::Error::new(
+                    error.kind(),
+                    error.to_string(),
+                ))
+                .context("Could not see the entry the sticky rule judges")),
+            };
+            if let Err(error) = judged {
+                let ends = section.ended();
+                return Ok(TakenAway::Came {
+                    done: Err(error),
+                    ends,
+                    missing: false,
+                });
+            }
+        }
+        let object = links.map(|held| (held.object, held.count));
+        let unlinked = calls::unlink(&section, name, flags);
+        let ends = section.ended();
+        if let Err(error) = unlinked {
+            let missing = error.kind() == io::ErrorKind::NotFound;
+            return Ok(TakenAway::Came {
+                done: at(Err(error), name),
+                ends,
+                missing,
+            });
+        }
+        let done = self.taken_away(dir, name, held, object);
+        Ok(TakenAway::Came {
+            done,
+            ends,
+            missing: false,
+        })
+    }
+
+    /// What follows an entry `name` of `dir` taken away, outside the
+    /// section: the descriptor kept for it let go if that was its last
+    /// name, the handle scheme told, the directory synced.
+    fn taken_away(
+        &self,
+        dir: &Pinned,
+        name: &EntryName,
+        held: io::Result<handles::Reached>,
+        object: io::Result<(ObjectId, u64)>,
+    ) -> Result<Durable<()>> {
         let Removal {
             handles,
             canary,
             open_files,
         } = *self;
-        // The entry held, and taken away, in the directory's section,
-        // given up before the sync: what is held is what the call takes
-        // away, against any other change the server makes.
-        let section = Section::of(dir)?;
-        let held = calls::hold(dir, name);
-        let object = held
-            .as_ref()
-            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
-            .and_then(calls::links_of)
-            .map(|held| (held.object, held.count));
-        let unlinked = calls::unlink(&section, name, flags);
-        drop(section.ended());
-        at(unlinked, name)?;
         if let Ok(held) = held {
             forget_unnamed(open_files, &held);
         }
@@ -4404,7 +4650,9 @@ mod tests {
             | Op::Rename
             | Op::Symlink
             | Op::Mknod
-            | Op::LookupChecked => Held::Dir,
+            | Op::LookupChecked
+            | Op::RemoveChecked
+            | Op::RmdirChecked => Held::Dir,
             Op::Link if second => Held::Dir,
             Op::Readlink => Held::Link,
             Op::Link
@@ -4712,7 +4960,9 @@ mod tests {
                     )
                     .await,
                 ),
-                Op::Remove => done(fs.remove(dir, &checked_entry("entry")).await),
+                Op::Remove | Op::RemoveChecked => done(
+                    crate::fsal::faulty::take_away_as(op, fs, dir, &checked_entry("entry")).await,
+                ),
                 Op::Mkdir => made(
                     fs.mkdir(
                         dir,
@@ -4722,7 +4972,9 @@ mod tests {
                     )
                     .await,
                 ),
-                Op::Rmdir => done(fs.rmdir(dir, &checked_entry("sub")).await),
+                Op::Rmdir | Op::RmdirChecked => done(
+                    crate::fsal::faulty::take_away_as(op, fs, dir, &checked_entry("sub")).await,
+                ),
                 Op::Rename if second => done(
                     fs.rename(root, &checked_entry("spare"), dir, &checked_entry("new"))
                         .await,
@@ -4951,8 +5203,8 @@ mod tests {
             }
         }
 
-        // Twenty-two operations, two of them with two handles.
-        assert_eq!(cases, 24);
+        // Twenty-four operations, two of them with two handles.
+        assert_eq!(cases, 26);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -5164,8 +5416,10 @@ pub(crate) mod descriptors_per_request {
             std::fs::create_dir_all(path.join("a/b/c")).unwrap();
             std::fs::create_dir(path.join("d")).unwrap();
             std::fs::create_dir(path.join("d/empty")).unwrap();
+            std::fs::create_dir(path.join("d/empty-checked")).unwrap();
             std::fs::write(path.join("d/f"), b"data").unwrap();
             std::fs::write(path.join("d/gone"), b"").unwrap();
+            std::fs::write(path.join("d/gone-checked"), b"").unwrap();
             std::fs::write(path.join("taken"), b"replaced").unwrap();
             std::os::unix::fs::symlink("f", path.join("d/l")).unwrap();
             let fs = LocalFilesystem::new(path, 1, crate::fsal::HandleKey::for_test()).unwrap();
@@ -5249,15 +5503,26 @@ pub(crate) mod descriptors_per_request {
                     fs.create_exclusive(dir, &entry("excl"), &crate::fsal::Caller::DAEMON, [7; 8])
                         .await?;
                 }
-                Op::Remove => {
-                    fs.remove(dir, &entry("gone")).await?;
+                Op::Remove | Op::RemoveChecked => {
+                    // An entry of its own for each, the stage being one.
+                    let gone = if op == Op::Remove {
+                        "gone"
+                    } else {
+                        "gone-checked"
+                    };
+                    crate::fsal::faulty::take_away_as(op, fs, dir, &entry(gone)).await?;
                 }
                 Op::Mkdir => {
                     fs.mkdir(dir, &entry("sub"), 0o755, &crate::fsal::Caller::DAEMON)
                         .await?;
                 }
-                Op::Rmdir => {
-                    fs.rmdir(dir, &entry("empty")).await?;
+                Op::Rmdir | Op::RmdirChecked => {
+                    let empty = if op == Op::Rmdir {
+                        "empty"
+                    } else {
+                        "empty-checked"
+                    };
+                    crate::fsal::faulty::take_away_as(op, fs, dir, &entry(empty)).await?;
                 }
                 Op::Rename => {
                     // Between two directories, onto a name that is taken
@@ -5384,8 +5649,8 @@ pub(crate) mod descriptors_per_request {
 
             let short = with(2).await.unwrap();
             assert_eq!(short.ended, Ended::EndOfDirectory);
-            assert_eq!(short.sink.seen.len(), 6);
-            assert_eq!(short.looks_failed, 4);
+            assert_eq!(short.sink.seen.len(), 8);
+            assert_eq!(short.looks_failed, 6);
             for entry in &short.sink.seen {
                 let looked = entry.looked.as_ref().unwrap();
                 match entry.which {
@@ -5402,7 +5667,7 @@ pub(crate) mod descriptors_per_request {
             let given = |entry: &crate::fsal::listing::collect::Seen| {
                 matches!(entry.looked, Some(Ok(_)))
             };
-            assert_eq!(enough.sink.seen.iter().filter(|entry| given(entry)).count(), 5);
+            assert_eq!(enough.sink.seen.iter().filter(|entry| given(entry)).count(), 7);
         });
     }
     }
@@ -5499,7 +5764,7 @@ pub(crate) mod descriptors_per_request {
                 }
                 done += 1;
             }
-            assert_eq!(done, 22, "every operation of the backend");
+            assert_eq!(done, 24, "every operation of the backend");
             assert!(failed.is_empty(), "\n{}\n", failed.join("\n"));
         });
     }
@@ -5546,7 +5811,9 @@ mod trips {
             | Op::ReadChecked
             | Op::WriteChecked
             | Op::CommitChecked
-            | Op::LookupChecked => 1,
+            | Op::LookupChecked
+            | Op::RemoveChecked
+            | Op::RmdirChecked => 1,
             // The FIFO, and the export root it is synced through; the two
             // directories; the file and the directory of its new name.
             Op::Setattr | Op::Rename | Op::Link => 2,
@@ -5574,6 +5841,8 @@ mod trips {
             let path = export.path();
             std::fs::create_dir(path.join("d")).unwrap();
             std::fs::create_dir(path.join("d/empty")).unwrap();
+            std::fs::create_dir(path.join("d/empty-checked")).unwrap();
+            std::fs::write(path.join("d/gone-checked"), b"").unwrap();
             std::fs::write(path.join("d/f"), b"data").unwrap();
             std::fs::write(path.join("d/gone"), b"").unwrap();
             std::os::unix::fs::symlink("f", path.join("d/l")).unwrap();
@@ -5675,14 +5944,25 @@ mod trips {
                     fs.create_exclusive(dir, &entry("excl"), daemon, [7; 8])
                         .await?;
                 }
-                Op::Remove => {
-                    fs.remove(dir, &entry("gone")).await?;
+                Op::Remove | Op::RemoveChecked => {
+                    // An entry of its own for each, the stage being one.
+                    let gone = if op == Op::Remove {
+                        "gone"
+                    } else {
+                        "gone-checked"
+                    };
+                    crate::fsal::faulty::take_away_as(op, fs, dir, &entry(gone)).await?;
                 }
                 Op::Mkdir => {
                     fs.mkdir(dir, &entry("sub"), 0o755, daemon).await?;
                 }
-                Op::Rmdir => {
-                    fs.rmdir(dir, &entry("empty")).await?;
+                Op::Rmdir | Op::RmdirChecked => {
+                    let empty = if op == Op::Rmdir {
+                        "empty"
+                    } else {
+                        "empty-checked"
+                    };
+                    crate::fsal::faulty::take_away_as(op, fs, dir, &entry(empty)).await?;
                 }
                 Op::Rename => {
                     fs.rename(dir, &entry("new"), &self.root, &entry("moved"))
@@ -5748,7 +6028,7 @@ mod trips {
             .map(|&(op, _, _)| (op, TRIPS, opened(op)))
             .collect();
         assert_eq!(made, stated);
-        assert_eq!(made.len(), 22, "every operation of the backend");
+        assert_eq!(made.len(), 24, "every operation of the backend");
 
         // The forms that take another way through their call: a WRITE
         // answered unsynced, through the descriptor kept since the calls

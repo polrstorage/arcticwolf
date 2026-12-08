@@ -989,15 +989,18 @@ const CHANGING: &[&str] = &[
     "mknod",
     "write_checked",
     "commit_checked",
+    "remove_checked",
+    "rmdir_checked",
 ];
 
 /// What the operation of a backend method answers, as the rules below
 /// hold it: the method's answer, or for a checked call
-/// (`Result<Result<T>, Stopped>` or `Result<Checked<T>, Stopped>`, what
-/// it answers once its gate let it through) `Result<T>`, and of a pair or
-/// a triple, its first: what the call it checks answers.
+/// (`Result<Result<T>, Stopped>`, `Result<Checked<T>, Stopped>` or
+/// `Result<Changed<T>, Stopped>`, what it answers once its gate let it
+/// through) `Result<T>`, and of a pair or a triple, its first: what the
+/// call it checks answers.
 fn operation_answer(answers: &str) -> String {
-    let inner = ["Result<Result<", "Result<Checked<"]
+    let inner = ["Result<Result<", "Result<Checked<", "Result<Changed<"]
         .iter()
         .find_map(|start| answers.strip_prefix(start)?.strip_suffix(">,Stopped>"));
     let Some(inner) = inner else {
@@ -1135,6 +1138,10 @@ fn operation_answer_reads_a_checked_call_as_its_operation() {
         operation_answer("Result<Checked<(Durable<Verifier>,Option<FileAttributes>)>,Stopped>"),
         "Result<Durable<Verifier>>"
     );
+    assert_eq!(
+        operation_answer("Result<Changed<Durable<()>>,Stopped>"),
+        "Result<Durable<()>>"
+    );
 }
 
 /// The calls of the backend that judge no gate (`Filesystem::read`,
@@ -1231,6 +1238,16 @@ fn the_checked_procedures_call_only_the_checked_operation() {
             "src/nfs/lookup.rs",
             ".lookup_checked(",
             &[".lookup(", ".getattr("],
+        ),
+        (
+            "src/nfs/remove.rs",
+            ".remove_checked(",
+            &[".remove(", ".getattr(", ".lookup(", "check_sticky("],
+        ),
+        (
+            "src/nfs/rmdir.rs",
+            ".rmdir_checked(",
+            &[".rmdir(", ".getattr(", ".lookup(", "check_sticky("],
         ),
     ];
     let gates = ["require(", "require_io(", "attributes(", "require_read("];

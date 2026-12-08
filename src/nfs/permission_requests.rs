@@ -1,4 +1,5 @@
-//! What READ, WRITE, COMMIT and LOOKUP answer each caller, through the
+//! What READ, WRITE, COMMIT, LOOKUP, REMOVE and RMDIR answer each caller,
+//! through the
 //! server's own entry (`crate::nfs::dispatch`), on objects whose modes
 //! give the owner, the group and the others different bits, and whose
 //! owner and group are different ids: on an export that takes changes and
@@ -35,6 +36,11 @@ mod tests {
     /// The directories, by mode, each holding an entry `e`: search for one
     /// class alone, and read without search.
     const DIRS: [u32; 5] = [0o710, 0o740, 0o701, 0o071, 0o470];
+
+    /// The sticky directories, by mode, where REMOVE and RMDIR ask the
+    /// sticky rule too: anyone may change the entries, and of a mode that
+    /// lets the group alone.
+    const STICKY: [u32; 2] = [0o1777, 0o1770];
 
     /// The callers, by name: the owner (whose primary group is not the
     /// object's), a member of the object's group by its primary gid, one
@@ -108,6 +114,7 @@ mod tests {
             nfsstat3::NFS3_OK => '.',
             nfsstat3::NFS3ERR_ACCES => 'A',
             nfsstat3::NFS3ERR_ROFS => 'R',
+            nfsstat3::NFS3ERR_PERM => 'P',
             _ => '?',
         }
     }
@@ -127,10 +134,27 @@ mod tests {
                 std::fs::write(&file, b"content").unwrap();
                 give(&file, mode);
             }
-            for mode in DIRS {
+            for mode in DIRS.into_iter().chain(STICKY) {
                 let dir = root.join(format!("d{mode:04o}"));
                 std::fs::create_dir(&dir).unwrap();
                 std::fs::write(dir.join("e"), b"").unwrap();
+                // For each caller, by its place: a file to REMOVE and a
+                // directory to RMDIR, the owner's; and the same, the
+                // caller's own.
+                for (at, (_, cred)) in callers().iter().enumerate() {
+                    let Credentials::Sys { uid, .. } = cred else {
+                        unreachable!()
+                    };
+                    for (file, sub, owner) in [("r", "s", OWNER), ("m", "n", *uid)] {
+                        let file = dir.join(format!("{file}{at}"));
+                        std::fs::write(&file, b"").unwrap();
+                        let sub = dir.join(format!("{sub}{at}"));
+                        std::fs::create_dir(&sub).unwrap();
+                        for entry in [file, sub] {
+                            std::os::unix::fs::chown(&entry, Some(owner), Some(GROUP)).unwrap();
+                        }
+                    }
+                }
                 give(&dir, mode);
             }
         }
@@ -175,6 +199,24 @@ mod tests {
                 }
                 lines.push(format!("{export} dir {mode:04o} LOOKUP: {cells}"));
             }
+            // REMOVE and RMDIR, each caller of the entry kept for it: the
+            // owner's, then (in a sticky directory) the caller's own.
+            for mode in DIRS.into_iter().chain(STICKY) {
+                let dir = handle(&format!("d{mode:04o}")).await;
+                let mut kinds = vec![("REMOVE", 12, "r"), ("RMDIR", 13, "s")];
+                if STICKY.contains(&mode) {
+                    kinds.extend([("REMOVE own", 12, "m"), ("RMDIR own", 13, "n")]);
+                }
+                for (what, number, entry) in kinds {
+                    let mut cells = String::new();
+                    for (at, (_, cred)) in callers.iter().enumerate() {
+                        let name = format!("{entry}{at}");
+                        let arguments = Wire::default().bytes(&dir).bytes(name.as_bytes());
+                        cells.push(cell(status(&router, number, &arguments, cred).await));
+                    }
+                    lines.push(format!("{export} dir {mode:04o} {what}: {cells}"));
+                }
+            }
         }
         lines.join("\n")
     }
@@ -182,7 +224,10 @@ mod tests {
     /// The table, as the server answered when it was written: by the
     /// owner, the group by its primary gid, the group by a supplementary
     /// gid, and the others, in that order. `.` is NFS3_OK, `A`
-    /// NFS3ERR_ACCES, `R` NFS3ERR_ROFS.
+    /// NFS3ERR_ACCES, `R` NFS3ERR_ROFS, `P` NFS3ERR_PERM (the sticky rule).
+    /// REMOVE and RMDIR ask write and search permission on the directory,
+    /// and in a sticky one that the entry or the directory is the
+    /// caller's: the owner's entries, then the caller's own.
     const WRITTEN: &str = r"
 rw file 0640 READ: ...A
 rw file 0640 WRITE: .AAA
@@ -207,6 +252,24 @@ rw dir 0740 LOOKUP: .AAA
 rw dir 0701 LOOKUP: .AA.
 rw dir 0071 LOOKUP: A...
 rw dir 0470 LOOKUP: A..A
+rw dir 0710 REMOVE: .AAA
+rw dir 0710 RMDIR: .AAA
+rw dir 0740 REMOVE: .AAA
+rw dir 0740 RMDIR: .AAA
+rw dir 0701 REMOVE: .AAA
+rw dir 0701 RMDIR: .AAA
+rw dir 0071 REMOVE: A..A
+rw dir 0071 RMDIR: A..A
+rw dir 0470 REMOVE: A..A
+rw dir 0470 RMDIR: A..A
+rw dir 1777 REMOVE: .PPP
+rw dir 1777 RMDIR: .PPP
+rw dir 1777 REMOVE own: ....
+rw dir 1777 RMDIR own: ....
+rw dir 1770 REMOVE: .PPA
+rw dir 1770 RMDIR: .PPA
+rw dir 1770 REMOVE own: ...A
+rw dir 1770 RMDIR own: ...A
 ro file 0640 READ: ...A
 ro file 0640 WRITE: RRRR
 ro file 0640 COMMIT: .AAA
@@ -230,6 +293,24 @@ ro dir 0740 LOOKUP: .AAA
 ro dir 0701 LOOKUP: .AA.
 ro dir 0071 LOOKUP: A...
 ro dir 0470 LOOKUP: A..A
+ro dir 0710 REMOVE: RRRR
+ro dir 0710 RMDIR: RRRR
+ro dir 0740 REMOVE: RRRR
+ro dir 0740 RMDIR: RRRR
+ro dir 0701 REMOVE: RRRR
+ro dir 0701 RMDIR: RRRR
+ro dir 0071 REMOVE: RRRR
+ro dir 0071 RMDIR: RRRR
+ro dir 0470 REMOVE: RRRR
+ro dir 0470 RMDIR: RRRR
+ro dir 1777 REMOVE: RRRR
+ro dir 1777 RMDIR: RRRR
+ro dir 1777 REMOVE own: RRRR
+ro dir 1777 RMDIR own: RRRR
+ro dir 1770 REMOVE: RRRR
+ro dir 1770 RMDIR: RRRR
+ro dir 1770 REMOVE own: RRRR
+ro dir 1770 RMDIR own: RRRR
 ";
 
     #[tokio::test]

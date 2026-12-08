@@ -132,6 +132,9 @@ pub(in crate::fsal::local) struct Links {
     pub(in crate::fsal::local) object: ObjectId,
     pub(in crate::fsal::local) count: u64,
     pub(in crate::fsal::local) regular: bool,
+    /// Its owner: what the sticky rule judges an entry by
+    /// (`crate::fsal::access::may_unname`).
+    pub(in crate::fsal::local) owner: u32,
 }
 
 /// What the object `reached` holds is now: asked of the descriptor it is
@@ -147,6 +150,7 @@ pub(in crate::fsal::local) fn links_of(reached: &Reached) -> io::Result<Links> {
         object: ObjectId::of_statx(&stat),
         count: u64::from(stat.stx_nlink),
         regular: Kind::from_raw_mode(u32::from(stat.stx_mode)) == Kind::RegularFile,
+        owner: stat.stx_uid,
     })
 }
 

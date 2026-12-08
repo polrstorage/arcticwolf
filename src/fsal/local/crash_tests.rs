@@ -128,6 +128,11 @@ enum Step {
     /// REMOVE of one of two names.
     RemoveOneName,
     Rmdir,
+    /// REMOVE and RMDIR as their checked calls make them
+    /// (`Filesystem::remove_checked`, `rmdir_checked`), on entries of
+    /// their own.
+    RemoveChecked,
+    RmdirChecked,
     /// RENAME from one directory to another.
     Rename,
     RenameWithin,
@@ -170,6 +175,8 @@ fn steps_of(op: Op) -> &'static [Step] {
         Op::Mknod => &[Step::MknodFifo, Step::MknodSocket, Step::MknodDevice],
         Op::Remove => &[Step::Remove, Step::RemoveOneName],
         Op::Rmdir => &[Step::Rmdir],
+        Op::RemoveChecked => &[Step::RemoveChecked],
+        Op::RmdirChecked => &[Step::RmdirChecked],
         Op::Rename => &[Step::Rename, Step::RenameWithin],
         Op::Link => &[Step::LinkFile, Step::LinkSymlink, Step::LinkFifo],
         Op::Setattr => &[
@@ -186,7 +193,7 @@ fn steps_of(op: Op) -> &'static [Step] {
 
 /// The objects that are there before the operations, written out.
 fn set_up(export: &Path) {
-    for dir in ["from", "to", "sd", "gone-dir"] {
+    for dir in ["from", "to", "sd", "gone-dir", "gone-dir-checked"] {
         fs::create_dir(export.join(dir)).unwrap();
     }
     for file in [
@@ -196,6 +203,7 @@ fn set_up(export: &Path) {
         "w-checked",
         "c-checked",
         "gone",
+        "gone-checked",
         "from/moving",
         "from/within",
         "linked",
@@ -257,6 +265,8 @@ impl Step {
             Step::Remove => (&[""], &["gone"]),
             Step::RemoveOneName => (&["", "two-names-2"], &["two-names"]),
             Step::Rmdir => (&[""], &["gone-dir"]),
+            Step::RemoveChecked => (&[""], &["gone-checked"]),
+            Step::RmdirChecked => (&[""], &["gone-dir-checked"]),
             Step::Rename => (&["from", "to", "to/moved"], &["from/moving"]),
             Step::RenameWithin => (&["from", "from/within-2"], &["from/within"]),
             Step::LinkFile => (&["to", "linked", "to/linked-2"], &[]),
@@ -367,6 +377,20 @@ impl Step {
             }
             Step::Rmdir => {
                 fs.rmdir(root, &entry("gone-dir")).await?;
+            }
+            Step::RemoveChecked => {
+                let gate =
+                    crate::fsal::Gate::without_permission(crate::fsal::Requires::Directory, false);
+                let removed = fs.remove_checked(root, gate, &entry("gone-checked")).await;
+                crate::fsal::unchecked(removed.map(|changed| changed.done))?;
+            }
+            Step::RmdirChecked => {
+                let gate =
+                    crate::fsal::Gate::without_permission(crate::fsal::Requires::Directory, false);
+                let removed = fs
+                    .rmdir_checked(root, gate, &entry("gone-dir-checked"))
+                    .await;
+                crate::fsal::unchecked(removed.map(|changed| changed.done))?;
             }
             Step::Rename => {
                 fs.rename(from, &entry("moving"), to, &entry("moved"))
