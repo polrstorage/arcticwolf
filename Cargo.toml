@@ -86,6 +86,7 @@ default = []
 test-util = ["dep:tempfile"]
 
 [dev-dependencies]
+turmoil = "0.7.2"
 tempfile = "3"
 # Re-link this crate with the `test-util` feature enabled so integration
 # tests in tests/ can call the in-crate test helpers (AdminContext::for_test)
