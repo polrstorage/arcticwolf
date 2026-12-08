@@ -63,8 +63,13 @@ mod tests {
     /// Where a failure to open the object of a handle (not a handle that
     /// reaches nothing: a descriptor the daemon cannot have, say) is
     /// injected for `procedure`: the call that first opens it.
-    fn opening(_procedure: u32) -> Op {
-        Op::Getattr
+    fn opening(procedure: u32) -> Op {
+        match procedure {
+            6 => Op::ReadChecked,
+            7 => Op::WriteChecked,
+            21 => Op::CommitChecked,
+            _ => Op::Getattr,
+        }
     }
 
     /// The export: a file 0600 and a directory 0700 of the owner, a file
@@ -177,6 +182,13 @@ mod tests {
     /// Past the largest file: a write there is NFS3ERR_FBIG.
     const PAST_THE_END: u64 = u64::MAX - 1;
 
+    /// The rows with a failure told to the operation (`failing(...)`) hold
+    /// the order of `FaultyBackend`'s checked calls, which judge the gate
+    /// on what a GETATTR reads and then fail as told without acting
+    /// (`FaultyBackend::enter_checked`): what a handler answers when the
+    /// gate refuses before the operation could fail. That the local
+    /// backend refuses before it acts is held where it acts
+    /// (`fsal::local`'s `a_checked_call_its_gate_refuses_does_nothing`).
     #[tokio::test]
     async fn two_things_wrong_are_answered_in_nfsds_order() {
         use nfsstat3::{
@@ -413,5 +425,52 @@ mod tests {
         // The fattr3's size, after its type, mode, nlink, uid and gid.
         let size = u64::from_be_bytes(reply[56..64].try_into().unwrap());
         assert_eq!(size, 7);
+    }
+
+    /// An object whose last name goes the moment the request has opened
+    /// it is still the request's: READ reads it, WRITE writes it, COMMIT
+    /// commits it, and each answers NFS3_OK, as nfsd does once
+    /// `fh_verify` holds the object's dentry. When the gate was a call of
+    /// its own, the operation opened the handle a second time, found the
+    /// object gone and answered NFS3ERR_STALE; the check and the act are
+    /// one look at the object now (`Filesystem::read_checked`).
+    #[tokio::test]
+    async fn an_object_removed_once_opened_is_still_acted_on() {
+        use crate::fsal::LocalFilesystem;
+        let cases: [(&str, u32, fn(&[u8]) -> Wire); 3] = [
+            ("READ", 6, read),
+            ("WRITE", 7, |handle| write(handle, 0)),
+            ("COMMIT", 21, commit),
+        ];
+        let mut wrong = Vec::new();
+        for (what, procedure, arguments) in cases {
+            let data = TempDir::new().unwrap();
+            let victim = data.path().join("victim");
+            std::fs::write(&victim, b"content").unwrap();
+            let fs =
+                LocalFilesystem::new(data.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+            let root = fs.root_file_handle();
+            let handle = fs.lookup(&root, &checked_lookup("victim")).await.unwrap();
+            let removed = victim.clone();
+            fs.once_held(move || std::fs::remove_file(&removed).unwrap());
+
+            let words = [7u32, 0, 2, 100003, 3, procedure, 0, 0, 0, 0];
+            let header: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+            let call = crate::protocol::v3::rpc::RpcMessage::deserialize_call(&header).unwrap();
+            let metrics = crate::metrics::Metrics::new();
+            let cred = Credentials::root();
+            let reply = crate::nfs::dispatch(&call, &arguments(&handle).0, &fs, &metrics, &cred)
+                .await
+                .unwrap();
+            let (status, _) = nfsstat3::unpack(&mut std::io::Cursor::new(&reply[24..28])).unwrap();
+            if victim.exists() {
+                wrong.push(format!("{what}: the file was not removed"));
+            } else if status != nfsstat3::NFS3_OK {
+                wrong.push(format!("{what}: {status:?}"));
+            } else if procedure == 6 && !reply.ends_with(b"cont") {
+                wrong.push(format!("{what}: not the data of the file"));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
     }
 }

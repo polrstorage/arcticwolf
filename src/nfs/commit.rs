@@ -11,7 +11,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::{NfsBackend, Requires, Verifier};
+use crate::fsal::{NfsBackend, Requires, Verifier, Want};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -50,40 +50,37 @@ pub async fn handle_commit(
     // A regular file, as for READ and WRITE (RFC 1813 §3.3.21), and the
     // same permission as WRITE: the data being committed got here through
     // WRITE calls the caller was allowed to make. A read-only export
-    // serves COMMIT all the same (see the dispatcher).
-    if let Err(status) = super::access_check::require_io(
+    // serves COMMIT all the same (see the dispatcher). Judged by the
+    // backend on the file it commits, in the same call.
+    let gate = super::access_check::gate(
         filesystem,
         &args.file.0,
         cred,
         Requires::RegularFile,
         ReadOnly::Serves,
-        super::perm::WRITE,
-    )
-    .await
-    {
-        debug!("COMMIT denied: {:?}", status);
-        return create_commit_response(xid, status, None, None);
-    }
-
-    // Get file attributes before operation (for wcc_data)
-    let file_before = filesystem.getattr(&args.file.0).await.ok();
-
-    // Perform commit operation
-    match filesystem
-        .commit(&args.file.0, args.offset, args.count)
+        Want::Io(super::perm::WRITE),
+    );
+    let checked = match filesystem
+        .commit_checked(&args.file.0, gate, args.offset, args.count)
         .await
     {
-        Ok(done) => {
-            debug!("COMMIT OK");
+        Ok(checked) => checked,
+        Err(stopped) => {
+            let status = super::access_check::stopped_status(&stopped);
+            debug!("COMMIT denied: {:?}", status);
+            return create_commit_response(xid, status, None, None);
+        }
+    };
 
-            // Get file attributes after operation
-            let file_after = match filesystem.getattr(&args.file.0).await {
-                Ok(attr) => Some(NfsMessage::fsal_to_fattr3(&attr)),
-                Err(e) => {
-                    warn!("Failed to get file attributes after commit: {}", e);
-                    None
-                }
-            };
+    match checked.done {
+        Ok((done, after)) => {
+            debug!("COMMIT OK");
+            // The file's attributes once committed, from the descriptor it
+            // was synced through.
+            if after.is_none() {
+                warn!("Failed to get file attributes after commit");
+            }
+            let file_after = after.map(|attr| NfsMessage::fsal_to_fattr3(&attr));
 
             // The write verifier of the file's filesystem, read once the
             // sync had worked (`crate::fsal::durable`): what the client
@@ -93,9 +90,10 @@ pub async fn handle_commit(
         Err(e) => {
             warn!("COMMIT failed: {}", e);
             // By the kind of the error the sync, or what came before it,
-            // failed with.
+            // failed with; with the file's attributes as the gate read them,
+            // before the commit.
             let status = super::error::io_error_status(&e);
-            let file_attr = file_before.map(|attr| NfsMessage::fsal_to_fattr3(&attr));
+            let file_attr = Some(NfsMessage::fsal_to_fattr3(&checked.attrs));
             create_commit_response(xid, status, file_attr, None)
         }
     }

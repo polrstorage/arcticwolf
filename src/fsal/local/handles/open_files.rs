@@ -5,8 +5,10 @@
 // request used to open the file again from its handle and close it. One
 // descriptor for an object, opened as the server and shared by every
 // caller, as NFS-Ganesha keeps one for an object (its "global fd",
-// src/FSAL/commonlib.c, V15.13); who may read or write is checked for each
-// request as before (`crate::nfs::access_check`), not by the open. Linux
+// src/FSAL/commonlib.c, V15.13); who may read or write is judged for each
+// request, on the object the request holds, before the file is taken from
+// here (`crate::fsal::access::Gate`, in the backend's checked calls), not
+// by the open. Linux
 // nfsd keys its cache by the caller's credentials too, because it opens as
 // the caller (fs/nfsd/filecache.c).
 //

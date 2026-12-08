@@ -29,7 +29,7 @@ use crate::fsal::listing::collect;
 use crate::fsal::name::{checked_entry, checked_lookup};
 use crate::fsal::{
     FileHandle, FileTime, FileType, Filesystem, HandleKey, LocalFilesystem, ReadRange,
-    SetAttributes, SetTime, WriteAt,
+    SetAttributes, SetTime, WriteAt, any_file, unchecked,
 };
 
 /// The objects an export starts with, by their names (the root is "").
@@ -263,6 +263,21 @@ async fn every_change_is_synced_before_it_is_answered() {
                 let committed = fs.commit(file, 0, 0);
                 holds_as(s, "COMMIT", Changes::Nothing, &[("file", Fsync)], committed).await;
             }
+            Op::ReadChecked => {
+                let read = fs.read_checked(file, any_file(), ReadRange::clamped(0, 10), Vec::new());
+                holds(s, "READ, checked", &[], async { unchecked(read.await) }).await
+            }
+            Op::WriteChecked => {
+                let written = fs.write_checked(file, any_file(), WriteAt::new(0, b"x").unwrap());
+                let written = async { unchecked(written.await) };
+                holds(s, "WRITE, checked", &[("file", Fsync)], written).await;
+            }
+            Op::CommitChecked => {
+                let committed = fs.commit_checked(file, any_file(), 0, 0);
+                let committed = async { unchecked(committed.await.map(|checked| checked.done)) };
+                let changes = Changes::Nothing;
+                holds_as(s, "COMMIT, checked", changes, &[("file", Fsync)], committed).await;
+            }
             Op::Setattr => {
                 for (name, ftype, want) in [
                     ("file", FileType::RegularFile, ("file", Fsync)),
@@ -398,7 +413,13 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
             std::fs::symlink_metadata(s.path(name)).unwrap().mode() & 0o7777
         };
         match op {
-            Op::Lookup | Op::Getattr | Op::Read | Op::Readdir | Op::Readlink | Op::FsStats => {}
+            Op::Lookup
+            | Op::Getattr
+            | Op::Read
+            | Op::Readdir
+            | Op::Readlink
+            | Op::FsStats
+            | Op::ReadChecked => {}
             Op::Write => {
                 let _failing = failing("file");
                 eio(fs
@@ -410,6 +431,18 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
             Op::Commit => {
                 let _failing = failing("file");
                 eio(fs.commit(file, 0, 0).await.unwrap_err());
+            }
+            Op::WriteChecked => {
+                let _failing = failing("file");
+                let at = WriteAt::new(0, b"X").unwrap();
+                let written = fs.write_checked(file, any_file(), at).await;
+                eio(unchecked(written).unwrap_err());
+                assert_eq!(std::fs::read(s.path("file")).unwrap(), b"Xontent");
+            }
+            Op::CommitChecked => {
+                let _failing = failing("file");
+                let committed = fs.commit_checked(file, any_file(), 0, 0).await;
+                eio(committed.unwrap().done.unwrap_err());
             }
             Op::Setattr => {
                 let _failing = failing("file");

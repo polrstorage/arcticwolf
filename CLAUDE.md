@@ -701,6 +701,14 @@ The two `ftruncate` are the canary's. REMOVE, and RENAME onto a name that
 is taken, ask the entry that lost its name once more whether that was its
 last (the one `statx` more), to let go of the descriptor kept for it.
 
+Measured again when READ, WRITE, COMMIT and LOOKUP came to judge their
+caller in the trip that acts (`Filesystem::read_checked` and the others;
+`make measure`, ext4, Linux 7.0), which ended the GETATTR their handlers
+made first: a READ and a WRITE make one `open_by_handle_at`, two `statx`
+and one `close`. RENAME by then makes four `open_by_handle_at`, five
+`statx` and six `close` (onto a name that is taken: four, seven, seven);
+REMOVE is as in the table.
+
 **For NFSv4.** The verifier and its rules carry over as they are (WRITE4
 and COMMIT4 answer a `verifier4`), and the guard of a stable WRITE has to
 hold for WRITE4 the same. An entry of the table is where an open's state

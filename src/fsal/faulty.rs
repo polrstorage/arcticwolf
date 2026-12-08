@@ -16,9 +16,9 @@ use super::handle::{HandleError, Unusable};
 use super::listing::{Entry, Look, Taken};
 use super::name::{EntryName, LookupName};
 use super::{
-    Caller, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle,
-    FileType, Filesystem, FsStats, Listing, ReadRange, SetAttributes, SquashPolicy, Verifier,
-    WriteAt, Written,
+    Caller, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes,
+    FileHandle, FileType, Filesystem, FsStats, Gate, Listing, ReadRange, SetAttributes,
+    SquashPolicy, Stopped, Subject, Verifier, WriteAt, Written,
 };
 
 /// One operation of [`Filesystem`].
@@ -42,6 +42,9 @@ pub enum Op {
     Commit,
     Mknod,
     FsStats,
+    ReadChecked,
+    WriteChecked,
+    CommitChecked,
 }
 
 /// The operation of the backend that comes after `op`: the first when
@@ -68,7 +71,10 @@ pub fn operation_after(op: Option<Op>) -> Option<Op> {
         Some(Op::Link) => Some(Op::Commit),
         Some(Op::Commit) => Some(Op::Mknod),
         Some(Op::Mknod) => Some(Op::FsStats),
-        Some(Op::FsStats) => None,
+        Some(Op::FsStats) => Some(Op::ReadChecked),
+        Some(Op::ReadChecked) => Some(Op::WriteChecked),
+        Some(Op::WriteChecked) => Some(Op::CommitChecked),
+        Some(Op::CommitChecked) => None,
     }
 }
 
@@ -314,6 +320,42 @@ impl<B> FaultyBackend<B> {
     }
 }
 
+impl<B: Filesystem> FaultyBackend<B> {
+    /// A checked call (`Filesystem::read_checked` and the others) begins:
+    /// `checked`, the checked form of the operation `twin`. It waits while
+    /// the test holds either, then fails as told: a failure told to
+    /// `checked` is a failure to have the object ([`Stopped::Failed`]),
+    /// with nothing judged or done; one told to `twin` is the operation's,
+    /// so that a handler test of an operation that fails holds whichever
+    /// call the handler makes. Then the gate is judged on what GETATTR of
+    /// the backend reads (two calls, where the backend makes one: a test's
+    /// failure is not one the backend can be made to give), and `Some`
+    /// is the attributes judged and the failure. `None`: nothing to fail,
+    /// and the call goes to the backend.
+    async fn enter_checked(
+        &self,
+        checked: Op,
+        twin: Op,
+        handle: &FileHandle,
+        gate: &Gate,
+    ) -> std::result::Result<Option<(FileAttributes, anyhow::Error)>, Stopped> {
+        for op in [checked, twin] {
+            let held = self.held.lock().unwrap().get(&op).cloned();
+            if let Some(held) = held {
+                held.wait().await;
+            }
+        }
+        self.check(checked).map_err(Stopped::Failed)?;
+        let Err(failure) = self.check(twin) else {
+            return Ok(None);
+        };
+        let attrs = self.inner.getattr(handle).await.map_err(Stopped::Failed)?;
+        gate.judge(&Subject::from(&attrs))
+            .map_err(Stopped::Refused)?;
+        Ok(Some((attrs, failure)))
+    }
+}
+
 #[async_trait]
 impl<B: Filesystem> Filesystem for FaultyBackend<B> {
     async fn lookup(&self, dir_handle: &FileHandle, name: &LookupName) -> Result<FileHandle> {
@@ -489,6 +531,56 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
             change(&mut stats);
         }
         Ok(stats)
+    }
+
+    async fn read_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        range: ReadRange,
+        into: Vec<u8>,
+    ) -> std::result::Result<Result<(Vec<u8>, FileAttributes)>, Stopped> {
+        let entered = self.enter_checked(Op::ReadChecked, Op::Read, handle, &gate);
+        if let Some((_, failure)) = entered.await? {
+            return Ok(Err(failure));
+        }
+        let answer = self.inner.read_checked(handle, gate, range, into).await;
+        self.done(Op::Read);
+        answer
+    }
+
+    async fn write_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        at: WriteAt,
+    ) -> std::result::Result<Result<Written>, Stopped> {
+        let entered = self.enter_checked(Op::WriteChecked, Op::Write, handle, &gate);
+        if let Some((_, failure)) = entered.await? {
+            return Ok(Err(failure));
+        }
+        let answer = self.inner.write_checked(handle, gate, at).await;
+        self.done(Op::Write);
+        answer
+    }
+
+    async fn commit_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        offset: u64,
+        count: u32,
+    ) -> std::result::Result<Checked<(Durable<Verifier>, Option<FileAttributes>)>, Stopped> {
+        let entered = self.enter_checked(Op::CommitChecked, Op::Commit, handle, &gate);
+        if let Some((attrs, failure)) = entered.await? {
+            return Ok(Checked {
+                attrs,
+                done: Err(failure),
+            });
+        }
+        let answer = self.inner.commit_checked(handle, gate, offset, count).await;
+        self.done(Op::Commit);
+        answer
     }
 }
 

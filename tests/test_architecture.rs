@@ -963,7 +963,13 @@ fn methods_of(source: &str, name: &str) -> Vec<(String, String)> {
 
 /// The methods of `Filesystem` that change nothing.
 const READING: &[&str] = &[
-    "lookup", "getattr", "read", "readdir", "readlink", "fs_stats",
+    "lookup",
+    "getattr",
+    "read",
+    "readdir",
+    "readlink",
+    "fs_stats",
+    "read_checked",
 ];
 
 /// The methods of `Filesystem` that change something.
@@ -980,7 +986,42 @@ const CHANGING: &[&str] = &[
     "link",
     "commit",
     "mknod",
+    "write_checked",
+    "commit_checked",
 ];
+
+/// What the operation of a backend method answers, as the rules below
+/// hold it: the method's answer, or for a checked call
+/// (`Result<Result<T>, Stopped>` or `Result<Checked<T>, Stopped>`, what
+/// it answers once its gate let it through) `Result<T>`, and of a pair or
+/// a triple, its first: what the call it checks answers.
+fn operation_answer(answers: &str) -> String {
+    let inner = ["Result<Result<", "Result<Checked<"]
+        .iter()
+        .find_map(|start| answers.strip_prefix(start)?.strip_suffix(">,Stopped>"));
+    let Some(inner) = inner else {
+        return answers.to_string();
+    };
+    let first = match inner.strip_prefix('(') {
+        Some(tuple) => {
+            let mut depth = 0i64;
+            let end = tuple
+                .char_indices()
+                .find(|(_, c)| {
+                    match c {
+                        '<' | '(' => depth += 1,
+                        '>' | ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0 && *c == ','
+                })
+                .map_or(tuple.len(), |(at, _)| at);
+            &tuple[..end]
+        }
+        None => inner,
+    };
+    format!("Result<{first}>")
+}
 
 /// `CamelCase` of a `snake_case` name.
 fn camel(name: &str) -> String {
@@ -1011,6 +1052,13 @@ fn every_method_of_the_backend_is_classified_and_a_change_answers_durable() {
     assert!(!methods.is_empty(), "no methods read from the trait");
     let mut wrong = Vec::new();
     for (name, answers) in &methods {
+        // A checked call is held to the rules of the call it checks, for
+        // what its operation answers.
+        let answers = &operation_answer(answers);
+        let operation = name.strip_suffix("_checked").unwrap_or(name);
+        if operation != name && !methods.iter().any(|(other, _)| other == operation) {
+            wrong.push(format!("Filesystem::{name} checks no method of Filesystem"));
+        }
         let changing = CHANGING.contains(&name.as_str());
         if !changing && !READING.contains(&name.as_str()) {
             wrong.push(format!(
@@ -1022,7 +1070,7 @@ fn every_method_of_the_backend_is_classified_and_a_change_answers_durable() {
         // makes, from the sync that put the data on stable storage; and
         // nothing else answers one.
         let written = answers == "Result<Written>";
-        if written != (name == "write") {
+        if written != (operation == "write") {
             wrong.push(format!(
                 "Filesystem::{name} answers {answers}: `write`, and only it, answers \
                  a Written"
@@ -1064,6 +1112,132 @@ fn every_method_of_the_backend_is_classified_and_a_change_answers_durable() {
     for variant in &variants {
         if !wanted.contains(variant) {
             wrong.push(format!("faulty::Op::{variant} is no method of Filesystem"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+}
+
+/// What a checked call's operation answers is read as the call it checks
+/// answers.
+#[test]
+fn operation_answer_reads_a_checked_call_as_its_operation() {
+    assert_eq!(operation_answer("Result<Written>"), "Result<Written>");
+    assert_eq!(
+        operation_answer("Result<Result<Written>,Stopped>"),
+        "Result<Written>"
+    );
+    assert_eq!(
+        operation_answer("Result<Result<(Vec<u8>,FileAttributes)>,Stopped>"),
+        "Result<Vec<u8>>"
+    );
+    assert_eq!(
+        operation_answer("Result<Checked<(Durable<Verifier>,Option<FileAttributes>)>,Stopped>"),
+        "Result<Durable<Verifier>>"
+    );
+}
+
+/// The calls of the backend that judge no gate (`Filesystem::read`,
+/// `write`, `commit`), and the files of the NFS layer that may still make
+/// one, with how many times: none. A handler serving a client makes the
+/// checked call, which judges the caller on the object it acts on
+/// (`read_checked` and the others). The forwarders of `stale.rs`, which
+/// pass every call of the trait on, are not handlers.
+const UNCHECKED: &[(&str, &[(&str, usize)])] =
+    &[(".read(", &[]), (".write(", &[]), (".commit(", &[])];
+
+/// No shipped line of the NFS layer makes an unchecked call of the
+/// backend but where [`UNCHECKED`] lists it: a handler added or changed
+/// that reads, writes or commits without its gate fails here.
+#[test]
+fn no_handler_makes_an_unchecked_call() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src/nfs"), &mut files);
+    let mut wrong = Vec::new();
+    for (needle, allowed) in UNCHECKED {
+        let mut found: Vec<(String, usize)> = Vec::new();
+        for file in &files {
+            let shown = file.strip_prefix(root).unwrap().display().to_string();
+            if shown == "src/nfs/stale.rs" {
+                continue;
+            }
+            let code = code_of(&fs::read_to_string(file).unwrap());
+            let calls: Vec<usize> = production_lines(&code)
+                .into_iter()
+                .filter(|(_, line)| line.contains(needle))
+                .map(|(number, _)| number)
+                .collect();
+            if !calls.is_empty() {
+                found.push((shown.clone(), calls.len()));
+            }
+            let listed = allowed.iter().find(|(name, _)| *name == shown);
+            if listed.map_or(0, |(_, count)| *count) != calls.len() {
+                wrong.push(format!(
+                    "{shown}: `{needle}` at lines {calls:?}, where {} are listed",
+                    listed.map_or(0, |(_, count)| *count)
+                ));
+            }
+        }
+        for (name, _) in allowed.iter() {
+            if !found.iter().any(|(shown, _)| shown == name) {
+                wrong.push(format!(
+                    "{name} is listed for `{needle}` and makes no such call"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+}
+
+/// The NFSv3 handlers of the procedures whose backend call judges their
+/// gate on the object it acts on, in one trip to the pool, make that call
+/// and no other of their object: neither the unchecked operation, nor a
+/// gate of their own before it (`access_check`'s, a GETATTR), which would
+/// be a second look at the object, and a second trip.
+#[test]
+fn the_checked_procedures_call_only_the_checked_operation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // (handler, the checked call it makes, what it must not call)
+    let handlers: &[(&str, &str, &[&str])] = &[
+        (
+            "src/nfs/read.rs",
+            ".read_checked(",
+            &[".read(", ".getattr("],
+        ),
+        (
+            "src/nfs/write.rs",
+            ".write_checked(",
+            &[".write(", ".getattr("],
+        ),
+        (
+            "src/nfs/commit.rs",
+            ".commit_checked(",
+            &[".commit(", ".getattr("],
+        ),
+    ];
+    let gates = ["require(", "require_io(", "attributes(", "require_read("];
+    let mut wrong = Vec::new();
+    for (file, checked, unchecked) in handlers {
+        let code = code_of(&fs::read_to_string(root.join(file)).unwrap());
+        let shipped: Vec<(usize, &str)> = production_lines(&code);
+        let calls = |needle: &str| {
+            shipped
+                .iter()
+                .filter(|(_, line)| line.contains(needle))
+                .count()
+        };
+        if calls(checked) != 1 {
+            wrong.push(format!(
+                "{file}: {} calls of `{checked}`, not one",
+                calls(checked)
+            ));
+        }
+        for needle in unchecked.iter().chain(gates.iter()) {
+            for (number, line) in &shipped {
+                if line.contains(needle) {
+                    wrong.push(format!("{file}:{number}: `{}`", line.trim()));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));

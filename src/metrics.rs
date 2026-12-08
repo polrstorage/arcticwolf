@@ -363,7 +363,10 @@ impl NlmOpsMetrics {
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct ExportMetrics {
-    /// Filesystem operations routed to this export (bumped before the call).
+    /// Filesystem operations routed to this export (bumped before the call):
+    /// one for each READ, WRITE, COMMIT or LOOKUP, whose gate and work are
+    /// one checked call (`crate::fsal::Filesystem::read_checked` and the
+    /// others), a gate's refusal counted as no error.
     pub requests: AtomicU64,
     /// Bytes returned by successful `read` calls.
     pub bytes_read: AtomicU64,

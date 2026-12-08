@@ -452,6 +452,54 @@ impl SetAttributes {
     }
 }
 
+/// Why a checked call ([`Filesystem::read_checked`] and the others) did
+/// not start its operation: the object it was to act on could not be had,
+/// or the [`Gate`] it was handed refused it. Nothing was done.
+#[derive(Debug)]
+pub enum Stopped {
+    /// The gate refused, on the attributes of the object held.
+    Refused(Refused),
+    /// The object could not be held: a handle that reaches nothing, by
+    /// why ([`HandleError`]); any other failure to open it, with the kind
+    /// the OS gave; or the trip itself. What a front end answered a
+    /// failed GETATTR of the handle with is what it answers this with.
+    Failed(anyhow::Error),
+}
+
+impl From<Stopped> for anyhow::Error {
+    fn from(stopped: Stopped) -> Self {
+        match stopped {
+            Stopped::Refused(refused) => anyhow::Error::new(refused),
+            Stopped::Failed(error) => error,
+        }
+    }
+}
+
+/// What a checked call came to, once its gate let it through: the
+/// attributes of the object as the gate judged them, read as it was
+/// opened, and what the operation came to. For a call whose reply carries
+/// the object's attributes whatever the operation came to (COMMIT's on a
+/// failure, LOOKUP's of the directory for `..` at the export root).
+#[derive(Debug)]
+pub struct Checked<T> {
+    pub attrs: FileAttributes,
+    pub done: Result<T>,
+}
+
+/// For tests: a checked call's answer as the call it checks answers it,
+/// what was not done as the error it was.
+#[cfg(test)]
+pub fn unchecked<T>(answer: std::result::Result<Result<T>, Stopped>) -> Result<T> {
+    answer.map_err(anyhow::Error::from).and_then(|done| done)
+}
+
+/// For tests: the gate of the daemon itself on a regular file, which
+/// refuses nothing but another kind of object.
+#[cfg(test)]
+pub fn any_file() -> Gate {
+    Gate::without_permission(Requires::RegularFile, false)
+}
+
 /// Filesystem trait
 ///
 /// This trait defines the interface that all filesystem backends must implement.
@@ -527,6 +575,10 @@ pub trait Filesystem: Send + Sync {
     /// range if EOF is reached), and the file's attributes after the read, from the
     /// descriptor it was read through: what says whether the read reached
     /// the end of the file, and what a reply carries
+    ///
+    /// Judges no gate: who may read is not asked. A front end serving a
+    /// client calls [`read_checked`](Self::read_checked); this is for
+    /// what has no caller to judge (the backend's own tests, a measure).
     async fn read(
         &self,
         handle: &FileHandle,
@@ -574,6 +626,10 @@ pub trait Filesystem: Send + Sync {
     /// less far than was asked and may be further, the write verifier
     /// of the filesystem ([`durable`]), and the file's attributes after
     /// the write
+    ///
+    /// Judges no gate: who may write is not asked. A front end serving a
+    /// client calls [`write_checked`](Self::write_checked); this is for
+    /// what has no caller to judge (the backend's own tests, a measure).
     async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written>;
 
     /// Set every attribute `attrs` sets on the object `handle` names, and
@@ -747,6 +803,10 @@ pub trait Filesystem: Send + Sync {
     /// # Returns
     /// The write verifier of the filesystem, read once the data was
     /// committed to stable storage ([`durable`])
+    ///
+    /// Judges no gate: who may commit is not asked. A front end serving a
+    /// client calls [`commit_checked`](Self::commit_checked); this is for
+    /// what has no caller to judge (the backend's own tests, a measure).
     async fn commit(
         &self,
         handle: &FileHandle,
@@ -784,6 +844,45 @@ pub trait Filesystem: Send + Sync {
     /// constants. A multi-export wrapper dispatches by the uid prefix
     /// embedded in `handle`, so the answer is per-export, not per-server.
     async fn fs_stats(&self, handle: &FileHandle) -> Result<FsStats>;
+
+    // The checked calls: the object opened, the request's [`Gate`] judged
+    // on what the open read of it (`access::Gate::judge`: its kind, the
+    // export, the caller's permission), and the operation done on the
+    // object held, in one call (for the local backend, one trip to the
+    // blocking pool). What was a GETATTR for the gate and the operation
+    // after it is one look at the object: the permission is decided on the
+    // very object acted on, and an object held cannot be gone by the time
+    // it is acted on. Each answers `Err(Stopped)` when nothing was done,
+    // and otherwise what its operation came to, as the unchecked call
+    // would have answered it.
+
+    /// [`read`](Self::read), once `gate` lets it through.
+    async fn read_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        range: ReadRange,
+        into: Vec<u8>,
+    ) -> Result<Result<(Vec<u8>, FileAttributes)>, Stopped>;
+
+    /// [`write`](Self::write), once `gate` lets it through.
+    async fn write_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        at: WriteAt,
+    ) -> Result<Result<Written>, Stopped>;
+
+    /// [`commit`](Self::commit), once `gate` lets it through, with the
+    /// file's attributes once it is committed, from the descriptor it was
+    /// synced through (`None` when they cannot be had then).
+    async fn commit_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        offset: u64,
+        count: u32,
+    ) -> Result<Checked<(Durable<Verifier>, Option<FileAttributes>)>, Stopped>;
 }
 
 /// Metadata describing a single configured export.
