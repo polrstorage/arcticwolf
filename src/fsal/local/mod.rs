@@ -52,7 +52,7 @@ use super::name::{EntryName, LookupName};
 use super::{
     Applied, Boundary, Caller, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats,
     Fsid, ReadRange, Requires, SetAttributes, Stability, Synced, Verifier, WriteAt, Written,
-    durable::{self, Canary, NotSynced, WriteVerifier, WriteVerifiers},
+    durable::{Canary, NotSynced, WriteVerifier, WriteVerifiers},
     listing::{
         CookieRefused, DirCookie, DirSink, Ended, Entry, Listing, Looked, NotLooked, Taken, Which,
     },
@@ -69,12 +69,14 @@ pub const DESCRIPTORS_PER_REQUEST: usize = 4;
 pub const DESCRIPTORS_PER_EXPORT: usize = 2;
 
 mod handles;
+mod pool;
 use handles::calls::{self, Access, Exclusive, Sync};
 use handles::fsid::Fsids;
 use handles::kernel::KernelHandles;
 use handles::open_files::{Export, OpenFiles};
 pub use handles::wire::{HandleKey, MIN_KEY_LEN};
 use handles::{Change, HandleScheme, ObjectId, Pinned, Unopened, ftype_of};
+use pool::blocking;
 
 use super::handle::{Format, HandleError, Unusable};
 
@@ -230,10 +232,10 @@ pub struct LocalFilesystem {
     open_files: Arc<OpenFiles>,
     /// This export, as the open files know it.
     export: Arc<Export>,
-    /// For tests: what to do the moment [`pin`](Self::pin) has taken hold
-    /// of an object. See [`when_pinned`](Self::when_pinned).
+    /// For tests: what to do the moment an object is held by its handle
+    /// (`pool::Opener::open`). See [`when_pinned`](Self::when_pinned).
     #[cfg(test)]
-    pinned_hook: std::sync::Mutex<Option<PinnedHook>>,
+    pinned_hook: Arc<std::sync::Mutex<Option<PinnedHook>>>,
 }
 
 /// What a test has done the moment an object is held: called with the
@@ -397,7 +399,7 @@ impl LocalFilesystem {
             canary,
             open_files: Arc::clone(&shared.open_files),
             #[cfg(test)]
-            pinned_hook: std::sync::Mutex::new(None),
+            pinned_hook: Arc::default(),
         })
     }
 
@@ -441,56 +443,6 @@ impl LocalFilesystem {
         usize::from(!self.canary.made())
     }
 
-    /// The object `handle` names, held open: the one way from a handle to
-    /// what an operation acts on. `requires` is the kind of object the
-    /// operation takes for this handle. An object of another kind is
-    /// refused here, before anything is done with it, with the OS error
-    /// kind [`Requires::check`] names (`NotADirectory`, `IsADirectory`,
-    /// `InvalidInput`).
-    ///
-    /// A handle that reaches no object fails with a [`HandleError`] that
-    /// says why ([`unopened`]): malformed, not ours (in the backend's
-    /// words, [`NEVER_ISSUED`], with no OS error in it, which handlers
-    /// would answer by its kind), or its object gone. Any other failure
-    /// keeps its kind, as the OS gave it.
-    async fn pin(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned> {
-        let handles = Arc::clone(&self.handles);
-        let handle = handle.clone();
-        let pinned = tokio::task::spawn_blocking(move || handles.open(&handle, requires))
-            .await
-            .context("spawn_blocking failed")?
-            .map_err(unopened)?;
-
-        #[cfg(test)]
-        self.just_pinned(pinned.id());
-
-        Ok(pinned)
-    }
-
-    /// [`pin`](Self::pin), and the `fsid` of the object held, worked out
-    /// with it on the blocking pool (which on btrfs can take a system
-    /// call: `handles::fsid`).
-    async fn pin_with_fsid(
-        &self,
-        handle: &FileHandle,
-        requires: Requires,
-    ) -> Result<(Pinned, Fsid)> {
-        let handles = Arc::clone(&self.handles);
-        let handle = handle.clone();
-        let (pinned, fsid) = tokio::task::spawn_blocking(move || {
-            let pinned = handles.open(&handle, requires).map_err(unopened)?;
-            let fsid = handles.fsids().of(&pinned)?;
-            Ok::<_, anyhow::Error>((pinned, fsid))
-        })
-        .await
-        .context("spawn_blocking failed")??;
-
-        #[cfg(test)]
-        self.just_pinned(pinned.id());
-
-        Ok((pinned, fsid))
-    }
-
     /// The canary, for work on the blocking pool.
     fn canary(&self) -> Arc<Canary> {
         Arc::clone(&self.canary)
@@ -528,11 +480,6 @@ impl LocalFilesystem {
         let (fsid, device) = self.handles.fsids().anchor();
         let (other_fsid, other_device) = other.handles.fsids().anchor();
         (fsid == other_fsid && device != other_device).then_some(fsid)
-    }
-
-    /// The handle scheme, for work on the blocking pool.
-    fn scheme(&self) -> Arc<dyn HandleScheme> {
-        Arc::clone(&self.handles)
     }
 
     /// Convert std::fs::Metadata to FileAttributes, for an object whose
@@ -575,9 +522,15 @@ impl LocalFilesystem {
 
 #[async_trait]
 impl Filesystem for LocalFilesystem {
+    // Every method makes one trip to the blocking pool (`pool`): what it
+    // acts on is opened by its handle there, in the order the old
+    // separate pins had, and the work done in the same closure. An object
+    // that cannot be opened is that error, unchanged, before anything is
+    // done; the context a method gives its own failures is given to them
+    // alone ([`in_context`]).
+
     async fn lookup(&self, dir_handle: &FileHandle, name: &LookupName) -> Result<FileHandle> {
-        let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let (handles, name) = (self.scheme(), name.clone());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
 
         // The name is resolved once, to a descriptor of what it names,
         // without following it: a dangling symlink is still an entry the
@@ -585,7 +538,9 @@ impl Filesystem for LocalFilesystem {
         // object held. That there is no such entry is "not found", which
         // the LOOKUP handler answers NOENT by; any other failure keeps the
         // kind the OS gave it, in words the handler finds nothing in.
-        blocking(move || {
+        self.on_pool(move |pool| {
+            let dir = pool.open(&dir_handle, Requires::Directory)?;
+            let handles = pool.scheme();
             let found = match &name {
                 LookupName::Itself => calls::itself(&dir).and_then(|fd| handles.reached(fd)),
                 LookupName::Parent => handles.parent(&dir),
@@ -617,13 +572,17 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn getattr(&self, handle: &FileHandle) -> Result<FileAttributes> {
+        let handle = handle.clone();
         // The attributes of the object held, read through its descriptor:
         // a symlink handle describes the link itself (NF3LNK), as READDIR
         // already reports it, and a dangling link still has attributes to
-        // check SETATTR against.
-        let (object, fsid) = self.pin_with_fsid(handle, Requires::Any).await?;
-
-        Ok(Self::metadata_to_attr(object.meta(), fsid))
+        // check SETATTR against. The descriptor is closed on the pool,
+        // with the rest of the trip.
+        self.on_pool(move |pool| {
+            let (object, fsid) = pool.open_with_fsid(&handle, Requires::Any)?;
+            Ok(Self::metadata_to_attr(object.meta(), fsid))
+        })
+        .await?
     }
 
     async fn read(
@@ -632,8 +591,7 @@ impl Filesystem for LocalFilesystem {
         range: ReadRange,
         mut into: Vec<u8>,
     ) -> Result<(Vec<u8>, FileAttributes)> {
-        let object = self.pin(handle, Requires::RegularFile).await?;
-        let id = object.id();
+        let handle = handle.clone();
         let (offset, count) = (range.offset(), range.count());
 
         // Up to count bytes from offset, through the descriptor kept
@@ -645,19 +603,22 @@ impl Filesystem for LocalFilesystem {
         // The attributes are asked of the same descriptor, after the
         // read: they are the file's the data came from, whatever its
         // handle would open by now, and take no second look at the handle.
-        let (buffer, bytes_read, after) = blocking(move || {
-            let file = files
-                .open(&object, Access::Read, &export)
-                .context(format!("Failed to open file: {id}"))?;
-            let bytes_read = file
-                .read_into(&mut into, count as usize, offset)
-                .context("Failed to read file")?;
-            let after = file
-                .attributes()
-                .context("Failed to read the attributes of the file read")?;
-            Ok::<_, anyhow::Error>((into, bytes_read, after))
-        })
-        .await??;
+        let (id, buffer, bytes_read, after) = self
+            .on_pool(move |pool| {
+                let object = pool.open(&handle, Requires::RegularFile)?;
+                let id = object.id();
+                let file = files
+                    .open(&object, Access::Read, &export)
+                    .context(format!("Failed to open file: {id}"))?;
+                let bytes_read = file
+                    .read_into(&mut into, count as usize, offset)
+                    .context("Failed to read file")?;
+                let after = file
+                    .attributes()
+                    .context("Failed to read the attributes of the file read")?;
+                Ok::<_, anyhow::Error>((id, into, bytes_read, after))
+            })
+            .await??;
 
         debug!(
             "READ: {} offset={} count={} -> {} bytes",
@@ -673,16 +634,17 @@ impl Filesystem for LocalFilesystem {
         from: DirCookie,
         mut sink: Box<dyn DirSink>,
     ) -> Result<Listing> {
-        let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let handles = self.scheme();
+        let dir_handle = dir_handle.clone();
 
         // The directory held is read out to the sink from the position,
         // on this one thread, with nothing kept of it but the read in
         // hand.
-        blocking(move || {
+        self.on_pool(move |pool| {
+            let dir = pool.open(&dir_handle, Requires::Directory)?;
+            let handles = pool.scheme();
             let id = dir.id();
             let mut offer = Offer {
-                handles: handles.as_ref(),
+                handles,
                 fsids: Anchor::Root(handles.fsids()),
                 dir: &dir,
                 at_root: handles.is_root(&dir),
@@ -718,8 +680,7 @@ impl Filesystem for LocalFilesystem {
 
     async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written> {
         let (files, export) = self.files();
-        let object = self.pin(handle, Requires::RegularFile).await?;
-        let id = object.id();
+        let handle = handle.clone();
         // The data is shared with whoever holds it (a request's record),
         // not copied, on its way to the thread that writes it.
         let (offset, data, how) = (at.offset(), at.shared(), at.how());
@@ -729,45 +690,52 @@ impl Filesystem for LocalFilesystem {
         // O_CREAT would also trip fs.protected_regular, which refuses it
         // to root on another user's file in a world-writable sticky dir.
         let length = data.len();
-        let written = blocking(move || {
-            let file = files
-                .open(&object, Access::Write, &export)
-                .context(format!("Failed to open file for writing: {id}"))?;
-            // Asked unsynced (NFSv3's UNSTABLE), the data goes into the
-            // file's cache and no further: no sync, and no lock that
-            // another writer waits for. The descriptor it went through is
-            // kept, and is synced before it is ever closed
-            // (`handles::open_files`). One that is not kept is closed
-            // with this request, so the write is synced now and says so.
-            if how == Stability::Unstable && file.kept() {
-                return file
-                    .write_unsynced(&data, offset)
-                    .context("Failed to write file");
-            }
-            // Asked to be on stable storage, with the file's metadata or
-            // with what it takes to read the data back (FILE_SYNC,
-            // DATA_SYNC): an fsync of the file either way, answered as
-            // the stronger of the two. RFC 1813 3.3.7: "The server
-            // implementor is free to implement DATA_SYNC in the same
-            // fashion as FILE_SYNC", and a server may answer more than
-            // was asked. NFS-Ganesha does the same (`vfs_write2` and
-            // `nfs3_complete_write`, V15.13); nfsd syncs the range written
-            // with its metadata for both and answers what was asked
-            // (`nfsd_vfs_write`, `nfsd3_proc_write`). The Linux client
-            // never asks for DATA_SYNC: it sends UNSTABLE or FILE_SYNC
-            // (`nfs_pgio_rpcsetup`, fs/nfs/pagelist.c, v6.12).
-            let (bytes_written, synced) = file
-                .write_synced(&data, offset)
-                .context("Failed to write file")?;
-            let after = file.attributes();
-            answered(
-                synced,
-                || format!("WRITE to {id}"),
-                |synced| after.map(|after| Written::synced(bytes_written as u32, after, synced)),
-            )?
-            .context("Failed to read the attributes of the file written")
-        })
-        .await??;
+        let (id, written) = self
+            .on_pool(move |pool| {
+                let object = pool.open(&handle, Requires::RegularFile)?;
+                let id = object.id();
+                let file = files
+                    .open(&object, Access::Write, &export)
+                    .context(format!("Failed to open file for writing: {id}"))?;
+                // Asked unsynced (NFSv3's UNSTABLE), the data goes into the
+                // file's cache and no further: no sync, and no lock that
+                // another writer waits for. The descriptor it went through is
+                // kept, and is synced before it is ever closed
+                // (`handles::open_files`). One that is not kept is closed
+                // with this request, so the write is synced now and says so.
+                if how == Stability::Unstable && file.kept() {
+                    let written = file
+                        .write_unsynced(&data, offset)
+                        .context("Failed to write file")?;
+                    return Ok((id, written));
+                }
+                // Asked to be on stable storage, with the file's metadata or
+                // with what it takes to read the data back (FILE_SYNC,
+                // DATA_SYNC): an fsync of the file either way, answered as
+                // the stronger of the two. RFC 1813 3.3.7: "The server
+                // implementor is free to implement DATA_SYNC in the same
+                // fashion as FILE_SYNC", and a server may answer more than
+                // was asked. NFS-Ganesha does the same (`vfs_write2` and
+                // `nfs3_complete_write`, V15.13); nfsd syncs the range written
+                // with its metadata for both and answers what was asked
+                // (`nfsd_vfs_write`, `nfsd3_proc_write`). The Linux client
+                // never asks for DATA_SYNC: it sends UNSTABLE or FILE_SYNC
+                // (`nfs_pgio_rpcsetup`, fs/nfs/pagelist.c, v6.12).
+                let (bytes_written, synced) = file
+                    .write_synced(&data, offset)
+                    .context("Failed to write file")?;
+                let after = file.attributes();
+                let written = answered(
+                    synced,
+                    || format!("WRITE to {id}"),
+                    |synced| {
+                        after.map(|after| Written::synced(bytes_written as u32, after, synced))
+                    },
+                )?
+                .context("Failed to read the attributes of the file written")?;
+                Ok::<_, anyhow::Error>((id, written))
+            })
+            .await??;
 
         debug!(
             "WRITE: {} offset={} count={} asked {:?} -> {} bytes, {:?}",
@@ -794,29 +762,32 @@ impl Filesystem for LocalFilesystem {
         } else {
             Requires::Any
         };
-        let object = self.pin(handle, requires).await?;
-        let (id, attrs) = (object.id(), *attrs);
-        // What cannot be opened to be synced is synced with its
-        // filesystem, through the export root, a directory of the same
-        // filesystem: the handles of an export only ever reach its own
-        // (`calls::Sync`).
-        let filesystem = if syncs_by_itself(&object) {
-            None
-        } else {
-            Some(self.pin(&self.handles.root(), Requires::Directory).await?)
-        };
+        let (handle, root, attrs) = (handle.clone(), self.handles.root(), *attrs);
 
-        let synced = blocking(move || {
-            set_attributes(&object, attrs)?;
-            let dir = filesystem.as_ref().unwrap_or(&object);
-            Ok::<_, anyhow::Error>(calls::sync(&canary, &[Sync::of(&object, dir)]))
+        self.on_pool(move |pool| {
+            let object = pool.open(&handle, requires)?;
+            let id = object.id();
+            // What cannot be opened to be synced is synced with its
+            // filesystem, through the export root, a directory of the same
+            // filesystem: the handles of an export only ever reach its own
+            // (`calls::Sync`).
+            let filesystem = if syncs_by_itself(&object) {
+                None
+            } else {
+                Some(pool.open(&root, Requires::Directory)?)
+            };
+            let synced = set_attributes(&object, attrs)
+                .map(|()| {
+                    let dir = filesystem.as_ref().unwrap_or(&object);
+                    calls::sync(&canary, &[Sync::of(&object, dir)])
+                })
+                .with_context(|| format!("Failed to set the attributes of {id}"))?;
+
+            debug!("SETATTR: {} {:?}", id, attrs);
+
+            durable((), synced, || format!("SETATTR of {id}"))
         })
         .await?
-        .with_context(|| format!("Failed to set the attributes of {id}"))?;
-
-        debug!("SETATTR: {} {:?}", id, attrs);
-
-        durable((), synced, || format!("SETATTR of {id}"))
     }
 
     async fn create(
@@ -827,8 +798,7 @@ impl Filesystem for LocalFilesystem {
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
-        let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
         let made_as = made_as.clone();
 
         // O_EXCL turns an existing entry into an error instead of
@@ -838,18 +808,24 @@ impl Filesystem for LocalFilesystem {
         // The new file, then its directory, as nfsd commits them
         // (`nfsd_create_setattr`): the file with its owner and mode,
         // which it was made with, and the entry that names it.
-        let made = blocking(move || {
-            let made = at(calls::create(&dir, &name, mode, &made_as), &name)?;
-            let new = handles.reached(made)?;
-            created(&*handles, &dir, &name, &new);
-            debug!("CREATE: {:?} in {} mode={:o}", name, dir.id(), mode);
-            let synced = calls::sync(&canary, &[Sync::Itself(&new), Sync::Itself(&dir)]);
-            durable(handles.handle(&new)?, synced, || {
-                format!("CREATE in {}", dir.id())
-            })
+        self.on_pool(move |pool| {
+            let dir = pool.open(&dir_handle, Requires::Directory)?;
+            let handles = pool.scheme();
+            in_context(
+                || {
+                    let made = at(calls::create(&dir, &name, mode, &made_as), &name)?;
+                    let new = handles.reached(made)?;
+                    created(handles, &dir, &name, &new);
+                    debug!("CREATE: {:?} in {} mode={:o}", name, dir.id(), mode);
+                    let synced = calls::sync(&canary, &[Sync::Itself(&new), Sync::Itself(&dir)]);
+                    durable(handles.handle(&new)?, synced, || {
+                        format!("CREATE in {}", dir.id())
+                    })
+                },
+                || format!("Failed to create file in {}", dir.id()),
+            )
         })
-        .await?;
-        made.context(format!("Failed to create file in {id}"))
+        .await?
     }
 
     async fn create_exclusive(
@@ -860,63 +836,69 @@ impl Filesystem for LocalFilesystem {
         verifier: [u8; 8],
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
-        let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
 
         let times = verifier_times(verifier);
         let made_as = made_as.clone();
-        let made = blocking(move || {
-            let made = calls::create_exclusive(&dir, &name, &made_as, times);
-            let held = match at(made, &name)? {
-                Exclusive::Made(made) => {
-                    let new = handles.reached(made)?;
-                    created(&*handles, &dir, &name, &new);
-                    new
-                }
-                // A retransmit of a create that did succeed: what the first
-                // request made, held, and told nothing of.
-                Exclusive::Found(found) => {
-                    debug!(
-                        "CREATE EXCLUSIVE: {:?} in {} carries the verifier, retransmit",
-                        name,
-                        dir.id()
-                    );
-                    handles.reached(found)?
-                }
-            };
-            // The file and its verifier, then its directory, before the
-            // answer (RFC 1813 3.3.8: "The verifier must be stored in
-            // stable storage"). A retransmit is synced too, where nfsd
-            // does not sync again (fs/nfsd/nfs3proc.c, `nfsd3_create_file`:
-            // a file that carries the verifier is answered as it is): the
-            // request that made the file may have failed its sync, and
-            // answered so, and this one answers a success, which is to
-            // come from a sync that worked. It costs a retransmit two
-            // fsyncs of what is most likely already written out.
-            let synced = calls::sync(&canary, &[Sync::Itself(&held), Sync::Itself(&dir)]);
-            durable(handles.handle(&held)?, synced, || {
-                format!("CREATE EXCLUSIVE in {}", dir.id())
-            })
+        self.on_pool(move |pool| {
+            let dir = pool.open(&dir_handle, Requires::Directory)?;
+            let handles = pool.scheme();
+            in_context(
+                || {
+                    let made = calls::create_exclusive(&dir, &name, &made_as, times);
+                    let held = match at(made, &name)? {
+                        Exclusive::Made(made) => {
+                            let new = handles.reached(made)?;
+                            created(handles, &dir, &name, &new);
+                            new
+                        }
+                        // A retransmit of a create that did succeed: what the
+                        // first request made, held, and told nothing of.
+                        Exclusive::Found(found) => {
+                            debug!(
+                                "CREATE EXCLUSIVE: {:?} in {} carries the verifier, retransmit",
+                                name,
+                                dir.id()
+                            );
+                            handles.reached(found)?
+                        }
+                    };
+                    // The file and its verifier, then its directory, before
+                    // the answer (RFC 1813 3.3.8: "The verifier must be
+                    // stored in stable storage"). A retransmit is synced too,
+                    // where nfsd does not sync again (fs/nfsd/nfs3proc.c,
+                    // `nfsd3_create_file`: a file that carries the verifier
+                    // is answered as it is): the request that made the file
+                    // may have failed its sync, and answered so, and this one
+                    // answers a success, which is to come from a sync that
+                    // worked. It costs a retransmit two fsyncs of what is
+                    // most likely already written out.
+                    let synced = calls::sync(&canary, &[Sync::Itself(&held), Sync::Itself(&dir)]);
+                    durable(handles.handle(&held)?, synced, || {
+                        format!("CREATE EXCLUSIVE in {}", dir.id())
+                    })
+                },
+                || format!("Failed to create file in {}", dir.id()),
+            )
         })
-        .await?;
-        made.context(format!("Failed to create file in {id}"))
+        .await?
     }
 
     async fn remove(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
         let (canary, files) = (self.canary(), Arc::clone(&self.open_files));
-        let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
 
-        blocking(move || {
+        self.on_pool(move |pool| {
+            let dir = pool.open(&dir_handle, Requires::Directory)?;
             let from = Removal {
-                handles: &*handles,
+                handles: pool.scheme(),
                 canary: &canary,
                 open_files: &files,
             };
             from.take_away(&dir, &name, AtFlags::empty())
+                .context(format!("Failed to remove file in {}", dir.id()))
         })
         .await?
-        .context(format!("Failed to remove file in {id}"))
     }
 
     async fn mkdir(
@@ -927,43 +909,48 @@ impl Filesystem for LocalFilesystem {
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
-        let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
         let made_as = made_as.clone();
 
         // The directory is made with its mode, as its caller, and held
         // by a descriptor taken of it then: the handle is that of the
         // directory it holds.
-        let made = blocking(move || {
-            let made = at(calls::make_directory(&dir, &name, mode, &made_as), &name)?;
-            let new = handles.reached(made)?;
-            created(&*handles, &dir, &name, &new);
-            debug!("MKDIR: {:?} in {} mode={:o}", name, dir.id(), mode);
-            // The new directory, then the one it is in.
-            let synced = calls::sync(&canary, &[Sync::Itself(&new), Sync::Itself(&dir)]);
-            durable(handles.handle(&new)?, synced, || {
-                format!("MKDIR in {}", dir.id())
-            })
+        self.on_pool(move |pool| {
+            let dir = pool.open(&dir_handle, Requires::Directory)?;
+            let handles = pool.scheme();
+            in_context(
+                || {
+                    let made = at(calls::make_directory(&dir, &name, mode, &made_as), &name)?;
+                    let new = handles.reached(made)?;
+                    created(handles, &dir, &name, &new);
+                    debug!("MKDIR: {:?} in {} mode={:o}", name, dir.id(), mode);
+                    // The new directory, then the one it is in.
+                    let synced = calls::sync(&canary, &[Sync::Itself(&new), Sync::Itself(&dir)]);
+                    durable(handles.handle(&new)?, synced, || {
+                        format!("MKDIR in {}", dir.id())
+                    })
+                },
+                || format!("Failed to create directory in {}", dir.id()),
+            )
         })
-        .await?;
-        made.context(format!("Failed to create directory in {id}"))
+        .await?
     }
 
     async fn rmdir(&self, dir_handle: &FileHandle, name: &EntryName) -> Result<Durable<()>> {
         let (canary, files) = (self.canary(), Arc::clone(&self.open_files));
-        let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
 
-        blocking(move || {
+        self.on_pool(move |pool| {
+            let dir = pool.open(&dir_handle, Requires::Directory)?;
             let from = Removal {
-                handles: &*handles,
+                handles: pool.scheme(),
                 canary: &canary,
                 open_files: &files,
             };
             from.take_away(&dir, &name, AtFlags::REMOVEDIR)
+                .context(format!("Failed to remove directory in {}", dir.id()))
         })
         .await?
-        .context(format!("Failed to remove directory in {id}"))
     }
 
     async fn rename(
@@ -974,68 +961,77 @@ impl Filesystem for LocalFilesystem {
         to_name: &EntryName,
     ) -> Result<Durable<()>> {
         let (canary, files) = (self.canary(), Arc::clone(&self.open_files));
-        let from_dir = self.pin(from_dir_handle, Requires::Directory).await?;
-        let to_dir = self.pin(to_dir_handle, Requires::Directory).await?;
+        let (from_dir_handle, to_dir_handle) = (from_dir_handle.clone(), to_dir_handle.clone());
         let (from, to) = (from_name.clone(), to_name.clone());
-        let handles = self.scheme();
-        let (from_id, to_id) = (from_dir.id(), to_dir.id());
 
         // What moves, and what it replaces, are read just before: once
         // moved, the old name says nothing and the new one no longer says
         // what was there.
-        blocking(move || {
-            let object = calls::meta(&from_dir, &from).map(|meta| ObjectId::of(&meta));
-            // What is replaced is held across the call, to be asked after
-            // it whether that was its last name ([`forget_unnamed`]).
-            let replacing = calls::hold(&to_dir, &to).ok();
-            let replaced = replacing
-                .as_ref()
-                .and_then(|held| calls::links_of(held).ok())
-                .map(|held| held.object);
-            calls::rename(&from_dir, &from, &to_dir, &to)
-                .with_context(|| format!("{:?} to {:?}", from.as_str(), to.as_str()))?;
-            if let Some(held) = replacing {
-                forget_unnamed(&files, &held);
-            }
-            match object {
-                Ok(object) => tell(
-                    &*handles,
-                    Change::Renamed {
-                        from_dir: from_dir.id(),
-                        from_name: from.as_str().to_string(),
-                        to_dir: to_dir.id(),
-                        to_name: to.as_str().to_string(),
-                        object,
-                        replaced,
-                    },
-                ),
-                Err(error) => warn!(
-                    "{:?} was renamed {:?}, but not told to the handle scheme: {}",
-                    from, to, error
-                ),
-            }
-            debug!(
-                "RENAME: {:?} in {} -> {:?} in {}",
-                from,
-                from_dir.id(),
-                to,
-                to_dir.id()
-            );
-            // The directory the name went to, then the one it left, as
-            // nfsd commits them; one directory once.
-            let synced = if from_dir.id() == to_dir.id() {
-                calls::sync(&canary, &[Sync::Itself(&to_dir)])
-            } else {
-                calls::sync(&canary, &[Sync::Itself(&to_dir), Sync::Itself(&from_dir)])
-            };
-            durable((), synced, || {
-                format!("RENAME from {} to {}", from_dir.id(), to_dir.id())
-            })
+        self.on_pool(move |pool| {
+            let from_dir = pool.open(&from_dir_handle, Requires::Directory)?;
+            let to_dir = pool.open(&to_dir_handle, Requires::Directory)?;
+            let handles = pool.scheme();
+            in_context(
+                || {
+                    let object = calls::meta(&from_dir, &from).map(|meta| ObjectId::of(&meta));
+                    // What is replaced is held across the call, to be asked
+                    // after it whether that was its last name
+                    // ([`forget_unnamed`]).
+                    let replacing = calls::hold(&to_dir, &to).ok();
+                    let replaced = replacing
+                        .as_ref()
+                        .and_then(|held| calls::links_of(held).ok())
+                        .map(|held| held.object);
+                    calls::rename(&from_dir, &from, &to_dir, &to)
+                        .with_context(|| format!("{:?} to {:?}", from.as_str(), to.as_str()))?;
+                    if let Some(held) = replacing {
+                        forget_unnamed(&files, &held);
+                    }
+                    match object {
+                        Ok(object) => tell(
+                            handles,
+                            Change::Renamed {
+                                from_dir: from_dir.id(),
+                                from_name: from.as_str().to_string(),
+                                to_dir: to_dir.id(),
+                                to_name: to.as_str().to_string(),
+                                object,
+                                replaced,
+                            },
+                        ),
+                        Err(error) => warn!(
+                            "{:?} was renamed {:?}, but not told to the handle scheme: {}",
+                            from, to, error
+                        ),
+                    }
+                    debug!(
+                        "RENAME: {:?} in {} -> {:?} in {}",
+                        from,
+                        from_dir.id(),
+                        to,
+                        to_dir.id()
+                    );
+                    // The directory the name went to, then the one it left,
+                    // as nfsd commits them; one directory once.
+                    let synced = if from_dir.id() == to_dir.id() {
+                        calls::sync(&canary, &[Sync::Itself(&to_dir)])
+                    } else {
+                        calls::sync(&canary, &[Sync::Itself(&to_dir), Sync::Itself(&from_dir)])
+                    };
+                    durable((), synced, || {
+                        format!("RENAME from {} to {}", from_dir.id(), to_dir.id())
+                    })
+                },
+                || {
+                    format!(
+                        "Failed to rename an entry of {} to an entry of {}",
+                        from_dir.id(),
+                        to_dir.id()
+                    )
+                },
+            )
         })
         .await?
-        .context(format!(
-            "Failed to rename an entry of {from_id} to an entry of {to_id}"
-        ))
     }
 
     async fn symlink(
@@ -1046,41 +1042,51 @@ impl Filesystem for LocalFilesystem {
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
-        let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let (handles, id, name) = (self.scheme(), dir.id(), name.clone());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
 
         // A name that is taken, by a dangling link too, fails with
         // `AlreadyExists` and is left as it is. The text is stored as it
         // is given: it is no name, and nothing here follows it.
         let text = target.to_string();
         let made_as = made_as.clone();
-        let made = blocking(move || {
-            let made = at(calls::make_symlink(&dir, &name, &text, &made_as), &name)?;
-            let new = handles.reached(made)?;
-            created(&*handles, &dir, &name, &new);
-            debug!("SYMLINK: {:?} in {} -> {}", name, dir.id(), text);
-            // The directory, whose fsync commits the transaction that made
-            // the link with its entry: a link cannot be opened to be
-            // synced. It was made as its caller, and nothing of it has
-            // changed since (`calls::Sync`).
-            let synced = calls::sync(&canary, &[Sync::Itself(&dir)]);
-            durable(handles.handle(&new)?, synced, || {
-                format!("SYMLINK in {}", dir.id())
-            })
+        self.on_pool(move |pool| {
+            let dir = pool.open(&dir_handle, Requires::Directory)?;
+            let handles = pool.scheme();
+            in_context(
+                || {
+                    let made = at(calls::make_symlink(&dir, &name, &text, &made_as), &name)?;
+                    let new = handles.reached(made)?;
+                    created(handles, &dir, &name, &new);
+                    debug!("SYMLINK: {:?} in {} -> {}", name, dir.id(), text);
+                    // The directory, whose fsync commits the transaction
+                    // that made the link with its entry: a link cannot be
+                    // opened to be synced. It was made as its caller, and
+                    // nothing of it has changed since (`calls::Sync`).
+                    let synced = calls::sync(&canary, &[Sync::Itself(&dir)]);
+                    durable(handles.handle(&new)?, synced, || {
+                        format!("SYMLINK in {}", dir.id())
+                    })
+                },
+                || format!("Failed to create symlink in {}", dir.id()),
+            )
         })
-        .await?;
-        made.context(format!("Failed to create symlink in {id}"))
+        .await?
     }
 
     async fn readlink(&self, handle: &FileHandle) -> Result<String> {
+        let handle = handle.clone();
+
         // Anything but a symbolic link is `InvalidInput`, which is also
         // what readlink(2) says of one.
-        let link = self.pin(handle, Requires::SymbolicLink).await?;
-        let id = link.id();
-
-        let target = blocking(move || calls::read_link(&link))
-            .await?
-            .context(format!("Failed to read symlink {id}"))?;
+        let (id, target) = self
+            .on_pool(move |pool| {
+                let link = pool.open(&handle, Requires::SymbolicLink)?;
+                let id = link.id();
+                let target =
+                    calls::read_link(&link).context(format!("Failed to read symlink {id}"))?;
+                Ok::<_, anyhow::Error>((id, target))
+            })
+            .await??;
 
         let target_str = target.to_string_lossy().to_string();
 
@@ -1096,15 +1102,16 @@ impl Filesystem for LocalFilesystem {
         name: &EntryName,
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
-        // Cannot create hard link to a directory (POSIX restriction).
-        // Anything else gets the second name itself: a symbolic link is
-        // not followed to what it points at.
-        let file = self.pin(file_handle, Requires::NotDirectory).await?;
-        let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let (handles, name) = (self.scheme(), name.clone());
-        let (file_id, dir_id) = (file.id(), dir.id());
+        let (file_handle, dir_handle, name) =
+            (file_handle.clone(), dir_handle.clone(), name.clone());
 
-        let synced = blocking(move || {
+        self.on_pool(move |pool| {
+            // Cannot create hard link to a directory (POSIX restriction).
+            // Anything else gets the second name itself: a symbolic link is
+            // not followed to what it points at.
+            let file = pool.open(&file_handle, Requires::NotDirectory)?;
+            let dir = pool.open(&dir_handle, Requires::Directory)?;
+
             // Check if target already exists, without following it: a
             // dangling link has the name as well. Refused with the kind
             // link(2) itself would give.
@@ -1122,7 +1129,7 @@ impl Filesystem for LocalFilesystem {
                     file.id()
                 ))?;
             tell(
-                &*handles,
+                pool.scheme(),
                 Change::Linked {
                     object: file.id(),
                     dir: dir.id(),
@@ -1135,20 +1142,21 @@ impl Filesystem for LocalFilesystem {
             // filesystem, which takes the directory too: on btrfs a sync
             // of the directory alone kept a FIFO's new link count but not
             // its ctime, which the reply carries (`crash_tests`).
-            Ok(if syncs_by_itself(&file) {
+            let synced = if syncs_by_itself(&file) {
                 calls::sync(&canary, &[Sync::Itself(&dir), Sync::Itself(&file)])
             } else {
                 calls::sync(&canary, &[Sync::Filesystem(&dir)])
+            };
+
+            let (file_id, dir_id) = (file.id(), dir.id());
+            debug!("LINK: an entry of {} -> {}", dir_id, file_id);
+
+            // Return the same file handle (hard links share the same inode)
+            durable(file_handle, synced, || {
+                format!("LINK of {file_id} in {dir_id}")
             })
         })
-        .await??;
-
-        debug!("LINK: an entry of {} -> {}", dir_id, file_id);
-
-        // Return the same file handle (hard links share the same inode)
-        durable(file_handle.clone(), synced, || {
-            format!("LINK of {file_id} in {dir_id}")
-        })
+        .await?
     }
 
     async fn commit(
@@ -1158,8 +1166,7 @@ impl Filesystem for LocalFilesystem {
         count: u32,
     ) -> Result<Durable<Verifier>> {
         let (files, export) = self.files();
-        let object = self.pin(handle, Requires::RegularFile).await?;
-        let id = object.id();
+        let handle = handle.clone();
 
         // The whole file, data and attributes, whatever range was asked
         // for (Linux has no call that puts a range of a file on stable
@@ -1169,13 +1176,16 @@ impl Filesystem for LocalFilesystem {
         // synced. When none is kept, everything written through the server
         // has been synced, or the write verifier has changed since; the
         // file is synced all the same, as nfsd syncs it.
-        let synced = blocking(move || {
-            let file = files
-                .open(&object, Access::Read, &export)
-                .context(format!("Failed to open file for commit: {id}"))?;
-            Ok::<_, anyhow::Error>(file.sync())
-        })
-        .await??;
+        let (id, synced) = self
+            .on_pool(move |pool| {
+                let object = pool.open(&handle, Requires::RegularFile)?;
+                let id = object.id();
+                let file = files
+                    .open(&object, Access::Read, &export)
+                    .context(format!("Failed to open file for commit: {id}"))?;
+                Ok::<_, anyhow::Error>((id, file.sync()))
+            })
+            .await??;
 
         debug!("COMMIT: {} (offset={}, count={})", id, offset, count);
 
@@ -1183,12 +1193,16 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn fs_stats(&self, handle: &FileHandle) -> Result<FsStats> {
-        // Any object will do: the answer is about the filesystem it is on.
-        let object = self.pin(handle, Requires::Any).await?;
+        let handle = handle.clone();
 
+        // Any object will do: the answer is about the filesystem it is on.
         // statvfs/pathconf are synchronous syscalls; run them on the blocking
         // pool so they don't stall the tokio reactor under load.
-        blocking(move || calls::fs_stats(&object)).await?
+        self.on_pool(move |pool| {
+            let object = pool.open(&handle, Requires::Any)?;
+            calls::fs_stats(&object)
+        })
+        .await?
     }
 
     async fn mknod(
@@ -1201,24 +1215,26 @@ impl Filesystem for LocalFilesystem {
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
-        let dir = self.pin(dir_handle, Requires::Directory).await?;
-        let (handles, name) = (self.scheme(), name.clone());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
         let made_as = made_as.clone();
-
-        debug!(
-            "MKNOD: {:?} in {} type={:?} mode={:o} rdev=({}, {})",
-            name,
-            dir.id(),
-            file_type,
-            mode,
-            rdev.0,
-            rdev.1
-        );
 
         // The new node, as an entry of the directory held. What the node
         // could not be made for keeps the words of the OS error in its
         // message, which the MKNOD handler answers by.
-        blocking(move || {
+        self.on_pool(move |pool| {
+            let dir = pool.open(&dir_handle, Requires::Directory)?;
+            let handles = pool.scheme();
+
+            debug!(
+                "MKNOD: {:?} in {} type={:?} mode={:o} rdev=({}, {})",
+                name,
+                dir.id(),
+                file_type,
+                mode,
+                rdev.0,
+                rdev.1
+            );
+
             let (kind, dev, failed) = match file_type {
                 FileType::NamedPipe => (rustix::fs::FileType::Fifo, 0, "Failed to create FIFO"),
                 FileType::CharDevice => (
@@ -1248,7 +1264,7 @@ impl Filesystem for LocalFilesystem {
             }
             let node = calls::hold_node(&dir, &name, file_type, &made_as)?;
             let new = handles.reached(node)?;
-            created(&*handles, &dir, &name, &new);
+            created(handles, &dir, &name, &new);
             // The directory, whose fsync commits the transaction that made
             // the node with its entry: a node cannot be opened to be
             // synced. It was made as its caller with its mode, and
@@ -1260,6 +1276,14 @@ impl Filesystem for LocalFilesystem {
         })
         .await?
     }
+}
+
+/// What `work` comes to, its failure in the context `context` says: for
+/// the work a backend call does once its objects are held, whose failures
+/// say what the call was, where a handle that opened nothing is that
+/// error alone, as it always has been.
+fn in_context<T>(work: impl FnOnce() -> Result<T>, context: impl FnOnce() -> String) -> Result<T> {
+    work().with_context(context)
 }
 
 /// Why a directory was not listed from `from`, as the FSAL says it: a
@@ -1405,28 +1429,6 @@ fn not_looked(error: io::Error) -> NotLooked {
     } else {
         NotLooked::Failed(error.kind())
     }
-}
-
-/// Run `work` on the blocking pool, where every call on a descriptor and
-/// every call of the handle scheme but `root` is made. Whatever `work`
-/// holds stays open for every call it makes.
-///
-/// It is a thread that may wait for a disk (`durable::waiting`): where
-/// the syncs of a change are made, and where a file kept open is let go,
-/// synced first when it has to be.
-///
-/// `work` runs to its end whether or not its request still waits for the
-/// answer: a request that goes away (its future dropped, as when its
-/// connection closes) drops the handle of the task, which leaves the
-/// task where it is, and one that has started cannot be stopped
-/// (`tokio::task::spawn_blocking`, 1.52: "cannot be aborted", and the
-/// runtime waits for those started as it shuts down). So a change begun
-/// is made and synced, and a sync of a file that other requests wait for
-/// ends and answers them (`handles::open_files`, `Turns`).
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(move || durable::waiting(work))
-        .await
-        .context("spawn_blocking failed")
 }
 
 /// The answer `value` of a change, made from `synced`, the syncs the change
@@ -1687,14 +1689,14 @@ pub(crate) async fn answer_without_opening<T>(fifo: &Path, request: impl Future<
 /// this is in a build that ships.
 #[cfg(test)]
 impl LocalFilesystem {
-    /// From now on, call `hook` with the identity of each object as
-    /// [`pin`](Self::pin) takes hold of it, before the operation that
-    /// asked goes on.
+    /// From now on, call `hook` with the identity of each object as it is
+    /// held by its handle (`pool::Opener::open`), on the blocking pool,
+    /// before the operation that asked goes on.
     fn when_pinned(&self, hook: impl FnMut(ObjectId) + Send + 'static) {
         *self.pinned_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
-    /// From now on, count each object [`pin`](Self::pin) takes hold of:
+    /// From now on, count each object held by its handle:
     /// how many a handler makes the backend take, for a test of what a
     /// handler looks up.
     pub(crate) fn count_pins(&self) -> Arc<std::sync::atomic::AtomicUsize> {
@@ -1704,12 +1706,6 @@ impl LocalFilesystem {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
         count
-    }
-
-    fn just_pinned(&self, object: ObjectId) {
-        if let Some(hook) = self.pinned_hook.lock().unwrap().as_mut() {
-            hook(object);
-        }
     }
 }
 
@@ -5139,5 +5135,381 @@ pub(crate) mod descriptors_per_request {
             assert!(failed.is_empty(), "\n{}\n", failed.join("\n"));
         });
     }
+    }
+}
+
+/// One trip to the blocking pool for each call of the backend (`pool`):
+/// what a call opens by its handles and the work it does on them, in one
+/// closure on one thread. Each operation comes from `faulty::Op` through a
+/// match with no catch-all, so an operation added to the backend is one
+/// this test does not compile without; a call that came to make a second
+/// trip (an object opened in one and acted on in the next) fails here.
+#[cfg(test)]
+mod trips {
+    use super::*;
+    use crate::fsal::faulty::{Op, operation_after};
+    use crate::fsal::name::{checked_entry, checked_lookup};
+    use std::os::unix::ffi::OsStringExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// The trips a call of the backend makes.
+    const TRIPS: usize = 1;
+
+    /// How many objects `op` opens by their handles, in its one trip, in
+    /// the form [`Stage::perform`] calls it in.
+    fn opened(op: Op) -> usize {
+        match op {
+            Op::Lookup
+            | Op::Getattr
+            | Op::Read
+            | Op::Readdir
+            | Op::Write
+            | Op::Create
+            | Op::CreateExclusive
+            | Op::Remove
+            | Op::Mkdir
+            | Op::Rmdir
+            | Op::Symlink
+            | Op::Readlink
+            | Op::Commit
+            | Op::Mknod
+            | Op::FsStats => 1,
+            // The FIFO, and the export root it is synced through; the two
+            // directories; the file and the directory of its new name.
+            Op::Setattr | Op::Rename | Op::Link => 2,
+        }
+    }
+
+    /// An export, the handles the operations need, and what the objects
+    /// opened by their handles came to: how many, and whether one was
+    /// opened anywhere but on the blocking pool.
+    struct Stage {
+        export: tempfile::TempDir,
+        fs: LocalFilesystem,
+        root: FileHandle,
+        dir: FileHandle,
+        file: FileHandle,
+        link: FileHandle,
+        fifo: FileHandle,
+        opens: Arc<AtomicUsize>,
+        off_the_pool: Arc<AtomicBool>,
+    }
+
+    impl Stage {
+        async fn new() -> Self {
+            let export = tempfile::TempDir::new().unwrap();
+            let path = export.path();
+            std::fs::create_dir(path.join("d")).unwrap();
+            std::fs::create_dir(path.join("d/empty")).unwrap();
+            std::fs::write(path.join("d/f"), b"data").unwrap();
+            std::fs::write(path.join("d/gone"), b"").unwrap();
+            std::os::unix::fs::symlink("f", path.join("d/l")).unwrap();
+            let fifo = std::ffi::CString::new(path.join("d/p").into_os_string().into_vec());
+            // SAFETY: a path that ends with its NUL, for mkfifo to read.
+            assert_eq!(unsafe { libc::mkfifo(fifo.unwrap().as_ptr(), 0o644) }, 0);
+            let fs = LocalFilesystem::new(path, 1, crate::fsal::HandleKey::for_test()).unwrap();
+            let root = fs.root_file_handle();
+            let dir = fs.lookup(&root, &checked_lookup("d")).await.unwrap();
+            let file = fs.lookup(&dir, &checked_lookup("f")).await.unwrap();
+            let link = fs.lookup(&dir, &checked_lookup("l")).await.unwrap();
+            let fifo = fs.lookup(&dir, &checked_lookup("p")).await.unwrap();
+            let opens = Arc::new(AtomicUsize::new(0));
+            let off_the_pool = Arc::new(AtomicBool::new(false));
+            let (counted, seen) = (Arc::clone(&opens), Arc::clone(&off_the_pool));
+            fs.when_pinned(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if !crate::fsal::durable::may_wait() {
+                    seen.store(true, Ordering::SeqCst);
+                }
+            });
+            Self {
+                export,
+                fs,
+                root,
+                dir,
+                file,
+                link,
+                fifo,
+                opens,
+                off_the_pool,
+            }
+        }
+
+        /// What `call` came to, the trips it made and the objects it
+        /// opened by their handles.
+        async fn counted<T>(
+            &self,
+            call: impl Future<Output = Result<T>>,
+        ) -> (Result<T>, usize, usize) {
+            self.opens.store(0, Ordering::SeqCst);
+            let (done, trips) = pool::trips_of(call).await;
+            (done, trips, self.opens.load(Ordering::SeqCst))
+        }
+
+        /// Handles whose objects are gone: a directory, and a FIFO (which
+        /// cannot be opened to be synced), both made in the export root and
+        /// removed.
+        async fn gone(&self) -> (FileHandle, FileHandle) {
+            let (fs, root, daemon) = (&self.fs, &self.root, &crate::fsal::Caller::DAEMON);
+            let (dir, fifo) = (checked_entry("doomed"), checked_entry("doomed-fifo"));
+            let made = fs.mkdir(root, &dir, 0o755, daemon).await;
+            let dir = made.unwrap().into_inner();
+            let pipe = FileType::NamedPipe;
+            let made = fs.mknod(root, &fifo, pipe, 0o644, (0, 0), daemon).await;
+            let fifo = made.unwrap().into_inner();
+            std::fs::remove_dir(self.export.path().join("doomed")).unwrap();
+            std::fs::remove_file(self.export.path().join("doomed-fifo")).unwrap();
+            (dir, fifo)
+        }
+
+        /// `op`, one call of the backend.
+        async fn perform(&self, op: Op) -> Result<()> {
+            let (fs, dir, file) = (&self.fs, &self.dir, &self.file);
+            let entry = checked_entry;
+            let daemon = &crate::fsal::Caller::DAEMON;
+            match op {
+                Op::Lookup => {
+                    fs.lookup(dir, &checked_lookup("f")).await?;
+                }
+                Op::Getattr => {
+                    fs.getattr(file).await?;
+                }
+                Op::Read => {
+                    fs.read(file, ReadRange::clamped(0, 4), Vec::new()).await?;
+                }
+                Op::Readdir => {
+                    use crate::fsal::listing::collect::Collector;
+                    let sink = Collector::looking(100);
+                    crate::fsal::listing::list(fs, dir, DirCookie::START, sink).await?;
+                }
+                Op::Write => {
+                    fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await?;
+                }
+                Op::Setattr => {
+                    // A FIFO cannot be opened to be synced: it is synced
+                    // with its filesystem, through the export root, which
+                    // is opened by its handle in the same trip.
+                    let mode = SetAttributes {
+                        mode: Some(0o600),
+                        ..Default::default()
+                    };
+                    fs.setattr(&self.fifo, &mode).await?;
+                }
+                Op::Create => {
+                    fs.create(dir, &entry("new"), 0o644, daemon).await?;
+                }
+                Op::CreateExclusive => {
+                    fs.create_exclusive(dir, &entry("excl"), daemon, [7; 8])
+                        .await?;
+                }
+                Op::Remove => {
+                    fs.remove(dir, &entry("gone")).await?;
+                }
+                Op::Mkdir => {
+                    fs.mkdir(dir, &entry("sub"), 0o755, daemon).await?;
+                }
+                Op::Rmdir => {
+                    fs.rmdir(dir, &entry("empty")).await?;
+                }
+                Op::Rename => {
+                    fs.rename(dir, &entry("new"), &self.root, &entry("moved"))
+                        .await?;
+                }
+                Op::Symlink => {
+                    fs.symlink(dir, &entry("sym"), "f", daemon).await?;
+                }
+                Op::Readlink => {
+                    fs.readlink(&self.link).await?;
+                }
+                Op::Link => {
+                    fs.link(file, &self.root, &entry("second")).await?;
+                }
+                Op::Commit => {
+                    fs.commit(file, 0, 0).await?;
+                }
+                Op::Mknod => {
+                    let fifo = FileType::NamedPipe;
+                    fs.mknod(dir, &entry("fifo"), fifo, 0o644, (0, 0), daemon)
+                        .await?;
+                }
+                Op::FsStats => {
+                    fs.fs_stats(dir).await?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Every operation, in turn: one trip each, in which every object it
+    /// acts on is opened by its handle, on the pool.
+    #[tokio::test]
+    async fn every_backend_call_makes_one_trip_to_the_pool() {
+        let stage = Stage::new().await;
+        let mut made = Vec::new();
+        let mut next = operation_after(None);
+        while let Some(op) = next {
+            next = operation_after(Some(op));
+            let (done, trips, opens) = stage.counted(stage.perform(op)).await;
+            assert!(done.is_ok(), "{op:?}: {:#}", done.err().unwrap());
+            made.push((op, trips, opens));
+        }
+        let stated: Vec<_> = made
+            .iter()
+            .map(|&(op, _, _)| (op, TRIPS, opened(op)))
+            .collect();
+        assert_eq!(made, stated);
+        assert_eq!(made.len(), 18, "every operation of the backend");
+
+        // The forms that take another way through their call: a WRITE
+        // answered unsynced, through the descriptor kept since the calls
+        // above, and a LOOKUP of `..`, which the scheme answers.
+        let (fs, file, dir) = (&stage.fs, &stage.file, &stage.dir);
+        let unstable = WriteAt::new(0, b"more")
+            .unwrap()
+            .asking(Stability::Unstable);
+        let (written, trips, opens) = stage.counted(fs.write(file, unstable)).await;
+        let committed = written.unwrap().committed();
+        assert_eq!((committed, trips, opens), (Stability::Unstable, TRIPS, 1));
+        let up = stage.counted(fs.lookup(dir, &checked_lookup(".."))).await;
+        assert_eq!((up.0.unwrap(), up.1, up.2), (stage.root.clone(), TRIPS, 1));
+        assert!(
+            !stage.off_the_pool.load(Ordering::SeqCst),
+            "an object was opened by its handle off the blocking pool"
+        );
+    }
+
+    /// A call whose handle opens nothing is that error, as it was, from
+    /// its one trip, and its objects are opened in the order they always
+    /// were: a handle whose object is gone, as the only object of a
+    /// GETATTR and of a SETATTR (the object before the export root it may
+    /// be synced through), as the first directory of a RENAME and as its
+    /// second, which is opened after the first and leaves the entry where
+    /// it was; as the file of a LINK (nothing opened) and as its
+    /// directory (the file opened first).
+    #[tokio::test]
+    async fn a_call_whose_handle_opens_nothing_makes_one_trip() {
+        let stage = Stage::new().await;
+        let (fs, dir, file) = (&stage.fs, &stage.dir, &stage.file);
+        let (f, g) = (checked_entry("f"), checked_entry("g"));
+        let (doomed, gone_fifo) = stage.gone().await;
+        let why = |done: Result<()>| done.err().as_ref().and_then(HandleError::of);
+        let gone = Some(Unusable::Gone);
+
+        let (done, trips, opens) = stage.counted(fs.getattr(&doomed)).await;
+        assert_eq!((why(done.map(drop)), trips, opens), (gone, 1, 0));
+
+        let mode = SetAttributes {
+            mode: Some(0o600),
+            ..Default::default()
+        };
+        let (done, trips, opens) = stage.counted(fs.setattr(&gone_fifo, &mode)).await;
+        assert_eq!((why(done.map(drop)), trips, opens), (gone, 1, 0));
+
+        let first = fs.rename(&doomed, &f, dir, &g);
+        let (done, trips, opens) = stage.counted(first).await;
+        assert_eq!((why(done.map(drop)), trips, opens), (gone, 1, 0));
+
+        let second = fs.rename(dir, &f, &doomed, &g);
+        let (done, trips, opens) = stage.counted(second).await;
+        assert_eq!((why(done.map(drop)), trips, opens), (gone, 1, 1));
+        assert!(stage.export.path().join("d/f").exists());
+
+        let (done, trips, opens) = stage.counted(fs.link(&gone_fifo, dir, &g)).await;
+        assert_eq!((why(done.map(drop)), trips, opens), (gone, 1, 0));
+        let (done, trips, opens) = stage.counted(fs.link(file, &doomed, &g)).await;
+        assert_eq!((why(done.map(drop)), trips, opens), (gone, 1, 1));
+        assert!(!stage.export.path().join("d/g").exists());
+    }
+
+    /// What a call says when it fails. Some handlers still choose a status
+    /// by an error's words (CREATE, LOOKUP, MKDIR, MKNOD, READLINK, ACCESS,
+    /// FSINFO), so the words are held here:
+    ///
+    /// - a handle that opens nothing is the open's own error, with no
+    ///   context of the call around it: what GETATTR, which gives none,
+    ///   says of the same handle, but for the kind of object required;
+    /// - a failure of the work starts with the call's own context, which
+    ///   names the directory by its identity, never by the name the client
+    ///   chose.
+    #[tokio::test]
+    async fn a_call_says_what_failed_in_its_own_words() {
+        let stage = Stage::new().await;
+        let (fs, dir, root) = (&stage.fs, &stage.dir, &stage.root);
+        let daemon = &crate::fsal::Caller::DAEMON;
+        let (doomed, _) = stage.gone().await;
+        let e = checked_entry;
+        let words =
+            |error: &anyhow::Error| error.chain().map(|c| c.to_string()).collect::<Vec<_>>();
+        let unopened = words(&fs.getattr(&doomed).await.unwrap_err());
+        let failed = |name: &str, done: Result<()>| (name.to_string(), words(&done.unwrap_err()));
+
+        let opened_nothing = [
+            failed(
+                "LOOKUP",
+                fs.lookup(&doomed, &checked_lookup("f")).await.map(drop),
+            ),
+            failed(
+                "CREATE",
+                fs.create(&doomed, &e("n"), 0o644, daemon).await.map(drop),
+            ),
+            failed(
+                "MKDIR",
+                fs.mkdir(&doomed, &e("n"), 0o755, daemon).await.map(drop),
+            ),
+            failed(
+                "SYMLINK",
+                fs.symlink(&doomed, &e("n"), "t", daemon).await.map(drop),
+            ),
+            failed("REMOVE", fs.remove(&doomed, &e("n")).await.map(drop)),
+            failed("RMDIR", fs.rmdir(&doomed, &e("n")).await.map(drop)),
+            failed(
+                "RENAME",
+                fs.rename(&doomed, &e("n"), dir, &e("m")).await.map(drop),
+            ),
+            failed("READLINK", fs.readlink(&doomed).await.map(drop)),
+            failed("FSSTAT", fs.fs_stats(&doomed).await.map(drop)),
+        ];
+        for (call, said) in opened_nothing {
+            // The kind the call required is in the open's words; the rest
+            // is GETATTR's, and nothing more.
+            let shape = |said: &[String]| (said.len(), said.first().cloned(), said.last().cloned());
+            assert_eq!(shape(&said), shape(&unopened), "{call}: {said:?}");
+        }
+
+        // A name the client chose, which no failure is to say.
+        let chosen = "client-chosen-name";
+        std::fs::write(stage.export.path().join("d").join(chosen), b"").unwrap();
+        let taken = e(chosen);
+        let work_failed = [
+            (
+                "File not found in ",
+                fs.lookup(dir, &checked_lookup("client-chosen-missing"))
+                    .await
+                    .map(drop),
+            ),
+            (
+                "Failed to create file in ",
+                fs.create(dir, &taken, 0o644, daemon).await.map(drop),
+            ),
+            (
+                "Failed to create directory in ",
+                fs.mkdir(dir, &taken, 0o755, daemon).await.map(drop),
+            ),
+            (
+                "Failed to create symlink in ",
+                fs.symlink(dir, &taken, "t", daemon).await.map(drop),
+            ),
+            (
+                "Failed to rename an entry of ",
+                fs.rename(dir, &e("client-chosen-missing"), root, &e("m"))
+                    .await
+                    .map(drop),
+            ),
+        ];
+        for (context, done) in work_failed {
+            let said = done.unwrap_err().to_string();
+            assert!(said.starts_with(context), "{context:?}: {said:?}");
+            assert!(!said.contains("client-chosen"), "{context:?}: {said:?}");
+        }
     }
 }

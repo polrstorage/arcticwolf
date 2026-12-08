@@ -430,6 +430,117 @@ fn identity_named_in_sees_calls_and_not_longer_names() {
     );
 }
 
+/// The local backend goes to tokio's blocking pool in one place,
+/// `src/fsal/local/pool.rs`, which opens a call's objects by their handles
+/// and does its work on them in the one trip, and counts the trips for
+/// the test that holds every call to one
+/// (`every_backend_call_makes_one_trip_to_the_pool`). That count is the
+/// task's own: a trip made on another task, or waited for from inside a
+/// trip, is not in it. So the source is held here too:
+///
+/// - `spawn_blocking` (or `block_in_place`) only in pool.rs, test code
+///   included: anywhere else it is a trip nothing counts;
+/// - in the backend's shipping code, one `.on_pool(` for each method of
+///   the `Filesystem` trait: a second in a method is a second trip;
+/// - `blocking(`, the trip that opens nothing, only for the sweep of the
+///   files kept open and their sync at shutdown: two calls, in
+///   src/fsal/local/mod.rs;
+/// - no `block_on` in the backend's shipping code: a trip waited for from
+///   inside another holds two threads of the pool for one request, which
+///   the pool's size does not count (`startup::blocking_threads`: one
+///   such call at a time for each request).
+///
+/// What it cannot see: the pool reached through a name that does not say
+/// so, or a trip made in a helper that a method calls.
+#[test]
+fn the_local_backend_reaches_the_blocking_pool_in_one_place() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    // How often `word` is called in `line`, not as the end of a longer name.
+    let calls = |line: &str, word: &str| {
+        line.match_indices(word)
+            .filter(|(at, _)| !line[..*at].chars().next_back().is_some_and(is_ident))
+            .count()
+    };
+    let mut files = Vec::new();
+    rust_files(&root.join("src/fsal/local"), &mut files);
+    // The files of the modules src/fsal/local/mod.rs declares for tests
+    // alone (`#[cfg(test)]` and then `mod name;`): none of them ships.
+    let backend = fs::read_to_string(root.join("src/fsal/local/mod.rs")).unwrap();
+    let lines: Vec<&str> = backend.lines().map(str::trim).collect();
+    let test_files: Vec<String> = lines
+        .windows(2)
+        .filter(|pair| pair[0] == "#[cfg(test)]")
+        .filter_map(|pair| pair[1].strip_prefix("mod ")?.strip_suffix(';'))
+        .map(|name| format!("src/fsal/local/{name}.rs"))
+        .collect();
+    assert!(
+        test_files.len() >= 4,
+        "the backend's test modules: {test_files:?}"
+    );
+    let only = "src/fsal/local/pool.rs";
+    let mut elsewhere = Vec::new();
+    let mut there = 0;
+    let (mut on_pool, mut blocking, mut block_on) = (0, Vec::new(), Vec::new());
+    for file in files {
+        let source = fs::read_to_string(&file).unwrap();
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        let code = code_of(&source);
+        let ships = !test_files.contains(&shown);
+        for (index, line) in code.lines().enumerate() {
+            if !(line.contains("spawn_blocking") || line.contains("block_in_place")) {
+                continue;
+            }
+            if shown == only {
+                there += 1;
+            } else {
+                elsewhere.push(format!("{shown}:{}", index + 1));
+            }
+        }
+        if !ships {
+            continue;
+        }
+        for (number, line) in production_lines(&code) {
+            on_pool += line.matches(".on_pool(").count();
+            for _ in 0..calls(line, "blocking(") {
+                blocking.push(format!("{shown}:{number}"));
+            }
+            if line.contains("block_on") {
+                block_on.push(format!("{shown}:{number}"));
+            }
+        }
+    }
+    let trait_source = fs::read_to_string(root.join("src/fsal/mod.rs")).unwrap();
+    let methods = methods_of(&trait_source, "Filesystem").len();
+    assert_eq!(
+        on_pool, methods,
+        "the local backend has {on_pool} `.on_pool(` for the {methods} methods of \
+         `Filesystem`: one each, every call one trip"
+    );
+    let in_mod = |at: &String| at.starts_with("src/fsal/local/mod.rs:");
+    assert!(
+        blocking.len() == 2 && blocking.iter().all(in_mod),
+        "`blocking(` is called at {blocking:?}: only by the sweep of the files kept open and \
+         their sync at shutdown (`Shared`), two calls in src/fsal/local/mod.rs; a backend \
+         call goes to the pool through `on_pool`, once"
+    );
+    assert!(
+        block_on.is_empty(),
+        "`block_on` in the local backend at {block_on:?}: a trip waited for from inside \
+         another holds two threads of the pool for one request"
+    );
+    assert!(
+        elsewhere.is_empty(),
+        "\nthe local backend goes to the blocking pool only through {only} \
+         (`LocalFilesystem::on_pool`, `blocking`), which keeps a call to one trip and counts it:\n{}\n",
+        elsewhere.join("\n")
+    );
+    assert_eq!(
+        there, 1,
+        "{only} names the pool {there} times: has it moved?"
+    );
+}
+
 /// The code of a Rust source, line for line: comments, and the contents of
 /// string and character literals (raw ones too), blanked out, every
 /// newline kept so that line numbers stay.

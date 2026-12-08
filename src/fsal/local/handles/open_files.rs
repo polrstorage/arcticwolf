@@ -672,7 +672,7 @@ impl OpenFile {
 /// 4. A sync that has started ends, on the thread that started it,
 ///    whatever becomes of the request it was started for: that thread is
 ///    the blocking pool's, whose work runs to its end when the request's
-///    future is dropped (`crate::fsal::local`, `blocking`), and it waits
+///    future is dropped (`crate::fsal::local::pool`, `trip`), and it waits
 ///    for nothing but the device. So a request that goes away takes
 ///    nobody's answer with it, and one that waited and went away leaves
 ///    with the others. Were the thread to unwind inside the sync, the
