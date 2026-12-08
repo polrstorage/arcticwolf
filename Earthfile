@@ -68,11 +68,36 @@ test-env:
             'runner = ["env", "TMPDIR=/run/test-tmp"]' \
             >>"${CARGO_HOME}/config.toml"
 
+release-source:
+    # Keep the release build small enough for BuildKit's native snapshotter.
+    FROM rust:1.91-slim-bookworm
+    WORKDIR /src
+    COPY --dir Cargo.toml Cargo.lock build.rs clippy.toml src xdr ./
+
+release-compile:
+    FROM +release-source
+    RUN cargo install xdrgen --version 0.4.4 --jobs 4 \
+        && cargo build --locked --release --jobs 4
+
+release-compile-with-proxy:
+    FROM +release-source
+    RUN --mount type=secret,id=build_ca,target=/run/build-ca.pem \
+        --mount type=secret,id=HTTP_PROXY,target=/run/build-http-proxy \
+        --mount type=secret,id=HTTPS_PROXY,target=/run/build-https-proxy \
+        --mount type=secret,id=NO_PROXY,target=/run/build-no-proxy \
+        if [ -f /run/build-ca.pem ]; then export CARGO_HTTP_CAINFO=/run/build-ca.pem; fi; \
+        if [ -f /run/build-http-proxy ]; then export HTTP_PROXY="$(cat /run/build-http-proxy)"; fi; \
+        if [ -f /run/build-https-proxy ]; then export HTTPS_PROXY="$(cat /run/build-https-proxy)"; fi; \
+        if [ -f /run/build-no-proxy ]; then export NO_PROXY="$(cat /run/build-no-proxy)"; fi; \
+        cargo install xdrgen --version 0.4.4 --jobs 4 \
+        && cargo build --locked --release --jobs 4
+
 # earthly +build
 build:
-    FROM +common
-    RUN cargo build --release
+    ARG RELEASE_TARGET=release-compile
+    FROM +${RELEASE_TARGET}
     SAVE ARTIFACT target/release/arcticwolf AS LOCAL build/release/arcticwolf
+    SAVE ARTIFACT target/release/arcticwolfctl AS LOCAL build/release/arcticwolfctl
 
 # earthly -P +test
 # Privileged, with TMPDIR on a tmpfs: see TEST_RUN_NOTE above.
