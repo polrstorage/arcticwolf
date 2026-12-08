@@ -370,7 +370,7 @@ impl Watched<'_> {
     ) -> std::result::Result<A, Stopped> {
         match &answer {
             Err(Stopped::Failed(error)) => self.notice(Some(error), &[handle]),
-            Err(Stopped::Refused(_)) => {}
+            Err(Stopped::Refused { .. }) => {}
             Ok(answered) => self.notice(failed(answered), &[handle]),
         }
         answer

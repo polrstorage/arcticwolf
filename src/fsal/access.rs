@@ -247,6 +247,12 @@ pub enum Refused {
     ReadOnly,
     /// The caller has not the permission the request needs.
     Denied,
+    /// The sticky rule ([`may_unname`]): in a sticky directory, an entry
+    /// that is neither the caller's nor in a directory of the caller's.
+    /// What `unlink(2)` and `rename(2)` answer there, EPERM: NFSv3's
+    /// NFS3ERR_PERM, NFSv4's NFS4ERR_PERM, as nfsd answers both from
+    /// `may_delete` (fs/namei.c).
+    Sticky,
 }
 
 impl std::fmt::Display for Refused {
@@ -255,6 +261,9 @@ impl std::fmt::Display for Refused {
             Refused::Kind(kind, _) => write!(f, "Refused an object of another kind: {kind}"),
             Refused::ReadOnly => f.write_str("Refused a change of a read-only export"),
             Refused::Denied => f.write_str("Refused the caller the permission it asked"),
+            Refused::Sticky => {
+                f.write_str("Refused to take away another's entry of a sticky directory")
+            }
         }
     }
 }
@@ -305,6 +314,28 @@ impl Gate {
         } else {
             Err(Refused::Denied)
         }
+    }
+}
+
+/// Whether the sticky rule ([`may_unname`]) has to see the entry: in a
+/// sticky directory `dir` (`S_ISVTX`), for a caller who is neither the
+/// superuser nor the directory's owner.
+pub fn sticky_asks_owner(dir: &Subject, who: &Identity) -> bool {
+    dir.mode & 0o1000 != 0 && !who.is_superuser() && dir.uid != who.uid
+}
+
+/// The sticky rule of REMOVE, RMDIR and RENAME: in a sticky directory
+/// `dir`, an entry owned by `entry_owner` may be taken away, or renamed,
+/// only by its owner, the directory's owner or the superuser. Linux's
+/// `check_sticky` (fs/namei.c, through `may_delete`), which nfsd reaches
+/// by `vfs_unlink` and `vfs_rename`; RFC 1813 does not say it. The
+/// superuser is the caller as the export's squash leaves it, as the
+/// kernel's `CAP_FOWNER`.
+pub fn may_unname(dir: &Subject, entry_owner: u32, who: &Identity) -> Result<(), Refused> {
+    if sticky_asks_owner(dir, who) && entry_owner != who.uid {
+        Err(Refused::Sticky)
+    } else {
+        Ok(())
     }
 }
 
@@ -570,6 +601,7 @@ mod tests {
             Refused::Kind(NotADirectory, FileType::RegularFile),
             Refused::ReadOnly,
             Refused::Denied,
+            Refused::Sticky,
         ]
         .map(|refused| refused.to_string());
         assert_eq!(
@@ -578,8 +610,33 @@ mod tests {
                 "Refused an object of another kind: not a directory",
                 "Refused a change of a read-only export",
                 "Refused the caller the permission it asked",
+                "Refused to take away another's entry of a sticky directory",
             ]
         );
+    }
+
+    /// The sticky rule: in a sticky directory only the entry's owner, the
+    /// directory's owner or the superuser takes an entry away; in any
+    /// other directory, whoever passed the gate.
+    #[test]
+    fn in_a_sticky_directory_only_an_owner_takes_an_entry_away() {
+        let sticky = on(FileType::Directory, 0o1777, 1000, 100);
+        let plain = on(FileType::Directory, 0o777, 1000, 100);
+        let (dir_owner, entry_owner, stranger, root) = (
+            who(1000, 1, &[]),
+            who(2000, 1, &[]),
+            who(3000, 100, &[]),
+            who(0, 0, &[]),
+        );
+        for caller in [&dir_owner, &entry_owner, &root] {
+            assert_eq!(may_unname(&sticky, 2000, caller), Ok(()), "{caller:?}");
+        }
+        assert_eq!(may_unname(&sticky, 2000, &stranger), Err(Refused::Sticky));
+        assert_eq!(may_unname(&plain, 2000, &stranger), Ok(()));
+        assert!(sticky_asks_owner(&sticky, &stranger));
+        assert!(!sticky_asks_owner(&sticky, &dir_owner));
+        assert!(!sticky_asks_owner(&sticky, &root));
+        assert!(!sticky_asks_owner(&plain, &stranger));
     }
 
     /// Up to sixteen groups are held in place, more on the heap: either

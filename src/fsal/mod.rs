@@ -4,6 +4,7 @@
 // underlying storage backend (local filesystem, network filesystem, etc.)
 
 pub mod access;
+pub mod by_parts;
 pub mod durable;
 #[cfg(test)]
 pub mod faulty;
@@ -457,8 +458,20 @@ impl SetAttributes {
 /// or the [`Gate`] it was handed refused it. Nothing was done.
 #[derive(Debug)]
 pub enum Stopped {
-    /// The gate refused, on the attributes of the object held.
-    Refused(Refused),
+    /// The gate refused, on the attributes of the object held. (The
+    /// sticky rule of REMOVE and RMDIR, [`Refused::Sticky`], is judged on
+    /// the entry once the removal is under way, and its refusal is the
+    /// operation's error, [`Changed::done`], not this.)
+    Refused {
+        refused: Refused,
+        /// The attributes of the object the gate judged, whole, as they
+        /// were read for it: for a call whose reply carries them on a
+        /// refusal too (REMOVE's and RMDIR's directory, which nfsd
+        /// answers with fresh attributes after, and none before:
+        /// `svcxdr_encode_wcc_data`, fs/nfsd/nfs3xdr.c). `None` for the
+        /// calls whose replies do not (READ, WRITE, COMMIT, LOOKUP).
+        seen: Option<FileAttributes>,
+    },
     /// The object could not be held: a handle that reaches nothing, by
     /// why ([`HandleError`]); any other failure to open it, with the kind
     /// the OS gave; or the trip itself. What a front end answered a
@@ -469,7 +482,7 @@ pub enum Stopped {
 impl From<Stopped> for anyhow::Error {
     fn from(stopped: Stopped) -> Self {
         match stopped {
-            Stopped::Refused(refused) => anyhow::Error::new(refused),
+            Stopped::Refused { refused, .. } => anyhow::Error::new(refused),
             Stopped::Failed(error) => error,
         }
     }
@@ -483,6 +496,64 @@ impl From<Stopped> for anyhow::Error {
 #[derive(Debug)]
 pub struct Checked<T> {
     pub attrs: FileAttributes,
+    pub done: Result<T>,
+}
+
+/// The size and the times of an object as they were before a change: what
+/// NFSv3's `wcc_attr` carries (RFC 1813 2.6: "Size is the file size in
+/// bytes of the object before the operation. Mtime is the time of last
+/// modification of the object before the operation. Ctime is the time of
+/// last change to the attributes of the object before the operation").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Before {
+    pub size: u64,
+    pub mtime: FileTime,
+    pub ctime: FileTime,
+}
+
+/// An object's attributes around a change: before it and after it.
+///
+/// `before` is there only when the backend vouches that nothing else
+/// changed the object between the two reads: it read both inside one
+/// section that every change it makes of the object takes
+/// (`local::handles::sections`). A backend that cannot vouch answers
+/// `None`, and a client then cannot tell its own change from another's.
+/// `after` is the object as it was read once the change was made, or
+/// refused; `None` when it could not be read.
+///
+/// What a protocol does with it. NFSv3 sends it as `wcc_data` (RFC 1813
+/// 2.6), `pre_op_attr` from `before` and `post_op_attr` from `after`.
+/// NFSv4 sends a directory's `change_info4` (RFC 8881 3.3.8) with CREATE,
+/// LINK, OPEN, REMOVE and RENAME, whose `atomic` is `before.is_some()`
+/// (RFC 8881 10.8.1: "the server must report the pre- and post-operation
+/// change attribute values atomically. When the server is unable to
+/// report the before and after values atomically with respect to the
+/// directory operation, the server must indicate that fact in the
+/// change_info4 return value. When the information is not atomically
+/// reported, the client should not assume that other clients have not
+/// changed the directory.").
+///
+/// What NFSv4 needs that this type does not have yet, to be added with
+/// it: a change value in [`Before`] (and after), which cannot be the ctime
+/// held here, two changes within one tick of the kernel's coarse clock
+/// leaving one ctime (RFC 8881 5.8.1.4), so a counter of the server's own,
+/// advanced inside the section; a value before whether or not it is
+/// vouched for, since `change_info4` always carries one and says `atomic`
+/// false when it is not, which `before: None` cannot say; and two of
+/// these for RENAME, `source_cinfo` and `target_cinfo`.
+#[derive(Debug, Clone, Default)]
+pub struct Around {
+    pub before: Option<Before>,
+    pub after: Option<FileAttributes>,
+}
+
+/// What a checked call that changes an object came to, once its gate let
+/// it through: what its operation came to, and the attributes around the
+/// change of the object whose attributes its reply carries (REMOVE's and
+/// RMDIR's directory; SETATTR's object).
+#[derive(Debug)]
+pub struct Changed<T> {
+    pub around: Around,
     pub done: Result<T>,
 }
 
@@ -861,6 +932,12 @@ pub trait Filesystem: Send + Sync {
     // it is acted on. Each answers `Err(Stopped)` when nothing was done,
     // and otherwise what its operation came to, as the unchecked call
     // would have answered it.
+    //
+    // Each has a default body made of the unchecked calls ([`by_parts`]):
+    // the attributes had, the gate judged on them, the operation, the
+    // attributes read again. A backend that overrides none of them is
+    // correct, in several trips, and vouches for nothing (no attributes
+    // before a change, [`Around`]).
 
     /// [`read`](Self::read), once `gate` lets it through.
     async fn read_checked(
@@ -869,7 +946,9 @@ pub trait Filesystem: Send + Sync {
         gate: Gate,
         range: ReadRange,
         into: Vec<u8>,
-    ) -> Result<Result<(Vec<u8>, FileAttributes)>, Stopped>;
+    ) -> Result<Result<(Vec<u8>, FileAttributes)>, Stopped> {
+        by_parts::read(self, handle, gate, range, into).await
+    }
 
     /// [`write`](Self::write), once `gate` lets it through.
     async fn write_checked(
@@ -877,7 +956,9 @@ pub trait Filesystem: Send + Sync {
         handle: &FileHandle,
         gate: Gate,
         at: WriteAt,
-    ) -> Result<Result<Written>, Stopped>;
+    ) -> Result<Result<Written>, Stopped> {
+        by_parts::write(self, handle, gate, at).await
+    }
 
     /// [`commit`](Self::commit), once `gate` lets it through, with the
     /// file's attributes once it is committed, from the descriptor it was
@@ -888,7 +969,9 @@ pub trait Filesystem: Send + Sync {
         gate: Gate,
         offset: u64,
         count: u32,
-    ) -> Result<Checked<(Durable<Verifier>, Option<FileAttributes>)>, Stopped>;
+    ) -> Result<Checked<(Durable<Verifier>, Option<FileAttributes>)>, Stopped> {
+        by_parts::commit(self, handle, gate, offset, count).await
+    }
 
     /// [`lookup`](Self::lookup), once `gate` lets it through, with what a
     /// reply carries of the two objects: the handle of the object reached
@@ -902,7 +985,9 @@ pub trait Filesystem: Send + Sync {
         dir_handle: &FileHandle,
         gate: Gate,
         name: &LookupName,
-    ) -> Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped>;
+    ) -> Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped> {
+        by_parts::lookup(self, dir_handle, gate, name).await
+    }
 }
 
 /// Metadata describing a single configured export.

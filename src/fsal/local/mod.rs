@@ -1304,7 +1304,9 @@ fn look_up_held(handles: &dyn HandleScheme, dir: &Pinned, name: &LookupName) -> 
 /// `Gate::judge`). A handle that opens nothing, an object that cannot be
 /// held, or a failure of `read`, is [`Stopped::Failed`] with its own
 /// error, as GETATTR of the handle fails; a refusal is
-/// [`Stopped::Refused`]. Either way nothing is done.
+/// [`Stopped::Refused`], which carries nothing of the object: the replies
+/// of READ, WRITE, COMMIT and LOOKUP carry no attributes on a refusal.
+/// Either way nothing is done.
 fn judged<T>(
     pool: &pool::Opener,
     handle: &FileHandle,
@@ -1314,7 +1316,10 @@ fn judged<T>(
     let object = pool.open(handle, Requires::Any).map_err(Stopped::Failed)?;
     let read = read(&object).map_err(Stopped::Failed)?;
     gate.judge(&subject_of(object.meta()))
-        .map_err(Stopped::Refused)?;
+        .map_err(|refused| Stopped::Refused {
+            refused,
+            seen: None,
+        })?;
     Ok((object, read))
 }
 
@@ -2207,7 +2212,15 @@ mod tests {
             who: Identity::new(4242, 4242, []),
             want,
         };
-        let refused = |stopped| matches!(stopped, Stopped::Refused(Refused::Denied));
+        let refused = |stopped| {
+            matches!(
+                stopped,
+                Stopped::Refused {
+                    refused: Refused::Denied,
+                    ..
+                }
+            )
+        };
         let (id, mark) = (record::at(&path), record::mark());
 
         let range = ReadRange::clamped(0, 7);
