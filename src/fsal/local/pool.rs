@@ -184,9 +184,10 @@ tokio::task_local! {
 }
 
 /// For tests: what `call` comes to, and how many trips to the blocking
-/// pool it made.
+/// pool it made: a call of the backend, or a whole request
+/// (`crate::nfs::trips`).
 #[cfg(test)]
-pub(super) async fn trips_of<F: Future>(call: F) -> (F::Output, usize) {
+pub(crate) async fn trips_of<F: Future>(call: F) -> (F::Output, usize) {
     TRIPS
         .scope(std::cell::Cell::new(0), async {
             let output = call.await;
