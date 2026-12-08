@@ -75,6 +75,7 @@ use handles::calls::{self, Access, Exclusive, Sync};
 use handles::fsid::Fsids;
 use handles::kernel::KernelHandles;
 use handles::open_files::{Export, OpenFiles};
+use handles::sections::{Ends, Pair, Section};
 pub use handles::wire::{HandleKey, MIN_KEY_LEN};
 use handles::{Change, HandleScheme, ObjectId, Pinned, Unopened, ftype_of};
 use pool::blocking;
@@ -643,7 +644,7 @@ impl Filesystem for LocalFilesystem {
         // A mode is for anything but a link, which has no mode of its own
         // that Linux would set; a size is for a regular file, which the
         // size, the first thing set, makes sure of itself
-        // (`calls::open_regular`). Either way an object of another kind is
+        // (`calls::set_size`). Either way an object of another kind is
         // refused before anything is set.
         let requires = if attrs.mode.is_some() {
             Requires::NotSymbolicLink
@@ -664,7 +665,10 @@ impl Filesystem for LocalFilesystem {
             } else {
                 Some(pool.open(&root, Requires::Directory)?)
             };
-            let synced = set_attributes(&object, attrs)
+            // Set in the object's section, given up before the sync.
+            let synced = within(&object, |section| set_attributes(section, attrs))
+                .map_err(anyhow::Error::from)
+                .and_then(|(set, _)| set)
                 .map(|()| {
                     let dir = filesystem.as_ref().unwrap_or(&object);
                     calls::sync(&canary, &[Sync::of(&object, dir)])
@@ -701,8 +705,10 @@ impl Filesystem for LocalFilesystem {
             let handles = pool.scheme();
             in_context(
                 || {
-                    let made = at(calls::create(&dir, &name, mode, &made_as), &name)?;
-                    let new = handles.reached(made)?;
+                    let (made, _) = within(&dir, |section| {
+                        calls::create(section, &name, mode, &made_as)
+                    })?;
+                    let new = handles.reached(at(made, &name)?)?;
                     created(handles, &dir, &name, &new);
                     debug!("CREATE: {:?} in {} mode={:o}", name, dir.id(), mode);
                     let synced = calls::sync(&canary, &[Sync::Itself(&new), Sync::Itself(&dir)]);
@@ -733,7 +739,9 @@ impl Filesystem for LocalFilesystem {
             let handles = pool.scheme();
             in_context(
                 || {
-                    let made = calls::create_exclusive(&dir, &name, &made_as, times);
+                    let (made, _) = within(&dir, |section| {
+                        calls::create_exclusive(section, &name, &made_as, times)
+                    })?;
                     let held = match at(made, &name)? {
                         Exclusive::Made(made) => {
                             let new = handles.reached(made)?;
@@ -808,8 +816,10 @@ impl Filesystem for LocalFilesystem {
             let handles = pool.scheme();
             in_context(
                 || {
-                    let made = at(calls::make_directory(&dir, &name, mode, &made_as), &name)?;
-                    let new = handles.reached(made)?;
+                    let (made, _) = within(&dir, |section| {
+                        calls::make_directory(section, &name, mode, &made_as)
+                    })?;
+                    let new = handles.reached(at(made, &name)?)?;
                     created(handles, &dir, &name, &new);
                     debug!("MKDIR: {:?} in {} mode={:o}", name, dir.id(), mode);
                     // The new directory, then the one it is in.
@@ -861,6 +871,10 @@ impl Filesystem for LocalFilesystem {
             let handles = pool.scheme();
             in_context(
                 || {
+                    // Both directories in one section, given up before the
+                    // syncs; what moves and what is replaced read inside it,
+                    // where no other change the server makes comes between.
+                    let section = Pair::of(&from_dir, &to_dir)?;
                     let object = calls::meta(&from_dir, &from).map(|meta| ObjectId::of(&meta));
                     // What is replaced is held across the call, to be asked
                     // after it whether that was its last name
@@ -870,8 +884,9 @@ impl Filesystem for LocalFilesystem {
                         .as_ref()
                         .and_then(|held| calls::links_of(held).ok())
                         .map(|held| held.object);
-                    calls::rename(&from_dir, &from, &to_dir, &to)
-                        .with_context(|| format!("{:?} to {:?}", from.as_str(), to.as_str()))?;
+                    let renamed = calls::rename(&section, &from, &to);
+                    drop(section.ended());
+                    renamed.with_context(|| format!("{:?} to {:?}", from.as_str(), to.as_str()))?;
                     if let Some(held) = replacing {
                         forget_unnamed(&files, &held);
                     }
@@ -942,8 +957,10 @@ impl Filesystem for LocalFilesystem {
             let handles = pool.scheme();
             in_context(
                 || {
-                    let made = at(calls::make_symlink(&dir, &name, &text, &made_as), &name)?;
-                    let new = handles.reached(made)?;
+                    let (made, _) = within(&dir, |section| {
+                        calls::make_symlink(section, &name, &text, &made_as)
+                    })?;
+                    let new = handles.reached(at(made, &name)?)?;
                     created(handles, &dir, &name, &new);
                     debug!("SYMLINK: {:?} in {} -> {}", name, dir.id(), text);
                     // The directory, whose fsync commits the transaction
@@ -1000,22 +1017,25 @@ impl Filesystem for LocalFilesystem {
             let file = pool.open(&file_handle, Requires::NotDirectory)?;
             let dir = pool.open(&dir_handle, Requires::Directory)?;
 
-            // Check if target already exists, without following it: a
-            // dangling link has the name as well. Refused with the kind
-            // link(2) itself would give.
-            if calls::meta(&dir, &name).is_ok() {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            // In the directory's section, given up before the syncs.
+            let (linked, _) = within(&dir, |section| {
+                // Check if target already exists, without following it: a
+                // dangling link has the name as well. Refused with the kind
+                // link(2) itself would give.
+                if calls::meta(&dir, &name).is_ok() {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                        .with_context(|| format!("{:?}", name.as_str()))
+                        .context(format!("File already exists in {}", dir.id()));
+                }
+                calls::link(&file, section, &name)
                     .with_context(|| format!("{:?}", name.as_str()))
-                    .context(format!("File already exists in {}", dir.id()));
-            }
-
-            calls::link(&file, &dir, &name)
-                .with_context(|| format!("{:?}", name.as_str()))
-                .context(format!(
-                    "Failed to create hard link in {} to {}",
-                    dir.id(),
-                    file.id()
-                ))?;
+                    .context(format!(
+                        "Failed to create hard link in {} to {}",
+                        dir.id(),
+                        file.id()
+                    ))
+            })?;
+            linked?;
             tell(
                 pool.scheme(),
                 Change::Linked {
@@ -1128,12 +1148,16 @@ impl Filesystem for LocalFilesystem {
                     return Err(anyhow!("Invalid file type for MKNOD: {:?}", file_type));
                 }
             };
-            if let Err(error) = calls::make_node(&dir, &name, kind, mode, dev, &made_as) {
-                let said = format!("{failed}: {error}");
-                return Err(anyhow::Error::from(error).context(said));
-            }
-            let node = calls::hold_node(&dir, &name, file_type, &made_as)?;
-            let new = handles.reached(node)?;
+            // Made and held in the directory's section: what is held is
+            // what was made, against any other change the server makes.
+            let (node, _) = within(&dir, |section| {
+                if let Err(error) = calls::make_node(section, &name, kind, mode, dev, &made_as) {
+                    let said = format!("{failed}: {error}");
+                    return Err(anyhow::Error::from(error).context(said));
+                }
+                Ok(calls::hold_node(&dir, &name, file_type, &made_as)?)
+            })?;
+            let new = handles.reached(node?)?;
             created(handles, &dir, &name, &new);
             // The directory, whose fsync commits the transaction that made
             // the node with its entry: a node cannot be opened to be
@@ -1628,6 +1652,17 @@ fn syncs_by_itself(held: &Pinned) -> bool {
     matches!(Sync::of(held, held), Sync::Itself(_))
 }
 
+/// `change`, made in the section of `object` (`handles::sections`), and
+/// what the section read of the object around it: the one way the
+/// changes of an operation are made, its syncs after. The section is
+/// given up before this answers, whatever `change` came to; one that
+/// cannot be taken is the error, and nothing is changed.
+fn within<T>(object: &Pinned, change: impl FnOnce(&Section<'_>) -> T) -> io::Result<(T, Ends)> {
+    let section = Section::of(object)?;
+    let done = change(&section);
+    Ok((done, section.ended()))
+}
+
 /// `done`, with the name of the entry it was about in its error.
 fn at<T>(done: io::Result<T>, name: &EntryName) -> Result<T> {
     done.with_context(|| format!("{:?}", name.as_str()))
@@ -1697,13 +1732,19 @@ impl Removal<'_> {
             canary,
             open_files,
         } = *self;
+        // The entry held, and taken away, in the directory's section,
+        // given up before the sync: what is held is what the call takes
+        // away, against any other change the server makes.
+        let section = Section::of(dir)?;
         let held = calls::hold(dir, name);
         let object = held
             .as_ref()
             .map_err(|error| io::Error::new(error.kind(), error.to_string()))
             .and_then(calls::links_of)
             .map(|held| (held.object, held.count));
-        at(calls::unlink(dir, name, flags), name)?;
+        let unlinked = calls::unlink(&section, name, flags);
+        drop(section.ended());
+        at(unlinked, name)?;
         if let Ok(held) = held {
             forget_unnamed(open_files, &held);
         }
@@ -1733,8 +1774,8 @@ impl Removal<'_> {
     }
 }
 
-/// Set `attrs` on `object`, through the descriptor that holds it and never
-/// by a path, one system call a part, in this order:
+/// Set `attrs` on the object `within` is of, through the descriptor that
+/// holds it and never by a path, one system call a part, in this order:
 ///
 /// 1. The size, through the file opened for writing (`ftruncate(2)`),
 ///    which marks the mtime and ctime changed, whatever the size was: what
@@ -1762,7 +1803,7 @@ impl Removal<'_> {
 /// whole change is made, as nfsd's `nfsd_setattr` ends with
 /// `commit_metadata`. A change that failed part-way is not synced (nor is
 /// nfsd's): the client is answered an error, not told it is made.
-fn set_attributes(object: &Pinned, attrs: SetAttributes) -> Result<()> {
+fn set_attributes(within: &Section<'_>, attrs: SetAttributes) -> Result<()> {
     let SetAttributes {
         mode,
         uid,
@@ -1774,14 +1815,13 @@ fn set_attributes(object: &Pinned, attrs: SetAttributes) -> Result<()> {
     let mut applied = SetAttributes::default();
     let stop = |error: anyhow::Error, applied: SetAttributes| error.context(Applied(applied));
     if let Some(size) = size {
-        calls::open_regular(object, Access::Write)
-            .and_then(|file| file.set_len(size))
+        calls::set_size(within, size)
             .with_context(|| format!("Failed to set the size to {size}"))
             .map_err(|error| stop(error, applied))?;
         applied.size = Some(size);
     }
     if let Some(mode) = mode {
-        calls::set_mode(object, mode)
+        calls::set_mode(within, mode)
             .with_context(|| format!("Failed to set the mode {mode:o}"))
             .map_err(|error| stop(error, applied))?;
         applied.mode = Some(mode);
@@ -1790,7 +1830,7 @@ fn set_attributes(object: &Pinned, attrs: SetAttributes) -> Result<()> {
         // On the object held, so a link's own owner changes rather than
         // its target's. Changing the owner needs CAP_CHOWN: a daemon
         // without it fails here with EPERM.
-        calls::chown(object, uid, gid)
+        calls::chown(within, uid, gid)
             .with_context(|| format!("Failed to chown to {uid:?}:{gid:?}"))
             .map_err(|error| stop(error, applied))?;
         (applied.uid, applied.gid) = (uid, gid);
@@ -1798,7 +1838,7 @@ fn set_attributes(object: &Pinned, attrs: SetAttributes) -> Result<()> {
     // Two times kept are two `UTIME_OMIT`, which the kernel answers
     // without touching the object ("Nothing to do, we must not even check
     // the path", fs/utimes.c): no need to leave the call out.
-    calls::set_times(object, atime, mtime)
+    calls::set_times(within, atime, mtime)
         .context("Failed to set the times")
         .map_err(|error| stop(error, applied))?;
     Ok(())
@@ -1926,6 +1966,8 @@ impl ExportRegistry for LocalFilesystem {
 mod crash_tests;
 #[cfg(test)]
 mod listing_tests;
+#[cfg(test)]
+mod section_tests;
 #[cfg(test)]
 mod sync_tests;
 #[cfg(test)]
@@ -3993,8 +4035,9 @@ mod tests {
         std::fs::rename(export.join("file"), export.join("moved")).unwrap();
         std::fs::write(trees.outside("file"), b"the other file").unwrap();
         std::os::unix::fs::symlink(trees.outside("file"), export.join("file")).unwrap();
-        let file = calls::open_regular(&held, Access::Write).unwrap();
-        file.set_len(3).unwrap();
+        // Sections are taken where the blocking pool takes them, on a
+        // thread that may wait, never on a runtime's.
+        crate::fsal::durable::waiting(|| calls::set_size(&Section::of(&held).unwrap(), 3)).unwrap();
         assert_eq!(std::fs::read(export.join("moved")).unwrap(), b"con");
         assert_eq!(
             std::fs::read(trees.outside("file")).unwrap(),
@@ -4005,12 +4048,14 @@ mod tests {
         let held = Pinned::open_for_test(&export.join("dir"), Requires::Directory).unwrap();
         std::fs::rename(export.join("dir"), export.join("moved-dir")).unwrap();
         std::os::unix::fs::symlink(trees.outside("dir"), export.join("dir")).unwrap();
-        calls::create(
-            &held,
-            &EntryName::new("new").unwrap(),
-            0o644,
-            &Caller::DAEMON,
-        )
+        crate::fsal::durable::waiting(|| {
+            calls::create(
+                &Section::of(&held).unwrap(),
+                &EntryName::new("new").unwrap(),
+                0o644,
+                &Caller::DAEMON,
+            )
+        })
         .unwrap();
         assert!(export.join("moved-dir/new").exists());
         assert!(!trees.outside.path().join("dir/new").exists());

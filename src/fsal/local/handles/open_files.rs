@@ -211,6 +211,7 @@ use tracing::error;
 
 use super::fsid::Fsids;
 use super::proc_fd::{self, Access};
+use super::sections::Shared;
 use super::{ObjectId, Pinned, ftype_of};
 use crate::fsal::durable::{self, Canary, Covering, Synced, SyncsFailed, WriteSynced};
 use crate::fsal::{FileAttributes, Requires, Written};
@@ -275,7 +276,8 @@ impl Export {
 
     /// For tests: from now on, do `hook` when a write of a file of this
     /// export has been asked for and none of its data is in the file yet:
-    /// right before its `pwrite`, on the thread that makes it.
+    /// right before its `pwrite`, inside its shared section, on the thread
+    /// that makes it.
     #[cfg(test)]
     pub(in crate::fsal::local) fn before_each_write(
         &self,
@@ -414,16 +416,30 @@ impl OpenFile {
 
     /// `data` at `offset`, as much of it as one `pwrite(2)` takes, into
     /// the file's cache: unsynced from here on, until a sync.
+    ///
+    /// Under the file's shared section (`super::sections`), made here for
+    /// this file's own identity, so that it cannot be another file's, and
+    /// held around the `pwrite` alone: a SETATTR's section of the file
+    /// excludes it, and other writers of the file do not wait for it. It
+    /// is given up before any sync this write is answered from.
     fn put(&self, data: &[u8], offset: u64) -> io::Result<usize> {
         let file = self.file()?;
+        let shared = Shared::of(self.id)?;
         #[cfg(test)]
         {
+            assert!(
+                super::sections::is_held(super::sections::Key::file(self.id)),
+                "a write of {} outside its section",
+                self.id
+            );
             let hook = self.export.before_write.lock().unwrap().clone();
             if let Some(hook) = hook {
                 hook();
             }
         }
-        let written = file.write_at(data, offset)?;
+        let written = file.write_at(data, offset);
+        drop(shared);
+        let written = written?;
         self.written.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         {
@@ -528,11 +544,13 @@ impl OpenFile {
     /// own when none is being made and its round has not been synced by
     /// another meanwhile ([`Turns`]). The request waits, on this thread,
     /// for the sync being made to end and for its own round's.
-    fn covered<T>(&self, answer: impl FnOnce(&Covering) -> T) -> T {
+    fn covered<T>(&self, answer: impl FnOnce(&Covering) -> io::Result<T>) -> io::Result<T> {
         // Whoever comes here may wait for a sync as long as whoever
-        // makes one.
+        // makes one: never inside a section (`super::sections`), whose
+        // stripes would be held as long.
         #[cfg(test)]
         durable::never_on_a_worker();
+        durable::outside_sections()?;
         let mut turn = self.turns.now();
         // In: whatever this request wrote has returned from its `pwrite`.
         let mine = Arc::clone(&turn.next);
@@ -706,8 +724,11 @@ struct Turns {
 }
 
 impl Turns {
-    /// Never held across a system call.
+    /// Never held across a system call. Never taken inside a section (the
+    /// order of the locks is in `super::sections`).
     fn now(&self) -> MutexGuard<'_, Turn> {
+        #[cfg(test)]
+        assert_eq!(durable::sections_held(), 0, "a turn inside a section");
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -1040,7 +1061,11 @@ impl OpenFiles {
     }
 
     /// Never held across a system call: a lookup, an insert or a removal.
+    /// Never taken inside a section (the order of the locks is in
+    /// `super::sections`).
     fn table(&self) -> MutexGuard<'_, Table> {
+        #[cfg(test)]
+        assert_eq!(durable::sections_held(), 0, "the table inside a section");
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1548,7 +1573,9 @@ mod tests {
             let file = table
                 .open(&held(dir.path(), name), Access::Write, &of)
                 .unwrap();
-            file.write_unsynced(b"unsynced", 0).unwrap();
+            // Written as the blocking pool writes, where a section may be
+            // taken (`super::super::sections`); let go on this thread.
+            durable::waiting(|| file.write_unsynced(b"unsynced", 0)).unwrap();
             assert!(file.kept());
             // Still the table's: nothing to sync yet.
             drop(file);
@@ -1606,7 +1633,8 @@ mod tests {
             .open(&held(dir.path(), "0"), Access::Write, &of)
             .unwrap();
         assert!(!unkept.kept());
-        unkept.write_unsynced(b"unsynced", 0).unwrap();
+        // Written as the blocking pool writes; let go on this thread.
+        durable::waiting(|| unkept.write_unsynced(b"unsynced", 0)).unwrap();
         drop(unkept);
         let id = [identity(dir.path(), "0")];
         let waited = std::time::Instant::now();
@@ -2512,6 +2540,21 @@ mod tests {
         /// Its identity in the record of syncs.
         id: Identity,
         _table: OpenFiles,
+    }
+
+    /// A file is never synced, nor a turn to sync it waited for, by a
+    /// thread that holds a section (`super::super::sections`).
+    #[test]
+    fn no_file_is_synced_inside_a_section() {
+        let OneFile { file, .. } = one_file();
+        durable::section_taken();
+        let refused = file.sync().map_err(|error| error.to_string());
+        durable::section_left();
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("a sync was asked for inside a section")
+        );
+        assert!(file.sync().is_ok());
     }
 
     fn one_file() -> OneFile {

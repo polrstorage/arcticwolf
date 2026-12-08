@@ -6,6 +6,12 @@
 // functions: they have the objects held, and no descriptor of them, so a
 // call they could make on their own does not compile.
 //
+// Every call that changes an object, or an entry of a directory, takes
+// the section of that object (`super::sections`) and acts on the object
+// the section is of, which it has from the section: so a change made
+// outside its section does not compile. The objects held for anything
+// else (`&Pinned`) are only read.
+//
 // An entry is named by an `EntryName`: one name, checked when the request
 // was decoded (`crate::fsal::name`), never `.`, `..` or a path. Each call
 // on an entry is made relative to the descriptor of the directory held
@@ -26,6 +32,7 @@ use std::time::{Duration, SystemTime};
 
 use rustix::fs::{AtFlags, Dev, Gid, Mode, OFlags, RawDir, SeekFrom, Timespec, Timestamps, Uid};
 
+use super::sections::{Pair, Section};
 use super::{HOLD, HandleScheme, ObjectId, Pinned, Reached, as_caller, ftype_of, proc_fd};
 use crate::fsal::durable::{Canary, Synced, WriteVerifier};
 use crate::fsal::name::EntryName;
@@ -47,6 +54,22 @@ const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
 fn changed(held: &Pinned) {
     let id = held.id();
     crate::fsal::durable::record::changed((id.dev, id.ino));
+}
+
+/// For tests: note that the object `held` holds, which the change is
+/// made in the section of, was changed, and make sure its stripe is held
+/// then (`super::sections`): every test of the suite that makes a change
+/// holds the rule. Another test's section on the same stripe at that
+/// moment (one in 1024 of the table for each section held then) would
+/// let a change outside its section pass here unseen.
+#[cfg(test)]
+fn changed_in(held: &Pinned) {
+    assert!(
+        super::sections::is_held(super::sections::Key::of(held)),
+        "a change of {} outside its section",
+        held.id()
+    );
+    changed(held);
 }
 
 /// For tests: note that the object `file` holds was changed.
@@ -185,12 +208,12 @@ fn c_text(text: &str) -> io::Result<CString> {
 /// `made_as`: what was there is an error (`AlreadyExists`) and is left as
 /// it is.
 pub(in crate::fsal::local) fn create(
-    dir: &Pinned,
+    within: &Section<'_>,
     name: &EntryName,
     mode: u32,
     made_as: &Caller,
 ) -> io::Result<Reached> {
-    let file = create_new(dir, name, mode, made_as)?;
+    let file = create_new(within.object(), name, mode, made_as)?;
     #[cfg(test)]
     changed_file(&file);
     Ok(Reached(file.into()))
@@ -202,7 +225,7 @@ fn create_new(dir: &Pinned, name: &EntryName, mode: u32, made_as: &Caller) -> io
     let fd = as_caller::create_new(made_as, dir.fd(), &name, asked(mode))?;
     #[cfg(test)]
     {
-        changed(dir);
+        changed_in(dir);
         between::now();
     }
     Ok(fs::File::from(fd))
@@ -216,7 +239,7 @@ pub(in crate::fsal::local) enum Exclusive {
     Found(Reached),
 }
 
-/// CREATE EXCLUSIVE of `name` in `dir`: a new empty file with mode 0 and
+/// CREATE EXCLUSIVE of `name` in the directory `within` is of: a new empty file with mode 0 and
 /// the verifier `(mtime, atime)` in its times; or, when the name is taken
 /// by an empty regular file that carries the same verifier, that file, as
 /// an earlier request whose reply was lost left it. Anything else at the
@@ -226,12 +249,16 @@ pub(in crate::fsal::local) enum Exclusive {
 /// SETATTR once it has the file (RFC 1813, 3.3.8); nfsd makes it with the
 /// mode a request without one gets, 0 (fs/nfsd/nfs3xdr.c decodes no
 /// `sattr3` for it, fs/nfsd/nfs3proc.c `nfsd3_create_file` then takes 0).
+///
+/// The times are set on the file just made, which is not in a section of
+/// its own (`super::sections` says why).
 pub(in crate::fsal::local) fn create_exclusive(
-    dir: &Pinned,
+    within: &Section<'_>,
     name: &EntryName,
     made_as: &Caller,
     (mtime, atime): (u32, u32),
 ) -> io::Result<Exclusive> {
+    let dir = within.object();
     let taken = match create_new(dir, name, 0, made_as) {
         Ok(file) => {
             let times = fs::FileTimes::new()
@@ -286,17 +313,19 @@ fn hold_new(
     Ok(file)
 }
 
-/// A new directory `name` in `dir`, made with `mode` as `made_as`, held.
+/// A new directory `name` in the directory `within` is of, made with
+/// `mode` as `made_as`, held.
 pub(in crate::fsal::local) fn make_directory(
-    dir: &Pinned,
+    within: &Section<'_>,
     name: &EntryName,
     mode: u32,
     made_as: &Caller,
 ) -> io::Result<Reached> {
+    let dir = within.object();
     as_caller::mkdir(made_as, dir.fd(), &c_name(name)?, asked(mode))?;
     #[cfg(test)]
     {
-        changed(dir);
+        changed_in(dir);
         between::now();
     }
     let made = hold_new(dir, name, FileType::Directory, made_as)?;
@@ -305,18 +334,19 @@ pub(in crate::fsal::local) fn make_directory(
     Ok(Reached(made.into()))
 }
 
-/// A new symbolic link `name` in `dir`, holding `text` as it is given,
-/// made as `made_as`, held.
+/// A new symbolic link `name` in the directory `within` is of, holding
+/// `text` as it is given, made as `made_as`, held.
 pub(in crate::fsal::local) fn make_symlink(
-    dir: &Pinned,
+    within: &Section<'_>,
     name: &EntryName,
     text: &str,
     made_as: &Caller,
 ) -> io::Result<Reached> {
+    let dir = within.object();
     as_caller::symlink(made_as, &c_text(text)?, dir.fd(), &c_name(name)?)?;
     #[cfg(test)]
     {
-        changed(dir);
+        changed_in(dir);
         between::now();
     }
     let made = hold_new(dir, name, FileType::SymbolicLink, made_as)?;
@@ -325,20 +355,21 @@ pub(in crate::fsal::local) fn make_symlink(
     Ok(Reached(made.into()))
 }
 
-/// A new special file `name` in `dir` of the kind `kind`, made with
-/// `mode` as `made_as`.
+/// A new special file `name` in the directory `within` is of, of the
+/// kind `kind`, made with `mode` as `made_as`.
 pub(in crate::fsal::local) fn make_node(
-    dir: &Pinned,
+    within: &Section<'_>,
     name: &EntryName,
     kind: rustix::fs::FileType,
     mode: u32,
     dev: Dev,
     made_as: &Caller,
 ) -> io::Result<()> {
+    let dir = within.object();
     as_caller::mknod(made_as, dir.fd(), &c_name(name)?, kind, asked(mode), dev)?;
     #[cfg(test)]
     {
-        changed(dir);
+        changed_in(dir);
         between::now();
     }
     Ok(())
@@ -358,44 +389,51 @@ pub(in crate::fsal::local) fn hold_node(
     Ok(Reached(made.into()))
 }
 
-/// Take the entry `name` of `dir` away: `unlinkat(2)` with `flags`.
+/// Take the entry `name` of the directory `within` is of away:
+/// `unlinkat(2)` with `flags`.
 pub(in crate::fsal::local) fn unlink(
-    dir: &Pinned,
+    within: &Section<'_>,
     name: &EntryName,
     flags: AtFlags,
 ) -> io::Result<()> {
+    let dir = within.object();
     rustix::fs::unlinkat(dir.fd(), name.as_str(), flags)?;
     #[cfg(test)]
-    changed(dir);
+    changed_in(dir);
     Ok(())
 }
 
-/// The entry `from` of `from_dir` becomes the entry `to` of `to_dir`.
+/// The entry `from` of the first directory `within` is of becomes the
+/// entry `to` of the second.
 pub(in crate::fsal::local) fn rename(
-    from_dir: &Pinned,
+    within: &Pair<'_>,
     from: &EntryName,
-    to_dir: &Pinned,
     to: &EntryName,
 ) -> io::Result<()> {
+    let (from_dir, to_dir) = within.directories();
     rustix::fs::renameat(from_dir.fd(), from.as_str(), to_dir.fd(), to.as_str())?;
     #[cfg(test)]
     {
-        changed(from_dir);
-        changed(to_dir);
+        changed_in(from_dir);
+        changed_in(to_dir);
     }
     Ok(())
 }
 
-/// Give the object `held` holds the second name `name` in `dir`.
+/// Give the object `held` holds the second name `name` in the directory
+/// `within` is of. The object itself is in no section: it only gains a
+/// name (`super::sections`).
 pub(in crate::fsal::local) fn link(
     held: &Pinned,
-    dir: &Pinned,
+    within: &Section<'_>,
     name: &EntryName,
 ) -> io::Result<()> {
+    let dir = within.object();
     proc_fd::link(held, dir, name)?;
     #[cfg(test)]
     {
-        changed(dir);
+        changed_in(dir);
+        // The object only gains a name: in no section of its own.
         changed(held);
     }
     Ok(())
@@ -585,7 +623,7 @@ pub(in crate::fsal::local) fn read_link(link: &Pinned) -> io::Result<OsString> {
     Ok(OsString::from_vec(text.into_bytes()))
 }
 
-/// Set the owner of the object `held` holds, a link itself and never what
+/// Set the owner of the object `within` is of, a link itself and never what
 /// it points at: `fchownat(2)` with `AT_EMPTY_PATH` on the descriptor.
 ///
 /// An id of `u32::MAX` is `-1` to `chown(2)`, which leaves that id as it
@@ -593,10 +631,11 @@ pub(in crate::fsal::local) fn read_link(link: &Pinned) -> io::Result<OsString> {
 /// asserts, in a debug build, that a checked id is never `-1`; the
 /// unchecked constructors pass it on as it is.
 pub(in crate::fsal::local) fn chown(
-    held: &Pinned,
+    within: &Section<'_>,
     uid: Option<u32>,
     gid: Option<u32>,
 ) -> io::Result<()> {
+    let held = within.object();
     rustix::fs::chownat(
         held.fd(),
         "",
@@ -605,20 +644,21 @@ pub(in crate::fsal::local) fn chown(
         AtFlags::EMPTY_PATH,
     )?;
     #[cfg(test)]
-    changed(held);
+    changed_in(held);
     Ok(())
 }
 
-/// Set the mode of the object `held` holds, which is no symbolic link.
-pub(in crate::fsal::local) fn set_mode(held: &Pinned, mode: u32) -> io::Result<()> {
+/// Set the mode of the object `within` is of, which is no symbolic link.
+pub(in crate::fsal::local) fn set_mode(within: &Section<'_>, mode: u32) -> io::Result<()> {
+    let held = within.object();
     proc_fd::set_mode(held, mode)?;
     #[cfg(test)]
-    changed(held);
+    changed_in(held);
     Ok(())
 }
 
-/// Set the last access and modification times of the object `held`
-/// holds, whatever its type, a symbolic link itself included and never
+/// Set the last access and modification times of the object `within`
+/// is of, whatever its type, a symbolic link itself included and never
 /// what it points at: through `/proc/self/fd` (`proc_fd::set_times`).
 /// [`SetTime::Keep`] is `UTIME_OMIT` and [`SetTime::ServerTime`]
 /// `UTIME_NOW`, the kernel's clock at the change. The ctime becomes the
@@ -626,10 +666,11 @@ pub(in crate::fsal::local) fn set_mode(held: &Pinned, mode: u32) -> io::Result<(
 /// root: who may set which time is the front end's to decide
 /// (`crate::nfs::perm`).
 pub(in crate::fsal::local) fn set_times(
-    held: &Pinned,
+    within: &Section<'_>,
     atime: SetTime,
     mtime: SetTime,
 ) -> io::Result<()> {
+    let held = within.object();
     let times = Timestamps {
         last_access: timespec(atime),
         last_modification: timespec(mtime),
@@ -638,7 +679,7 @@ pub(in crate::fsal::local) fn set_times(
     // Two times kept change nothing ("Nothing to do", fs/utimes.c).
     #[cfg(test)]
     if (atime, mtime) != (SetTime::Keep, SetTime::Keep) {
-        changed(held);
+        changed_in(held);
     }
     Ok(())
 }
@@ -653,22 +694,26 @@ fn timespec(time: SetTime) -> Timespec {
     Timespec { tv_sec, tv_nsec }
 }
 
-/// A regular file held, opened for a SETATTR of its size: it can do that
-/// and nothing else, and is closed with the request. (READ, WRITE and
-/// COMMIT go through a descriptor that is kept: `super::open_files`.) It
-/// hands out no descriptor, so no other call can be made on the object
-/// through it; and it is only ever opened on a regular file, which
-/// [`open_regular`] makes sure of before it opens anything.
-pub(in crate::fsal::local) struct RegularFile(fs::File);
+/// A regular file held, opened for a SETATTR of its size ([`set_size`]):
+/// closed with the request. (READ, WRITE and COMMIT go through a
+/// descriptor that is kept: `super::open_files`.) It hands out no
+/// descriptor, so no other call can be made on the object through it; and
+/// it is only ever opened on a regular file, which [`open_regular`] makes
+/// sure of before it opens anything.
+struct RegularFile(fs::File);
 
-impl RegularFile {
-    /// Cut or extend the file to `size` bytes.
-    pub(in crate::fsal::local) fn set_len(&self, size: u64) -> io::Result<()> {
-        self.0.set_len(size)?;
-        #[cfg(test)]
-        changed_file(&self.0);
-        Ok(())
+/// Cut or extend the regular file `within` is of to `size` bytes
+/// (`ftruncate(2)`), through the file opened for writing. Anything but a
+/// regular file is refused unopened, as [`open_regular`] refuses it.
+pub(in crate::fsal::local) fn set_size(within: &Section<'_>, size: u64) -> io::Result<()> {
+    let RegularFile(file) = open_regular(within.object(), Access::Write)?;
+    file.set_len(size)?;
+    #[cfg(test)]
+    {
+        changed_in(within.object());
+        changed_file(&file);
     }
+    Ok(())
 }
 
 // Syncs
@@ -848,10 +893,7 @@ fn open_itself(dir: &Pinned) -> io::Result<fs::File> {
 /// the kind [`Requires::check`] gives (`IsADirectory`, `InvalidInput`): a
 /// FIFO opened would wait for its other end, a device would be acted on,
 /// and a directory or a link is no file to read or write.
-pub(in crate::fsal::local) fn open_regular(
-    held: &Pinned,
-    access: Access,
-) -> io::Result<RegularFile> {
+fn open_regular(held: &Pinned, access: Access) -> io::Result<RegularFile> {
     Requires::RegularFile.check(ftype_of(held.meta().file_type()))?;
     Ok(RegularFile(proc_fd::reopen(held, access)?))
 }
@@ -1046,14 +1088,25 @@ mod tests {
         let tree = tree();
         let dir = root_held(&tree);
         for taken in ["file", "to-file", "dangling", "dir"] {
-            let error = create(&dir, &name(taken), 0o600, &Caller::DAEMON)
-                .err()
-                .unwrap_or_else(|| panic!("{taken} was made again"));
+            let error = create(
+                &Section::of(&dir).unwrap(),
+                &name(taken),
+                0o600,
+                &Caller::DAEMON,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{taken} was made again"));
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
         }
         assert_eq!(std::fs::read(tree.path().join("file")).unwrap(), b"content");
         assert!(!tree.path().join("nothing").exists());
-        let made = create(&dir, &name("new"), 0o640, &Caller::DAEMON).unwrap();
+        let made = create(
+            &Section::of(&dir).unwrap(),
+            &name("new"),
+            0o640,
+            &Caller::DAEMON,
+        )
+        .unwrap();
         let made = fs::File::from(made.0).metadata().unwrap();
         assert!(made.is_file());
         assert_eq!(made.mode() & 0o777, 0o640);
@@ -1446,8 +1499,7 @@ mod tests {
         }
         let held = Pinned::open_for_test(&t.join("file"), crate::fsal::Requires::Any).unwrap();
         assert!(open_regular(&held, Access::Read).is_ok());
-        let file = open_regular(&held, Access::Write).unwrap();
-        file.set_len(5).unwrap();
+        set_size(&Section::of(&held).unwrap(), 5).unwrap();
         assert_eq!(std::fs::read(t.join("file")).unwrap(), b"conte");
     }
 }
