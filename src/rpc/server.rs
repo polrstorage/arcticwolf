@@ -31,6 +31,10 @@ use crate::shutdown::InFlight;
 /// requests for the specified RPC programs (allowed_programs).
 pub struct RpcServer {
     listener: TcpListener,
+    service: RpcService,
+}
+
+struct RpcService {
     registry: Registry,
     filesystem: Arc<dyn NfsBackend>,
     allowed_programs: Vec<u32>,
@@ -60,12 +64,7 @@ impl RpcServer {
         info!("RPC server bound to {}", listener.local_addr()?);
         Ok(Self {
             listener,
-            registry,
-            filesystem,
-            allowed_programs,
-            metrics,
-            limits: ConnectionLimits::default(),
-            budget: Arc::new(ConnectionBudget::new(usize::MAX)),
+            service: RpcService::new(registry, filesystem, allowed_programs, metrics),
         })
     }
 
@@ -74,7 +73,7 @@ impl RpcServer {
     /// (tests); `main.rs` gives every listener the one budget
     /// `crate::startup::connection_budget` sets.
     pub fn with_budget(mut self, budget: Arc<ConnectionBudget>) -> Self {
-        self.budget = budget;
+        self.service.budget = budget;
         self
     }
 
@@ -83,18 +82,6 @@ impl RpcServer {
     /// Useful when binding to port 0 (dynamic allocation).
     pub fn local_port(&self) -> Result<u16> {
         Ok(self.listener.local_addr()?.port())
-    }
-
-    /// Human-readable label for the single RPC program this instance serves,
-    /// derived from `allowed_programs`. Used only for shutdown log lines.
-    fn service_label(&self) -> &'static str {
-        match self.allowed_programs.first().copied() {
-            Some(100000) => "portmap",
-            Some(100005) => "mount",
-            Some(100003) => "nfs",
-            Some(100021) => "nlm",
-            _ => "rpc",
-        }
     }
 
     /// Start accepting connections and serving RPC requests until `shutdown`
@@ -122,15 +109,45 @@ impl RpcServer {
         info!(
             "RPC server listening on {} for programs {:?}",
             self.listener.local_addr()?,
-            self.allowed_programs
+            self.service.allowed_programs
         );
 
-        self.serve_from(&self.listener, shutdown, in_flight).await;
+        self.service
+            .serve_from(&self.listener, shutdown, in_flight)
+            .await;
         Ok(())
     }
+}
 
-    /// [`Self::serve`], taking connections from `listener`: the bound one,
-    /// or in tests one whose accepts can be made to fail.
+impl RpcService {
+    fn new(
+        registry: Registry,
+        filesystem: Arc<dyn NfsBackend>,
+        allowed_programs: Vec<u32>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            registry,
+            filesystem,
+            allowed_programs,
+            metrics,
+            limits: ConnectionLimits::default(),
+            budget: Arc::new(ConnectionBudget::new(usize::MAX)),
+        }
+    }
+
+    /// Human-readable label for the single RPC program this instance serves,
+    /// derived from `allowed_programs`. Used only for shutdown log lines.
+    fn service_label(&self) -> &'static str {
+        match self.allowed_programs.first().copied() {
+            Some(100000) => "portmap",
+            Some(100005) => "mount",
+            Some(100003) => "nfs",
+            Some(100021) => "nlm",
+            _ => "rpc",
+        }
+    }
+
     async fn serve_from<L: Listener>(
         &self,
         listener: L,
@@ -1321,7 +1338,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(server.service_label(), label);
+            assert_eq!(server.service.service_label(), label);
         }
     }
 
@@ -1693,28 +1710,8 @@ mod tests {
         /// there at once, when nothing else is left to run.
         const CEILING: Duration = Duration::from_secs(5);
 
-        /// An NFS server on a loopback port, with an empty export.
         async fn nfs_server(limits: ConnectionLimits) -> (tempfile::TempDir, RpcServer) {
-            let tmp = tempfile::tempdir().unwrap();
-            let exports = vec![ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
-                read_only: false,
-                squash: Default::default(),
-                anonuid: crate::config::DEFAULT_ANON_ID,
-                anongid: crate::config::DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: tmp.path().to_path_buf(),
-                    handles: crate::config::Handles::Kernel,
-                },
-            }];
-            let filesystem: Arc<dyn NfsBackend> = Arc::new(
-                MultiExportFilesystem::build_from_config(
-                    &exports,
-                    crate::fsal::HandleKey::for_test(),
-                )
-                .unwrap(),
-            );
+            let (tmp, filesystem) = empty_backend();
             let mut server = RpcServer::bind(
                 "127.0.0.1:0",
                 Registry::new(),
@@ -1724,8 +1721,69 @@ mod tests {
             )
             .await
             .unwrap();
-            server.limits = limits;
+            server.service.limits = limits;
             (tmp, server)
+        }
+
+        impl Listener for turmoil::net::TcpListener {
+            type Stream = turmoil::net::TcpStream;
+
+            async fn accept(&mut self) -> std::io::Result<(Self::Stream, std::net::SocketAddr)> {
+                turmoil::net::TcpListener::accept(self).await
+            }
+        }
+
+        #[test]
+        fn turmoil_serves_null_and_getattr_in_one_process() -> turmoil::Result {
+            let (_export, filesystem) = empty_backend();
+            let root = filesystem.root_handle_for("/data").unwrap();
+            let service = Arc::new(RpcService::new(
+                Registry::new(),
+                filesystem,
+                vec![100003],
+                Arc::new(Metrics::new()),
+            ));
+            let ready = Arc::new(tokio::sync::Notify::new());
+            let shutdown = CancellationToken::new();
+            let stopped = Arc::new(tokio::sync::Notify::new());
+            let mut sim = turmoil::Builder::new()
+                .rng_seed(81)
+                .simulation_duration(Duration::from_secs(30))
+                .build();
+
+            sim.host("server", || {
+                let service = Arc::clone(&service);
+                let (ready, shutdown, stopped) = (ready.clone(), shutdown.clone(), stopped.clone());
+                async move {
+                    let listener = turmoil::net::TcpListener::bind("0.0.0.0:2049").await?;
+                    ready.notify_one();
+                    service
+                        .serve_from(listener, shutdown, Arc::new(InFlight::new()))
+                        .await;
+                    stopped.notify_one();
+                    Ok(())
+                }
+            });
+            let (ready, shutdown, stopped) = (ready.clone(), shutdown.clone(), stopped.clone());
+            sim.client("client", async move {
+                ready.notified().await;
+                let mut stream = turmoil::net::TcpStream::connect("server:2049").await?;
+                stream.write_all(&null_call(41)).await?;
+                let (xid, reply) = reply_of(&mut stream).await.expect("NULL reply");
+                assert_eq!(xid, 41);
+                // REPLY, MSG_ACCEPTED, empty AUTH_NONE verifier, SUCCESS.
+                let expected = [1u32, 0, 0, 0, 0].map(u32::to_be_bytes).concat();
+                assert_eq!(&reply[4..], expected);
+
+                // GETATTR reopens the export root by its kernel file handle.
+                stream.write_all(&getattr_call(42, &root)).await?;
+                assert_eq!(nfs_status(&mut stream).await, Some(0), "GETATTR OK");
+                drop(stream);
+                shutdown.cancel();
+                stopped.notified().await;
+                Ok(())
+            });
+            sim.run()
         }
 
         /// An NFS NULL call of `xid`, with its record mark.
@@ -1778,8 +1836,8 @@ mod tests {
         }
 
         fn served_by(export: tempfile::TempDir, server: RpcServer) -> Served {
-            let root = server.filesystem.root_handle_for("/data").unwrap();
-            let metrics = server.metrics.clone();
+            let root = server.service.filesystem.root_handle_for("/data").unwrap();
+            let metrics = server.service.metrics.clone();
             let in_flight = Arc::new(InFlight::new());
             let (accepts, script) = mpsc::unbounded_channel();
             let shutdown = CancellationToken::new();
@@ -1787,6 +1845,7 @@ mod tests {
                 let (shutdown, in_flight) = (shutdown.clone(), in_flight.clone());
                 tokio::spawn(async move {
                     server
+                        .service
                         .serve_from(Scripted(script), shutdown, in_flight)
                         .await
                 })
@@ -2078,7 +2137,7 @@ mod tests {
             Arc<crate::fsal::faulty::FaultyBackend<MultiExportFilesystem>>,
         ) {
             let (export, plain) = nfs_server(limits).await;
-            let root = plain.filesystem.root_handle_for("/data").unwrap();
+            let root = plain.service.filesystem.root_handle_for("/data").unwrap();
             let exports = vec![ExportConfig {
                 name: "/data".to_string(),
                 uid: 1,
@@ -2109,8 +2168,11 @@ mod tests {
             )
             .await
             .unwrap();
-            server.limits = limits;
-            assert_eq!(server.filesystem.root_handle_for("/data").unwrap(), root);
+            server.service.limits = limits;
+            assert_eq!(
+                server.service.filesystem.root_handle_for("/data").unwrap(),
+                root
+            );
             (export, server, faulty)
         }
 
@@ -2790,8 +2852,8 @@ mod tests {
             ] {
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let root = server.filesystem.root_handle_for("/data").unwrap();
-            let metrics = server.metrics.clone();
+            let root = server.service.filesystem.root_handle_for("/data").unwrap();
+            let metrics = server.service.metrics.clone();
             let port = server.local_port().unwrap();
 
             // A limit that leaves `EACH` connections and as many shared
@@ -3881,6 +3943,7 @@ mod tests {
                         failed,
                     };
                     server
+                        .service
                         .serve_from(listener, shutdown, Arc::new(InFlight::new()))
                         .await
                 })
