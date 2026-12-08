@@ -319,10 +319,6 @@ pub(in crate::fsal::local) struct Ends {
     after: io::Result<fs::Metadata>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by REMOVE and RMDIR from a later commit")
-)]
 impl Ends {
     /// The object as the section read it once its stripe was had.
     pub(in crate::fsal::local) fn before(&self) -> &fs::Metadata {
@@ -367,7 +363,6 @@ impl<'a> Section<'a> {
     /// for what has to be judged on the object as no other change of the
     /// server can make it until the section ends (REMOVE's and RMDIR's
     /// gate, judged again; the sticky rule).
-    #[expect(dead_code, reason = "read by REMOVE and RMDIR from a later commit")]
     pub(in crate::fsal::local) fn before(&self) -> &fs::Metadata {
         &self.before
     }

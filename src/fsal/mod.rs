@@ -988,6 +988,33 @@ pub trait Filesystem: Send + Sync {
     ) -> Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped> {
         by_parts::lookup(self, dir_handle, gate, name).await
     }
+
+    /// [`remove`](Self::remove), once `gate` lets it through on the
+    /// directory and the sticky rule on the entry
+    /// ([`access::may_unname`]), with the directory's attributes around
+    /// the removal ([`Changed`], [`Around`]). A refusal by the gate
+    /// carries the directory's attributes as the gate judged them
+    /// ([`Stopped::Refused`]); one by the sticky rule is the operation's
+    /// error ([`Refused::Sticky`]), with the attributes around it.
+    async fn remove_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        by_parts::take_away(self, dir_handle, gate, name, by_parts::Unnamed::File).await
+    }
+
+    /// [`rmdir`](Self::rmdir), as [`remove_checked`](Self::remove_checked)
+    /// is [`remove`](Self::remove).
+    async fn rmdir_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        by_parts::take_away(self, dir_handle, gate, name, by_parts::Unnamed::Directory).await
+    }
 }
 
 /// Metadata describing a single configured export.

@@ -48,9 +48,9 @@ use std::sync::OnceLock;
 
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
-    Caller, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes,
-    FileHandle, FileType, Filesystem, FsStats, Gate, Listing, NfsBackend, ReadRange, SetAttributes,
-    SquashPolicy, Stopped, Verifier, WriteAt, Written,
+    Caller, Changed, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
+    FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Listing, NfsBackend,
+    ReadRange, SetAttributes, SquashPolicy, Stopped, Verifier, WriteAt, Written,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -355,6 +355,26 @@ impl Filesystem for Watched<'_> {
         let answer = self.backend.lookup_checked(dir_handle, gate, name).await;
         self.checked(answer, dir_handle, |checked| checked.done.as_ref().err())
     }
+
+    async fn remove_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        let answer = self.backend.remove_checked(dir_handle, gate, name).await;
+        self.checked(answer, dir_handle, |changed| changed.done.as_ref().err())
+    }
+
+    async fn rmdir_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        let answer = self.backend.rmdir_checked(dir_handle, gate, name).await;
+        self.checked(answer, dir_handle, |changed| changed.done.as_ref().err())
+    }
 }
 
 impl Watched<'_> {
@@ -619,9 +639,9 @@ mod tests {
                 "dir",
             ),
             Op::CreateExclusive => (8, w().fh(dir).name("new").word(2).long(7), "dir"),
-            Op::Remove => (12, w().fh(dir).name("entry"), "dir"),
+            Op::Remove | Op::RemoveChecked => (12, w().fh(dir).name("entry"), "dir"),
             Op::Mkdir => (9, w().fh(dir).name("new").sattr(None, None, None), "dir"),
-            Op::Rmdir => (13, w().fh(dir).name("sub"), "dir"),
+            Op::Rmdir | Op::RmdirChecked => (13, w().fh(dir).name("sub"), "dir"),
             Op::Rename => (14, w().fh(dir).name("entry").fh(dir).name("moved"), "dir"),
             Op::Symlink => (
                 10,
@@ -712,6 +732,10 @@ mod tests {
                     | Op::CommitChecked
                     | Op::Lookup
                     | Op::LookupChecked
+                    | Op::Remove
+                    | Op::RemoveChecked
+                    | Op::Rmdir
+                    | Op::RmdirChecked
             ) {
                 continue;
             }
@@ -730,7 +754,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(cases, 22);
+        assert_eq!(cases, 24);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -739,8 +763,10 @@ mod tests {
     /// entry's handle is not answered STALE, since the directory handle
     /// the client sent is good (and a client told STALE drops it). Each
     /// request answers what its handler answers of such a failure, as it
-    /// did before the dispatcher watched the backend: REMOVE and RENAME by
-    /// someone who does not own the entry in a sticky directory NOENT,
+    /// did before the dispatcher watched the backend: RENAME by someone
+    /// who does not own the entry in a sticky directory NOENT (REMOVE
+    /// makes no handle of the entry: the backend holds it and judges the
+    /// sticky rule on it, `Filesystem::remove_checked`),
     /// READDIRPLUS the listing (the entry without its handle). LOOKUP
     /// holds the entry it reaches and reads its attributes from it in one
     /// call, which leaves no moment between: its entry removed after it
@@ -752,9 +778,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let stranger = Credentials::sys(1000, 1000);
         let root = Credentials::root();
-        let cases: [(&str, u32, nfsstat3, &Credentials); 4] = [
+        let cases: [(&str, u32, nfsstat3, &Credentials); 3] = [
             ("LOOKUP victim", 3, nfsstat3::NFS3_OK, &root),
-            ("REMOVE victim", 12, nfsstat3::NFS3ERR_NOENT, &stranger),
             ("RENAME victim", 14, nfsstat3::NFS3ERR_NOENT, &stranger),
             ("READDIRPLUS", 17, nfsstat3::NFS3_OK, &root),
         ];
@@ -767,7 +792,7 @@ mod tests {
             std::fs::set_permissions(s.path.join("dir"), sticky).unwrap();
             let dir = &s.dir;
             let arguments = match procedure {
-                3 | 12 => Wire::default().fh(dir).name("victim"),
+                3 => Wire::default().fh(dir).name("victim"),
                 14 => Wire::default().fh(dir).name("victim").fh(dir).name("moved"),
                 _ => Wire::default()
                     .fh(dir)

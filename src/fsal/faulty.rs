@@ -16,9 +16,9 @@ use super::handle::{HandleError, Unusable};
 use super::listing::{Entry, Look, Taken};
 use super::name::{EntryName, LookupName};
 use super::{
-    Caller, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes,
-    FileHandle, FileType, Filesystem, FsStats, Gate, Listing, ReadRange, SetAttributes,
-    SquashPolicy, Stopped, Verifier, WriteAt, Written,
+    Caller, Changed, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
+    FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Listing, ReadRange,
+    SetAttributes, SquashPolicy, Stopped, Verifier, WriteAt, Written,
 };
 
 /// One operation of [`Filesystem`].
@@ -46,6 +46,36 @@ pub enum Op {
     WriteChecked,
     CommitChecked,
     LookupChecked,
+    RemoveChecked,
+    RmdirChecked,
+}
+
+/// The removal `op` names (REMOVE or RMDIR, unchecked or checked) of
+/// `name` in `dir`, by `fs`, answered as the unchecked call answers: for a
+/// test that holds the checked calls to what it holds the unchecked ones.
+/// The checked calls are given a gate that asks no permission
+/// (`Gate::without_permission`) on a directory: it refuses another kind
+/// of object, and its caller is nobody (uid `u32::MAX`), which the sticky
+/// rule refuses an entry of anyone else's in a sticky directory. The
+/// directories of the tests that use this are not sticky.
+pub async fn take_away_as<F: Filesystem + ?Sized>(
+    op: Op,
+    fs: &F,
+    dir: &FileHandle,
+    name: &EntryName,
+) -> Result<Durable<()>> {
+    let gate = || Gate::without_permission(super::Requires::Directory, false);
+    match op {
+        Op::Remove => fs.remove(dir, name).await,
+        Op::Rmdir => fs.rmdir(dir, name).await,
+        Op::RemoveChecked => {
+            super::unchecked(fs.remove_checked(dir, gate(), name).await.map(|c| c.done))
+        }
+        Op::RmdirChecked => {
+            super::unchecked(fs.rmdir_checked(dir, gate(), name).await.map(|c| c.done))
+        }
+        other => Err(anyhow::anyhow!("{other:?} is no removal")),
+    }
 }
 
 /// The operation of the backend that comes after `op`: the first when
@@ -76,7 +106,9 @@ pub fn operation_after(op: Option<Op>) -> Option<Op> {
         Some(Op::ReadChecked) => Some(Op::WriteChecked),
         Some(Op::WriteChecked) => Some(Op::CommitChecked),
         Some(Op::CommitChecked) => Some(Op::LookupChecked),
-        Some(Op::LookupChecked) => None,
+        Some(Op::LookupChecked) => Some(Op::RemoveChecked),
+        Some(Op::RemoveChecked) => Some(Op::RmdirChecked),
+        Some(Op::RmdirChecked) => None,
     }
 }
 
@@ -583,6 +615,36 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         }
         let answer = self.inner.lookup_checked(dir_handle, gate, name).await;
         self.done(Op::Lookup);
+        answer
+    }
+
+    async fn remove_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+    ) -> std::result::Result<Changed<Durable<()>>, Stopped> {
+        if self.enter_checked(Op::RemoveChecked, Op::Remove).await? {
+            let file = super::by_parts::Unnamed::File;
+            return super::by_parts::take_away(self, dir_handle, gate, name, file).await;
+        }
+        let answer = self.inner.remove_checked(dir_handle, gate, name).await;
+        self.done(Op::Remove);
+        answer
+    }
+
+    async fn rmdir_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+    ) -> std::result::Result<Changed<Durable<()>>, Stopped> {
+        if self.enter_checked(Op::RmdirChecked, Op::Rmdir).await? {
+            let directory = super::by_parts::Unnamed::Directory;
+            return super::by_parts::take_away(self, dir_handle, gate, name, directory).await;
+        }
+        let answer = self.inner.rmdir_checked(dir_handle, gate, name).await;
+        self.done(Op::Rmdir);
         answer
     }
 }

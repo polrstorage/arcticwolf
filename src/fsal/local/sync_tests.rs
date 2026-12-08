@@ -32,6 +32,13 @@ use crate::fsal::{
     SetAttributes, SetTime, WriteAt, any_file, unchecked,
 };
 
+/// A gate on a directory that asks no permission: it refuses another kind
+/// of object, and its caller is nobody (uid `u32::MAX`), whom the sticky
+/// rule would refuse; no directory here is sticky.
+fn directory() -> crate::fsal::Gate {
+    crate::fsal::Gate::without_permission(crate::fsal::Requires::Directory, false)
+}
+
 /// The objects an export starts with, by their names (the root is "").
 const THERE: [&str; 8] = [
     "", "sub", "gone-dir", "file", "gone", "link", "fifo", "other",
@@ -355,6 +362,16 @@ async fn every_change_is_synced_before_it_is_answered() {
             Op::Rmdir => {
                 holds(s, "RMDIR", &[("", Fsync)], fs.rmdir(root, &gone_dir)).await;
             }
+            Op::RemoveChecked => {
+                let removed = fs.remove_checked(root, directory(), &gone);
+                let removed = async { unchecked(removed.await.map(|changed| changed.done)) };
+                holds(s, "REMOVE, checked", &[("", Fsync)], removed).await;
+            }
+            Op::RmdirChecked => {
+                let removed = fs.rmdir_checked(root, directory(), &gone_dir);
+                let removed = async { unchecked(removed.await.map(|changed| changed.done)) };
+                holds(s, "RMDIR, checked", &[("", Fsync)], removed).await;
+            }
             Op::Rename => {
                 let moved = fs.rename(root, &file_name, sub, &moved);
                 holds(s, "RENAME", &[("sub", Fsync), ("", Fsync)], moved).await;
@@ -532,6 +549,24 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
             Op::Rmdir => {
                 let _failing = failing("");
                 eio(fs.rmdir(root, &gone_dir).await.unwrap_err());
+                assert!(!there("gone-dir"));
+            }
+            Op::RemoveChecked => {
+                let _failing = failing("");
+                let removed = fs.remove_checked(root, directory(), &gone).await.unwrap();
+                eio(removed.done.unwrap_err());
+                // Both sides, from the section: the sync failed after it.
+                assert!(removed.around.before.is_some() && removed.around.after.is_some());
+                assert!(!there("gone"));
+            }
+            Op::RmdirChecked => {
+                let _failing = failing("");
+                let removed = fs
+                    .rmdir_checked(root, directory(), &gone_dir)
+                    .await
+                    .unwrap();
+                eio(removed.done.unwrap_err());
+                assert!(removed.around.before.is_some() && removed.around.after.is_some());
                 assert!(!there("gone-dir"));
             }
             Op::Rename => {

@@ -596,6 +596,22 @@ impl NfsMessage {
         super::reply::WccAttr { size, mtime, ctime }
     }
 
+    /// The `wcc_data` of an object (RFC 1813 2.6) from its attributes
+    /// around a change ([`fsal::Around`]): `pre_op_attr` from what the
+    /// backend vouches for before it, `post_op_attr` from after it,
+    /// either absent where the backend gives none.
+    pub fn wcc_of(around: &fsal::Around) -> super::reply::WccData {
+        let fsal::Around { before, after } = around;
+        super::reply::WccData {
+            before: before.map(|before| super::reply::WccAttr {
+                size: before.size,
+                mtime: Self::fsal_to_nfstime3(before.mtime),
+                ctime: Self::fsal_to_nfstime3(before.ctime),
+            }),
+            after: after.as_ref().map(Self::fsal_to_fattr3),
+        }
+    }
+
     /// A time of the FSAL as an `nfstime3`, whose seconds are 32 bits
     /// without a sign: their low 32 bits, what nfsd sends
     /// (`encode_nfstime3`, fs/nfsd/nfs3xdr.c, `(u32)time->tv_sec`), and

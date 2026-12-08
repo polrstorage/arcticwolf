@@ -29,9 +29,9 @@ use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem, Shared};
 use super::name::{EntryName, LookupName};
 use super::{
-    Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes, FileType,
-    Filesystem, FsStats, Gate, Listing, ReadRange, SetAttributes, SquashPolicy, Stopped, Verifier,
-    WriteAt, Written,
+    Changed, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes,
+    FileType, Filesystem, FsStats, Gate, Listing, ReadRange, SetAttributes, SquashPolicy, Stopped,
+    Verifier, WriteAt, Written,
 };
 
 /// Normalize and validate an export name.
@@ -1201,6 +1201,52 @@ impl Filesystem for MultiExportFilesystem {
         }
         answer
     }
+
+    async fn remove_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        let (inner, metrics) = self.inner_for_handle(dir_handle).map_err(Stopped::Failed)?;
+        let answer = inner.remove_checked(dir_handle, gate, name).await;
+        count_changed(&metrics, &answer);
+        answer
+    }
+
+    async fn rmdir_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        let (inner, metrics) = self.inner_for_handle(dir_handle).map_err(Stopped::Failed)?;
+        let answer = inner.rmdir_checked(dir_handle, gate, name).await;
+        count_changed(&metrics, &answer);
+        answer
+    }
+}
+
+/// A changing checked call's error, counted for its export: an object
+/// that could not be had or an operation that failed. A refusal is none,
+/// whether the gate's or the sticky rule's (which is answered as the
+/// operation's error, `Refused` in it), as the gates' refusals were none
+/// when they were GETATTRs of their own.
+fn count_changed<T>(metrics: &ExportMetrics, answer: &Result<Changed<T>, Stopped>) {
+    let failed = match answer {
+        Err(Stopped::Failed(_)) => true,
+        Err(Stopped::Refused { .. }) => false,
+        Ok(changed) => changed.done.as_ref().is_err_and(|error| {
+            !error
+                .chain()
+                .any(|cause| cause.downcast_ref::<super::Refused>().is_some())
+        }),
+    };
+    if failed {
+        metrics
+            .errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -1320,6 +1366,65 @@ mod tests {
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config must succeed for valid exports");
         (router, data_dir, backup_dir)
+    }
+
+    /// REMOVE and RMDIR, checked, are one request of their export each,
+    /// and an error of it when the removal failed (an entry not there) or
+    /// the directory could not be had; neither a removal that worked nor
+    /// a refusal of the gate is.
+    #[tokio::test]
+    async fn a_checked_removal_is_counted_for_its_export() {
+        use crate::fsal::Requires;
+        let (router, data, _backup) = build_two_export_router();
+        std::fs::write(data.path().join("f"), b"content").unwrap();
+        std::fs::create_dir(data.path().join("d")).unwrap();
+        std::fs::create_dir(data.path().join("gone")).unwrap();
+        let root = router.root_handle_for("/data").unwrap();
+        let gone = router.lookup(&root, &checked_lookup("gone")).await.unwrap();
+        let (f, d, x) = (checked_entry("f"), checked_entry("d"), checked_entry("x"));
+        std::fs::remove_dir(data.path().join("gone")).unwrap();
+        let counted = || {
+            let of = &router.export_metrics()[0];
+            (of.requests, of.errors)
+        };
+        let directory = || Gate::without_permission(Requires::Directory, false);
+        let before = counted();
+        let delta = |(r, e): (u64, u64)| (r - before.0, e - before.1);
+
+        let removed = router.remove_checked(&root, directory(), &f);
+        assert!(removed.await.unwrap().done.is_ok());
+        assert_eq!(delta(counted()), (1, 0));
+        let removed = router.rmdir_checked(&root, directory(), &d);
+        assert!(removed.await.unwrap().done.is_ok());
+        assert_eq!(delta(counted()), (2, 0));
+        let missing = router.remove_checked(&root, directory(), &f);
+        assert!(missing.await.unwrap().done.is_err());
+        assert_eq!(delta(counted()), (3, 1));
+        let file_gate = Gate::without_permission(Requires::RegularFile, false);
+        let refused = router.rmdir_checked(&root, file_gate, &x);
+        assert!(matches!(refused.await, Err(Stopped::Refused { .. })));
+        assert_eq!(delta(counted()), (4, 1));
+        let failed = router.remove_checked(&gone, directory(), &x);
+        assert!(matches!(failed.await, Err(Stopped::Failed(_))));
+        assert_eq!(delta(counted()), (5, 2));
+        // Refused by the sticky rule: an entry of root's, in a sticky
+        // directory, by nobody (the gate's caller, uid u32::MAX).
+        let sticky = data.path().join("sticky");
+        std::fs::create_dir(&sticky).unwrap();
+        std::fs::write(sticky.join("theirs"), b"t").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let sticky = router
+            .lookup(&root, &checked_lookup("sticky"))
+            .await
+            .unwrap();
+        let theirs = checked_entry("theirs");
+        let refused = router.remove_checked(&sticky, directory(), &theirs).await;
+        let refused = refused.unwrap().done.unwrap_err();
+        let sticky_refusal = refused.downcast_ref::<crate::fsal::Refused>().copied();
+        assert_eq!(sticky_refusal, Some(crate::fsal::Refused::Sticky));
+        // The lookup is a request of its own; the refusal no error.
+        assert_eq!(delta(counted()), (7, 2));
     }
 
     /// A checked call is one request of its export, and an error of it

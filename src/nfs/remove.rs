@@ -4,8 +4,8 @@
 
 use tracing::{debug, warn};
 
-use crate::fsal::{NfsBackend, Requires};
-use crate::protocol::v3::nfs::{NfsMessage, REMOVE3args, fattr3, nfsstat3};
+use crate::fsal::{Changed, Durable, NfsBackend, Requires, Stopped, Want};
+use crate::protocol::v3::nfs::{NfsMessage, REMOVE3args, nfsstat3};
 use crate::protocol::v3::reply::{RemoveReply, WccData};
 use crate::rpc::auth::Credentials;
 
@@ -13,8 +13,13 @@ use super::access_check::ReadOnly;
 
 /// Handle NFS REMOVE request
 ///
-/// Removes a file from a directory. This operation is atomic - either the file
-/// is removed successfully or the directory is unchanged.
+/// Removes a file from a directory, in one call of the backend
+/// (`Filesystem::remove_checked`): the directory held, the gate judged on
+/// it, the entry held and the sticky rule judged on it, the removal, and
+/// the directory's attributes around it, read in the section that every
+/// change of the directory the server makes takes. So the reply's
+/// `wcc_data` carries the directory before and after (RFC 1813 2.6), and
+/// the client that sees only its own change keeps what it cached.
 pub async fn handle_remove(
     args: &REMOVE3args,
     filesystem: &dyn NfsBackend,
@@ -31,84 +36,89 @@ pub async fn handle_remove(
         Ok(name) => name,
         Err(status) => {
             debug!("REMOVE refused the name: {:?}", status);
-            return reply(status, None);
+            return reply(status, WccData::none());
         }
     };
 
     // Removing an entry needs a directory, in an export that is not
     // read-only, write + search permission on it, asked in that order,
-    // and ownership of the entry or directory when the sticky bit is set.
-    let dir_attrs = match super::access_check::require(
+    // and ownership of the entry or directory when the sticky bit is set
+    // (the backend asks that of the entry it holds).
+    let gate = super::access_check::gate(
         filesystem,
         &args.dir.0,
         cred,
         Requires::Directory,
         ReadOnly::Refuses,
-        super::perm::MODIFY_ENTRIES,
-    )
-    .await
-    {
-        Ok(attrs) => attrs,
-        Err(status) => {
-            debug!("REMOVE denied: {:?}", status);
-            return reply(status, None);
-        }
-    };
-    if let Err(status) =
-        super::access_check::check_sticky(filesystem, &args.dir.0, &dir_attrs, &name, cred).await
-    {
-        debug!("REMOVE denied by sticky bit");
-        return reply(status, Some(NfsMessage::fsal_to_fattr3(&dir_attrs)));
-    }
-
-    // Perform remove operation
-    match filesystem.remove(&args.dir.0, &name).await {
-        Ok(done) => {
-            debug!("REMOVE OK: removed file {}", args.name);
-
-            // Get directory attributes after removal
-            let dir_after = match filesystem.getattr(&args.dir.0).await {
-                Ok(attr) => NfsMessage::fsal_to_fattr3(&attr),
-                Err(e) => {
-                    warn!("Failed to get dir attributes after remove: {}", e);
-                    // Continue anyway, removal succeeded
-                    return reply(super::durable_ok(&done), None);
-                }
-            };
-
-            reply(super::durable_ok(&done), Some(dir_after))
-        }
-        Err(e) => {
-            warn!("REMOVE failed for {}: {}", args.name, e);
-
-            // The kind of OS error decides, not what the message says. A
-            // directory comes out as NFS3ERR_ISDIR, the answer of unlink(2),
-            // which RFC 1813 does not list among REMOVE's errors.
-            let status = super::error::too_long(&e)
-                .unwrap_or_else(|| super::error::backend_error_status(&e));
-
-            // Try to get current directory attributes for wcc_data
-            let dir_after = filesystem
-                .getattr(&args.dir.0)
-                .await
-                .ok()
-                .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-
-            reply(status, dir_after)
+        Want::Bits(super::perm::MODIFY_ENTRIES),
+    );
+    let answer = filesystem.remove_checked(&args.dir.0, gate, &name).await;
+    match removed(answer) {
+        Removed::Done(done, dir_wcc) => reply(super::durable_ok(&done), dir_wcc),
+        Removed::Not(status, dir_wcc) => {
+            debug!("REMOVE of {}: {:?}", args.name, status);
+            reply(status, dir_wcc)
         }
     }
 }
 
-/// The reply for `status`. The directory's attributes from before the call
-/// are never reported, only those from after it when they are known.
-fn reply(status: nfsstat3, dir_after: Option<fattr3>) -> RemoveReply {
-    RemoveReply {
-        status,
-        dir_wcc: WccData {
-            before: None,
-            after: dir_after,
-        },
+/// What a removal came to, as a handler answers it ([`removed`]).
+pub(super) enum Removed {
+    /// Made, on stable storage, with the directory's `wcc_data`.
+    Done(Durable<()>, WccData),
+    /// Not made, or not known to be on stable storage: the status and the
+    /// directory's `wcc_data` the reply carries.
+    Not(nfsstat3, WccData),
+}
+
+/// What a removal's checked call came to (REMOVE's, RMDIR's): the change
+/// on stable storage and the directory's `wcc_data`; or the status and
+/// the `wcc_data` it is answered with:
+///
+/// - nothing done, the handle reaching nothing or the directory not to be
+///   had: its status, and neither side;
+/// - refused by the gate: its status, and the directory's attributes as
+///   the gate judged them after, none before (nfsd's "neither" branch,
+///   `svcxdr_encode_wcc_data` in fs/nfsd/nfs3xdr.c, sends fresh ones);
+/// - anything once the backend's section was had, a refusal by the sticky
+///   rule and a failed removal or sync included: what the backend vouches
+///   for ([`crate::fsal::Around`]): both sides, but for an entry that is
+///   not there, NFS3ERR_NOENT with the directory's attributes after and
+///   none before, as nfsd answers it (its lookup fails before
+///   `fh_fill_pre_attrs`, `nfsd_unlink` in fs/nfsd/vfs.c).
+pub(super) fn removed(answer: Result<Changed<Durable<()>>, Stopped>) -> Removed {
+    match answer {
+        Err(Stopped::Refused { refused, seen }) => {
+            let after = seen.as_ref().map(NfsMessage::fsal_to_fattr3);
+            let status = super::error::refused_status(refused);
+            Removed::Not(
+                status,
+                WccData {
+                    before: None,
+                    after,
+                },
+            )
+        }
+        Err(stopped) => Removed::Not(
+            super::access_check::stopped_status(&stopped),
+            WccData::none(),
+        ),
+        Ok(Changed { around, done }) => {
+            let dir_wcc = NfsMessage::wcc_of(&around);
+            match done {
+                Ok(done) => Removed::Done(done, dir_wcc),
+                Err(e) => {
+                    warn!("A removal failed: {:#}", e);
+                    Removed::Not(super::error::removal_status(&e), dir_wcc)
+                }
+            }
+        }
     }
+}
+
+/// The reply for `status`, with the directory's `wcc_data`.
+fn reply(status: nfsstat3, dir_wcc: WccData) -> RemoveReply {
+    RemoveReply { status, dir_wcc }
 }
 
 #[cfg(test)]
@@ -118,7 +128,8 @@ mod tests {
     use crate::fsal::local::LocalFilesystem;
     use crate::fsal::name::checked_lookup;
     use crate::fsal::{FileHandle, Filesystem};
-    use crate::protocol::v3::nfs::{fhandle3, filename3};
+    use crate::protocol::v3::nfs::{fattr3, fhandle3, filename3};
+    use crate::protocol::v3::reply::WccAttr;
     use std::fs;
     use std::io::ErrorKind;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -160,6 +171,15 @@ mod tests {
         attributes(fs, &fs.root_file_handle()).await
     }
 
+    /// The `wcc_attr` of what `attrs` describe.
+    fn wcc(attrs: &fattr3) -> WccAttr {
+        WccAttr {
+            size: attrs.size,
+            mtime: attrs.mtime,
+            ctime: attrs.ctime,
+        }
+    }
+
     /// The names in the export's root, sorted. Listing a directory may move
     /// its access time, so read `root_attributes` first.
     fn entries(root: &TempDir) -> Vec<String> {
@@ -191,7 +211,8 @@ mod tests {
         let parent_after = root_attributes(&fs).await;
         assert_ne!(parent_after.mtime, parent_before.mtime);
         assert_eq!(reply.dir_wcc.after, Some(parent_after));
-        assert_eq!(reply.dir_wcc.before, None);
+        // And as it was before, vouched for: only this REMOVE came between.
+        assert_eq!(reply.dir_wcc.before, Some(wcc(&parent_before)));
         assert_eq!(entries(&root), ["other"]);
     }
 
@@ -204,7 +225,10 @@ mod tests {
         let reply = remove_in_root(&fs, "does_not_exist").await;
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_NOENT);
-        // RFC 1813: wcc_data comes back on failure too.
+        // RFC 1813: wcc_data comes back on failure too: the directory
+        // after, and nothing before, as nfsd answers it (its lookup fails
+        // before it reads the attributes before).
+        assert_eq!(reply.dir_wcc.before, None);
         assert_eq!(reply.dir_wcc.after, Some(parent));
         assert_eq!(entries(&root), ["other"]);
     }
@@ -244,6 +268,7 @@ mod tests {
 
             statuses.push(reply.status);
             // The parent did not change, and the client is shown that.
+            assert_eq!(reply.dir_wcc.before, Some(wcc(&parent)), "{name:?}");
             assert_eq!(reply.dir_wcc.after, Some(parent), "{name:?}");
         }
 
@@ -287,8 +312,9 @@ mod tests {
     /// and whoever asks: what kind of object the handle names is settled
     /// before the permission on it. A regular file's x bit is not search
     /// permission, and a 0644 file is no more NFS3ERR_ACCES than a 0755
-    /// one. The request never reaches the backend, so like every refusal
-    /// at the gate it comes without attributes.
+    /// one. Like every refusal at the gate it comes with the attributes
+    /// the gate judged, of the file, after, and none before (nfsd's
+    /// "neither" branch of `svcxdr_encode_wcc_data`).
     #[tokio::test]
     async fn a_regular_file_as_the_parent_is_notdir_whatever_its_mode() {
         let (root, fs) = export();
@@ -308,7 +334,9 @@ mod tests {
                 let reply = handle_remove(&args, &fs, caller).await;
 
                 assert_eq!(reply.status, nfsstat3::NFS3ERR_NOTDIR, "{mode:o}");
-                assert_eq!(reply.dir_wcc.after, None, "{mode:o}");
+                assert_eq!(reply.dir_wcc.before, None, "{mode:o}");
+                let judged = attributes(&fs, &file).await;
+                assert_eq!(reply.dir_wcc.after, Some(judged), "{mode:o}");
             }
         }
         assert_eq!(entries(&root), ["file"]);
@@ -342,6 +370,9 @@ mod tests {
             let reply = handle_remove(&args, &fs, &stranger).await;
 
             assert_eq!(reply.status, nfsstat3::NFS3ERR_ACCES, "{mode:o}");
+            assert_eq!(reply.dir_wcc.before, None, "{mode:o}");
+            let parent = root_attributes(&fs).await;
+            assert_eq!(reply.dir_wcc.after, Some(parent), "{mode:o}");
             assert_eq!(entries(&root), ["file"], "{mode:o}");
         }
     }
@@ -362,8 +393,31 @@ mod tests {
         let reply = handle_remove(&args, &fs, &stranger).await;
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_PERM);
+        // Judged on the entry held, in the backend's section: both sides,
+        // as nfsd answers `may_delete`'s EPERM from inside its lock.
+        assert_eq!(reply.dir_wcc.before, Some(wcc(&parent)));
         assert_eq!(reply.dir_wcc.after, Some(parent));
         assert_eq!(entries(&root), ["file"]);
+    }
+
+    /// In a sticky directory a stranger's REMOVE of a name that is not
+    /// there is NFS3ERR_NOENT, the directory after and nothing before: the
+    /// sticky rule, which has to see the entry, lets "not there" through
+    /// to the removal, and fails closed on nothing else.
+    #[tokio::test]
+    async fn in_a_sticky_directory_a_strangers_remove_of_nothing_is_noent() {
+        let (root, fs) = export();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o1777)).unwrap();
+        let owner = fs::metadata(root.path()).unwrap().uid();
+        let stranger = Credentials::sys(owner + 1, owner + 1);
+        let parent = root_attributes(&fs).await;
+
+        let args = remove_args(fs.root_file_handle(), "missing");
+        let reply = handle_remove(&args, &fs, &stranger).await;
+
+        assert_eq!(reply.status, nfsstat3::NFS3ERR_NOENT);
+        assert_eq!(reply.dir_wcc.before, None);
+        assert_eq!(reply.dir_wcc.after, Some(parent));
     }
 
     #[tokio::test]
@@ -394,6 +448,8 @@ mod tests {
         let reply = handle_remove(&args, &backend, &Credentials::root()).await;
 
         assert_eq!(reply.status, nfsstat3::NFS3ERR_ROFS);
+        assert_eq!(reply.dir_wcc.before, None);
+        assert!(reply.dir_wcc.after.is_some());
         assert_eq!(entries(&root), ["file"]);
     }
 

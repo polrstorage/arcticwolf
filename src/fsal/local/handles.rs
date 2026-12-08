@@ -1602,7 +1602,7 @@ mod tests {
                     )?,
                 )
             }
-            Op::Remove => {
+            Op::Remove | Op::RemoveChecked => {
                 // Told whether or not the object keeps a name, with the
                 // count of its names before.
                 let was = t.id("dir/entry");
@@ -1615,13 +1615,12 @@ mod tests {
                     links_before,
                 };
                 let wanted = vec![removed("entry", 2), removed("again", 1)];
-                let mut worked = t.worked(fs.remove(dir, &checked_entry("entry")).await)?;
-                worked.extend(t.worked(fs.remove(dir, &checked_entry("again")).await)?);
-                (
-                    wanted,
-                    worked,
-                    t.failed(fs.remove(root, &checked_entry("missing")).await)?,
-                )
+                let remove = async |dir, name| {
+                    crate::fsal::faulty::take_away_as(op, fs, dir, &checked_entry(name)).await
+                };
+                let mut worked = t.worked(remove(dir, "entry").await)?;
+                worked.extend(t.worked(remove(dir, "again").await)?);
+                (wanted, worked, t.failed(remove(root, "missing").await)?)
             }
             Op::Mkdir => {
                 let worked = t.worked(
@@ -1647,7 +1646,7 @@ mod tests {
                     )?,
                 )
             }
-            Op::Rmdir => {
+            Op::Rmdir | Op::RmdirChecked => {
                 let was = t.id("empty");
                 (
                     vec![Change::Removed {
@@ -1660,8 +1659,14 @@ mod tests {
                             .unwrap()
                             .nlink(),
                     }],
-                    t.worked(fs.rmdir(root, &checked_entry("empty")).await)?,
-                    t.failed(fs.rmdir(root, &checked_entry("dir")).await)?,
+                    t.worked(
+                        crate::fsal::faulty::take_away_as(op, fs, root, &checked_entry("empty"))
+                            .await,
+                    )?,
+                    t.failed(
+                        crate::fsal::faulty::take_away_as(op, fs, root, &checked_entry("dir"))
+                            .await,
+                    )?,
                 )
             }
             Op::Rename => {
@@ -1852,7 +1857,7 @@ mod tests {
             }
         }
 
-        assert_eq!(cases, 22);
+        assert_eq!(cases, 24);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -1952,23 +1957,27 @@ mod tests {
                 )?;
                 (vec![made(&t)], told)
             }
-            Op::Remove => (
+            Op::Remove | Op::RemoveChecked => (
                 vec![Change::Removed {
                     dir: held,
                     name: "entry".to_string(),
                     object: entry,
                     links_before: 1,
                 }],
-                t.worked(fs.remove(dir, &checked_entry("entry")).await)?,
+                t.worked(
+                    crate::fsal::faulty::take_away_as(op, fs, dir, &checked_entry("entry")).await,
+                )?,
             ),
-            Op::Rmdir => (
+            Op::Rmdir | Op::RmdirChecked => (
                 vec![Change::Removed {
                     dir: held,
                     name: "empty".to_string(),
                     object: empty,
                     links_before: empty_links,
                 }],
-                t.worked(fs.rmdir(dir, &checked_entry("empty")).await)?,
+                t.worked(
+                    crate::fsal::faulty::take_away_as(op, fs, dir, &checked_entry("empty")).await,
+                )?,
             ),
             Op::Rename => {
                 // From the directory held; then, on an export of its own,
@@ -2055,8 +2064,8 @@ mod tests {
             }
         }
 
-        // The nine operations that change a name.
-        assert_eq!(cases, 9);
+        // The eleven operations that change a name.
+        assert_eq!(cases, 11);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 

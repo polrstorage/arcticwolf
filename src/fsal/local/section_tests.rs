@@ -17,10 +17,11 @@ use tempfile::TempDir;
 
 use super::handles::sections::{self, Key, Section};
 use super::{LocalFilesystem, ObjectId, Pinned};
+use crate::fsal::access::{EXEC, Identity, WRITE, Want};
 use crate::fsal::name::{checked_entry, checked_lookup};
 use crate::fsal::{
-    Caller, FileType, Filesystem, HandleKey, Requires, SetAttributes, SetTime, Stability, WriteAt,
-    durable,
+    Caller, FileType, Filesystem, Gate, HandleKey, Refused, Requires, SetAttributes, SetTime,
+    Stability, Stopped, WriteAt, durable,
 };
 
 /// Longer than any of these requests takes, short enough to fail a test
@@ -122,6 +123,69 @@ fn before_is_read_once_the_stripe_is_had_and_after_before_it_goes() {
         "after: read before it goes"
     );
     assert_eq!(mode_of(&path), 0o750);
+}
+
+/// REMOVE's gate, and the sticky rule's directory side, are judged again
+/// on the directory as the section read it: a change of the directory's
+/// mode that falls between the open (where the gate was first judged)
+/// and the section stops the removal. Write permission taken away: the
+/// gate refuses, `Stopped::Refused` with the directory as the section
+/// read it, and the entry stays. The sticky bit set: the sticky rule
+/// refuses a stranger's removal of an entry not its own, and the entry
+/// stays.
+#[tokio::test]
+async fn a_directory_changed_before_the_section_is_judged_as_it_is_then() {
+    for (changed_to, refused) in [(0o755, None), (0o1777, Some(Refused::Sticky))] {
+        let tree = TempDir::new().unwrap();
+        let path = tree.path().join("d");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("entry"), b"e").unwrap();
+        chmod(&path, 0o777);
+        let fs = LocalFilesystem::new(tree.path(), 1, HandleKey::for_test()).unwrap();
+        let dir = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("d"))
+            .await
+            .unwrap();
+        let owner = std::fs::metadata(&path).unwrap().uid();
+        let stranger = Identity::new(owner.wrapping_add(1).max(1), 65000, []);
+        let gate = Gate {
+            kind: Requires::Directory,
+            read_only: false,
+            who: stranger,
+            want: Want::Bits(WRITE | EXEC),
+        };
+        let id = identity(&path);
+        let changed = path.clone();
+        sections::inside::set(Some(Arc::new(move |of| {
+            if of == id {
+                chmod(&changed, changed_to);
+            }
+        })));
+        let answer = fs.remove_checked(&dir, gate, &checked_entry("entry")).await;
+        sections::inside::set(None);
+        match refused {
+            None => match answer {
+                Err(Stopped::Refused {
+                    refused: Refused::Denied,
+                    seen: Some(seen),
+                }) => assert_eq!(seen.mode, 0o755),
+                other => panic!("{changed_to:o}: {other:?}"),
+            },
+            Some(refused) => {
+                let changed = answer.unwrap();
+                let error = changed.done.unwrap_err();
+                assert_eq!(error.downcast_ref::<Refused>(), Some(&refused));
+                assert!(
+                    changed.around.before.is_some(),
+                    "the sticky refusal: both sides"
+                );
+            }
+        }
+        assert!(
+            path.join("entry").exists(),
+            "{changed_to:o}: the entry stays"
+        );
+    }
 }
 
 /// A WRITE's `pwrite` is made inside the file's shared section, and the
@@ -288,10 +352,10 @@ fn no_stripe_is_held_at_any_sync(_alone) {
     runtime.block_on(async {
         let tree = TempDir::new().unwrap();
         let root = tree.path();
-        for name in ["sub", "gone-dir"] {
+        for name in ["sub", "gone-dir", "gone-dir-too"] {
             std::fs::create_dir(root.join(name)).unwrap();
         }
-        for name in ["file", "gone", "moving"] {
+        for name in ["file", "gone", "gone-too", "moving"] {
             std::fs::write(root.join(name), b"content").unwrap();
         }
         std::os::unix::fs::symlink("file", root.join("link")).unwrap();
@@ -365,6 +429,13 @@ fn no_stripe_is_held_at_any_sync(_alone) {
         at = each("REMOVE", at);
         fs.rmdir(&top, &new("gone-dir")).await.unwrap();
         at = each("RMDIR", at);
+        let directory = || Gate::without_permission(Requires::Directory, false);
+        let removed = fs.remove_checked(&top, directory(), &new("gone-too")).await;
+        removed.unwrap().done.unwrap();
+        at = each("REMOVE, checked", at);
+        let removed = fs.rmdir_checked(&top, directory(), &new("gone-dir-too")).await;
+        removed.unwrap().done.unwrap();
+        at = each("RMDIR, checked", at);
         let stable = WriteAt::new(0, b"x").unwrap().asking(Stability::FileSync);
         fs.write(&file, stable).await.unwrap();
         at = each("WRITE FILE_SYNC", at);
@@ -381,6 +452,50 @@ fn no_stripe_is_held_at_any_sync(_alone) {
 
         assert!(silent.is_empty(), "made no sync: {silent:?}");
         assert_eq!(held.load(Ordering::SeqCst), 0, "a sync with a stripe held");
+    });
+}
+}
+
+crate::test_children::alone_test! {
+crate::test_children::Setup::Plain,
+/// The sticky rule fails closed: where it has to see the entry and cannot
+/// for want of a descriptor (`EMFILE`, which `unlinkat` would not need),
+/// a stranger's removal in a sticky directory is refused with that
+/// error, and the entry stays; only an entry that is not there passes on
+/// to the removal. Alone in its process: it lowers the descriptor limit.
+fn the_sticky_rule_fails_closed_when_the_entry_cannot_be_seen(_alone) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let tree = TempDir::new().unwrap();
+        let path = tree.path().join("d");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("entry"), b"e").unwrap();
+        chmod(&path, 0o1777);
+        let fs = LocalFilesystem::new(tree.path(), 1, HandleKey::for_test()).unwrap();
+        let dir = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("d"))
+            .await
+            .unwrap();
+        let owner = std::fs::metadata(&path).unwrap().uid();
+        let stranger = Identity::new(owner.wrapping_add(1).max(1), 65000, []);
+        let gate = Gate {
+            kind: Requires::Directory,
+            read_only: false,
+            who: stranger,
+            want: Want::Bits(WRITE | EXEC),
+        };
+        let entry = checked_entry("entry");
+        // One descriptor: the directory's. The entry cannot be held.
+        let was = super::descriptors_per_request::leave_free(1);
+        let answer = fs.remove_checked(&dir, gate, &entry).await;
+        super::descriptors_per_request::restore(was);
+        let error = answer.unwrap().done.unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_none(), "{error:#}");
+        assert!(format!("{error:#}").contains("sticky rule"), "{error:#}");
+        assert!(path.join("entry").exists(), "the entry stays");
     });
 }
 }

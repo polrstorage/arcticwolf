@@ -84,6 +84,7 @@ mod tests {
             Err(nfsstat3::NFS3ERR_NOTDIR) => 'N',
             Err(nfsstat3::NFS3ERR_INVAL) => 'I',
             Err(nfsstat3::NFS3ERR_ROFS) => 'R',
+            Err(nfsstat3::NFS3ERR_PERM) => 'P',
             Err(_) => '?',
         }
     }
@@ -177,6 +178,26 @@ mod tests {
                 }
             }
         }
+        // REMOVE and RMDIR: write and search on the directory, then the
+        // sticky rule on the entry, owned by the directory's owner or by
+        // the stranger.
+        for mode in [0o1777, 0o1770, 0o0777] {
+            let dir = object(FileType::Directory, mode);
+            for (entry, owner) in [("the owner's", OWNER.0), ("the other's", 3000)] {
+                let cells: String = callers
+                    .iter()
+                    .map(|(_, who)| {
+                        let want = Want::Bits(WRITE | EXEC);
+                        let gate = judged(&dir, who, Requires::Directory, false, want);
+                        cell(gate.and_then(|()| {
+                            access::may_unname(&Subject::from(&dir), owner, who)
+                                .map_err(refused_status)
+                        }))
+                    })
+                    .collect();
+                lines.push(format!("REMOVE in {mode:04o}, {entry} entry: {cells}"));
+            }
+        }
         lines.join("\n")
     }
 
@@ -186,8 +207,12 @@ mod tests {
     /// type, mode and caller: search, read, write, write and search, read
     /// and write with the owner override, READ's permission; and what
     /// ACCESS grants on an export that takes changes and on a read-only
-    /// one. `.` passes; `A` is ACCES, `D` ISDIR, `N` NOTDIR, `I` INVAL,
-    /// `R` ROFS.
+    /// one. Last, REMOVE's and RMDIR's decision in a directory owned by
+    /// the owner, sticky or not, of an entry of the owner's or of the
+    /// stranger's, by root, the owner, the group by gid and by a
+    /// supplementary gid, and the stranger. `.` passes; `A` is ACCES, `D`
+    /// ISDIR, `N` NOTDIR, `I` INVAL, `R` ROFS, `P` PERM (the sticky
+    /// rule).
     const WRITTEN: &str = r"
 Directory RegularFile: NNNN
 Directory Directory: .ARR
@@ -391,6 +416,12 @@ NamedPipe 0600 owner: ..AA..I 1d 01
 NamedPipe 0600 group: AAAAAAI 00 00
 NamedPipe 0600 groups: AAAAAAI 00 00
 NamedPipe 0600 other: AAAAAAI 00 00
+REMOVE in 1777, the owner's entry: ..PPP
+REMOVE in 1777, the other's entry: ..PP.
+REMOVE in 1770, the owner's entry: ..PPA
+REMOVE in 1770, the other's entry: ..PPA
+REMOVE in 0777, the owner's entry: .....
+REMOVE in 0777, the other's entry: .....
 ";
 
     #[test]
