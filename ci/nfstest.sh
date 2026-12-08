@@ -783,6 +783,59 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   sudo umount /mnt/nfs_data4
   echo "a buffered write is answered UNSTABLE, committed by fsync, and read back"
 
+  # REMOVE answers the directory's attributes before and after, read in
+  # the server's section (`src/fsal/local/handles/sections.rs`). The Linux
+  # client compares the ones before with what it cached
+  # (`nfs_wcc_update_inode`, fs/nfs/inode.c) and, finding only its own
+  # change, keeps what it cached of the directory: its entries and its
+  # access. Without them it dropped both after each REMOVE and sent a
+  # LOOKUP and an ACCESS before the next. So: files listed through a
+  # mount of their own, then removed one by one, each by an rm of its
+  # own; the client sends one REMOVE each, no LOOKUP, and at most one
+  # ACCESS for all of them (/proc/self/mountstats, before and after).
+  #
+  # The listing and the removals run in one process, under one sudo: the
+  # client keeps what ACCESS answered for a login, and takes a process
+  # whose credentials are not its parent's for a new one
+  # (`nfs_access_login_time`, fs/nfs/dir.c), so a `sudo rm` of its own
+  # asks ACCESS again of both directories of its path, the mount's root
+  # and this one, whatever the server answers (seen: 40 ACCESS for 20).
+  log "Verify files removed one by one after a listing take no LOOKUP"
+  local removing=20 at counted
+  sudo mkdir -p /mnt/nfs_rm
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache "${ip}:/data" /mnt/nfs_rm
+  sudo mkdir /mnt/nfs_rm/removing
+  for at in $(seq "${removing}"); do
+    sudo touch "/mnt/nfs_rm/removing/f${at}"
+  done
+  local before_ops after_ops lookups_before access_before removes_before
+  local lookups_after access_after removes_after
+  # LOOKUP, ACCESS and REMOVE, in the order mountstats lists them: the
+  # counts before the removals, then after.
+  read -r before_ops after_ops < <(sudo sh -c '
+    ops() {
+      awk -v at=/mnt/nfs_rm "\$1 == \"device\" { here = (\$5 == at) }
+        here && (\$1 == \"LOOKUP:\" || \$1 == \"ACCESS:\" || \$1 == \"REMOVE:\") { printf \"%s,\", \$2 }" \
+        /proc/self/mountstats
+    }
+    ls -l /mnt/nfs_rm/removing > /dev/null
+    before=$(ops)
+    for at in $(seq "$1"); do rm "/mnt/nfs_rm/removing/f${at}"; done
+    echo "${before} $(ops)"' sh "${removing}")
+  sudo rmdir /mnt/nfs_rm/removing
+  sudo umount /mnt/nfs_rm
+  sudo rmdir /mnt/nfs_rm
+  IFS=, read -r lookups_before access_before removes_before _ <<<"${before_ops}"
+  IFS=, read -r lookups_after access_after removes_after _ <<<"${after_ops}"
+  counted="$((lookups_after - lookups_before)) LOOKUP, $((access_after - access_before)) ACCESS, $((removes_after - removes_before)) REMOVE"
+  echo "${removing} files removed one by one after a listing: ${counted}"
+  if [ $((removes_after - removes_before)) -ne "${removing}" ] ||
+    [ $((lookups_after - lookups_before)) -ne 0 ] ||
+    [ $((access_after - access_before)) -gt 1 ]; then
+    echo "FAILURE: ${counted}, not ${removing} REMOVE, no LOOKUP and at most one ACCESS: the client did not keep the directory it removed from" >&2
+    exit 1
+  fi
+
   log "Verify root squash on /scratch"
   sudo mkdir -p /mnt/nfs_scratch
   sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/scratch" /mnt/nfs_scratch
@@ -1241,6 +1294,8 @@ cmd_cleanup() {
   sudo umount /mnt/nfs_scratch 2>/dev/null || true
   sudo umount /mnt/nfs_append 2>/dev/null || true
   sudo rmdir /mnt/nfs_append 2>/dev/null || true
+  sudo umount /mnt/nfs_rm 2>/dev/null || true
+  sudo rmdir /mnt/nfs_rm 2>/dev/null || true
   # Only this run's namespace goes, PVC included; anything deployed from
   # the manifest elsewhere on the cluster is not ours to touch.
   kc_cluster delete namespace "${NS}" --ignore-not-found --wait --timeout=120s || true
