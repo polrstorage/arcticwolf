@@ -226,12 +226,22 @@ fn listen_on(address: std::net::SocketAddr) -> std::io::Result<TcpListener> {
 /// than it may have at once.
 #[derive(Clone, Debug)]
 struct Requests {
-    of_connection: Arc<watch::Sender<usize>>,
+    of_connection: Arc<watch::Sender<Count>>,
     /// The requests in flight of every connection, for the drain to say.
     of_all: Arc<InFlight>,
     /// Where they are counted for `arcticwolfctl metrics`, with the most
     /// there have been at once.
     metrics: Arc<Metrics>,
+}
+
+/// How many requests of a connection are in flight, and when one last
+/// ended: one value, so that the two are never seen apart. With none in
+/// flight, `last_ended` is when the count fell to zero.
+#[derive(Clone, Copy, Debug)]
+struct Count {
+    count: usize,
+    /// When a request last ended, or when the connection began.
+    last_ended: tokio::time::Instant,
 }
 
 /// One request in flight, from its permit until its reply is written or
@@ -242,8 +252,12 @@ struct Running(Requests);
 
 impl Requests {
     fn new(of_all: Arc<InFlight>, metrics: Arc<Metrics>) -> Self {
+        let none = Count {
+            count: 0,
+            last_ended: tokio::time::Instant::now(),
+        };
         Self {
-            of_connection: Arc::new(watch::Sender::new(0)),
+            of_connection: Arc::new(watch::Sender::new(none)),
             of_all,
             metrics,
         }
@@ -254,8 +268,8 @@ impl Requests {
     fn begin(&self) -> Running {
         let mut of_connection = 0;
         self.of_connection.send_modify(|running| {
-            *running += 1;
-            of_connection = *running;
+            running.count += 1;
+            of_connection = running.count;
         });
         self.of_all.request_begins();
         self.metrics.server.request_begins(of_connection);
@@ -264,7 +278,7 @@ impl Requests {
 
     /// How many are in flight now.
     fn in_flight(&self) -> usize {
-        *self.of_connection.borrow()
+        self.of_connection.borrow().count
     }
 
     /// Waits until fewer than `most` are in flight.
@@ -272,15 +286,48 @@ impl Requests {
         // The sender is this value's own: the wait cannot fail for want
         // of one.
         let mut running = self.of_connection.subscribe();
-        let _ = running.wait_for(|running| *running < most).await;
+        let _ = running.wait_for(|running| running.count < most).await;
+    }
+
+    /// Ends once no request has been in flight for `idle`, counted from
+    /// when this wait began or from when the last request in flight
+    /// ended, whichever is later; the time does not run while one is in
+    /// flight.
+    ///
+    /// No reply wakes it: the requests are looked at only when the timer
+    /// has run out. Waiting on their count instead would have each reply
+    /// wake the connection's task (the writer drops a request's
+    /// [`Running`] as it writes the reply), only to start the timer
+    /// again: 3 µs of a 4 KiB READ's 52 measured, 6 of a stable WRITE's
+    /// 70 (2026-12-08, `handoff-design-2026-12-08.md`, row a1). The count
+    /// is waited on only when the timer finds a request in flight, which
+    /// takes one longer than `idle`.
+    ///
+    /// Within this wait the count only falls: the reader, which waits,
+    /// is the only one to begin a request.
+    async fn idle_for(&self, idle: std::time::Duration) {
+        let began = tokio::time::Instant::now();
+        let mut left = idle;
+        loop {
+            tokio::time::sleep(left).await;
+            // At once when none is in flight.
+            self.fewer_than(1).await;
+            let none_since = self.of_connection.borrow().last_ended.max(began);
+            let idle_now = tokio::time::Instant::now().saturating_duration_since(none_since);
+            left = idle.saturating_sub(idle_now);
+            if left.is_zero() {
+                return;
+            }
+        }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0
-            .of_connection
-            .send_modify(|running| *running = running.saturating_sub(1));
+        self.0.of_connection.send_modify(|running| {
+            running.count = running.count.saturating_sub(1);
+            running.last_ended = tokio::time::Instant::now();
+        });
         self.0.of_all.request_ends();
         self.0.metrics.server.request_ends();
     }
@@ -463,11 +510,9 @@ async fn read_requests<R: AsyncRead + Unpin>(
         // that takes longer does not close its connection, as nfsd's
         // ageing skips a transport a request holds
         // (net/sunrpc/svc_xprt.c, `svc_age_temp_xprts`: `kref_read`).
+        // A reply does not wake this wait ([`Requests::idle_for`]).
         let next = {
-            let idle_too_long = async {
-                requests.fewer_than(1).await;
-                tokio::time::sleep(idle).await;
-            };
+            let idle_too_long = requests.idle_for(idle);
             tokio::select! {
                 biased;
                 next = record::read_record(&mut socket, &mut buffer, close) => Some(next),
@@ -3312,6 +3357,148 @@ mod tests {
             assert!(closed(&mut client).await);
             assert_eq!(idle_closed.load(Relaxed), 1);
             server.stop().await;
+        }
+
+        /// `client`, the one connection of `server`, answered just now:
+        /// still open just short of the idle timeout from now, closed for
+        /// idleness just past it.
+        async fn idle_from_now(server: &Served, client: &mut DuplexStream) {
+            use std::sync::atomic::Ordering::Relaxed;
+            let idle_closed = &server.metrics.server.connections_idle_closed_total;
+            tokio::time::sleep(LIMITS.idle_timeout - Duration::from_secs(1)).await;
+            let open = (server.in_flight.load(), idle_closed.load(Relaxed));
+            assert_eq!(open, (1, 0), "open just short of the timeout");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(closed(client).await, "closed just past it");
+            assert_eq!(idle_closed.load(Relaxed), 1);
+        }
+
+        /// The reader's wait begins with a request in flight, which is
+        /// answered half a timeout later: when the wait's timer runs out
+        /// the connection has been idle for only half of it, and it is
+        /// closed a timeout after the reply, not earlier.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_time_runs_from_the_reply_not_from_the_wait() {
+            let (server, faulty) = faulty_served(LIMITS).await;
+            let mut client = proven(&server, 4096).await;
+            let held = faulty.hold(crate::fsal::faulty::Op::Getattr);
+            within(client.write_all(&getattr_call(4, &server.root)))
+                .await
+                .unwrap();
+            within(held.arrived(1)).await;
+            tokio::time::sleep(LIMITS.idle_timeout / 2).await;
+            held.let_all_go();
+            assert_eq!(xids_of(&mut client, 1).await, [4]);
+            idle_from_now(&server, &mut client).await;
+            server.stop().await;
+        }
+
+        /// A request that arrives just before the idle timeout runs out
+        /// starts the time again from its reply.
+        #[tokio::test(start_paused = true)]
+        async fn a_request_just_before_the_timeout_starts_it_again() {
+            let server = served(LIMITS).await;
+            let mut client = proven(&server, 4096).await;
+            tokio::time::sleep(LIMITS.idle_timeout - Duration::from_millis(10)).await;
+            within(client.write_all(&null_call(5))).await.unwrap();
+            assert_eq!(reply_xid(&mut client).await, Some(5));
+            idle_from_now(&server, &mut client).await;
+            server.stop().await;
+        }
+
+        /// With several requests in flight the time runs from the last
+        /// reply, not from the first.
+        #[tokio::test(start_paused = true)]
+        async fn with_several_in_flight_the_last_reply_starts_the_time() {
+            let (server, faulty) = faulty_served(LIMITS).await;
+            let mut client = proven(&server, 4096).await;
+            let held = faulty.hold(crate::fsal::faulty::Op::Getattr);
+            for xid in 1..=4 {
+                within(client.write_all(&getattr_call(xid, &server.root)))
+                    .await
+                    .unwrap();
+            }
+            within(held.arrived(4)).await;
+            held.let_go(3);
+            assert_eq!(xids_of(&mut client, 3).await.len(), 3);
+            tokio::time::sleep(LIMITS.idle_timeout / 2).await;
+            held.let_go(1);
+            assert_eq!(xids_of(&mut client, 1).await.len(), 1);
+            idle_from_now(&server, &mut client).await;
+            server.stop().await;
+        }
+
+        /// A retransmission dropped, unanswered, starts the time again
+        /// from when it came, though no request ended then: the record
+        /// was whole, and the reader waits anew.
+        #[tokio::test(start_paused = true)]
+        async fn a_retransmission_dropped_starts_the_time_again() {
+            use crate::rpc::duplicates::REMEMBERED_FOR;
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::Ordering::Relaxed;
+            // The copy comes while its original is remembered.
+            assert!(LIMITS.idle_timeout <= REMEMBERED_FOR);
+            let server = served(LIMITS).await;
+            let export = server._export.path();
+            std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let mut client = proven(&server, 4096).await;
+            let mkdir = mkdir_call(7, &server.root, "made");
+            within(client.write_all(&mkdir)).await.unwrap();
+            assert_eq!(xids_of(&mut client, 1).await, [7]);
+            tokio::time::sleep(LIMITS.idle_timeout - Duration::from_millis(10)).await;
+            within(client.write_all(&mkdir)).await.unwrap();
+            idle_from_now(&server, &mut client).await;
+            let dropped = &server.metrics.server.duplicates_dropped_answered_total;
+            assert_eq!(dropped.load(Relaxed), 1, "the copy was dropped");
+            server.stop().await;
+        }
+
+        /// How many times a future's waker was woken.
+        struct Wakes(std::sync::atomic::AtomicUsize);
+
+        impl std::task::Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        /// The reader's idle wait is not woken by replies: neither by
+        /// many requests in flight answered one after another, nor by
+        /// requests made one at a time, each in a wait of its own as the
+        /// reader makes them. Each wake would be one more run of the
+        /// connection's task, to no end. The wait is polled after each
+        /// reply, as the connection's task is: its reader and writer are
+        /// one task, so whatever wakes the writer polls the wait too, and
+        /// it is the wakes, not the polls, that a reply must not add.
+        ///
+        /// The wait of before (the count waited on, then the timer) was
+        /// woken by every reply: 32 here.
+        #[tokio::test(start_paused = true)]
+        async fn replies_do_not_wake_the_idle_wait() {
+            use std::future::Future;
+            const REPLIES: usize = 16;
+            let requests = Requests::new(Arc::new(InFlight::new()), Arc::new(Metrics::new()));
+            let wakes = Arc::new(Wakes(Default::default()));
+            let waker = std::task::Waker::from(Arc::clone(&wakes));
+            let mut cx = std::task::Context::from_waker(&waker);
+
+            let running: Vec<_> = (0..REPLIES).map(|_| requests.begin()).collect();
+            let mut wait = std::pin::pin!(requests.idle_for(LIMITS.idle_timeout));
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            for reply in running {
+                drop(reply);
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+            }
+            for _ in 0..REPLIES {
+                let reply = requests.begin();
+                let mut wait = std::pin::pin!(requests.idle_for(LIMITS.idle_timeout));
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                drop(reply);
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+            }
+
+            let woken = wakes.0.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(woken, 0, "woken {woken} times by {} replies", 2 * REPLIES);
         }
 
         /// An NFS MKDIR call of `xid` for `name` in `dir`, no attribute
