@@ -77,6 +77,8 @@ fn written_ok(
 // Last, so that nothing after it is taken for test code by
 // tests/test_architecture.rs.
 #[cfg(test)]
+mod answer_order;
+#[cfg(test)]
 mod durability;
 #[cfg(test)]
 mod entry_names;
@@ -86,3 +88,9 @@ mod handle_object_types;
 mod handle_promises;
 #[cfg(test)]
 mod made_as;
+#[cfg(test)]
+mod permission_requests;
+#[cfg(test)]
+mod permission_table;
+#[cfg(test)]
+mod trips;

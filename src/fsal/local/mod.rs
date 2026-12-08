@@ -77,6 +77,8 @@ use handles::open_files::{Export, OpenFiles};
 pub use handles::wire::{HandleKey, MIN_KEY_LEN};
 use handles::{Change, HandleScheme, ObjectId, Pinned, Unopened, ftype_of};
 use pool::blocking;
+#[cfg(test)]
+pub(crate) use pool::trips_of;
 
 use super::handle::{Format, HandleError, Unusable};
 

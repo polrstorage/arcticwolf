@@ -1,0 +1,254 @@
+//! What READ, WRITE, COMMIT and LOOKUP answer each caller, through the
+//! server's own entry (`crate::nfs::dispatch`), on objects whose modes
+//! give the owner, the group and the others different bits, and whose
+//! owner and group are different ids: on an export that takes changes and
+//! on a read-only one.
+//!
+//! `permission_table` holds the rules on attributes made up for it; this
+//! table holds them as a request meets them: the attributes the backend
+//! reads of the object, the permission each procedure asks for, the
+//! read-only export, the owner override, the class a caller falls in by
+//! its uid, its primary group or a supplementary group.
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::TempDir;
+    use xdr_codec::{Pack, Unpack};
+
+    use crate::config::{BackendConfig, ExportConfig, Squash};
+    use crate::fsal::name::checked_lookup;
+    use crate::fsal::{ExportRegistry, FileHandle, Filesystem, MultiExportFilesystem};
+    use crate::protocol::v3::nfs::nfsstat3;
+    use crate::rpc::auth::Credentials;
+
+    /// The owner and the group of every object here: two different ids.
+    const OWNER: u32 = 1000;
+    const GROUP: u32 = 2000;
+
+    /// The regular files, by mode: owner, group and others each with bits
+    /// of their own, and the bits apart (read alone, write alone, execute
+    /// alone).
+    const FILES: [u32; 6] = [0o640, 0o460, 0o604, 0o111, 0o200, 0o064];
+
+    /// The directories, by mode, each holding an entry `e`: search for one
+    /// class alone, and read without search.
+    const DIRS: [u32; 5] = [0o710, 0o740, 0o701, 0o071, 0o470];
+
+    /// The callers, by name: the owner (whose primary group is not the
+    /// object's), a member of the object's group by its primary gid, one
+    /// by a supplementary gid, and one in neither.
+    fn callers() -> [(&'static str, Credentials); 4] {
+        let sys = |uid, gid, gids: &[u32]| Credentials::Sys {
+            uid,
+            gid,
+            gids: gids.to_vec(),
+        };
+        [
+            ("owner", sys(OWNER, 1500, &[])),
+            ("group", sys(3000, GROUP, &[])),
+            ("groups", sys(3001, 3001, &[7, GROUP])),
+            ("other", sys(4000, 4000, &[7])),
+        ]
+    }
+
+    fn export(name: &str, uid: u32, path: std::path::PathBuf, read_only: bool) -> ExportConfig {
+        ExportConfig {
+            name: name.to_string(),
+            uid,
+            read_only,
+            squash: Squash::None,
+            anonuid: crate::config::DEFAULT_ANON_ID,
+            anongid: crate::config::DEFAULT_ANON_ID,
+            backend: BackendConfig::Local {
+                path,
+                handles: crate::config::Handles::Kernel,
+            },
+        }
+    }
+
+    /// Arguments in wire order.
+    #[derive(Default)]
+    struct Wire(Vec<u8>);
+
+    impl Wire {
+        fn put(mut self, value: impl Pack<Vec<u8>>) -> Self {
+            value.pack(&mut self.0).unwrap();
+            self
+        }
+
+        fn bytes(mut self, bytes: &[u8]) -> Self {
+            xdr_codec::pack_opaque_flex(bytes, None, &mut self.0).unwrap();
+            self
+        }
+    }
+
+    /// The status procedure `number` answers `arguments` with, by `cred`.
+    async fn status(
+        backend: &MultiExportFilesystem,
+        number: u32,
+        arguments: &Wire,
+        cred: &Credentials,
+    ) -> nfsstat3 {
+        let words = [7u32, 0, 2, 100003, 3, number, 0, 0, 0, 0];
+        let header: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+        let call = crate::protocol::v3::rpc::RpcMessage::deserialize_call(&header).unwrap();
+        let metrics = crate::metrics::Metrics::new();
+        let reply = crate::nfs::dispatch(&call, &arguments.0, backend, &metrics, cred)
+            .await
+            .unwrap();
+        let (status, _) = nfsstat3::unpack(&mut std::io::Cursor::new(&reply[24..28])).unwrap();
+        status
+    }
+
+    /// One character for an answer.
+    fn cell(status: nfsstat3) -> char {
+        match status {
+            nfsstat3::NFS3_OK => '.',
+            nfsstat3::NFS3ERR_ACCES => 'A',
+            nfsstat3::NFS3ERR_ROFS => 'R',
+            _ => '?',
+        }
+    }
+
+    /// Give what is at `path` to the owner and the group, with `mode`.
+    fn give(path: &std::path::Path, mode: u32) {
+        std::os::unix::fs::chown(path, Some(OWNER), Some(GROUP)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    async fn table() -> String {
+        let (data, ro) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        for root in [data.path(), ro.path()] {
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for mode in FILES {
+                let file = root.join(format!("f{mode:04o}"));
+                std::fs::write(&file, b"content").unwrap();
+                give(&file, mode);
+            }
+            for mode in DIRS {
+                let dir = root.join(format!("d{mode:04o}"));
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::write(dir.join("e"), b"").unwrap();
+                give(&dir, mode);
+            }
+        }
+        let router = MultiExportFilesystem::build_from_config(
+            &[
+                export("/data", 1, data.path().to_path_buf(), false),
+                export("/ro", 2, ro.path().to_path_buf(), true),
+            ],
+            crate::fsal::HandleKey::for_test(),
+        )
+        .unwrap();
+        let callers = callers();
+        let mut lines = Vec::new();
+        for (export, name) in [("rw", "/data"), ("ro", "/ro")] {
+            let root = router.root_handle_for(name).unwrap();
+            let handle = async |name: &str| -> FileHandle {
+                router.lookup(&root, &checked_lookup(name)).await.unwrap()
+            };
+            for mode in FILES {
+                let file = handle(&format!("f{mode:04o}")).await;
+                let fh = || Wire::default().bytes(&file);
+                // READ of 4 bytes; WRITE of one, FILE_SYNC; COMMIT.
+                let requests = [
+                    ("READ", 6, fh().put(0u64).put(4u32)),
+                    ("WRITE", 7, fh().put(0u64).put(1u32).put(2i32).bytes(b"c")),
+                    ("COMMIT", 21, fh().put(0u64).put(0u32)),
+                ];
+                for (what, number, arguments) in requests {
+                    let mut cells = String::new();
+                    for (_, cred) in &callers {
+                        cells.push(cell(status(&router, number, &arguments, cred).await));
+                    }
+                    lines.push(format!("{export} file {mode:04o} {what}: {cells}"));
+                }
+            }
+            for mode in DIRS {
+                let dir = handle(&format!("d{mode:04o}")).await;
+                let arguments = Wire::default().bytes(&dir).bytes(b"e");
+                let mut cells = String::new();
+                for (_, cred) in &callers {
+                    cells.push(cell(status(&router, 3, &arguments, cred).await));
+                }
+                lines.push(format!("{export} dir {mode:04o} LOOKUP: {cells}"));
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// The table, as the server answered when it was written: by the
+    /// owner, the group by its primary gid, the group by a supplementary
+    /// gid, and the others, in that order. `.` is NFS3_OK, `A`
+    /// NFS3ERR_ACCES, `R` NFS3ERR_ROFS.
+    const WRITTEN: &str = r"
+rw file 0640 READ: ...A
+rw file 0640 WRITE: .AAA
+rw file 0640 COMMIT: .AAA
+rw file 0460 READ: ...A
+rw file 0460 WRITE: ...A
+rw file 0460 COMMIT: ...A
+rw file 0604 READ: .AA.
+rw file 0604 WRITE: .AAA
+rw file 0604 COMMIT: .AAA
+rw file 0111 READ: ....
+rw file 0111 WRITE: .AAA
+rw file 0111 COMMIT: .AAA
+rw file 0200 READ: .AAA
+rw file 0200 WRITE: .AAA
+rw file 0200 COMMIT: .AAA
+rw file 0064 READ: ....
+rw file 0064 WRITE: ...A
+rw file 0064 COMMIT: ...A
+rw dir 0710 LOOKUP: ...A
+rw dir 0740 LOOKUP: .AAA
+rw dir 0701 LOOKUP: .AA.
+rw dir 0071 LOOKUP: A...
+rw dir 0470 LOOKUP: A..A
+ro file 0640 READ: ...A
+ro file 0640 WRITE: RRRR
+ro file 0640 COMMIT: .AAA
+ro file 0460 READ: ...A
+ro file 0460 WRITE: RRRR
+ro file 0460 COMMIT: ...A
+ro file 0604 READ: .AA.
+ro file 0604 WRITE: RRRR
+ro file 0604 COMMIT: .AAA
+ro file 0111 READ: ....
+ro file 0111 WRITE: RRRR
+ro file 0111 COMMIT: .AAA
+ro file 0200 READ: .AAA
+ro file 0200 WRITE: RRRR
+ro file 0200 COMMIT: .AAA
+ro file 0064 READ: ....
+ro file 0064 WRITE: RRRR
+ro file 0064 COMMIT: ...A
+ro dir 0710 LOOKUP: ...A
+ro dir 0740 LOOKUP: .AAA
+ro dir 0701 LOOKUP: .AA.
+ro dir 0071 LOOKUP: A...
+ro dir 0470 LOOKUP: A..A
+";
+
+    #[tokio::test]
+    async fn each_caller_is_answered_by_its_class_of_the_mode() {
+        if !nix::unistd::geteuid().is_root() {
+            eprintln!("skipping: needs root to give the objects to another owner");
+            return;
+        }
+        let table = table().await;
+        let wrong: Vec<String> = table
+            .lines()
+            .zip(WRITTEN.trim_start().lines())
+            .filter(|(made, written)| made != written)
+            .map(|(made, written)| format!("{made}  (written: {written})"))
+            .collect();
+        assert!(
+            wrong.is_empty() && table.lines().count() == WRITTEN.trim_start().lines().count(),
+            "\n{}\n\nThe whole table now:\n{table}\n",
+            wrong.join("\n")
+        );
+    }
+}
