@@ -50,8 +50,9 @@ use rustix::fs::AtFlags;
 use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
-    Applied, Boundary, Caller, Durable, FileAttributes, FileTime, FileType, Filesystem, FsStats,
-    Fsid, ReadRange, Requires, SetAttributes, Stability, Synced, Verifier, WriteAt, Written,
+    Applied, Boundary, Caller, Checked, Durable, FileAttributes, FileTime, FileType, Filesystem,
+    FsStats, Fsid, Gate, ReadRange, Requires, SetAttributes, Stability, Stopped, Subject, Synced,
+    Verifier, WriteAt, Written,
     durable::{Canary, NotSynced, WriteVerifier, WriteVerifiers},
     listing::{
         CookieRefused, DirCookie, DirSink, Ended, Entry, Listing, Looked, NotLooked, Taken, Which,
@@ -591,43 +592,15 @@ impl Filesystem for LocalFilesystem {
         &self,
         handle: &FileHandle,
         range: ReadRange,
-        mut into: Vec<u8>,
+        into: Vec<u8>,
     ) -> Result<(Vec<u8>, FileAttributes)> {
         let handle = handle.clone();
-        let (offset, count) = (range.offset(), range.count());
-
-        // Up to count bytes from offset, through the descriptor kept
-        // for the file, read to where they are wanted: after what `into`
-        // holds, and never copied from there. No more than
-        // `limits::MAX_DATA` is made room for: `ReadRange` holds no more.
         let (files, export) = self.files();
-        //
-        // The attributes are asked of the same descriptor, after the
-        // read: they are the file's the data came from, whatever its
-        // handle would open by now, and take no second look at the handle.
-        let (id, buffer, bytes_read, after) = self
-            .on_pool(move |pool| {
-                let object = pool.open(&handle, Requires::RegularFile)?;
-                let id = object.id();
-                let file = files
-                    .open(&object, Access::Read, &export)
-                    .context(format!("Failed to open file: {id}"))?;
-                let bytes_read = file
-                    .read_into(&mut into, count as usize, offset)
-                    .context("Failed to read file")?;
-                let after = file
-                    .attributes()
-                    .context("Failed to read the attributes of the file read")?;
-                Ok::<_, anyhow::Error>((id, into, bytes_read, after))
-            })
-            .await??;
-
-        debug!(
-            "READ: {} offset={} count={} -> {} bytes",
-            id, offset, count, bytes_read
-        );
-
-        Ok((buffer, after))
+        self.on_pool(move |pool| {
+            let object = pool.open(&handle, Requires::RegularFile)?;
+            read_held(&object, &files, &export, into, range)
+        })
+        .await?
     }
 
     async fn readdir(
@@ -683,73 +656,11 @@ impl Filesystem for LocalFilesystem {
     async fn write(&self, handle: &FileHandle, at: WriteAt) -> Result<Written> {
         let (files, export) = self.files();
         let handle = handle.clone();
-        // The data is shared with whoever holds it (a request's record),
-        // not copied, on its way to the thread that writes it.
-        let (offset, data, how) = (at.offset(), at.shared(), at.how());
-
-        // No O_CREAT: the handle names a file that exists, and a file that
-        // vanished must fail rather than reappear owned by the daemon.
-        // O_CREAT would also trip fs.protected_regular, which refuses it
-        // to root on another user's file in a world-writable sticky dir.
-        let length = data.len();
-        let (id, written) = self
-            .on_pool(move |pool| {
-                let object = pool.open(&handle, Requires::RegularFile)?;
-                let id = object.id();
-                let file = files
-                    .open(&object, Access::Write, &export)
-                    .context(format!("Failed to open file for writing: {id}"))?;
-                // Asked unsynced (NFSv3's UNSTABLE), the data goes into the
-                // file's cache and no further: no sync, and no lock that
-                // another writer waits for. The descriptor it went through is
-                // kept, and is synced before it is ever closed
-                // (`handles::open_files`). One that is not kept is closed
-                // with this request, so the write is synced now and says so.
-                if how == Stability::Unstable && file.kept() {
-                    let written = file
-                        .write_unsynced(&data, offset)
-                        .context("Failed to write file")?;
-                    return Ok((id, written));
-                }
-                // Asked to be on stable storage, with the file's metadata or
-                // with what it takes to read the data back (FILE_SYNC,
-                // DATA_SYNC): an fsync of the file either way, answered as
-                // the stronger of the two. RFC 1813 3.3.7: "The server
-                // implementor is free to implement DATA_SYNC in the same
-                // fashion as FILE_SYNC", and a server may answer more than
-                // was asked. NFS-Ganesha does the same (`vfs_write2` and
-                // `nfs3_complete_write`, V15.13); nfsd syncs the range written
-                // with its metadata for both and answers what was asked
-                // (`nfsd_vfs_write`, `nfsd3_proc_write`). The Linux client
-                // never asks for DATA_SYNC: it sends UNSTABLE or FILE_SYNC
-                // (`nfs_pgio_rpcsetup`, fs/nfs/pagelist.c, v6.12).
-                let (bytes_written, synced) = file
-                    .write_synced(&data, offset)
-                    .context("Failed to write file")?;
-                let after = file.attributes();
-                let written = answered(
-                    synced,
-                    || format!("WRITE to {id}"),
-                    |synced| {
-                        after.map(|after| Written::synced(bytes_written as u32, after, synced))
-                    },
-                )?
-                .context("Failed to read the attributes of the file written")?;
-                Ok::<_, anyhow::Error>((id, written))
-            })
-            .await??;
-
-        debug!(
-            "WRITE: {} offset={} count={} asked {:?} -> {} bytes, {:?}",
-            id,
-            offset,
-            length,
-            how,
-            written.count(),
-            written.committed()
-        );
-
-        Ok(written)
+        self.on_pool(move |pool| {
+            let object = pool.open(&handle, Requires::RegularFile)?;
+            write_held(&object, &files, &export, at)
+        })
+        .await?
     }
 
     async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>> {
@@ -1169,29 +1080,11 @@ impl Filesystem for LocalFilesystem {
     ) -> Result<Durable<Verifier>> {
         let (files, export) = self.files();
         let handle = handle.clone();
-
-        // The whole file, data and attributes, whatever range was asked
-        // for (Linux has no call that puts a range of a file on stable
-        // storage with its metadata; NFS-Ganesha's `vfs_commit2` syncs the
-        // whole file too), through the descriptor kept for it: the one the
-        // WRITEs answered unsynced went through, which is kept until it is
-        // synced. When none is kept, everything written through the server
-        // has been synced, or the write verifier has changed since; the
-        // file is synced all the same, as nfsd syncs it.
-        let (id, synced) = self
-            .on_pool(move |pool| {
-                let object = pool.open(&handle, Requires::RegularFile)?;
-                let id = object.id();
-                let file = files
-                    .open(&object, Access::Read, &export)
-                    .context(format!("Failed to open file for commit: {id}"))?;
-                Ok::<_, anyhow::Error>((id, file.sync()))
-            })
-            .await??;
-
-        debug!("COMMIT: {} (offset={}, count={})", id, offset, count);
-
-        answered(synced, || format!("COMMIT of {id}"), Durable::committed)
+        self.on_pool(move |pool| {
+            let object = pool.open(&handle, Requires::RegularFile)?;
+            commit_held(&object, &files, &export, offset, count).map(|(synced, _)| synced)
+        })
+        .await?
     }
 
     async fn fs_stats(&self, handle: &FileHandle) -> Result<FsStats> {
@@ -1278,6 +1171,228 @@ impl Filesystem for LocalFilesystem {
         })
         .await?
     }
+
+    // The checked calls: the object opened by its handle as any object
+    // (`Requires::Any`, the same open as for the kind the call takes, the
+    // kind then asked of the same `fstat` by the gate), the gate judged on
+    // what that open read, and the call's own work done on the object
+    // held, in the same trip. The first two are [`judged`], for every
+    // checked call, so that nothing is done before the gate has let it.
+
+    async fn read_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        range: ReadRange,
+        into: Vec<u8>,
+    ) -> Result<Result<(Vec<u8>, FileAttributes)>, Stopped> {
+        let handle = handle.clone();
+        let (files, export) = self.files();
+        let trip = self.on_pool(move |pool| {
+            let (object, ()) = judged(pool, &handle, &gate, |_| Ok(()))?;
+            Ok(read_held(&object, &files, &export, into, range))
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+
+    async fn write_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        at: WriteAt,
+    ) -> Result<Result<Written>, Stopped> {
+        let handle = handle.clone();
+        let (files, export) = self.files();
+        let trip = self.on_pool(move |pool| {
+            let (object, ()) = judged(pool, &handle, &gate, |_| Ok(()))?;
+            Ok(write_held(&object, &files, &export, at))
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+
+    async fn commit_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        offset: u64,
+        count: u32,
+    ) -> Result<Checked<(Durable<Verifier>, Option<FileAttributes>)>, Stopped> {
+        let handle = handle.clone();
+        let (files, export) = self.files();
+        let trip = self.on_pool(move |pool| {
+            // The attributes the gate judges, whole, as GETATTR reads
+            // them: what a COMMIT that fails answers with.
+            let (object, attrs) = judged(pool, &handle, &gate, |object| attributes(pool, object))?;
+            let done = commit_held(&object, &files, &export, offset, count);
+            Ok(Checked { attrs, done })
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+}
+
+/// The object `handle` names, held, once `gate` lets the request act on
+/// it, and what `read` reads of it for the reply before the gate is asked
+/// (its attributes, whole, for a call whose reply carries them whatever
+/// it comes to): the one order of every checked call, open, read, judge,
+/// and only then act. The gate is judged on what the open read of the
+/// object (the kind, the export, the caller's permission, in that order:
+/// `Gate::judge`). A handle that opens nothing, an object that cannot be
+/// held, or a failure of `read`, is [`Stopped::Failed`] with its own
+/// error, as GETATTR of the handle fails; a refusal is
+/// [`Stopped::Refused`]. Either way nothing is done.
+fn judged<T>(
+    pool: &pool::Opener,
+    handle: &FileHandle,
+    gate: &Gate,
+    read: impl FnOnce(&Pinned) -> Result<T>,
+) -> Result<(Pinned, T), Stopped> {
+    let object = pool.open(handle, Requires::Any).map_err(Stopped::Failed)?;
+    let read = read(&object).map_err(Stopped::Failed)?;
+    gate.judge(&subject_of(object.meta()))
+        .map_err(Stopped::Refused)?;
+    Ok((object, read))
+}
+
+/// The attributes of `object`, whole, as GETATTR reads them: with its
+/// `fsid`, which on btrfs can take a system call.
+fn attributes(pool: &pool::Opener, object: &Pinned) -> Result<FileAttributes> {
+    let fsid = pool.scheme().fsids().of(object)?;
+    Ok(LocalFilesystem::metadata_to_attr(object.meta(), fsid))
+}
+
+/// What a permission is decided by, of the object whose `fstat` is `meta`.
+fn subject_of(meta: &fs::Metadata) -> Subject {
+    Subject {
+        ftype: ftype_of(meta.file_type()),
+        mode: meta.mode() & 0o7777,
+        uid: meta.uid(),
+        gid: meta.gid(),
+    }
+}
+
+/// READ's work on the regular file `object` holds: up to the range's count
+/// of bytes from its offset, through the descriptor kept for the file,
+/// read to where they are wanted (after what `into` holds, and never
+/// copied from there; no more than `limits::MAX_DATA` is made room for:
+/// `ReadRange` holds no more), and the file's attributes, asked of the
+/// same descriptor after the read: the file's the data came from, whatever
+/// its handle would open by now, with no second look at the handle.
+fn read_held(
+    object: &Pinned,
+    files: &OpenFiles,
+    export: &Arc<Export>,
+    mut into: Vec<u8>,
+    range: ReadRange,
+) -> Result<(Vec<u8>, FileAttributes)> {
+    let (offset, count) = (range.offset(), range.count());
+    let id = object.id();
+    let file = files
+        .open(object, Access::Read, export)
+        .context(format!("Failed to open file: {id}"))?;
+    let bytes_read = file
+        .read_into(&mut into, count as usize, offset)
+        .context("Failed to read file")?;
+    let after = file
+        .attributes()
+        .context("Failed to read the attributes of the file read")?;
+    debug!(
+        "READ: {} offset={} count={} -> {} bytes",
+        id, offset, count, bytes_read
+    );
+    Ok((into, after))
+}
+
+/// WRITE's work on the regular file `object` holds.
+///
+/// No O_CREAT: the handle names a file that exists, and a file that
+/// vanished must fail rather than reappear owned by the daemon. O_CREAT
+/// would also trip fs.protected_regular, which refuses it to root on
+/// another user's file in a world-writable sticky dir. The data is shared
+/// with whoever holds it (a request's record), not copied, on its way here.
+fn write_held(
+    object: &Pinned,
+    files: &OpenFiles,
+    export: &Arc<Export>,
+    at: WriteAt,
+) -> Result<Written> {
+    let (offset, data, how) = (at.offset(), at.shared(), at.how());
+    let id = object.id();
+    let file = files
+        .open(object, Access::Write, export)
+        .context(format!("Failed to open file for writing: {id}"))?;
+    // Asked unsynced (NFSv3's UNSTABLE), the data goes into the file's
+    // cache and no further: no sync, and no lock that another writer waits
+    // for. The descriptor it went through is kept, and is synced before it
+    // is ever closed (`handles::open_files`). One that is not kept is
+    // closed with this request, so the write is synced now and says so.
+    let written = if how == Stability::Unstable && file.kept() {
+        file.write_unsynced(&data, offset)
+            .context("Failed to write file")?
+    } else {
+        // Asked to be on stable storage, with the file's metadata or with
+        // what it takes to read the data back (FILE_SYNC, DATA_SYNC): an
+        // fsync of the file either way, answered as the stronger of the
+        // two. RFC 1813 3.3.7: "The server implementor is free to
+        // implement DATA_SYNC in the same fashion as FILE_SYNC", and a
+        // server may answer more than was asked. NFS-Ganesha does the same
+        // (`vfs_write2` and `nfs3_complete_write`, V15.13); nfsd syncs the
+        // range written with its metadata for both and answers what was
+        // asked (`nfsd_vfs_write`, `nfsd3_proc_write`). The Linux client
+        // never asks for DATA_SYNC: it sends UNSTABLE or FILE_SYNC
+        // (`nfs_pgio_rpcsetup`, fs/nfs/pagelist.c, v6.12).
+        let (bytes_written, synced) = file
+            .write_synced(&data, offset)
+            .context("Failed to write file")?;
+        let after = file.attributes();
+        answered(
+            synced,
+            || format!("WRITE to {id}"),
+            |synced| after.map(|after| Written::synced(bytes_written as u32, after, synced)),
+        )?
+        .context("Failed to read the attributes of the file written")?
+    };
+    debug!(
+        "WRITE: {} offset={} count={} asked {:?} -> {} bytes, {:?}",
+        id,
+        offset,
+        data.len(),
+        how,
+        written.count(),
+        written.committed()
+    );
+    Ok(written)
+}
+
+/// COMMIT's work on the regular file `object` holds, and the file's
+/// attributes once it is committed, from the descriptor it was synced
+/// through (`None` when they cannot be had).
+///
+/// The whole file, data and attributes, whatever range was asked for
+/// (Linux has no call that puts a range of a file on stable storage with
+/// its metadata; NFS-Ganesha's `vfs_commit2` syncs the whole file too),
+/// through the descriptor kept for it: the one the WRITEs answered
+/// unsynced went through, which is kept until it is synced. When none is
+/// kept, everything written through the server has been synced, or the
+/// write verifier has changed since; the file is synced all the same, as
+/// nfsd syncs it.
+fn commit_held(
+    object: &Pinned,
+    files: &OpenFiles,
+    export: &Arc<Export>,
+    offset: u64,
+    count: u32,
+) -> Result<(Durable<Verifier>, Option<FileAttributes>)> {
+    let id = object.id();
+    let file = files
+        .open(object, Access::Read, export)
+        .context(format!("Failed to open file for commit: {id}"))?;
+    let synced = file.sync();
+    debug!("COMMIT: {} (offset={}, count={})", id, offset, count);
+    let committed = answered(synced, || format!("COMMIT of {id}"), Durable::committed)?;
+    Ok((committed, file.attributes().ok()))
 }
 
 /// What `work` comes to, its failure in the context `context` says: for
@@ -1698,6 +1813,19 @@ impl LocalFilesystem {
         *self.pinned_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
+    /// The first time an object is held by its handle from now on, do
+    /// `then`, once, on the blocking pool, before the call that held it
+    /// goes on: to change the filesystem between a request's first look
+    /// at its object and what it does with it.
+    pub(crate) fn once_held(&self, then: impl FnOnce() + Send + 'static) {
+        let mut then = Some(then);
+        self.when_pinned(move |_| {
+            if let Some(then) = then.take() {
+                then();
+            }
+        });
+    }
+
     /// From now on, count each object held by its handle:
     /// how many a handler makes the backend take, for a test of what a
     /// handler looks up.
@@ -1770,6 +1898,7 @@ mod tests {
     use super::*;
     use crate::fsal::listing::{self, collect};
     use crate::fsal::name::{checked_entry, checked_lookup};
+    use crate::fsal::{any_file, unchecked};
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -1976,12 +2105,77 @@ mod tests {
         );
     }
 
+    /// A checked call its gate refuses does nothing: the order is open,
+    /// judge, act, and the refusal comes before the act. A READ, a WRITE
+    /// and a COMMIT of a stranger to a file 0600 leave no file open in the
+    /// table of files kept, make no change and no sync, and leave the
+    /// file as it was.
+    #[tokio::test]
+    async fn a_checked_call_its_gate_refuses_does_nothing() {
+        use crate::fsal::Refused;
+        use crate::fsal::access::{Gate, Identity, WRITE, Want};
+        use crate::fsal::durable::record;
+        let (fs, temp_dir) = create_test_fs();
+        let path = temp_dir.path().join("file");
+        std::fs::write(&path, b"content").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+        let root = fs.root_file_handle();
+        let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
+        let stranger = |want| Gate {
+            kind: Requires::RegularFile,
+            read_only: false,
+            who: Identity::new(4242, 4242, []),
+            want,
+        };
+        let refused = |stopped| matches!(stopped, Stopped::Refused(Refused::Denied));
+        let (id, mark) = (record::at(&path), record::mark());
+
+        let range = ReadRange::clamped(0, 7);
+        let read = fs.read_checked(&file, stranger(Want::Read), range, Vec::new());
+        assert!(read.await.err().is_some_and(refused), "READ");
+        let at = WriteAt::new(0, b"CHANGED").unwrap();
+        let written = fs.write_checked(&file, stranger(Want::Io(WRITE)), at);
+        assert!(written.await.err().is_some_and(refused), "WRITE");
+        let committed = fs.commit_checked(&file, stranger(Want::Io(WRITE)), 0, 0);
+        assert!(committed.await.err().is_some_and(refused), "COMMIT");
+
+        assert_eq!(fs.open_files.kept_now(), 0, "a file was opened and kept");
+        assert_eq!(record::since(mark, &[id]), vec![], "a change or a sync");
+        assert_eq!(std::fs::read(&path).unwrap(), b"content");
+    }
+
+    /// A COMMIT answers the attributes of its file once its sync is made,
+    /// from the descriptor it synced, and those the gate judged beside
+    /// them: a file that grows as the sync starts is answered grown.
+    #[tokio::test]
+    async fn a_commit_answers_the_attributes_after_its_sync() {
+        use std::io::Write;
+        let (fs, temp_dir) = create_test_fs();
+        let path = temp_dir.path().join("file");
+        std::fs::write(&path, b"content").unwrap();
+        let root = fs.root_file_handle();
+        let file = fs.lookup(&root, &checked_lookup("file")).await.unwrap();
+        let grown = path.clone();
+        fs.export.before_each_sync(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&grown)
+                .unwrap();
+            file.write_all(b" grown").unwrap();
+        });
+        let checked = fs.commit_checked(&file, any_file(), 0, 0).await.unwrap();
+        let (_, after) = checked.done.unwrap();
+        assert_eq!(checked.attrs.size, 7, "the gate's");
+        assert_eq!(after.map(|after| after.size), Some(13), "after the sync");
+    }
+
     /// What a READ and a WRITE answer about their file comes with the
     /// data, from the descriptor it went through: the attributes after
     /// (a READ's say where the file ends, a WRITE's that it grew), with no
     /// second look at the handle for them. So a READ or a WRITE takes hold
-    /// of its handle twice, once for the checks made of the caller before
-    /// it and once for the I/O (three times and four, before).
+    /// of its handle once, for the checks made of the caller and the I/O
+    /// alike (`Filesystem::read_checked`; twice when the checks were a
+    /// GETATTR of their own, three times and four before that).
     #[tokio::test]
     async fn a_read_and_a_write_answer_the_attributes_of_the_descriptor() {
         use crate::metrics::Metrics;
@@ -2048,7 +2242,7 @@ mod tests {
         let [(_, read_pins, read), (_, write_pins, write)] = &asked[..] else {
             unreachable!()
         };
-        assert_eq!((*read_pins, *write_pins), (2, 2));
+        assert_eq!((*read_pins, *write_pins), (1, 1));
         // READ3resok: the attributes (size at 20 of their 84 bytes), the
         // count, whether the end was reached.
         assert_eq!((word(read, 52), word(read, 56)), (0, 8), "the file's size");
@@ -4099,7 +4293,10 @@ mod tests {
             | Op::Write
             | Op::Setattr
             | Op::Commit
-            | Op::FsStats => Held::File,
+            | Op::FsStats
+            | Op::ReadChecked
+            | Op::WriteChecked
+            | Op::CommitChecked => Held::File,
         }
     }
 
@@ -4418,6 +4615,28 @@ mod tests {
                 Op::Link if second => made(fs.link(&self.spare, dir, &checked_entry("new")).await),
                 Op::Link => made(fs.link(file, root, &checked_entry("new")).await),
                 Op::Commit => said(fs.commit(file, 0, 0).await.map(|_| "done".to_string())),
+                Op::ReadChecked => said(
+                    unchecked(
+                        fs.read_checked(file, any_file(), ReadRange::clamped(0, 4096), Vec::new())
+                            .await,
+                    )
+                    .map(|read| String::from_utf8_lossy(&read.0).into_owned()),
+                ),
+                Op::WriteChecked => said(
+                    unchecked(
+                        fs.write_checked(file, any_file(), WriteAt::new(4, b"WRITTEN").unwrap())
+                            .await,
+                    )
+                    .map(|written| format!("{} bytes", written.count())),
+                ),
+                Op::CommitChecked => said(
+                    unchecked(
+                        fs.commit_checked(file, any_file(), 0, 0)
+                            .await
+                            .map(|checked| checked.done),
+                    )
+                    .map(|_| "done".to_string()),
+                ),
                 Op::Mknod => made(
                     fs.mknod(
                         dir,
@@ -4603,8 +4822,8 @@ mod tests {
             }
         }
 
-        // Eighteen operations, two of them with two handles.
-        assert_eq!(cases, 20);
+        // Twenty-one operations, two of them with two handles.
+        assert_eq!(cases, 23);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -4765,6 +4984,7 @@ pub(crate) mod descriptors_per_request {
     use crate::fsal::SetTime;
     use crate::fsal::faulty::{Op, operation_after};
     use crate::fsal::name::{checked_entry, checked_lookup};
+    use crate::fsal::{any_file, unchecked};
 
     /// Lowers this process's soft descriptor limit so that exactly `free`
     /// more descriptors can be opened; the limit as it was.
@@ -4935,6 +5155,17 @@ pub(crate) mod descriptors_per_request {
                 }
                 Op::Commit => {
                     fs.commit(file, 0, 0).await?;
+                }
+                Op::ReadChecked => {
+                    let range = ReadRange::clamped(0, 4);
+                    unchecked(fs.read_checked(file, any_file(), range, Vec::new()).await)?;
+                }
+                Op::WriteChecked => {
+                    let at = WriteAt::new(0, b"DATA").unwrap();
+                    unchecked(fs.write_checked(file, any_file(), at).await)?;
+                }
+                Op::CommitChecked => {
+                    fs.commit_checked(file, any_file(), 0, 0).await?.done?;
                 }
                 Op::Mknod => {
                     let fifo = FileType::NamedPipe;
@@ -5133,7 +5364,7 @@ pub(crate) mod descriptors_per_request {
                 }
                 done += 1;
             }
-            assert_eq!(done, 18, "every operation of the backend");
+            assert_eq!(done, 21, "every operation of the backend");
             assert!(failed.is_empty(), "\n{}\n", failed.join("\n"));
         });
     }
@@ -5151,6 +5382,7 @@ mod trips {
     use super::*;
     use crate::fsal::faulty::{Op, operation_after};
     use crate::fsal::name::{checked_entry, checked_lookup};
+    use crate::fsal::{any_file, unchecked};
     use std::os::unix::ffi::OsStringExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -5175,7 +5407,10 @@ mod trips {
             | Op::Readlink
             | Op::Commit
             | Op::Mknod
-            | Op::FsStats => 1,
+            | Op::FsStats
+            | Op::ReadChecked
+            | Op::WriteChecked
+            | Op::CommitChecked => 1,
             // The FIFO, and the export root it is synced through; the two
             // directories; the file and the directory of its new name.
             Op::Setattr | Op::Rename | Op::Link => 2,
@@ -5329,6 +5564,17 @@ mod trips {
                 Op::Commit => {
                     fs.commit(file, 0, 0).await?;
                 }
+                Op::ReadChecked => {
+                    let range = ReadRange::clamped(0, 4);
+                    unchecked(fs.read_checked(file, any_file(), range, Vec::new()).await)?;
+                }
+                Op::WriteChecked => {
+                    let at = WriteAt::new(0, b"DATA").unwrap();
+                    unchecked(fs.write_checked(file, any_file(), at).await)?;
+                }
+                Op::CommitChecked => {
+                    fs.commit_checked(file, any_file(), 0, 0).await?.done?;
+                }
                 Op::Mknod => {
                     let fifo = FileType::NamedPipe;
                     fs.mknod(dir, &entry("fifo"), fifo, 0o644, (0, 0), daemon)
@@ -5360,7 +5606,7 @@ mod trips {
             .map(|&(op, _, _)| (op, TRIPS, opened(op)))
             .collect();
         assert_eq!(made, stated);
-        assert_eq!(made.len(), 18, "every operation of the backend");
+        assert_eq!(made.len(), 21, "every operation of the backend");
 
         // The forms that take another way through their call: a WRITE
         // answered unsynced, through the descriptor kept since the calls

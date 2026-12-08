@@ -6,7 +6,7 @@ use anyhow::Result;
 use bytes::{Bytes, BytesMut};
 use tracing::debug;
 
-use crate::fsal::{NfsBackend, Requires, WriteAt};
+use crate::fsal::{NfsBackend, Requires, Want, WriteAt};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -65,26 +65,25 @@ pub async fn handle_write(
 
     // A regular file, in an export that is not read-only, and write
     // permission on it, with the owner override of RFC 1813 §4.4: asked
-    // in that order.
-    if let Err(status) = super::access_check::require_io(
+    // in that order, by the backend, on the file it writes, in the same
+    // call.
+    let gate = super::access_check::gate(
         filesystem,
         &args.file.0,
         cred,
         Requires::RegularFile,
         ReadOnly::Refuses,
-        super::perm::WRITE,
-    )
-    .await
-    {
-        debug!("WRITE denied: {:?}", status);
-        let res_data = NfsMessage::create_write_error_response(status)?;
-        return RpcMessage::create_success_reply_with_data(xid, res_data);
-    }
-
-    // Write data to the file
-    let bytes_written = match filesystem.write(&args.file.0, at).await {
-        Ok(written) => written,
-        Err(e) => {
+        Want::Io(super::perm::WRITE),
+    );
+    let bytes_written = match filesystem.write_checked(&args.file.0, gate, at).await {
+        Err(stopped) => {
+            let status = super::access_check::stopped_status(&stopped);
+            debug!("WRITE denied: {:?}", status);
+            let res_data = NfsMessage::create_write_error_response(status)?;
+            return RpcMessage::create_success_reply_with_data(xid, res_data);
+        }
+        Ok(Ok(written)) => written,
+        Ok(Err(e)) => {
             debug!("WRITE failed: {}", e);
             // By the kind of the error the write, or its sync, failed
             // with: a full filesystem is NFS3ERR_NOSPC, a quota

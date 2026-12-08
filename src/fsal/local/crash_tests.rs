@@ -109,6 +109,11 @@ enum Step {
     CreateExclusive,
     Write,
     Commit,
+    /// WRITE and COMMIT as their checked calls make them
+    /// (`Filesystem::write_checked`, `commit_checked`), on files of their
+    /// own.
+    WriteChecked,
+    CommitChecked,
     Mkdir,
     Symlink,
     /// SYMLINK of a text too long to be stored in the link's inode
@@ -146,11 +151,19 @@ enum Step {
 /// not compile here until it says how a power cut tests it.
 fn steps_of(op: Op) -> &'static [Step] {
     match op {
-        Op::Lookup | Op::Getattr | Op::Read | Op::Readdir | Op::Readlink | Op::FsStats => &[],
+        Op::Lookup
+        | Op::Getattr
+        | Op::Read
+        | Op::Readdir
+        | Op::Readlink
+        | Op::FsStats
+        | Op::ReadChecked => &[],
         Op::Create => &[Step::Create, Step::CreateWithAttributes],
         Op::CreateExclusive => &[Step::CreateExclusive],
         Op::Write => &[Step::Write],
         Op::Commit => &[Step::Commit],
+        Op::WriteChecked => &[Step::WriteChecked],
+        Op::CommitChecked => &[Step::CommitChecked],
         Op::Mkdir => &[Step::Mkdir],
         Op::Symlink => &[Step::Symlink, Step::SymlinkLong],
         Op::Mknod => &[Step::MknodFifo, Step::MknodSocket, Step::MknodDevice],
@@ -179,6 +192,8 @@ fn set_up(export: &Path) {
         "f",
         "w",
         "c",
+        "w-checked",
+        "c-checked",
         "gone",
         "from/moving",
         "from/within",
@@ -230,6 +245,8 @@ impl Step {
             Step::CreateExclusive => (&["", "exclusive"], &[]),
             Step::Write => (&["w"], &[]),
             Step::Commit => (&["c"], &[]),
+            Step::WriteChecked => (&["w-checked"], &[]),
+            Step::CommitChecked => (&["c-checked"], &[]),
             Step::Mkdir => (&["", "made-dir"], &[]),
             Step::Symlink => (&["", "made-link"], &[]),
             Step::SymlinkLong => (&["", "made-long-link"], &[]),
@@ -298,6 +315,22 @@ impl Step {
                 let written = fs.write(c, unsynced).await?;
                 anyhow::ensure!(written.committed() == Stability::Unstable);
                 let committed = fs.commit(c, 0, 0).await?;
+                anyhow::ensure!(*committed == written.verifier(), "another verifier");
+            }
+            Step::WriteChecked => {
+                let w = &handle(fs, "w-checked").await;
+                let at = WriteAt::new(3, b"written").unwrap();
+                crate::fsal::unchecked(fs.write_checked(w, crate::fsal::any_file(), at).await)?;
+            }
+            Step::CommitChecked => {
+                let c = &handle(fs, "c-checked").await;
+                let unsynced = WriteAt::new(0, b"committed")
+                    .unwrap()
+                    .asking(Stability::Unstable);
+                let gate = crate::fsal::any_file;
+                let written = crate::fsal::unchecked(fs.write_checked(c, gate(), unsynced).await)?;
+                anyhow::ensure!(written.committed() == Stability::Unstable);
+                let (committed, _) = fs.commit_checked(c, gate(), 0, 0).await?.done?;
                 anyhow::ensure!(*committed == written.verifier(), "another verifier");
             }
             Step::Mkdir => {
@@ -500,6 +533,16 @@ fn contents(runtime: &tokio::runtime::Runtime, export: &Path, step: Step) -> Vec
         Step::Commit => {
             if fs::read(export.join("c")).ok() != Some(written(0, b"committed")) {
                 wrong.push("\"c\": the data committed is not there".to_string());
+            }
+        }
+        Step::WriteChecked => {
+            if fs::read(export.join("w-checked")).ok() != Some(written(3, b"written")) {
+                wrong.push("\"w-checked\": the data written is not there".to_string());
+            }
+        }
+        Step::CommitChecked => {
+            if fs::read(export.join("c-checked")).ok() != Some(written(0, b"committed")) {
+                wrong.push("\"c-checked\": the data committed is not there".to_string());
             }
         }
         Step::Symlink => {

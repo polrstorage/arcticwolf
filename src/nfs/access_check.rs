@@ -30,6 +30,7 @@
 // its regular files `NFS3ERR_NOTDIR`: what is wrong with the request
 // whatever the export allows.
 
+use crate::fsal::Stopped;
 use crate::fsal::access::{Gate, Identity, Subject, Want};
 use crate::fsal::{
     Caller, Durable, EntryName, ExportRegistry, FileAttributes, FileHandle, FileType, LookupName,
@@ -139,6 +140,20 @@ pub fn gate(
     }
 }
 
+/// The status of a checked call that did nothing (a backend's
+/// `read_checked` and the others): what the gates here answer the same
+/// request with. An object that could not be had is answered as a GETATTR
+/// of its handle that failed ([`classify_handle_error`]: `NFS3ERR_STALE`
+/// or `NFS3ERR_BADHANDLE` for a handle that reaches nothing,
+/// `NFS3ERR_IO` for any other failure); a refusal by its kind, the export
+/// or the permission ([`refused_status`]).
+pub fn stopped_status(stopped: &Stopped) -> nfsstat3 {
+    match stopped {
+        Stopped::Refused(refused) => refused_status(*refused),
+        Stopped::Failed(error) => classify_handle_error(error),
+    }
+}
+
 /// Whether the export of `handle` refuses a request that `read_only`
 /// says is a change. A handle whose export is not known is taken as
 /// writable here: such a handle fails the object's open, which is asked
@@ -232,8 +247,8 @@ pub fn may_make_in(
         .map_err(refused_status)
 }
 
-/// [`require`] for WRITE / COMMIT, with the owner override
-/// ([`Want::Io`]).
+/// [`require`] with the owner override ([`Want::Io`]): CREATE's of the
+/// file whose size it sets.
 pub async fn require_io(
     backend: &dyn NfsBackend,
     handle: &FileHandle,
@@ -243,19 +258,6 @@ pub async fn require_io(
     want: u32,
 ) -> Result<FileAttributes, nfsstat3> {
     let gate = gate(backend, handle, cred, kind, read_only, Want::Io(want));
-    judged(backend, handle, &gate).await
-}
-
-/// The gate of READ: [`attributes`] for a regular file, then READ's
-/// permission ([`Want::Read`]), which lets a caller read a file it may
-/// only execute.
-pub async fn require_read(
-    backend: &dyn NfsBackend,
-    handle: &FileHandle,
-    cred: &Credentials,
-) -> Result<FileAttributes, nfsstat3> {
-    let file = Requires::RegularFile;
-    let gate = gate(backend, handle, cred, file, ReadOnly::Serves, Want::Read);
     judged(backend, handle, &gate).await
 }
 
@@ -844,28 +846,24 @@ mod tests {
                 .await
                 .unwrap()
         };
+        // READ and LOOKUP as a client sends them.
         let nobody = Credentials::sys(NO_ID, NO_ID);
         let read = async |name: &str| {
-            let file = handle(name).await;
-            require_read(&router, &file, &nobody).await.map(drop)
+            let arguments = Wire::default()
+                .bytes(&handle(name).await)
+                .put(0u64)
+                .put(1u32);
+            answered(&router, 6, &arguments, &nobody).await
         };
         let search = async |name: &str| {
-            let (dir, serves) = (handle(name).await, ReadOnly::Serves);
-            require(
-                &router,
-                &dir,
-                &nobody,
-                Requires::Directory,
-                serves,
-                perm::EXEC,
-            )
-            .await
-            .map(drop)
+            let arguments = Wire::default().bytes(&handle(name).await).text(".");
+            answered(&router, 3, &arguments, &nobody).await
         };
-        assert_eq!(read("anon-file").await, Ok(()));
-        assert_eq!(read("other-file").await, Err(nfsstat3::NFS3ERR_ACCES));
-        assert_eq!(search("anon-dir").await, Ok(()));
-        assert_eq!(search("other-dir").await, Err(nfsstat3::NFS3ERR_ACCES));
+        let ok = nfsstat3::NFS3_OK;
+        assert_eq!(read("anon-file").await, ok);
+        assert_eq!(read("other-file").await, nfsstat3::NFS3ERR_ACCES);
+        assert_eq!(search("anon-dir").await, ok);
+        assert_eq!(search("other-dir").await, nfsstat3::NFS3ERR_ACCES);
     }
 
     #[test]

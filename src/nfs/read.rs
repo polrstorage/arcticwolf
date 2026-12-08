@@ -6,10 +6,12 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{NfsBackend, ReadRange};
+use crate::fsal::{NfsBackend, ReadRange, Requires, Want};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle NFS READ procedure (procedure 6)
 ///
@@ -41,12 +43,16 @@ pub async fn handle_read(
     );
 
     // A regular file, and read permission on it, with the owner override
-    // of RFC 1813 §4.4, or execute permission (`fsal::access::Want::Read`).
-    if let Err(status) = super::access_check::require_read(filesystem, &args.file.0, cred).await {
-        debug!("READ denied: {:?}", status);
-        let res_data = NfsMessage::create_read_error_response(status)?;
-        return RpcMessage::create_success_reply_with_data(xid, res_data);
-    }
+    // of RFC 1813 §4.4, or execute permission (`fsal::access::Want::Read`):
+    // judged by the backend on the file it reads, in the same call.
+    let gate = super::access_check::gate(
+        filesystem,
+        &args.file.0,
+        cred,
+        Requires::RegularFile,
+        ReadOnly::Serves,
+        Want::Read,
+    );
 
     // At most `limits::MAX_DATA` bytes (FSINFO's rtmax), none past
     // `limits::MAX_FILE_SIZE`: more is a short read, as RFC 1813 section
@@ -71,9 +77,16 @@ pub async fn handle_read(
     let mut reply = Vec::with_capacity(before_data + (range.count() as usize).next_multiple_of(4));
     reply.extend_from_slice(&header);
     reply.resize(before_data, 0);
-    let (mut reply, file_attrs) = match filesystem.read(&args.file.0, range, reply).await {
-        Ok(read) => read,
-        Err(e) => {
+    let read = filesystem.read_checked(&args.file.0, gate, range, reply);
+    let (mut reply, file_attrs) = match read.await {
+        Err(stopped) => {
+            let status = super::access_check::stopped_status(&stopped);
+            debug!("READ denied: {:?}", status);
+            let res_data = NfsMessage::create_read_error_response(status)?;
+            return RpcMessage::create_success_reply_with_data(xid, res_data);
+        }
+        Ok(Ok(read)) => read,
+        Ok(Err(e)) => {
             debug!("READ failed: {}", e);
             // By the kind of the error the read failed with.
             let error_status = super::error::io_error_status(&e);

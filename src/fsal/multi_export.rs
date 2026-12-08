@@ -29,8 +29,9 @@ use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem, Shared};
 use super::name::{EntryName, LookupName};
 use super::{
-    DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes, FileType, Filesystem,
-    FsStats, Listing, ReadRange, SetAttributes, SquashPolicy, Verifier, WriteAt, Written,
+    Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes, FileType,
+    Filesystem, FsStats, Gate, Listing, ReadRange, SetAttributes, SquashPolicy, Stopped, Verifier,
+    WriteAt, Written,
 };
 
 /// Normalize and validate an export name.
@@ -1114,6 +1115,75 @@ impl Filesystem for MultiExportFilesystem {
         metrics.record_result(&r);
         r
     }
+
+    // The checked calls count as one request of the export each, an error
+    // when the object could not be had or the operation failed; a gate's
+    // refusal is no error of the export, as a GETATTR that let a handler
+    // refuse was none.
+
+    async fn read_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        range: ReadRange,
+        into: Vec<u8>,
+    ) -> Result<Result<(Vec<u8>, FileAttributes)>, Stopped> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (inner, metrics) = self.inner_for_handle(handle).map_err(Stopped::Failed)?;
+        let held = into.len();
+        let answer = inner.read_checked(handle, gate, range, into).await;
+        match &answer {
+            Ok(Ok((data, _))) => {
+                let read = data.len().saturating_sub(held);
+                metrics.bytes_read.fetch_add(read as u64, Relaxed);
+            }
+            Ok(Err(_)) | Err(Stopped::Failed(_)) => {
+                metrics.errors.fetch_add(1, Relaxed);
+            }
+            Err(Stopped::Refused(_)) => {}
+        }
+        answer
+    }
+
+    async fn write_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        at: WriteAt,
+    ) -> Result<Result<Written>, Stopped> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (inner, metrics) = self.inner_for_handle(handle).map_err(Stopped::Failed)?;
+        let answer = inner.write_checked(handle, gate, at).await;
+        match &answer {
+            Ok(Ok(written)) => {
+                let count = u64::from(written.count());
+                metrics.bytes_written.fetch_add(count, Relaxed);
+            }
+            Ok(Err(_)) | Err(Stopped::Failed(_)) => {
+                metrics.errors.fetch_add(1, Relaxed);
+            }
+            Err(Stopped::Refused(_)) => {}
+        }
+        answer
+    }
+
+    async fn commit_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        offset: u64,
+        count: u32,
+    ) -> Result<Checked<(Durable<Verifier>, Option<FileAttributes>)>, Stopped> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (inner, metrics) = self.inner_for_handle(handle).map_err(Stopped::Failed)?;
+        let answer = inner.commit_checked(handle, gate, offset, count).await;
+        if matches!(&answer, Err(Stopped::Failed(_)))
+            || answer.as_ref().is_ok_and(|c| c.done.is_err())
+        {
+            metrics.errors.fetch_add(1, Relaxed);
+        }
+        answer
+    }
 }
 
 #[cfg(test)]
@@ -1233,6 +1303,75 @@ mod tests {
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config must succeed for valid exports");
         (router, data_dir, backup_dir)
+    }
+
+    /// A checked call is one request of its export, and an error of it
+    /// when the object could not be had or the operation failed; a gate's
+    /// refusal is none, nor is a call that worked. What READ and WRITE
+    /// moved is counted as by the unchecked calls.
+    #[tokio::test]
+    async fn a_checked_call_is_counted_for_its_export() {
+        use crate::fsal::access::{Gate, Identity, Want};
+        use crate::fsal::{ReadRange, Requires, WriteAt, any_file};
+        let (router, data, _backup) = build_two_export_router();
+        std::fs::write(data.path().join("f"), b"content").unwrap();
+        std::fs::create_dir(data.path().join("d")).unwrap();
+        let root = router.root_handle_for("/data").unwrap();
+        let file = router.lookup(&root, &checked_lookup("f")).await.unwrap();
+        let gone = router.lookup(&root, &checked_lookup("d")).await.unwrap();
+        std::fs::remove_dir(data.path().join("d")).unwrap();
+        // (requests, errors, bytes read, bytes written) of /data.
+        let counted = || {
+            let of = &router.export_metrics()[0];
+            (of.requests, of.errors, of.bytes_read, of.bytes_written)
+        };
+        // Refused: a stranger may not write a file of mode 0644.
+        let stranger = || Gate {
+            kind: Requires::RegularFile,
+            read_only: false,
+            who: Identity::new(4242, 4242, []),
+            want: Want::Io(crate::fsal::access::WRITE),
+        };
+        let before = counted();
+        let delta = |(r, e, br, bw): (u64, u64, u64, u64)| {
+            (r - before.0, e - before.1, br - before.2, bw - before.3)
+        };
+
+        let read = router.read_checked(&file, any_file(), ReadRange::clamped(0, 4), Vec::new());
+        assert!(read.await.unwrap().is_ok());
+        assert_eq!(delta(counted()), (1, 0, 4, 0));
+        let at = WriteAt::new(0, b"CO").unwrap();
+        assert!(
+            router
+                .write_checked(&file, any_file(), at)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        assert_eq!(delta(counted()), (2, 0, 4, 2));
+        let at = WriteAt::new(0, b"CO").unwrap();
+        let refused = router.write_checked(&file, stranger(), at).await;
+        assert!(matches!(refused, Err(Stopped::Refused(_))));
+        assert_eq!(delta(counted()), (3, 0, 4, 2));
+        let read = router.read_checked(&gone, any_file(), ReadRange::clamped(0, 4), Vec::new());
+        assert!(matches!(read.await, Err(Stopped::Failed(_))));
+        assert_eq!(delta(counted()), (4, 1, 4, 2));
+
+        assert!(
+            router
+                .commit_checked(&file, any_file(), 0, 0)
+                .await
+                .unwrap()
+                .done
+                .is_ok()
+        );
+        assert_eq!(delta(counted()), (5, 1, 4, 2));
+        let refused = router.commit_checked(&file, stranger(), 0, 0).await;
+        assert!(matches!(refused, Err(Stopped::Refused(_))));
+        assert_eq!(delta(counted()), (6, 1, 4, 2));
+        let failed = router.commit_checked(&gone, any_file(), 0, 0).await;
+        assert!(matches!(failed, Err(Stopped::Failed(_))));
+        assert_eq!(delta(counted()), (7, 2, 4, 2));
     }
 
     #[test]

@@ -1733,6 +1733,40 @@ mod tests {
                 t.worked(fs.commit(file, 0, 0).await)?,
                 t.failed(fs.commit(dir, 0, 0).await)?,
             ),
+            Op::ReadChecked => {
+                use crate::fsal::{any_file, unchecked};
+                let range = || ReadRange::clamped(0, 100);
+                (
+                    nothing,
+                    t.worked(unchecked(
+                        fs.read_checked(file, any_file(), range(), Vec::new()).await,
+                    ))?,
+                    t.failed(unchecked(
+                        fs.read_checked(dir, any_file(), range(), Vec::new()).await,
+                    ))?,
+                )
+            }
+            Op::WriteChecked => {
+                use crate::fsal::{any_file, unchecked};
+                let at = || WriteAt::new(0, b"written").unwrap();
+                (
+                    nothing,
+                    t.worked(unchecked(fs.write_checked(file, any_file(), at()).await))?,
+                    t.failed(unchecked(fs.write_checked(dir, any_file(), at()).await))?,
+                )
+            }
+            Op::CommitChecked => {
+                use crate::fsal::any_file;
+                let commit = |handle| fs.commit_checked(handle, any_file(), 0, 0);
+                let done = |answer: std::result::Result<crate::fsal::Checked<_>, _>| {
+                    crate::fsal::unchecked(answer.map(|checked| checked.done))
+                };
+                (
+                    nothing,
+                    t.worked(done(commit(file).await))?,
+                    t.failed(done(commit(dir).await))?,
+                )
+            }
             Op::Mknod => {
                 let worked = t.worked(
                     fs.mknod(
@@ -1796,7 +1830,7 @@ mod tests {
             }
         }
 
-        assert_eq!(cases, 18);
+        assert_eq!(cases, 21);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -1829,7 +1863,10 @@ mod tests {
             | Op::Setattr
             | Op::Readlink
             | Op::Commit
-            | Op::FsStats => return Ok(None),
+            | Op::FsStats
+            | Op::ReadChecked
+            | Op::WriteChecked
+            | Op::CommitChecked => return Ok(None),
             Op::Create => {
                 let told = t.worked(
                     fs.create(

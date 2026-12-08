@@ -48,9 +48,9 @@ use std::sync::OnceLock;
 
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
-    Caller, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes, FileHandle,
-    FileType, Filesystem, FsStats, Listing, NfsBackend, ReadRange, SetAttributes, SquashPolicy,
-    Verifier, WriteAt, Written,
+    Caller, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes,
+    FileHandle, FileType, Filesystem, FsStats, Gate, Listing, NfsBackend, ReadRange, SetAttributes,
+    SquashPolicy, Stopped, Verifier, WriteAt, Written,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -92,13 +92,19 @@ impl<'a> Watched<'a> {
     /// is a handle the client sent; the first such failure of the request
     /// is the one kept.
     fn note<T>(&self, done: Result<T>, handles: &[&FileHandle]) -> Result<T> {
-        if let Err(error) = &done
+        self.notice(done.as_ref().err(), handles);
+        done
+    }
+
+    /// [`note`](Self::note), of the failure `failed` of a call, if it
+    /// failed.
+    fn notice(&self, failed: Option<&anyhow::Error>, handles: &[&FileHandle]) {
+        if let Some(error) = failed
             && let Some(status) = super::error::handle_status(error)
             && handles.iter().any(|handle| self.sent(handle))
         {
             let _first = self.met.set(status);
         }
-        done
     }
 
     /// `reply`, a whole RPC reply as a handler made it, with its status
@@ -303,6 +309,61 @@ impl Filesystem for Watched<'_> {
 
     async fn fs_stats(&self, handle: &FileHandle) -> Result<FsStats> {
         self.note(self.backend.fs_stats(handle).await, &[handle])
+    }
+
+    async fn read_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        range: ReadRange,
+        into: Vec<u8>,
+    ) -> Result<Result<(Vec<u8>, FileAttributes)>, Stopped> {
+        let answer = self.backend.read_checked(handle, gate, range, into).await;
+        self.checked(answer, handle, |done| done.as_ref().err())
+    }
+
+    async fn write_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        at: WriteAt,
+    ) -> Result<Result<Written>, Stopped> {
+        let answer = self.backend.write_checked(handle, gate, at).await;
+        self.checked(answer, handle, |done| done.as_ref().err())
+    }
+
+    async fn commit_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        offset: u64,
+        count: u32,
+    ) -> Result<Checked<(Durable<Verifier>, Option<FileAttributes>)>, Stopped> {
+        let answer = self
+            .backend
+            .commit_checked(handle, gate, offset, count)
+            .await;
+        self.checked(answer, handle, |checked| checked.done.as_ref().err())
+    }
+}
+
+impl Watched<'_> {
+    /// `answer`, a checked call on `handle`, noting the failure of the
+    /// object's open ([`Stopped::Failed`]) and that of the operation (the
+    /// error `failed` finds in the answer) as [`note`](Self::note) notes a
+    /// call's; a refusal of the gate is no handle that reaches nothing.
+    fn checked<A>(
+        &self,
+        answer: std::result::Result<A, Stopped>,
+        handle: &FileHandle,
+        failed: impl FnOnce(&A) -> Option<&anyhow::Error>,
+    ) -> std::result::Result<A, Stopped> {
+        match &answer {
+            Err(Stopped::Failed(error)) => self.notice(Some(error), &[handle]),
+            Err(Stopped::Refused(_)) => {}
+            Ok(answered) => self.notice(failed(answered), &[handle]),
+        }
+        answer
     }
 }
 
@@ -532,9 +593,11 @@ mod tests {
         let (procedure, wire, object) = match op {
             Op::Lookup => (3, w().fh(dir).name("entry"), "dir"),
             Op::Getattr => (1, w().fh(file), "file"),
-            Op::Read => (6, w().fh(file).long(0).word(100), "file"),
+            Op::Read | Op::ReadChecked => (6, w().fh(file).long(0).word(100), "file"),
             Op::Readdir => (16, w().fh(dir).long(0).long(0).word(4096), "dir"),
-            Op::Write => (7, w().fh(file).long(0).word(4).word(2).name("data"), "file"),
+            Op::Write | Op::WriteChecked => {
+                (7, w().fh(file).long(0).word(4).word(2).name("data"), "file")
+            }
             Op::Setattr => (
                 2,
                 w().fh(file).sattr(Some(0o600), Some(0), Some(1)).word(0),
@@ -557,7 +620,7 @@ mod tests {
             ),
             Op::Readlink => (5, w().fh(link), "link"),
             Op::Link => (15, w().fh(file).fh(dir).name("second"), "file"),
-            Op::Commit => (21, w().fh(file).long(0).word(0), "file"),
+            Op::Commit | Op::CommitChecked => (21, w().fh(file).long(0).word(0), "file"),
             Op::Mknod => (
                 11,
                 w().fh(dir).name("new").word(7).sattr(None, None, None),
@@ -584,7 +647,10 @@ mod tests {
     /// is gone; NFS3ERR_STALE for every operation failing with the OS's
     /// own ESTALE; and every request whose object is removed between the
     /// handler's gate and the operation itself, by a real removal, is
-    /// NFS3ERR_STALE.
+    /// NFS3ERR_STALE. A request whose operation judges its gate on the
+    /// object it holds (READ, WRITE, COMMIT: `Filesystem::read_checked`
+    /// and the others) has no moment between them: its object, removed
+    /// once held, is still acted on (`nfs::answer_order`).
     #[tokio::test]
     async fn a_gone_object_is_stale_whatever_call_meets_it() {
         use crate::fsal::Unusable;
@@ -621,9 +687,20 @@ mod tests {
                 failures.push(format!("{op:?} failing ESTALE: status {status}"));
             }
 
-            // GETATTR is the gate itself, and FSSTAT has none before
-            // its operation: neither leaves a moment to remove in.
-            if matches!(op, Op::Getattr | Op::FsStats) {
+            // GETATTR is the gate itself, FSSTAT has none before its
+            // operation, and the checked calls judge theirs on the object
+            // they hold: none leaves a moment to remove in.
+            if matches!(
+                op,
+                Op::Getattr
+                    | Op::FsStats
+                    | Op::Read
+                    | Op::ReadChecked
+                    | Op::Write
+                    | Op::WriteChecked
+                    | Op::Commit
+                    | Op::CommitChecked
+            ) {
                 continue;
             }
             let s = Stage::new().await;
@@ -641,7 +718,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(cases, 18);
+        assert_eq!(cases, 21);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
