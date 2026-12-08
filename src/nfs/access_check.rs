@@ -149,7 +149,7 @@ pub fn gate(
 /// or the permission ([`refused_status`]).
 pub fn stopped_status(stopped: &Stopped) -> nfsstat3 {
     match stopped {
-        Stopped::Refused(refused) => refused_status(*refused),
+        Stopped::Refused { refused, .. } => refused_status(*refused),
         Stopped::Failed(error) => classify_handle_error(error),
     }
 }
@@ -438,7 +438,7 @@ pub async fn check_sticky(
 /// Whether [`sticky_rule`] has to see the entry: in a sticky directory,
 /// for a caller who is neither the superuser nor the directory's owner.
 pub fn sticky_needs_entry(dir_attrs: &FileAttributes, who: &Identity) -> bool {
-    dir_attrs.mode & 0o1000 != 0 && !who.is_superuser() && dir_attrs.uid != who.uid
+    crate::fsal::access::sticky_asks_owner(&Subject::from(dir_attrs), who)
 }
 
 /// [`check_sticky`]'s rule, given the entry's attributes: `None` for one
@@ -449,10 +449,9 @@ pub fn sticky_rule(
     who: &Identity,
 ) -> Result<(), nfsstat3> {
     match entry {
-        Some(attrs) if sticky_needs_entry(dir_attrs, who) && attrs.uid != who.uid => {
-            Err(nfsstat3::NFS3ERR_PERM)
-        }
-        _ => Ok(()),
+        Some(attrs) => crate::fsal::access::may_unname(&Subject::from(dir_attrs), attrs.uid, who)
+            .map_err(refused_status),
+        None => Ok(()),
     }
 }
 

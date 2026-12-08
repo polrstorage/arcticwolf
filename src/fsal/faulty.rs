@@ -18,7 +18,7 @@ use super::name::{EntryName, LookupName};
 use super::{
     Caller, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes,
     FileHandle, FileType, Filesystem, FsStats, Gate, Listing, ReadRange, SetAttributes,
-    SquashPolicy, Stopped, Subject, Verifier, WriteAt, Written,
+    SquashPolicy, Stopped, Verifier, WriteAt, Written,
 };
 
 /// One operation of [`Filesystem`].
@@ -324,23 +324,21 @@ impl<B> FaultyBackend<B> {
 
 impl<B: Filesystem> FaultyBackend<B> {
     /// A checked call (`Filesystem::read_checked` and the others) begins:
-    /// `checked`, the checked form of the operation `twin`. It waits while
-    /// the test holds either, then fails as told: a failure told to
-    /// `checked` is a failure to have the object ([`Stopped::Failed`]),
-    /// with nothing judged or done; one told to `twin` is the operation's,
+    /// `checked`, the checked form of the operation `twin`. `true`: a
+    /// failure is told to `twin`, the operation, and the call is to be
+    /// answered by parts (`super::by_parts`, the trait's default body),
+    /// through this backend's own unchecked calls, where the operation
+    /// fails as told (and waits, if the test holds it), after the gate:
     /// so that a handler test of an operation that fails holds whichever
-    /// call the handler makes. Then the gate is judged on what GETATTR of
-    /// the backend reads (two calls, where the backend makes one: a test's
-    /// failure is not one the backend can be made to give), and `Some`
-    /// is the attributes judged and the failure. `None`: nothing to fail,
-    /// and the call goes to the backend.
-    async fn enter_checked(
-        &self,
-        checked: Op,
-        twin: Op,
-        handle: &FileHandle,
-        gate: &Gate,
-    ) -> std::result::Result<Option<(FileAttributes, anyhow::Error)>, Stopped> {
+    /// call the handler makes. Otherwise it waits while the test holds
+    /// either, then fails if `checked` is told to, as a failure to have the
+    /// object ([`Stopped::Failed`], nothing judged or done); `false`, and
+    /// the call goes to the backend's own checked call: a request a test
+    /// holds is served as the backend serves it, in its one trip.
+    async fn enter_checked(&self, checked: Op, twin: Op) -> std::result::Result<bool, Stopped> {
+        if self.check(twin).is_err() {
+            return Ok(true);
+        }
         for op in [checked, twin] {
             let held = self.held.lock().unwrap().get(&op).cloned();
             if let Some(held) = held {
@@ -348,13 +346,7 @@ impl<B: Filesystem> FaultyBackend<B> {
             }
         }
         self.check(checked).map_err(Stopped::Failed)?;
-        let Err(failure) = self.check(twin) else {
-            return Ok(None);
-        };
-        let attrs = self.inner.getattr(handle).await.map_err(Stopped::Failed)?;
-        gate.judge(&Subject::from(&attrs))
-            .map_err(Stopped::Refused)?;
-        Ok(Some((attrs, failure)))
+        Ok(false)
     }
 }
 
@@ -542,9 +534,8 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         range: ReadRange,
         into: Vec<u8>,
     ) -> std::result::Result<Result<(Vec<u8>, FileAttributes)>, Stopped> {
-        let entered = self.enter_checked(Op::ReadChecked, Op::Read, handle, &gate);
-        if let Some((_, failure)) = entered.await? {
-            return Ok(Err(failure));
+        if self.enter_checked(Op::ReadChecked, Op::Read).await? {
+            return super::by_parts::read(self, handle, gate, range, into).await;
         }
         let answer = self.inner.read_checked(handle, gate, range, into).await;
         self.done(Op::Read);
@@ -557,9 +548,8 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         gate: Gate,
         at: WriteAt,
     ) -> std::result::Result<Result<Written>, Stopped> {
-        let entered = self.enter_checked(Op::WriteChecked, Op::Write, handle, &gate);
-        if let Some((_, failure)) = entered.await? {
-            return Ok(Err(failure));
+        if self.enter_checked(Op::WriteChecked, Op::Write).await? {
+            return super::by_parts::write(self, handle, gate, at).await;
         }
         let answer = self.inner.write_checked(handle, gate, at).await;
         self.done(Op::Write);
@@ -573,12 +563,8 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         offset: u64,
         count: u32,
     ) -> std::result::Result<Checked<(Durable<Verifier>, Option<FileAttributes>)>, Stopped> {
-        let entered = self.enter_checked(Op::CommitChecked, Op::Commit, handle, &gate);
-        if let Some((attrs, failure)) = entered.await? {
-            return Ok(Checked {
-                attrs,
-                done: Err(failure),
-            });
+        if self.enter_checked(Op::CommitChecked, Op::Commit).await? {
+            return super::by_parts::commit(self, handle, gate, offset, count).await;
         }
         let answer = self.inner.commit_checked(handle, gate, offset, count).await;
         self.done(Op::Commit);
@@ -592,12 +578,8 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         name: &LookupName,
     ) -> std::result::Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped>
     {
-        let entered = self.enter_checked(Op::LookupChecked, Op::Lookup, dir_handle, &gate);
-        if let Some((attrs, failure)) = entered.await? {
-            return Ok(Checked {
-                attrs,
-                done: Err(failure),
-            });
+        if self.enter_checked(Op::LookupChecked, Op::Lookup).await? {
+            return super::by_parts::lookup(self, dir_handle, gate, name).await;
         }
         let answer = self.inner.lookup_checked(dir_handle, gate, name).await;
         self.done(Op::Lookup);

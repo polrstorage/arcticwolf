@@ -1140,7 +1140,7 @@ impl Filesystem for MultiExportFilesystem {
             Ok(Err(_)) | Err(Stopped::Failed(_)) => {
                 metrics.errors.fetch_add(1, Relaxed);
             }
-            Err(Stopped::Refused(_)) => {}
+            Err(Stopped::Refused { .. }) => {}
         }
         answer
     }
@@ -1162,7 +1162,7 @@ impl Filesystem for MultiExportFilesystem {
             Ok(Err(_)) | Err(Stopped::Failed(_)) => {
                 metrics.errors.fetch_add(1, Relaxed);
             }
-            Err(Stopped::Refused(_)) => {}
+            Err(Stopped::Refused { .. }) => {}
         }
         answer
     }
@@ -1369,7 +1369,7 @@ mod tests {
         assert_eq!(delta(counted()), (2, 0, 4, 2));
         let at = WriteAt::new(0, b"CO").unwrap();
         let refused = router.write_checked(&file, stranger(), at).await;
-        assert!(matches!(refused, Err(Stopped::Refused(_))));
+        assert!(matches!(refused, Err(Stopped::Refused { .. })));
         assert_eq!(delta(counted()), (3, 0, 4, 2));
         let read = router.read_checked(&gone, any_file(), ReadRange::clamped(0, 4), Vec::new());
         assert!(matches!(read.await, Err(Stopped::Failed(_))));
@@ -1385,7 +1385,7 @@ mod tests {
         );
         assert_eq!(delta(counted()), (5, 1, 4, 2));
         let refused = router.commit_checked(&file, stranger(), 0, 0).await;
-        assert!(matches!(refused, Err(Stopped::Refused(_))));
+        assert!(matches!(refused, Err(Stopped::Refused { .. })));
         assert_eq!(delta(counted()), (6, 1, 4, 2));
         let failed = router.commit_checked(&gone, any_file(), 0, 0).await;
         assert!(matches!(failed, Err(Stopped::Failed(_))));
@@ -1404,7 +1404,7 @@ mod tests {
         let refused = router
             .lookup_checked(&file, directory(), &checked_lookup("x"))
             .await;
-        assert!(matches!(refused, Err(Stopped::Refused(_))));
+        assert!(matches!(refused, Err(Stopped::Refused { .. })));
         assert_eq!(delta(counted()), (10, 3, 4, 2));
         let failed = router
             .lookup_checked(&gone, directory(), &checked_lookup("x"))
