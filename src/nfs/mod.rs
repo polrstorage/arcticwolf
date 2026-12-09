@@ -15,6 +15,7 @@ mod fsstat;
 mod getattr;
 mod link;
 mod lookup;
+mod making;
 mod mkdir;
 mod mknod;
 mod null;
@@ -88,6 +89,8 @@ mod handle_object_types;
 mod handle_promises;
 #[cfg(test)]
 mod made_as;
+#[cfg(test)]
+mod making_wire;
 #[cfg(test)]
 mod permission_requests;
 #[cfg(test)]

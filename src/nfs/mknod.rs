@@ -18,18 +18,25 @@
 
 use anyhow::Result;
 use bytes::BytesMut;
-use tracing::{debug, warn};
+use tracing::debug;
 
-use crate::fsal::{FileType, NfsBackend, Requires};
+use crate::fsal::{FileType, NfsBackend, Requires, Want};
 use crate::protocol::v3::nfs::{NfsMessage, devicedata3, mknoddata3, nfsstat3, sattr3};
-use crate::protocol::v3::rpc::RpcMessage;
+use crate::protocol::v3::reply::{MadeReply, WccData, to_rpc_reply};
 use crate::rpc::auth::Credentials;
 
 use super::access_check::ReadOnly;
+use super::making::{RestRefused, made_reply};
 
 /// Handle NFS MKNOD procedure (11)
 ///
-/// Creates a special file (device, FIFO, socket).
+/// Creates a special file (device, FIFO, socket), in one call of the
+/// backend (`Filesystem::mknod_checked`): the directory held, the gate
+/// judged on it and again in its section, the node made as the caller
+/// with the mode it was sent, the rest of what was sent set on it, and the
+/// directory's attributes around the change. Once the making was
+/// attempted the reply carries the directory before and after, a failure
+/// included, as nfsd sends them (`nfsd_create`, fs/nfsd/vfs.c).
 ///
 /// # Arguments
 /// * `xid` - RPC transaction ID
@@ -56,7 +63,7 @@ pub async fn handle_mknod(
         Ok(node) => node,
         Err(status) => {
             debug!("MKNOD refused the type: {:?}", status);
-            return create_mknod_response(xid, status, None, None, None);
+            return to_rpc_reply(xid, &MadeReply::failed(status, WccData::none()));
         }
     };
 
@@ -66,7 +73,7 @@ pub async fn handle_mknod(
         Ok(sent) => sent,
         Err(status) => {
             debug!("MKNOD refused a value: {:?}", status);
-            return create_mknod_response(xid, status, None, None, None);
+            return to_rpc_reply(xid, &MadeReply::failed(status, WccData::none()));
         }
     };
 
@@ -82,36 +89,21 @@ pub async fn handle_mknod(
         Ok(name) => name,
         Err(status) => {
             debug!("MKNOD refused the name: {:?}", status);
-            return create_mknod_response(xid, status, None, None, None);
+            return to_rpc_reply(xid, &MadeReply::failed(status, WccData::none()));
         }
     };
 
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
-    // order. The attributes double as the pre-op view for wcc_data.
-    let dir_before = match super::access_check::require(
+    // order.
+    let gate = super::access_check::gate(
         filesystem,
         &args.where_dir.0,
         cred,
         Requires::Directory,
         ReadOnly::Refuses,
-        super::perm::WRITE | super::perm::EXEC,
-    )
-    .await
-    {
-        Ok(attrs) => attrs,
-        Err(status) => {
-            debug!("MKNOD denied: {:?}", status);
-            return create_mknod_response(xid, status, None, None, None);
-        }
-    };
-
-    // The mode is the one the caller sent, or 0 (`mode_for_new` says
-    // why).
-    let mode =
-        super::access_check::mode_for_new(filesystem, &args.where_dir.0, &dir_before, cred, &sent);
-
-    let name = &checked;
+        Want::Bits(super::perm::MODIFY_ENTRIES),
+    );
 
     // Who may make a device node is the kernel's to decide, as it is for
     // nfsd: the backend makes the node as the caller, and `vfs_mknod`
@@ -129,72 +121,18 @@ pub async fn handle_mknod(
     // a check here answering NFS3ERR_PERM for `FileType::CharDevice` with
     // `rdev == (0, 0)` from a caller `identity_for` does not make the
     // superuser.
-    let made_as = super::access_check::caller_for_new(filesystem, &args.where_dir.0, cred);
-    match filesystem
-        .mknod(&args.where_dir.0, name, file_type, mode, rdev, &made_as)
-        .await
-    {
-        Ok(made) => {
-            debug!("MKNOD OK: created {:?}", name);
-
-            // The rest of what it was sent, as nfsd sets it
-            // (`access_check::set_on_new`): a size is refused, as on any
-            // object that is no regular file, and the node stays.
-            // The reply is made from the last change's answer.
-            let handle = match super::access_check::set_on_new(filesystem, made, sent, cred).await {
-                Ok(set) => set,
-                Err(refused) => {
-                    let status = refused.status();
-                    debug!(
-                        "MKNOD: the new node's attributes were refused: {:?}",
-                        status
-                    );
-                    // The node is made: the directory is sent as it is now,
-                    // as nfsd's reply carries it (`fh_fill_post_attrs` after
-                    // `vfs_mknod`, `nfsd_create`), whatever `set_on_new` met.
-                    let dir_after = filesystem
-                        .getattr(&args.where_dir.0)
-                        .await
-                        .ok()
-                        .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-                    return create_mknod_response(xid, status, None, None, dir_after);
-                }
-            };
-
-            // Get attributes of the created special file
-            let obj_attr = match filesystem.getattr(&handle).await {
-                Ok(attr) => Some(NfsMessage::fsal_to_fattr3(&attr)),
-                Err(e) => {
-                    warn!("Failed to get attributes after mknod: {}", e);
-                    None
-                }
-            };
-
-            // Get directory attributes after operation
-            let dir_after = match filesystem.getattr(&args.where_dir.0).await {
-                Ok(attr) => Some(NfsMessage::fsal_to_fattr3(&attr)),
-                Err(e) => {
-                    warn!("Failed to get dir attributes after mknod: {}", e);
-                    None
-                }
-            };
-
-            create_mknod_response(
-                xid,
-                super::durable_ok(&handle),
-                Some((*handle).clone()),
-                obj_attr,
-                dir_after,
-            )
-        }
-        Err(e) => {
-            warn!("MKNOD failed: {}", e);
-            let status =
-                super::error::creating_error_status(&e).unwrap_or_else(|| map_error_to_status(&e));
-            let dir_attr = Some(NfsMessage::fsal_to_fattr3(&dir_before));
-            create_mknod_response(xid, status, None, None, dir_attr)
-        }
-    }
+    //
+    // The rest of what it was sent, as nfsd sets it: a size is refused,
+    // as on any object that is no regular file, and the node stays.
+    let answer = filesystem
+        .mknod_checked(&args.where_dir.0, gate, &checked, (file_type, rdev), sent)
+        .await;
+    let failed = |e: &anyhow::Error| {
+        super::error::creating_error_status(e).unwrap_or_else(|| map_error_to_status(e))
+    };
+    let reply = made_reply(answer, failed, RestRefused::Fails, tracing::Level::WARN);
+    debug!("MKNOD of {}: {:?}", args.name, reply.status);
+    to_rpc_reply(xid, &reply)
 }
 
 /// The largest major and minor device numbers Linux holds: a `dev_t` of
@@ -234,89 +172,6 @@ fn node_type(what: &mknoddata3) -> Result<(FileType, (u32, u32), &sattr3), nfsst
             Err(nfsstat3::NFS3ERR_BADTYPE)
         }
     }
-}
-
-/// Create MKNOD3res response
-///
-/// MKNOD3res structure (RFC 1813):
-/// ```text
-/// union MKNOD3res switch (nfsstat3 status) {
-///     case NFS3_OK:
-///         struct {
-///             post_op_fh3   obj;
-///             post_op_attr  obj_attributes;
-///             wcc_data      dir_wcc;
-///         } resok;
-///     default:
-///         struct {
-///             wcc_data      dir_wcc;
-///         } resfail;
-/// };
-/// ```
-fn create_mknod_response(
-    xid: u32,
-    status: nfsstat3,
-    obj_handle: Option<Vec<u8>>,
-    obj_attr: Option<crate::protocol::v3::nfs::fattr3>,
-    dir_attr: Option<crate::protocol::v3::nfs::fattr3>,
-) -> Result<BytesMut> {
-    use xdr_codec::Pack;
-
-    let mut buf = Vec::new();
-
-    // 1. nfsstat3 status
-    (status as i32).pack(&mut buf)?;
-
-    if status == nfsstat3::NFS3_OK {
-        // Success case: obj + obj_attributes + dir_wcc
-
-        // post_op_fh3 obj (new special file handle)
-        match obj_handle {
-            Some(handle) => {
-                true.pack(&mut buf)?;
-                // Pack handle as fhandle3 (opaque)
-                (handle.len() as u32).pack(&mut buf)?;
-                buf.extend_from_slice(&handle);
-                // Add padding to 4-byte boundary
-                let padding = (4 - (handle.len() % 4)) % 4;
-                buf.extend_from_slice(&vec![0u8; padding]);
-            }
-            None => {
-                false.pack(&mut buf)?;
-            }
-        }
-
-        // post_op_attr obj_attributes
-        match &obj_attr {
-            Some(attr) => {
-                true.pack(&mut buf)?;
-                attr.pack(&mut buf)?;
-            }
-            None => {
-                false.pack(&mut buf)?;
-            }
-        }
-    }
-
-    // dir_wcc (for both success and failure)
-    // wcc_data: pre_op_attr + post_op_attr
-
-    // pre_op_attr (we don't track this, so set to false)
-    false.pack(&mut buf)?;
-
-    // post_op_attr (directory attributes)
-    match &dir_attr {
-        Some(attr) => {
-            true.pack(&mut buf)?;
-            attr.pack(&mut buf)?;
-        }
-        None => {
-            false.pack(&mut buf)?;
-        }
-    }
-
-    let res_data = BytesMut::from(&buf[..]);
-    RpcMessage::create_success_reply_with_data(xid, res_data)
 }
 
 /// Map filesystem errors to NFS status codes
@@ -495,8 +350,10 @@ mod tests {
     }
 
     /// When the node is made and the rest of its attributes then refused,
-    /// the reply carries the directory as it is now, as nfsd's does, not
-    /// as it was before the node was made.
+    /// the reply carries the directory before the node was made and as it
+    /// is after, both from the directory's section, as nfsd's does
+    /// (`nfsd_create`, fs/nfsd/vfs.c: `fh_fill_pre_attrs`, the making,
+    /// `fh_fill_post_attrs`): the attributes after are not those before.
     #[tokio::test]
     async fn a_refusal_after_the_node_is_made_sends_the_directory_as_it_is() {
         use crate::protocol::v3::nfs::fattr3;
@@ -525,7 +382,18 @@ mod tests {
         .unwrap();
         assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_INVAL as i32);
         let mut body = std::io::Cursor::new(&reply[28..]);
-        assert_eq!(u32::unpack(&mut body).unwrap().0, 0, "no attributes before");
+        assert_eq!(
+            u32::unpack(&mut body).unwrap().0,
+            1,
+            "the attributes before"
+        );
+        let _size = u64::unpack(&mut body).unwrap().0;
+        let before_mtime = u32::unpack(&mut body).unwrap().0;
+        let _rest = (
+            u32::unpack(&mut body).unwrap(),
+            u64::unpack(&mut body).unwrap(),
+        );
+        assert_eq!(before_mtime, 1000, "before: the directory before the node");
         assert_eq!(u32::unpack(&mut body).unwrap().0, 1, "the attributes after");
         let after = fattr3::unpack(&mut body).unwrap().0;
         let now = std::fs::metadata(root.path()).unwrap();

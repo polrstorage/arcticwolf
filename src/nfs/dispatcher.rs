@@ -287,7 +287,8 @@ mod tests {
     }
 
     /// CREATE, MKDIR and MKNOD sent with no mode make their object with
-    /// mode 0, as nfsd does (`access_check::mode_for_new`).
+    /// mode 0, as nfsd does (`nfsd3_create_file`, `nfsd_create_locked`:
+    /// the backend's checked calls make it with `sent.mode.unwrap_or(0)`).
     #[tokio::test]
     async fn an_object_made_with_no_mode_sent_has_mode_0() {
         use crate::fsal::ExportRegistry;

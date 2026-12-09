@@ -3,7 +3,7 @@
 //! Every creating procedure (CREATE in its three modes, MKDIR, SYMLINK,
 //! MKNOD), through `crate::nfs::dispatch`, on real exports of each squash
 //! policy: the object is made as the caller the export's policy leaves
-//! (`access_check::caller_for_new`), so its owner is that caller's uid
+//! (`Caller::of` the gate's `who`), so its owner is that caller's uid
 //! and its group that caller's gid, or the directory's where the
 //! directory is set-gid; only the superuser's own choice of owner is set
 //! after. And a caller the directory does not let in is refused,
@@ -21,7 +21,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::config::{BackendConfig, ExportConfig, Handles, Squash};
-    use crate::fsal::faulty::{FaultyBackend, Op};
+    use crate::fsal::faulty::FaultyBackend;
     use crate::fsal::name::checked_lookup;
     use crate::fsal::{
         ExportRegistry, FileHandle, Filesystem, HandleKey, LocalFilesystem, MultiExportFilesystem,
@@ -242,10 +242,14 @@ mod tests {
 
     /// A caller the directory does not let in is refused by every
     /// creating procedure, NFS3ERR_ACCES, and nothing is made: by the
-    /// gate, which reads the directory's mode; and by the filesystem,
-    /// when the directory was closed after the gate had looked (here
-    /// right after the gate's GETATTR), which the gate cannot see and the
-    /// creating call, made as the caller, is refused for.
+    /// gate, which the backend judges on the directory it holds, as its
+    /// mode is when the request comes (a directory shut just before it
+    /// too). Shut between the backend's open and its section, the gate
+    /// judged again in the section refuses it
+    /// (`fsal::local::section_tests`,
+    /// `a_making_is_judged_again_in_the_directorys_section`); after
+    /// that, the creating call made as the caller would be refused by the
+    /// filesystem itself.
     #[tokio::test]
     async fn a_caller_the_directory_does_not_let_in_is_refused_and_nothing_is_made() {
         if !nix::unistd::geteuid().is_root() {
@@ -269,12 +273,9 @@ mod tests {
             assert_eq!(answered, acces, "{making:?}, by the gate");
 
             let (procedure, arguments) = making.request(&closing_h, "new", None);
-            let shut = closing.clone();
-            fs.after_next(Op::Getattr, move || {
-                std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
-            });
+            std::fs::set_permissions(&closing, std::fs::Permissions::from_mode(0o755)).unwrap();
             let answered = status(&fs, procedure, &arguments, &plain).await;
-            assert_eq!(answered, acces, "{making:?}, by the filesystem");
+            assert_eq!(answered, acces, "{making:?}, shut just before");
             assert_eq!(
                 made(&closing).2,
                 0o755,

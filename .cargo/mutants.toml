@@ -24,9 +24,6 @@ exclude_re = [
     # `^` gives the same value as `|`. Mutants inside a function end with
     # " in <function>"; the `$` keeps this entry to the constant.
     'src/nfs/perm\.rs:\d+:\d+: replace \| with \^$',
-    # The same two bits, WRITE | EXEC, asked of the directory by CREATE's
-    # second gate: `^` gives the same value as `|`.
-    'src/nfs/access_check\.rs:\d+:\d+: replace \| with \^ in may_make_in$',
     # The same two bits, WRITE | EXEC, that deleting an entry of a
     # directory takes, in what ACCESS grants: `^` gives the same value.
     'src/fsal/access\.rs:\d+:\d+: replace \| with \^ in granted$',

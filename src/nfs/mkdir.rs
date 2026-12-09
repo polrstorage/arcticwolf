@@ -4,18 +4,25 @@
 
 use anyhow::Result;
 use bytes::BytesMut;
-use tracing::{debug, warn};
+use tracing::debug;
 
-use crate::fsal::{NfsBackend, Requires, SetAttributes};
+use crate::fsal::{NfsBackend, Requires, SetAttributes, Want};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
-use crate::protocol::v3::rpc::RpcMessage;
+use crate::protocol::v3::reply::{MadeReply, WccData, to_rpc_reply};
 use crate::rpc::auth::Credentials;
 
 use super::access_check::ReadOnly;
+use super::making::{RestRefused, made_reply};
 
 /// Handle NFS MKDIR request
 ///
-/// Creates a new directory in the specified parent directory.
+/// Creates a new directory in the specified parent directory, in one call
+/// of the backend (`Filesystem::mkdir_checked`): the directory held, the
+/// gate judged on it and again in its section, the new directory made as
+/// the caller with the mode it was sent, the rest of what was sent set on
+/// it, and the parent's attributes around the change. Once the making was
+/// attempted the reply carries the parent before and after, a failure
+/// included, as nfsd sends them (`nfsd_create`, fs/nfsd/vfs.c).
 ///
 /// # Arguments
 /// * `xid` - Transaction ID from RPC call
@@ -41,7 +48,7 @@ pub async fn handle_mkdir(
         Ok(sent) => sent,
         Err(status) => {
             debug!("MKDIR refused a value: {:?}", status);
-            return create_mkdir_response(xid, status, None, None, None);
+            return to_rpc_reply(xid, &MadeReply::failed(status, WccData::none()));
         }
     };
 
@@ -56,207 +63,45 @@ pub async fn handle_mkdir(
         Ok(name) => name,
         Err(status) => {
             debug!("MKDIR refused the name: {:?}", status);
-            return create_mkdir_response(xid, status, None, None, None);
+            return to_rpc_reply(xid, &MadeReply::failed(status, WccData::none()));
         }
     };
 
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
     // order.
-    let dir_before = match super::access_check::require(
+    let gate = super::access_check::gate(
         filesystem,
         &args.where_dir.0,
         cred,
         Requires::Directory,
         ReadOnly::Refuses,
-        super::perm::WRITE | super::perm::EXEC,
-    )
-    .await
-    {
-        Ok(attrs) => attrs,
-        Err(status) => {
-            debug!("MKDIR denied: {:?}", status);
-            return create_mkdir_response(xid, status, None, None, None);
-        }
-    };
-
-    // The mode the caller sent, or 0 (`mode_for_new` says why).
-    let mode =
-        super::access_check::mode_for_new(filesystem, &args.where_dir.0, &dir_before, cred, &sent);
-
-    // Perform mkdir operation; the backend makes the directory as the caller.
-    let made_as = super::access_check::caller_for_new(filesystem, &args.where_dir.0, cred);
-    match filesystem
-        .mkdir(&args.where_dir.0, &name, mode, &made_as)
-        .await
-    {
-        Ok(made) => {
-            debug!("MKDIR OK: created directory {}", args.name);
-
-            // The rest of what it was sent, as nfsd sets it
-            // (`access_check::set_on_new`), but any size: nfsd drops it
-            // from MKDIR (`nfsd3_proc_mkdir`, fs/nfsd/nfs3proc.c).
-            // The reply is made from the last change's answer.
-            let sent = SetAttributes { size: None, ..sent };
-            let new_dir_handle =
-                match super::access_check::set_on_new(filesystem, made, sent, cred).await {
-                    Ok(set) => set,
-                    Err(refused) => {
-                        let status = refused.status();
-                        debug!(
-                            "MKDIR: the new directory's attributes were refused: {:?}",
-                            status
-                        );
-                        let dir_after = filesystem
-                            .getattr(&args.where_dir.0)
-                            .await
-                            .ok()
-                            .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-                        return create_mkdir_response(xid, status, None, None, dir_after);
-                    }
-                };
-
-            // Get new directory attributes
-            let new_dir_attr = match filesystem.getattr(&new_dir_handle).await {
-                Ok(attr) => NfsMessage::fsal_to_fattr3(&attr),
-                Err(e) => {
-                    warn!("Failed to get new directory attributes: {}", e);
-                    let status = super::durable_ok(&new_dir_handle);
-                    return create_mkdir_response(xid, status, None, None, None);
-                }
-            };
-
-            // Get parent directory attributes after operation
-            let dir_after = match filesystem.getattr(&args.where_dir.0).await {
-                Ok(attr) => Some(NfsMessage::fsal_to_fattr3(&attr)),
-                Err(e) => {
-                    warn!("Failed to get parent dir attributes after mkdir: {}", e);
-                    None
-                }
-            };
-
-            create_mkdir_response(
-                xid,
-                super::durable_ok(&new_dir_handle),
-                Some((*new_dir_handle).clone()),
-                Some(new_dir_attr),
-                dir_after,
-            )
-        }
-        Err(e) => {
-            warn!("MKDIR failed for {}: {}", args.name, e);
-
-            // Determine appropriate error code
-            let error_string = e.to_string();
-            let status = if error_string.contains("already exists")
-                || error_string.contains("File exists")
-            {
-                nfsstat3::NFS3ERR_EXIST
-            } else if error_string.contains("not found") || error_string.contains("No such") {
-                nfsstat3::NFS3ERR_NOENT
-            } else if error_string.contains("permission") || error_string.contains("Permission") {
-                nfsstat3::NFS3ERR_ACCES
-            } else {
-                // Try to get std::io::Error from anyhow::Error
-                if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
-                    match io_err.kind() {
-                        std::io::ErrorKind::AlreadyExists => nfsstat3::NFS3ERR_EXIST,
-                        std::io::ErrorKind::NotFound => nfsstat3::NFS3ERR_NOENT,
-                        std::io::ErrorKind::PermissionDenied => nfsstat3::NFS3ERR_ACCES,
-                        _ => nfsstat3::NFS3ERR_IO,
-                    }
-                } else {
-                    nfsstat3::NFS3ERR_IO
-                }
-            };
-            // What the filesystem answers the caller that makes an object
-            // (a name too long, no permission, no room, a quota) is
-            // answered by the error, whatever the message says.
-            let status = super::error::creating_error_status(&e).unwrap_or(status);
-
-            // Try to get current parent directory attributes for wcc_data
-            let dir_after = filesystem
-                .getattr(&args.where_dir.0)
-                .await
-                .ok()
-                .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-
-            create_mkdir_response(xid, status, None, None, dir_after)
-        }
-    }
+        Want::Bits(super::perm::MODIFY_ENTRIES),
+    );
+    // The rest of what it was sent, but any size: nfsd drops it from
+    // MKDIR (`nfsd3_proc_mkdir`, fs/nfsd/nfs3proc.c).
+    let sent = SetAttributes { size: None, ..sent };
+    let answer = filesystem
+        .mkdir_checked(&args.where_dir.0, gate, &name, sent)
+        .await;
+    let reply = made_reply(
+        answer,
+        mkdir_status,
+        RestRefused::Fails,
+        tracing::Level::WARN,
+    );
+    debug!("MKDIR of {}: {:?}", args.name, reply.status);
+    to_rpc_reply(xid, &reply)
 }
 
-/// Create MKDIR response
-fn create_mkdir_response(
-    xid: u32,
-    status: nfsstat3,
-    new_dir_handle: Option<Vec<u8>>,
-    new_dir_attr: Option<crate::protocol::v3::nfs::fattr3>,
-    parent_dir_attr: Option<crate::protocol::v3::nfs::fattr3>,
-) -> Result<BytesMut> {
-    use xdr_codec::Pack;
-
-    let mut buf = Vec::new();
-
-    // 1. nfsstat3 status
-    (status as i32).pack(&mut buf)?;
-
-    if status == nfsstat3::NFS3_OK {
-        // Success case: post_op_fh3 + post_op_attr + wcc_data
-
-        // 2. post_op_fh3 (new directory handle)
-        match new_dir_handle {
-            Some(handle) => {
-                true.pack(&mut buf)?; // handle follows
-                (handle.len() as u32).pack(&mut buf)?;
-                buf.extend_from_slice(&handle);
-                // Add padding
-                let padding = (4 - (handle.len() % 4)) % 4;
-                buf.extend_from_slice(&vec![0u8; padding]);
-            }
-            None => {
-                false.pack(&mut buf)?; // no handle
-            }
-        }
-
-        // 3. post_op_attr (new directory attributes)
-        match new_dir_attr {
-            Some(attr) => {
-                true.pack(&mut buf)?; // attributes follow
-                attr.pack(&mut buf)?;
-            }
-            None => {
-                false.pack(&mut buf)?; // no attributes
-            }
-        }
-    }
-
-    // 4. wcc_data (parent directory)
-    // wcc_data = pre_op_attr + post_op_attr
-
-    // 4.1 pre_op_attr (before the operation) - we don't track this, so send FALSE
-    false.pack(&mut buf)?;
-
-    // 4.2 post_op_attr (after the operation)
-    match parent_dir_attr {
-        Some(attr) => {
-            true.pack(&mut buf)?;
-            attr.pack(&mut buf)?;
-        }
-        None => {
-            false.pack(&mut buf)?;
-        }
-    }
-
-    let res_data = BytesMut::from(&buf[..]);
-
-    debug!(
-        "MKDIR response: status={:?}, response size: {} bytes",
-        status,
-        res_data.len()
-    );
-
-    RpcMessage::create_success_reply_with_data(xid, res_data)
+/// The status of a MKDIR whose making failed with `e`: what the
+/// filesystem answers the caller that makes an object, by the error
+/// ([`super::error::creating_error_status`]), and anything else by the
+/// kind of its OS error ([`super::error::backend_error_status`]: a name
+/// that is taken NFS3ERR_EXIST), as SYMLINK answers it. Never by the words
+/// of the error, which hold the name the client chose (issue #28).
+fn mkdir_status(e: &anyhow::Error) -> nfsstat3 {
+    super::error::creating_error_status(e).unwrap_or_else(|| super::error::backend_error_status(e))
 }
 
 #[cfg(test)]

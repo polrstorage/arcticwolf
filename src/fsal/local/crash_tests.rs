@@ -138,7 +138,7 @@ fn every(mode: Option<u32>, size: Option<u64>, seconds: i64) -> SetAttributes {
 enum Step {
     Create,
     /// CREATE sent attributes: the create, then a SETATTR of the rest, as
-    /// the CREATE handler does (`nfs::access_check::set_on_new`).
+    /// the CREATE handler did before its checked call (`CreateChecked` does it in one call).
     CreateWithAttributes,
     CreateExclusive,
     Write,

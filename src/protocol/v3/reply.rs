@@ -120,6 +120,60 @@ impl NfsReply for CreateFailure {
     }
 }
 
+/// What CREATE, MKDIR, SYMLINK and MKNOD answer (RFC 1813 §3.3.8 to
+/// §3.3.11: `CREATE3res`, `MKDIR3res`, `SYMLINK3res`, `MKNOD3res`, one
+/// shape): on success the new object's handle (`post_op_fh3`) and
+/// attributes (`post_op_attr`), then the directory's `wcc_data`; on
+/// failure the directory's `wcc_data` alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MadeReply {
+    pub status: nfsstat3,
+    /// The new object's handle, on success.
+    pub obj: Option<Vec<u8>>,
+    /// The new object's attributes, on success.
+    pub obj_attributes: Option<fattr3>,
+    pub dir_wcc: WccData,
+}
+
+impl MadeReply {
+    /// A failure of `status`, with the directory's `wcc_data`.
+    pub fn failed(status: nfsstat3, dir_wcc: WccData) -> Self {
+        MadeReply {
+            status,
+            obj: None,
+            obj_attributes: None,
+            dir_wcc,
+        }
+    }
+}
+
+impl NfsReply for MadeReply {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        (self.status as i32).pack(out)?;
+        if self.status == nfsstat3::NFS3_OK {
+            match &self.obj {
+                Some(handle) => {
+                    true.pack(out)?;
+                    xdr_codec::pack_opaque_flex(handle, None, out)?;
+                }
+                None => {
+                    false.pack(out)?;
+                }
+            }
+            match &self.obj_attributes {
+                Some(attr) => {
+                    true.pack(out)?;
+                    attr.pack(out)?;
+                }
+                None => {
+                    false.pack(out)?;
+                }
+            }
+        }
+        self.dir_wcc.encode(out)
+    }
+}
+
 /// `RMDIR3res` (RFC 1813 §3.3.13). Its success and failure arms carry the
 /// same data, so one struct covers both.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,6 +332,45 @@ mod tests {
         let mut expected = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         expected.extend_from_slice(&fattr3_bytes);
         assert_eq!(encoded(&reply), expected);
+    }
+
+    /// A creating procedure's success is the status, the handle (a marker,
+    /// its length, its bytes padded to four), the attributes (a marker and
+    /// the whole `fattr3`) and `dir_wcc`; its failure is the status and
+    /// `dir_wcc`, whatever else it holds.
+    #[test]
+    fn made_reply_is_the_handle_and_attributes_then_dir_wcc() {
+        let attributes = directory_attributes();
+        let mut fattr3_bytes = Vec::new();
+        attributes.pack(&mut fattr3_bytes).unwrap();
+        let reply = MadeReply {
+            status: nfsstat3::NFS3_OK,
+            obj: Some(vec![1, 2, 3, 4, 5]),
+            obj_attributes: Some(attributes.clone()),
+            dir_wcc: WccData::none(),
+        };
+        let mut expected = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 5, 1, 2, 3, 4, 5, 0, 0, 0];
+        expected.extend_from_slice(&[0, 0, 0, 1]);
+        expected.extend_from_slice(&fattr3_bytes);
+        expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(encoded(&reply), expected);
+        let bare = MadeReply {
+            status: nfsstat3::NFS3_OK,
+            obj: None,
+            obj_attributes: None,
+            dir_wcc: WccData::none(),
+        };
+        assert_eq!(encoded(&bare), [0u8; 20]);
+        let failed = MadeReply {
+            status: nfsstat3::NFS3ERR_EXIST,
+            ..reply
+        };
+        #[rustfmt::skip]
+        assert_eq!(encoded(&failed), [
+            0, 0, 0, 17, // NFS3ERR_EXIST
+            0, 0, 0, 0,  // before: absent
+            0, 0, 0, 0,  // after: absent
+        ]);
     }
 
     #[test]

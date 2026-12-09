@@ -6,17 +6,18 @@
 // - the per-export `read_only` flag: every handler that mutates the
 //   filesystem (write, create, setattr, mkdir, remove, rmdir, rename,
 //   symlink, link, mknod) passes [`ReadOnly::Refuses`] to the gate it
-//   goes through and is answered `NFS3ERR_ROFS` (CREATE asks it in
-//   [`may_make_in`], once it is to make a file: see there). COMMIT is
+//   goes through, or hands the backend's checked call in its [`gate`],
+//   and is answered `NFS3ERR_ROFS` (CREATE's backend asks it only of a
+//   name that is free: `Filesystem::create_checked`). COMMIT is
 //   intentionally not gated — see the dispatcher for the rationale;
 // - POSIX permissions for the caller: [`identity_for`] applies the export's
-//   squash policy to the RPC credential, and [`require`] / [`require_io`]
-//   judge a [`Gate`] of the resulting identity against the object's mode
+//   squash policy to the RPC credential, and [`require`] judges a
+//   [`Gate`] of the resulting identity against the object's mode
 //   bits (the rules are the FSAL's, `crate::fsal::access`) before the
 //   backend call, returning `NFS3ERR_ACCES`.
 //
 // A handle argument is for one kind of object, and every gate that looks
-// at one is told which: [`require`], [`require_io`] and [`attributes`] take
+// at one is told which: [`require`] and [`attributes`] take
 // a [`Requires`] and answer an object of another kind with its status
 // (`NFS3ERR_NOTDIR`, `NFS3ERR_ISDIR`, `NFS3ERR_INVAL`) before any
 // permission is looked at.
@@ -33,8 +34,8 @@
 use crate::fsal::Stopped;
 use crate::fsal::access::{Gate, Identity, Subject, Want};
 use crate::fsal::{
-    Caller, Durable, EntryName, ExportRegistry, FileAttributes, FileHandle, FileType, LookupName,
-    NfsBackend, Requires, SetAttributes,
+    EntryName, ExportRegistry, FileAttributes, FileHandle, FileType, LookupName, NfsBackend,
+    Requires,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 use crate::rpc::auth::Credentials;
@@ -185,8 +186,8 @@ async fn judged(
 ///
 /// On its own this is the gate for an argument no permission is asked on:
 /// LINK's `file`, and SETATTR's `object`, whose rules are
-/// [`perm::check_setattr`]. It is also how [`require`] and [`require_io`]
-/// begin, so the order is the same at every gate: a handle the backend
+/// [`perm::check_setattr`]. It is also how [`require`]
+/// begins, so the order is the same at every gate: a handle the backend
 /// cannot resolve maps through [`classify_handle_error`] (usually
 /// `NFS3ERR_STALE`); then an object of another kind gets the status of
 /// [`perm::of_kind`]; then a read-only export refuses what `read_only`
@@ -219,188 +220,6 @@ pub async fn require(
 ) -> Result<FileAttributes, nfsstat3> {
     let gate = gate(backend, handle, cred, kind, read_only, Want::Bits(want));
     judged(backend, handle, &gate).await
-}
-
-/// The second half of CREATE's gate: whether `cred` may make an entry in
-/// the directory `handle`, whose attributes the first half
-/// ([`require`] with search permission alone) fetched as `dir_attrs`. A
-/// read-only export is `NFS3ERR_ROFS`, then a caller without write and
-/// search permission `NFS3ERR_ACCES`: what [`require`] with
-/// [`ReadOnly::Refuses`] and both bits answers, from the attributes
-/// already in hand.
-///
-/// CREATE asks it in two halves because nfsd does: search permission on
-/// the directory first, and "create" permission only when the name is free
-/// (`nfsd3_create_file`, fs/nfsd/nfs3proc.c: `fh_verify` with
-/// `NFSD_MAY_EXEC`, then, for a negative dentry, with `NFSD_MAY_CREATE`,
-/// which is `NFSD_MAY_EXEC | NFSD_MAY_WRITE`, fs/nfsd/vfs.h).
-pub fn may_make_in(
-    backend: &dyn NfsBackend,
-    handle: &FileHandle,
-    dir_attrs: &FileAttributes,
-    cred: &Credentials,
-) -> Result<(), nfsstat3> {
-    let want = Want::Bits(perm::WRITE | perm::EXEC);
-    let directory = Requires::Directory;
-    let gate = gate(backend, handle, cred, directory, ReadOnly::Refuses, want);
-    gate.judge(&Subject::from(dir_attrs))
-        .map_err(refused_status)
-}
-
-/// [`require`] with the owner override ([`Want::Io`]): CREATE's of the
-/// file whose size it sets.
-pub async fn require_io(
-    backend: &dyn NfsBackend,
-    handle: &FileHandle,
-    cred: &Credentials,
-    kind: Requires,
-    read_only: ReadOnly,
-    want: u32,
-) -> Result<FileAttributes, nfsstat3> {
-    let gate = gate(backend, handle, cred, kind, read_only, Want::Io(want));
-    judged(backend, handle, &gate).await
-}
-
-/// Who an object the caller is about to create is made as: the caller, as
-/// the export of `dir_handle` leaves it ([`identity_for`]), with its
-/// supplementary groups.
-///
-/// CREATE, MKDIR, SYMLINK and MKNOD pass this to the backend, which makes
-/// the object as that caller (`crate::fsal::Caller`), the way nfsd makes
-/// it under the credentials `fh_verify` put on its thread
-/// (fs/nfsd/auth.c, `nfsd_setuser`). The object is then the caller's from
-/// the moment it exists, and what the filesystem decides for a new object
-/// it decides for the caller: the group of a set-gid directory, its
-/// set-gid bit for a directory made in it, quota. Nobody is given the
-/// object after.
-///
-/// The gates of this module are asked first, and answer what they
-/// answered before; the backend's call, made as the caller, is the
-/// second check, and the last word: nfsd's `nfsd_create_locked` does the
-/// same two (`nfsd_permission`, then `vfs_create` as the caller). Where
-/// only the filesystem refuses (an ACL on the directory; a mode changed
-/// since the gate looked), the handler answers by its error.
-pub fn caller_for_new(
-    backend: &dyn NfsBackend,
-    dir_handle: &FileHandle,
-    cred: &Credentials,
-) -> Caller {
-    Caller::of(&identity_for(backend, dir_handle, cred))
-}
-
-/// Mode for an object the caller is about to create (CREATE UNCHECKED and
-/// GUARDED, MKDIR, MKNOD), from the `sattr3` it sent: the mode it gave,
-/// or 0 when it gave none.
-///
-/// RFC 1813 lets the server choose when `set_mode3` is not set (it says
-/// nothing of a default). nfsd makes the object with 0 then
-/// (fs/nfsd/nfs3proc.c, `nfsd3_create_file`: "if (!(iap->ia_valid &
-/// ATTR_MODE)) iap->ia_mode = 0"; fs/nfsd/vfs.c, `nfsd_create_locked`,
-/// the same for MKDIR and MKNOD); so do we. (For NFSv4, RFC 8881 section
-/// 6.4.3 case 4 has an object made with no attributes at all deny all
-/// access; one made with other attributes but no mode takes its mode
-/// from the parent's inheritable ACEs, which NFSv3 has not.) A client
-/// that wants another mode sends it, or a SETATTR after.
-///
-/// The set-gid bit is dropped where Linux drops it for the caller
-/// (`crate::fsal::access::mode_for_new`): a group-executable set-gid mode
-/// in a set-gid directory `dir_attrs` describes, from a caller outside
-/// its group.
-pub fn mode_for_new(
-    backend: &dyn NfsBackend,
-    dir_handle: &FileHandle,
-    dir_attrs: &FileAttributes,
-    cred: &Credentials,
-    sent: &SetAttributes,
-) -> u32 {
-    let who = identity_for(backend, dir_handle, cred);
-    crate::fsal::access::mode_for_new(sent.mode.unwrap_or(0), &who, &Subject::from(dir_attrs))
-}
-
-/// Set on `new`, the object a creating procedure (CREATE UNCHECKED and
-/// GUARDED, MKDIR, SYMLINK, MKNOD) has just made for `cred`, what else of
-/// the `sattr3` it was `sent` is the caller's to set, the way nfsd does it
-/// (`nfsd_create_setattr` in fs/nfsd/vfs.c):
-///
-/// - not the mode, which the object was made with ("Mode has already
-///   been set by file creation");
-/// - a uid or gid only when the caller is the superuser, once the
-///   export's squash is applied ("Setting uid/gid works only for root");
-///   anyone else's new object is theirs, with the group it was made with
-///   ([`caller_for_new`]). This is the one change of owner a creating
-///   procedure makes;
-/// - the size and the times, as a SETATTR of the new object would set
-///   them: with the same rules (`perm::check_setattr`, no guard) and the
-///   same backend call. The caller owns what it just made, so the rules
-///   refuse nothing but a size on what is no regular file.
-///
-/// What each procedure drops before it asks is its own: MKDIR any size,
-/// CREATE a size of 0, which a new file has. When this fails the object
-/// stays and the status says why, as nfsd leaves it.
-///
-/// `made` is what the creating call answered, on stable storage; what
-/// this answers is what the procedure answers from: `made` itself when
-/// nothing is set, else the same answer made from the SETATTR's own sync,
-/// the last change's. So a reply never comes from a sync that came before
-/// the last change, and a failed SETATTR (its sync included) leaves no
-/// `Durable` to answer a success from but the one it hands back with a
-/// refusal made before anything was set ([`NotSet::Refused`]).
-pub async fn set_on_new(
-    backend: &dyn NfsBackend,
-    made: Durable<FileHandle>,
-    sent: SetAttributes,
-    cred: &Credentials,
-) -> Result<Durable<FileHandle>, NotSet> {
-    let new: &FileHandle = &made;
-    let who = identity_for(backend, new, cred);
-    let rest = crate::fsal::access::rest_on_new(&who, &sent);
-    if rest.is_empty() {
-        return Ok(made);
-    }
-    let attrs = match backend.getattr(new).await {
-        Ok(attrs) => attrs,
-        Err(e) => return Err(NotSet::Refused(classify_handle_error(&e), made)),
-    };
-    let rest = match perm::check_setattr(&attrs, &who, &rest, None) {
-        Ok(rest) => rest,
-        Err(status) => return Err(NotSet::Refused(status, made)),
-    };
-    match backend.setattr(new, &rest).await {
-        Ok(set) => Ok(made.after(set)),
-        Err(e) => {
-            let status = super::error::setattr_error_status(&e);
-            // Something set, or a sync that failed: nothing known on
-            // stable storage. Nothing set (refused, EPERM, EINVAL): the
-            // object is as made, and its answer stands.
-            let set_something = crate::fsal::applied(&e).is_some_and(|set| !set.is_empty());
-            if crate::fsal::not_synced(&e).is_some() || set_something {
-                Err(NotSet::Failed(status))
-            } else {
-                Err(NotSet::Refused(status, made))
-            }
-        }
-    }
-}
-
-/// Why [`set_on_new`] set nothing it was asked to, or not all of it.
-pub enum NotSet {
-    /// Refused with nothing set, with this status (by the rules, or by the
-    /// backend's SETATTR, which set nothing and synced nothing): the object
-    /// is as the creating call made it, on stable storage, and here is its
-    /// answer back.
-    Refused(nfsstat3, Durable<FileHandle>),
-    /// The backend's SETATTR failed, with this status: some of it may be
-    /// set, and none of it is known to be on stable storage.
-    Failed(nfsstat3),
-}
-
-impl NotSet {
-    /// The status, whichever it was.
-    pub fn status(&self) -> nfsstat3 {
-        match self {
-            NotSet::Refused(status, _) | NotSet::Failed(status) => *status,
-        }
-    }
 }
 
 /// Sticky-bit rule for REMOVE / RMDIR / RENAME: in a directory with
@@ -514,7 +333,7 @@ pub struct RenameEnd<'a> {
 ///
 /// What it is, and is not: a check the server makes before a rename the
 /// daemon then makes by name (only the creating procedures act as the
-/// caller, [`caller_for_new`]). So a caller who may write both parents
+/// caller, `Caller::of` the gate's `who`). So a caller who may write both parents
 /// can put another directory under the name between the check and the
 /// rename; before this check there was none at all. It reads the mode
 /// bits alone: an ACL that grants write is refused, and one that denies
@@ -590,35 +409,35 @@ fn same_object(a: &FileHandle, b: &FileHandle) -> bool {
 mod tests {
     use super::*;
     use crate::config::{BackendConfig as ConfigBackend, DEFAULT_ANON_ID, ExportConfig, Squash};
+    use crate::fsal::Caller;
     use crate::fsal::MultiExportFilesystem;
     use crate::fsal::name::{checked_entry, checked_lookup};
     use tempfile::TempDir;
 
-    /// The mode sent is the mode taken; none sent is 0.
-    #[test]
-    fn mode_for_new_is_the_mode_sent_or_0() {
-        let temp_dir = TempDir::new().unwrap();
-        let fs = crate::fsal::LocalFilesystem::new(
-            temp_dir.path(),
-            1,
-            crate::fsal::HandleKey::for_test(),
-        )
-        .unwrap();
-        let root = fs.root_file_handle();
-        let dir = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(crate::fsal::Filesystem::getattr(&fs, &root))
-            .unwrap();
-        let sent = |mode| SetAttributes {
-            mode,
-            ..Default::default()
-        };
-        let caller = Credentials::sys(2000, 2000);
-        assert_eq!(
-            mode_for_new(&fs, &root, &dir, &caller, &sent(Some(0o4755))),
-            0o4755
-        );
-        assert_eq!(mode_for_new(&fs, &root, &dir, &caller, &sent(None)), 0);
+    /// [`require`] with the owner override ([`Want::Io`]): the gate of a
+    /// file whose size is set (CREATE UNCHECKED of a taken name, whose
+    /// backend asks it as `Gate::writing`).
+    async fn require_io(
+        backend: &dyn NfsBackend,
+        handle: &FileHandle,
+        cred: &Credentials,
+        kind: Requires,
+        read_only: ReadOnly,
+        want: u32,
+    ) -> Result<FileAttributes, nfsstat3> {
+        let gate = gate(backend, handle, cred, kind, read_only, Want::Io(want));
+        judged(backend, handle, &gate).await
+    }
+
+    /// Who an object `cred` makes in the directory `dir_handle` is made as:
+    /// the caller as the export leaves it, with its groups, as a creating
+    /// procedure's gate carries it (`Caller::of` its `who`).
+    fn caller_for_new(
+        backend: &dyn NfsBackend,
+        dir_handle: &FileHandle,
+        cred: &Credentials,
+    ) -> Caller {
+        Caller::of(&identity_for(backend, dir_handle, cred))
     }
 
     fn export(name: &str, uid: u32, path: std::path::PathBuf, read_only: bool) -> ExportConfig {
