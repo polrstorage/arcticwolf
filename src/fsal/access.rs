@@ -389,6 +389,108 @@ pub fn may_unname(dir: &Subject, entry_owner: u32, who: &Identity) -> Result<(),
     }
 }
 
+/// What is at the name a RENAME moves its entry to, as
+/// [`may_reparent`] judges it: the caller says what it found there, and
+/// the rule says what that is worth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// Nothing: the name is free.
+    Free,
+    /// Something that is no directory.
+    NotDirectory,
+    /// The directory the entry moved is in: the source's own parent.
+    SourceParent,
+    /// Another directory.
+    Directory,
+}
+
+/// Whether [`may_reparent`] has to see the entry moved: for a rename to
+/// another parent (`parents_differ`: the two directories are two objects,
+/// as the kernel compares inodes) by a caller who is not the superuser,
+/// who may write any directory, as the kernel's `CAP_DAC_OVERRIDE` lets
+/// it.
+pub fn reparent_asks_moved(parents_differ: bool, who: &Identity) -> bool {
+    parents_differ && !who.is_superuser()
+}
+
+/// Whether [`may_reparent`] has to see what is at the target's name: for
+/// the directory `moved`, moved to another parent by a caller who may not
+/// write it.
+pub fn reparent_asks_target(moved: &Subject, parents_differ: bool, who: &Identity) -> bool {
+    reparent_asks_moved(parents_differ, who)
+        && moved.ftype == FileType::Directory
+        && !allows(moved, who, WRITE)
+}
+
+/// RENAME of a directory to another parent needs write permission on the
+/// directory moved, whose `..` changes: [`Refused::Denied`] otherwise
+/// (NFSv3's NFS3ERR_ACCES). This is Linux's rule (fs/namei.c v6.8,
+/// `vfs_rename`: "If we are going to change the parent - check write
+/// permissions, we'll need to flip '..'", an `inode_permission(source,
+/// MAY_WRITE)` when `new_dir != old_dir` and the source is a directory),
+/// which nfsd reaches by running `vfs_rename` with the caller's
+/// credentials (fs/nfsd/vfs.c, `nfsd_rename`), EACCES becoming
+/// `nfserr_acces`. RFC 1813 3.3.14 does not say it.
+///
+/// `moved` is the entry moved, `parents_differ` whether the two
+/// directories are two objects (as the kernel compares inodes; never by
+/// the attributes the server reports, `(fsid, fileid)`, which are chosen
+/// for the client: two btrfs subvolumes' directories have one inode
+/// number), and `target` what is at the target's name, for a directory
+/// the caller may not write ([`reparent_asks_target`]); `None` where it
+/// was not looked at, which refuses when it is needed. The caller is the
+/// identity the export leaves it: an unsquashed root passes, as the
+/// kernel's `CAP_DAC_OVERRIDE` does; a squashed one is the anonymous id,
+/// which needs the bit like anyone.
+///
+/// When the kernel asks it: only when the parents differ, only for a
+/// directory, and never of the target, which only an exchange
+/// (`RENAME_EXCHANGE`, which NFSv3 has not) checks. What nfsd answers
+/// first, in its order, and how this rule stands with each:
+///
+/// - both parents' write and search permission (`fh_verify`), then
+///   NFS3ERR_XDEV for two exports (`nfsd_rename`): the two gates, and the
+///   router, before this rule;
+/// - the source moved into its own subtree, EINVAL, and the target an
+///   ancestor of the source, ENOTEMPTY (`lock_rename`'s trap, before
+///   `vfs_rename`): telling either needs a walk up the tree, which this
+///   rule does not make. The one corner it tells without a walk, a target
+///   that is the source's own parent ([`Target::SourceParent`]), is left
+///   to the rename's own answer; a deeper ancestor, and the subtree, are
+///   refused here, where nfsd answers NFS3ERR_NOTEMPTY and NFS3ERR_INVAL;
+/// - `may_delete` of the source and of an existing target: the sticky
+///   rule ([`may_unname`], judged before this rule), then EPERM for an
+///   append-only parent or an append-only or immutable source or target,
+///   which this rule does not read (it refuses there a source the caller
+///   may not write), then ENOTDIR for a target that is no directory
+///   ([`Target::NotDirectory`]), which it leaves to the rename's own
+///   answer.
+///
+/// What it is, and is not: a rule the server judges before a rename the
+/// daemon then makes (only the creating procedures act as the caller). It
+/// is judged in the section of both directories, on the entries as held
+/// there, so no other change the server makes can come between it and
+/// the rename; a change made behind the server, by a process on the host,
+/// still can. It reads the mode bits alone: an ACL that grants write is
+/// refused, and one that denies it is let through. The structural answer
+/// is to make the rename as the caller, where the kernel judges the sticky
+/// rule, write permission and ACLs at once, in its own order.
+pub fn may_reparent(
+    moved: &Subject,
+    parents_differ: bool,
+    who: &Identity,
+    target: Option<Target>,
+) -> Result<(), Refused> {
+    if !reparent_asks_target(moved, parents_differ, who) {
+        return Ok(());
+    }
+    // Refused: unless the kernel would answer for the target first.
+    match target {
+        Some(Target::NotDirectory | Target::SourceParent) => Ok(()),
+        Some(Target::Free | Target::Directory) | None => Err(Refused::Denied),
+    }
+}
+
 /// Whether `who` may set `wanted` on the object `attrs` describes, and
 /// whether the object is still as the caller saw it: the whole decision
 /// of a change of attributes (NFSv3's SETATTR, and the rest of what a
@@ -673,6 +775,51 @@ mod tests {
             who: who.clone(),
             want,
         }
+    }
+
+    /// The rule of a directory moved to another parent, as a table: who
+    /// moves what, between one parent or two, onto what, and the answer.
+    /// Only a directory the caller may not write, moved to another parent
+    /// by one who is not the superuser, onto a free name or another
+    /// directory (or onto what was not looked at), is refused; onto what
+    /// is no directory, or onto the source's own parent, the kernel's own
+    /// answer comes first, and it passes.
+    #[test]
+    fn a_directory_moved_to_another_parent_is_judged_by_this_table() {
+        use Target::{Directory, Free, NotDirectory, SourceParent};
+        let (user, root) = (who(1000, 1000, &[]), who(0, 0, &[]));
+        let theirs = on(FileType::Directory, 0o755, 2000, 2000);
+        let mine_ro = on(FileType::Directory, 0o555, 1000, 1000);
+        let open = on(FileType::Directory, 0o777, 2000, 2000);
+        let file = on(FileType::RegularFile, 0o644, 2000, 2000);
+        let denied = Err(Refused::Denied);
+        #[rustfmt::skip]
+        let table: &[(&Subject, &Identity, bool, Option<Target>, Result<(), Refused>)] = &[
+            (&theirs, &user, true, Some(Free), denied),
+            (&theirs, &user, true, Some(Directory), denied),
+            (&theirs, &user, true, None, denied),
+            (&theirs, &user, true, Some(NotDirectory), Ok(())),
+            (&theirs, &user, true, Some(SourceParent), Ok(())),
+            (&mine_ro, &user, true, Some(Free), denied),
+            (&theirs, &user, false, Some(Free), Ok(())),
+            (&theirs, &root, true, Some(Free), Ok(())),
+            (&open, &user, true, Some(Free), Ok(())),
+            (&file, &user, true, Some(Free), Ok(())),
+        ];
+        for (moved, caller, differ, target, answer) in table {
+            assert_eq!(
+                may_reparent(moved, *differ, caller, *target),
+                *answer,
+                "{moved:?} by {} ({differ}) onto {target:?}",
+                caller.uid
+            );
+            let kernel_first = matches!(target, Some(NotDirectory | SourceParent));
+            let asks = reparent_asks_target(moved, *differ, caller);
+            assert_eq!(asks, answer.is_err() || kernel_first);
+        }
+        assert!(!reparent_asks_moved(false, &user));
+        assert!(!reparent_asks_moved(true, &root));
+        assert!(reparent_asks_moved(true, &user));
     }
 
     #[test]

@@ -96,4 +96,6 @@ mod permission_requests;
 #[cfg(test)]
 mod permission_table;
 #[cfg(test)]
+mod rename_wire;
+#[cfg(test)]
 mod trips;

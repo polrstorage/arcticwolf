@@ -1615,16 +1615,26 @@ mod tests {
                     )?,
                 )
             }
-            Op::Rename => {
+            Op::Rename | Op::RenameChecked => {
                 let (moved, entry, other) = (t.id("file"), t.id("dir/entry"), t.id("other"));
                 let mut worked = t.worked(
-                    fs.rename(root, &checked_entry("file"), dir, &checked_entry("moved"))
-                        .await,
+                    crate::fsal::faulty::rename_as(
+                        op,
+                        fs,
+                        (root, &checked_entry("file")),
+                        (dir, &checked_entry("moved")),
+                    )
+                    .await,
                 )?;
                 worked.extend(
                     t.worked(
-                        fs.rename(dir, &checked_entry("entry"), root, &checked_entry("other"))
-                            .await,
+                        crate::fsal::faulty::rename_as(
+                            op,
+                            fs,
+                            (dir, &checked_entry("entry")),
+                            (root, &checked_entry("other")),
+                        )
+                        .await,
                     )?,
                 );
                 (
@@ -1648,11 +1658,11 @@ mod tests {
                     ],
                     worked,
                     t.failed(
-                        fs.rename(
-                            root,
-                            &checked_entry("missing"),
-                            dir,
-                            &checked_entry("moved"),
+                        crate::fsal::faulty::rename_as(
+                            op,
+                            fs,
+                            (root, &checked_entry("missing")),
+                            (dir, &checked_entry("moved")),
                         )
                         .await,
                     )?,
@@ -1672,7 +1682,7 @@ mod tests {
                 t.worked(fs.readlink(&t.link).await)?,
                 t.failed(fs.readlink(file).await)?,
             ),
-            Op::Link => {
+            Op::Link | Op::LinkChecked => {
                 // A name too long for the filesystem gets past every check
                 // and fails at link(2) itself.
                 let too_long = "n".repeat(300);
@@ -1682,8 +1692,14 @@ mod tests {
                         dir: t.id("dir"),
                         name: "second".to_string(),
                     }],
-                    t.worked(fs.link(file, dir, &checked_entry("second")).await)?,
-                    t.failed(fs.link(file, dir, &checked_entry(&too_long)).await)?,
+                    t.worked(
+                        crate::fsal::faulty::link_as(op, fs, file, dir, &checked_entry("second"))
+                            .await,
+                    )?,
+                    t.failed(
+                        crate::fsal::faulty::link_as(op, fs, file, dir, &checked_entry(&too_long))
+                            .await,
+                    )?,
                 )
             }
             Op::Commit => (
@@ -1769,7 +1785,7 @@ mod tests {
             }
         }
 
-        assert_eq!(cases, 28);
+        assert_eq!(cases, 30);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -1856,26 +1872,30 @@ mod tests {
                     crate::fsal::faulty::take_away_as(op, fs, dir, &checked_entry("empty")).await,
                 )?,
             ),
-            Op::Rename => {
+            Op::Rename | Op::RenameChecked => {
                 // From the directory held; then, on an export of its own,
                 // onto a name in it.
                 let mut told = t.worked(
-                    fs.rename(dir, &checked_entry("entry"), root, &checked_entry("moved"))
-                        .await,
+                    crate::fsal::faulty::rename_as(
+                        op,
+                        fs,
+                        (dir, &checked_entry("entry")),
+                        (root, &checked_entry("moved")),
+                    )
+                    .await,
                 )?;
                 let onto = Told::new().await;
                 let (onto_held, onto_entry) = (onto.id("dir"), onto.id("dir/entry"));
                 let other = onto.id("other");
                 let onto_exchanged = onto.exchange_dir_once_held();
-                let done = onto
-                    .fs
-                    .rename(
-                        &onto.root,
-                        &checked_entry("other"),
-                        &onto.dir,
-                        &checked_entry("entry"),
-                    )
-                    .await;
+                let (other_name, entry_name) = (checked_entry("other"), checked_entry("entry"));
+                let done = crate::fsal::faulty::rename_as(
+                    op,
+                    &onto.fs,
+                    (&onto.root, &other_name),
+                    (&onto.dir, &entry_name),
+                )
+                .await;
                 told.extend(onto.worked(done)?);
                 if !onto_exchanged.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err("never took hold of the directory onto".to_string());
@@ -1902,13 +1922,15 @@ mod tests {
                     told,
                 )
             }
-            Op::Link => (
+            Op::Link | Op::LinkChecked => (
                 vec![Change::Linked {
                     object: t.id("file"),
                     dir: held,
                     name: "second".to_string(),
                 }],
-                t.worked(fs.link(file, dir, &checked_entry("second")).await)?,
+                t.worked(
+                    crate::fsal::faulty::link_as(op, fs, file, dir, &checked_entry("second")).await,
+                )?,
             ),
         };
         if !exchanged.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1941,8 +1963,8 @@ mod tests {
             }
         }
 
-        // The fifteen operations that change a name.
-        assert_eq!(cases, 15);
+        // The seventeen operations that change a name.
+        assert_eq!(cases, 17);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 

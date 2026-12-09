@@ -572,19 +572,20 @@ async fn every_change_is_synced_before_it_is_answered() {
                 let what = "MKNOD with times, checked";
                 holds_in_two_turns(s, what, &first, &second, async { made_of(made.await) }).await;
             }
-            Op::Rename => {
-                let moved = fs.rename(root, &file_name, sub, &moved);
+            Op::Rename | Op::RenameChecked => {
+                let moved =
+                    crate::fsal::faulty::rename_as(op, fs, (root, &file_name), (sub, &moved));
                 holds(s, "RENAME", &[("sub", Fsync), ("", Fsync)], moved).await;
-                let within = fs.rename(root, &other, root, &new);
+                let within = crate::fsal::faulty::rename_as(op, fs, (root, &other), (root, &new));
                 holds(s, "RENAME within", &[("", Fsync)], within).await;
             }
-            Op::Link => {
-                let linked = fs.link(file, sub, &second);
+            Op::Link | Op::LinkChecked => {
+                let linked = crate::fsal::faulty::link_as(op, fs, file, sub, &second);
                 holds(s, "LINK", &[("sub", Fsync), ("file", Fsync)], linked).await;
                 // A link cannot be synced by itself: its filesystem is,
                 // which takes the directory too.
                 let link = &s.handle("link").await;
-                let linked = fs.link(link, root, &new_link);
+                let linked = crate::fsal::faulty::link_as(op, fs, link, root, &new_link);
                 holds(s, "LINK of a link", &[("", Syncfs)], linked).await;
             }
         }
@@ -804,13 +805,54 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
             Op::Rename => {
                 // The second of the two syncs fails: the first is made.
                 let _failing = failing("");
-                let moved = fs.rename(root, &file_name, sub, &moved);
+                let moved =
+                    crate::fsal::faulty::rename_as(op, fs, (root, &file_name), (sub, &moved));
                 eio(moved.await.unwrap_err());
+                assert!(there("sub/moved") && !there("file"));
+            }
+            Op::RenameChecked => {
+                let _failing = failing("");
+                let from = crate::fsal::RenameEnd {
+                    dir: root,
+                    gate: making(),
+                    name: &file_name,
+                };
+                let to = crate::fsal::RenameEnd {
+                    dir: sub,
+                    gate: making(),
+                    name: &moved,
+                };
+                let renamed = fs.rename_checked(from, to).await.unwrap();
+                eio(renamed.done.unwrap_err());
+                // Both sides of both directories, from the section: the
+                // sync failed after it.
+                for around in [&renamed.from, &renamed.to] {
+                    assert!(around.before.is_some() && around.after.is_some());
+                }
                 assert!(there("sub/moved") && !there("file"));
             }
             Op::Link => {
                 let _failing = failing("sub");
-                eio(fs.link(file, sub, &second).await.unwrap_err());
+                eio(crate::fsal::faulty::link_as(op, fs, file, sub, &second)
+                    .await
+                    .unwrap_err());
+                assert!(there("sub/second"));
+            }
+            Op::LinkChecked => {
+                let _failing = failing("sub");
+                let files = crate::fsal::Gate::without_permission(
+                    crate::fsal::Requires::NotDirectory,
+                    false,
+                );
+                let linked = fs
+                    .link_checked(file, files, sub, making(), &second)
+                    .await
+                    .unwrap();
+                eio(linked.done.unwrap_err());
+                // The directory's both sides, from the section, and the
+                // file after, one link more.
+                assert!(linked.dir.before.is_some() && linked.dir.after.is_some());
+                assert_eq!(linked.file.map(|file| file.nlink), Some(2));
                 assert!(there("sub/second"));
             }
         }

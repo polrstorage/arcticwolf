@@ -19,7 +19,7 @@ use super::{
     Around, Caller, Changed, Checked, CreateHow, Durable, FileAttributes, FileHandle, FileType,
     Filesystem, Gate, Made, ReadRange, SetAttributes, Stopped, Verifier, WriteAt, Written,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 /// The attributes of the object `handle` names, once `gate` lets the
 /// request through on them; a refusal carries them when `seen` says the
@@ -467,6 +467,172 @@ pub async fn mknod<F: Filesystem + ?Sized>(
     })
 }
 
+/// The handle and attributes of the entry `name` of `dir`, looked up and
+/// read: what the rules of RENAME judge an entry by, by parts. `Ok(None)`
+/// for an entry that is not there; any other failure to see it is the
+/// error, which the rules fail closed on.
+async fn entry<F: Filesystem + ?Sized>(
+    fs: &F,
+    dir: &FileHandle,
+    name: &EntryName,
+) -> Result<Option<(FileHandle, FileAttributes)>> {
+    let found = LookupName::Entry(name.clone());
+    match fs.lookup(dir, &found).await {
+        // An entry removed between the look and the read of its handle is
+        // not there either: its handle is the backend's, not the client's,
+        // and answering it as a handle gone would answer two good handles
+        // NFS3ERR_STALE.
+        Ok(handle) => match fs.getattr(&handle).await {
+            Ok(attrs) => Ok(Some((handle, attrs))),
+            Err(error) if super::HandleError::of(&error) == Some(super::Unusable::Gone) => Ok(None),
+            Err(error) => Err(error),
+        },
+        Err(error) if not_there(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`Filesystem::rename_checked`], by parts: each directory judged by its
+/// gate (`from`'s first), the rules judged on the entries looked up (the
+/// sticky rule on the entry moved and on the one replaced,
+/// [`access::may_reparent`] on a directory moved to another parent, the
+/// two parents told apart by their handles), the rename, and both
+/// directories' attributes after. Nothing before is vouched for. As the
+/// local backend's, the rules fail closed: an entry that is not there
+/// passes on to the rename, which answers for it; any other failure to
+/// see one is the operation's error, and nothing is renamed.
+pub async fn rename<F: Filesystem + ?Sized>(
+    fs: &F,
+    from: super::RenameEnd<'_>,
+    to: super::RenameEnd<'_>,
+) -> Result<super::Renamed<Durable<()>>, super::StoppedAt> {
+    use super::StoppedAt;
+    let from_attrs = judged(fs, from.dir, &from.gate, true)
+        .await
+        .map_err(StoppedAt::first)?;
+    let to_attrs = judged(fs, to.dir, &to.gate, true)
+        .await
+        .map_err(|stopped| StoppedAt::second(stopped, Some(from_attrs.clone())))?;
+    let who = &from.gate.who;
+    let parents_differ = from.dir != to.dir;
+    let judged = async {
+        let (from_now, to_now) = (Subject::from(&from_attrs), Subject::from(&to_attrs));
+        let mut moved = None;
+        if access::sticky_asks_owner(&from_now, who)
+            || access::reparent_asks_moved(parents_differ, who)
+        {
+            let seen = entry(fs, from.dir, from.name)
+                .await
+                .context("Could not see the entry moved, which a rule judges")?;
+            if let Some((_, seen)) = &seen {
+                access::may_unname(&from_now, seen.uid, who)?;
+            }
+            moved = seen.map(|(_, seen)| Subject::from(&seen));
+        }
+        if access::sticky_asks_owner(&to_now, who) {
+            let seen = entry(fs, to.dir, to.name)
+                .await
+                .context("Could not see the entry replaced, which the sticky rule judges")?;
+            if let Some((_, seen)) = &seen {
+                access::may_unname(&to_now, seen.uid, who)?;
+            }
+        }
+        // Not there, or not asked: the rename answers for it.
+        let Some(moved) = moved else {
+            return Ok(());
+        };
+        let target = if access::reparent_asks_target(&moved, parents_differ, who) {
+            Some(match entry(fs, to.dir, to.name).await? {
+                None => access::Target::Free,
+                Some((_, found)) if found.ftype != FileType::Directory => {
+                    access::Target::NotDirectory
+                }
+                Some((handle, _)) if &handle == from.dir => access::Target::SourceParent,
+                Some(_) => access::Target::Directory,
+            })
+        } else {
+            None
+        };
+        access::may_reparent(&moved, parents_differ, who, target).map_err(anyhow::Error::new)
+    }
+    .await;
+    let done = match judged {
+        Ok(()) => fs.rename(from.dir, from.name, to.dir, to.name).await,
+        Err(error) => Err(error),
+    };
+    let from_after = after(fs, from.dir).await;
+    let to_after = if parents_differ {
+        after(fs, to.dir).await
+    } else {
+        from_after.clone()
+    };
+    Ok(super::Renamed {
+        from: from_after,
+        to: to_after,
+        done,
+    })
+}
+
+/// [`Filesystem::link_checked`], by parts: the directory judged by its
+/// gate, then the object by its own, the link, the object's attributes
+/// and the directory's after. Nothing before is vouched for.
+pub async fn link<F: Filesystem + ?Sized>(
+    fs: &F,
+    file: &FileHandle,
+    file_gate: Gate,
+    dir: &FileHandle,
+    dir_gate: Gate,
+    name: &EntryName,
+) -> Result<super::Linked<Durable<()>>, super::StoppedAt> {
+    use super::StoppedAt;
+    let dir_attrs = judged(fs, dir, &dir_gate, true)
+        .await
+        .map_err(StoppedAt::first)?;
+    judged(fs, file, &file_gate, true)
+        .await
+        .map_err(|stopped| StoppedAt::second(stopped, Some(dir_attrs)))?;
+    let done = fs.link(file, dir, name).await.map(|done| done.map(|_| ()));
+    Ok(super::Linked {
+        file: fs.getattr(file).await.ok(),
+        dir: after(fs, dir).await,
+        done,
+    })
+}
+
+/// One of the two objects of a call that a router finds of two exports:
+/// the backend of its export (`E`: had now for the first, an error where
+/// the handle is of none; asked for only once the first is judged for the
+/// second, so that a request stopped by the first does not reach the
+/// second's export), its handle, the gate it is judged by.
+pub type OfAnExport<'a, E> = (E, &'a FileHandle, &'a Gate);
+
+/// The two objects of a RENAME or a LINK that a router finds of two
+/// exports, each judged by its gate through its own export, the first
+/// first, in two trips: their attributes as judged, which the call is
+/// then answered NFS3ERR_XDEV with, nothing attempted; or what stopped it
+/// ([`StoppedAt`](super::StoppedAt)). As nfsd answers XDEV only once it
+/// has verified both handles (`nfsd_rename`, fs/nfsd/vfs.c), so that a
+/// caller refused on the first still gets that refusal.
+pub async fn two_exports<F: Filesystem>(
+    (first, first_handle, first_gate): OfAnExport<'_, Result<std::sync::Arc<F>>>,
+    (second, second_handle, second_gate): OfAnExport<
+        '_,
+        impl FnOnce() -> Result<std::sync::Arc<F>>,
+    >,
+) -> Result<(FileAttributes, FileAttributes), super::StoppedAt> {
+    use super::StoppedAt;
+    let first = first.map_err(|error| StoppedAt::first(Stopped::Failed(error)))?;
+    let first_attrs = judged(&*first, first_handle, first_gate, true)
+        .await
+        .map_err(StoppedAt::first)?;
+    let other = || Some(first_attrs.clone());
+    let second = second().map_err(|error| StoppedAt::second(Stopped::Failed(error), other()))?;
+    let second_attrs = judged(&*second, second_handle, second_gate, true)
+        .await
+        .map_err(|stopped| StoppedAt::second(stopped, other()))?;
+    Ok((first_attrs, second_attrs))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
@@ -501,6 +667,15 @@ mod tests {
             who: Identity::new(uid, 65000, []),
             want: Want::Bits(WRITE | EXEC),
         }
+    }
+
+    /// One end of a RENAME.
+    fn end<'a>(
+        dir: &'a FileHandle,
+        gate: Gate,
+        name: &'a EntryName,
+    ) -> super::super::RenameEnd<'a> {
+        super::super::RenameEnd { dir, gate, name }
     }
 
     fn owner_of(root: &TempDir) -> u32 {
@@ -550,6 +725,142 @@ mod tests {
             }
         }
         assert!(root.path().join("entry").exists() && root.path().join("sub").exists());
+    }
+
+    /// By parts, RENAME and LINK vouch for nothing: a rename within one
+    /// directory, one to another, and a link answer each directory after
+    /// and nothing before, and LINK the file after, one link more.
+    #[tokio::test]
+    async fn a_rename_and_a_link_by_parts_answer_nothing_before() {
+        let (root, fs) = export(0o755);
+        let (top, owner) = (fs.inner().root_file_handle(), owner_of(&root));
+        let sub = fs
+            .lookup(&top, &LookupName::Entry(checked_entry("sub")))
+            .await
+            .unwrap();
+        let (entry, moved, second) = (
+            checked_entry("entry"),
+            checked_entry("moved"),
+            checked_entry("second"),
+        );
+        let within = rename(
+            &fs,
+            end(&top, removing(owner), &entry),
+            end(&top, removing(owner), &moved),
+        )
+        .await
+        .unwrap();
+        let across = rename(
+            &fs,
+            end(&top, removing(owner), &moved),
+            end(&sub, removing(owner), &moved),
+        )
+        .await
+        .unwrap();
+        for renamed in [within, across] {
+            assert!(renamed.done.is_ok());
+            for around in [renamed.from, renamed.to] {
+                assert!(around.before.is_none() && around.after.is_some());
+            }
+        }
+        assert!(root.path().join("sub/moved").exists());
+        let file = fs
+            .lookup(&sub, &LookupName::Entry(moved.clone()))
+            .await
+            .unwrap();
+        let files = Gate::without_permission(Requires::NotDirectory, false);
+        let linked = link(&fs, &file, files, &top, removing(owner), &second)
+            .await
+            .unwrap();
+        assert!(linked.done.is_ok());
+        assert!(linked.dir.before.is_none() && linked.dir.after.is_some());
+        assert_eq!(linked.file.expect("the file after").nlink, 2);
+    }
+
+    /// The default bodies of RENAME and LINK judge each gate, the first
+    /// first, before anything is done, even where the operation is told to
+    /// fail (`FaultyBackend` takes the default bodies): a stranger is
+    /// refused at the first object with nothing of the second, at the
+    /// second with the first's attributes, and nothing before; and the
+    /// sticky rule on the entry moved is the operation's error, with the
+    /// directory after and nothing before.
+    #[tokio::test]
+    async fn a_rename_and_a_link_by_parts_are_refused_without_permission() {
+        use super::super::{StoppedAt, Which};
+        let (root, fs) = export(0o777);
+        let (top, owner) = (fs.inner().root_file_handle(), owner_of(&root));
+        std::fs::create_dir(root.path().join("shut")).unwrap();
+        std::fs::set_permissions(
+            root.path().join("shut"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let shut = fs
+            .lookup(&top, &LookupName::Entry(checked_entry("shut")))
+            .await
+            .unwrap();
+        fs.fail(Op::Rename, ErrorKind::Other);
+        fs.fail(Op::Link, ErrorKind::Other);
+        let stranger = owner + 1;
+        let (entry, moved) = (checked_entry("entry"), checked_entry("moved"));
+        let first = fs
+            .rename_checked(
+                end(&shut, removing(stranger), &entry),
+                end(&top, removing(stranger), &moved),
+            )
+            .await;
+        let second = fs
+            .rename_checked(
+                end(&top, removing(stranger), &entry),
+                end(&shut, removing(stranger), &moved),
+            )
+            .await;
+        let file = fs
+            .lookup(&top, &LookupName::Entry(entry.clone()))
+            .await
+            .unwrap();
+        let files = || Gate::without_permission(Requires::NotDirectory, false);
+        let linked = fs
+            .link_checked(&file, files(), &shut, removing(stranger), &moved)
+            .await;
+        let stops = [
+            (first.map(drop), Which::First, false),
+            (second.map(drop), Which::Second, true),
+            (linked.map(drop), Which::First, false),
+        ];
+        for (answer, at, other) in stops {
+            match answer {
+                Err(StoppedAt {
+                    at: stopped_at,
+                    stopped:
+                        Stopped::Refused {
+                            refused: Refused::Denied,
+                            seen: Some(seen),
+                        },
+                    other: carried,
+                }) => {
+                    assert_eq!((stopped_at, seen.mode & 0o7777), (at, 0o755));
+                    assert_eq!(carried.is_some(), other, "{at:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // The sticky rule, on the entry moved: the owner's, in a sticky
+        // directory of the owner's, moved by a stranger.
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let mine = checked_entry("mine");
+        let renamed = fs
+            .rename_checked(
+                end(&top, removing(stranger), &entry),
+                end(&top, removing(stranger), &mine),
+            )
+            .await
+            .unwrap();
+        let error = renamed.done.unwrap_err();
+        assert_eq!(error.downcast_ref::<Refused>(), Some(&Refused::Sticky));
+        assert!(renamed.from.before.is_none() && renamed.from.after.is_some());
+        assert!(root.path().join("entry").exists());
     }
 
     /// The default bodies judge the sticky rule: a stranger's removal of
@@ -604,6 +915,215 @@ mod tests {
         assert!(error.downcast_ref::<Refused>().is_none(), "{error:#}");
         assert!(format!("{error:#}").contains("sticky rule"), "{error:#}");
         assert!(root.path().join("entry").exists());
+    }
+
+    /// By parts, RENAME's rules fail closed as the local backend's: in a
+    /// sticky directory, a stranger's rename whose entry cannot be looked
+    /// up (out of memory) is the operation's error, no refusal, and
+    /// nothing moves; one whose entry the lookup says is not there passes
+    /// on to the rename, which then moves it (the lookup was told to say
+    /// so; the entry is there).
+    #[tokio::test]
+    async fn the_rules_by_parts_fail_closed_but_for_an_entry_not_there() {
+        for (kind, moved) in [(ErrorKind::OutOfMemory, false), (ErrorKind::NotFound, true)] {
+            let (root, fs) = export(0o1777);
+            let (top, stranger) = (fs.inner().root_file_handle(), owner_of(&root) + 1);
+            fs.fail(Op::Lookup, kind);
+            let (entry, mine) = (checked_entry("entry"), checked_entry("mine"));
+            let renamed = fs
+                .rename_checked(
+                    end(&top, removing(stranger), &entry),
+                    end(&top, removing(stranger), &mine),
+                )
+                .await
+                .unwrap();
+            match renamed.done {
+                Ok(_) => assert!(moved, "{kind:?}: moved"),
+                Err(error) => {
+                    assert!(!moved, "{kind:?}: {error:#}");
+                    assert!(error.downcast_ref::<Refused>().is_none(), "{error:#}");
+                    assert!(format!("{error:#}").contains("Could not see"), "{error:#}");
+                }
+            }
+            assert_eq!(root.path().join("mine").exists(), moved, "{kind:?}");
+        }
+    }
+
+    /// By parts, an entry found whose own read then fails is "not there"
+    /// only when its handle is gone (it was removed in between); any other
+    /// failure of that read fails closed, the operation's error, and in a
+    /// sticky directory a stranger's rename then moves nothing.
+    #[tokio::test]
+    async fn an_entry_whose_read_fails_is_not_there_only_when_gone() {
+        for (kind, moved) in [
+            (ErrorKind::OutOfMemory, false),
+            (ErrorKind::StaleNetworkFileHandle, true),
+        ] {
+            let (root, fs) = export(0o1777);
+            let fs = std::sync::Arc::new(fs);
+            let (top, stranger) = (fs.inner().root_file_handle(), owner_of(&root) + 1);
+            fs.answer_by_parts(Op::RenameChecked);
+            // The entry's read, after its look: the only GETATTR after a
+            // LOOKUP here.
+            let failing = std::sync::Arc::clone(&fs);
+            fs.after_next(Op::Lookup, move || failing.fail(Op::Getattr, kind));
+            let (entry, mine) = (checked_entry("entry"), checked_entry("mine"));
+            let renamed = fs
+                .rename_checked(
+                    end(&top, removing(stranger), &entry),
+                    end(&top, removing(stranger), &mine),
+                )
+                .await
+                .unwrap();
+            match renamed.done {
+                // The read failed as a handle gone: not there, so the
+                // rename answers; here the entry is there and moves.
+                Ok(_) => assert!(moved, "{kind:?}"),
+                Err(error) => {
+                    assert!(!moved, "{kind:?}: {error:#}");
+                    assert!(format!("{error:#}").contains("Could not see"), "{error:#}");
+                }
+            }
+            assert_eq!(root.path().join("mine").exists(), moved, "{kind:?}");
+        }
+    }
+
+    /// By parts, the sticky rule on the entry replaced: a stranger's
+    /// rename from a plain directory onto another's entry in a sticky one
+    /// is the operation's error, `Refused::Sticky`, and nothing moves.
+    #[tokio::test]
+    async fn the_entry_replaced_by_parts_keeps_the_sticky_rule() {
+        let (root, fs) = export(0o1777);
+        let (top, stranger) = (fs.inner().root_file_handle(), owner_of(&root) + 1);
+        std::fs::set_permissions(
+            root.path().join("sub"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("sub/moving"), b"m").unwrap();
+        let sub = fs
+            .lookup(&top, &LookupName::Entry(checked_entry("sub")))
+            .await
+            .unwrap();
+        let (moving, entry) = (checked_entry("moving"), checked_entry("entry"));
+        let renamed = rename(
+            &fs,
+            end(&sub, removing(stranger), &moving),
+            end(&top, removing(stranger), &entry),
+        )
+        .await
+        .unwrap();
+        let error = renamed.done.unwrap_err();
+        assert_eq!(error.downcast_ref::<Refused>(), Some(&Refused::Sticky));
+        assert_eq!(std::fs::read(root.path().join("entry")).unwrap(), b"e");
+        assert!(root.path().join("sub/moving").exists());
+    }
+
+    /// By parts, LINK judges the file's gate after the directory's: a
+    /// directory linked is refused for its kind (NFS3ERR_ISDIR's
+    /// refusal), a stop at the second object with the directory's
+    /// attributes, as the local backend refuses it; nothing is linked.
+    #[tokio::test]
+    async fn a_link_by_parts_judges_the_file() {
+        use super::super::{StoppedAt, Which};
+        let (root, fs) = export(0o777);
+        let (top, owner) = (fs.inner().root_file_handle(), owner_of(&root));
+        let sub = fs
+            .lookup(&top, &LookupName::Entry(checked_entry("sub")))
+            .await
+            .unwrap();
+        let files = Gate::without_permission(Requires::NotDirectory, false);
+        let linked = link(
+            &fs,
+            &sub,
+            files,
+            &top,
+            removing(owner),
+            &checked_entry("again"),
+        )
+        .await;
+        match linked.map(drop) {
+            Err(StoppedAt {
+                at: Which::Second,
+                stopped:
+                    Stopped::Refused {
+                        refused: Refused::Kind(ErrorKind::IsADirectory, _),
+                        ..
+                    },
+                other: Some(_),
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(!root.path().join("again").exists());
+    }
+
+    /// By parts, the rule on a directory moved to another parent, as a
+    /// table, through the default body: a stranger's move of a directory
+    /// it may not write to another parent is refused (`Refused::Denied`)
+    /// onto a free name and onto another directory; onto what is no
+    /// directory, or onto the source's own parent, the rename answers
+    /// (ENOTDIR, ENOTEMPTY), no refusal; within one directory nothing is
+    /// asked and it moves.
+    #[tokio::test]
+    async fn a_directory_moved_by_parts_is_judged_by_its_target() {
+        let (root, fs) = export(0o777);
+        let (top, stranger) = (fs.inner().root_file_handle(), owner_of(&root) + 1);
+        for dir in ["a", "b", "b/empty"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+            std::fs::set_permissions(
+                root.path().join(dir),
+                std::fs::Permissions::from_mode(0o777),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir(root.path().join("a/moved")).unwrap();
+        std::fs::set_permissions(
+            root.path().join("a/moved"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("b/file"), b"f").unwrap();
+        let at = |name: &'static str| {
+            let (fs, top) = (&fs, &top);
+            async move {
+                fs.lookup(top, &LookupName::Entry(checked_entry(name)))
+                    .await
+                    .unwrap()
+            }
+        };
+        let (a, b) = (at("a").await, at("b").await);
+        let moved = checked_entry("moved");
+        // (onto, the directory, the name, refused)
+        let rows: [(&str, &FileHandle, &str, bool); 4] = [
+            ("a free name", &b, "free", true),
+            ("another directory", &b, "empty", true),
+            ("no directory", &b, "file", false),
+            ("the source's own parent", &top, "a", false),
+        ];
+        for (onto, dir, name, refused) in rows {
+            let name = checked_entry(name);
+            let renamed = rename(
+                &fs,
+                end(&a, removing(stranger), &moved),
+                end(dir, removing(stranger), &name),
+            )
+            .await
+            .unwrap();
+            let error = renamed.done.expect_err(onto);
+            let denied = error.downcast_ref::<Refused>() == Some(&Refused::Denied);
+            assert_eq!(denied, refused, "{onto}: {error:#}");
+            assert!(root.path().join("a/moved").is_dir(), "{onto}");
+        }
+        let within = checked_entry("within");
+        let renamed = rename(
+            &fs,
+            end(&a, removing(stranger), &moved),
+            end(&a, removing(stranger), &within),
+        )
+        .await
+        .unwrap();
+        assert!(renamed.done.is_ok());
+        assert!(root.path().join("a/within").is_dir());
     }
 
     /// The gate of making an entry by the caller `uid`: write and search

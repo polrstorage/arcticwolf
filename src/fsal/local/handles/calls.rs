@@ -121,11 +121,6 @@ pub(in crate::fsal::local) fn itself(dir: &Pinned) -> io::Result<Reached> {
     Ok(Reached(dir.fd().try_clone_to_owned()?))
 }
 
-/// What the entry `name` of `dir` is, itself, a link included.
-pub(in crate::fsal::local) fn meta(dir: &Pinned, name: &EntryName) -> io::Result<fs::Metadata> {
-    open(dir, name, HOLD)?.metadata()
-}
-
 /// An object held, as it is now: which it is, how many names it has, and
 /// whether it is a regular file ([`links_of`]).
 pub(in crate::fsal::local) struct Links {
@@ -135,6 +130,10 @@ pub(in crate::fsal::local) struct Links {
     /// Its owner: what the sticky rule judges an entry by
     /// (`crate::fsal::access::may_unname`).
     pub(in crate::fsal::local) owner: u32,
+    /// Its kind, mode, owner and group: what RENAME's rule on a directory
+    /// moved to another parent judges it by, and tells what is at the
+    /// target's name by (`crate::fsal::access::may_reparent`).
+    pub(in crate::fsal::local) subject: crate::fsal::Subject,
 }
 
 /// What the object `reached` holds is now: asked of the descriptor it is
@@ -146,11 +145,30 @@ pub(in crate::fsal::local) struct Links {
 pub(in crate::fsal::local) fn links_of(reached: &Reached) -> io::Result<Links> {
     use rustix::fs::{FileType as Kind, StatxFlags, statx};
     let stat = statx(&reached.0, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS)?;
+    let mode = u32::from(stat.stx_mode);
+    let kind = Kind::from_raw_mode(mode);
+    let ftype = match kind {
+        Kind::Directory => FileType::Directory,
+        Kind::Symlink => FileType::SymbolicLink,
+        Kind::Fifo => FileType::NamedPipe,
+        Kind::CharacterDevice => FileType::CharDevice,
+        Kind::BlockDevice => FileType::BlockDevice,
+        Kind::Socket => FileType::Socket,
+        // A regular file; and what the kernel gives no kind it knows, as
+        // no directory, which is all a rule asks of it.
+        _ => FileType::RegularFile,
+    };
     Ok(Links {
         object: ObjectId::of_statx(&stat),
         count: u64::from(stat.stx_nlink),
-        regular: Kind::from_raw_mode(u32::from(stat.stx_mode)) == Kind::RegularFile,
+        regular: kind == Kind::RegularFile,
         owner: stat.stx_uid,
+        subject: crate::fsal::Subject {
+            ftype,
+            mode: mode & 0o7777,
+            uid: stat.stx_uid,
+            gid: stat.stx_gid,
+        },
     })
 }
 
@@ -1050,18 +1068,18 @@ mod tests {
     fn an_entry_is_held_as_itself() {
         let tree = tree();
         let dir = root_held(&tree);
+        // What the entry is, by its held descriptor.
+        let meta = |entry: &str| {
+            hold(&dir, &name(entry)).map(|held| fs::File::from(held.0).metadata().unwrap())
+        };
         for link in ["to-file", "to-dir", "dangling"] {
-            let meta = meta(&dir, &name(link)).unwrap();
+            let meta = meta(link).unwrap();
             assert!(meta.file_type().is_symlink(), "{link}");
-            let held = hold(&dir, &name(link)).unwrap();
-            let held = fs::File::from(held.0).metadata().unwrap();
-            assert!(held.file_type().is_symlink(), "{link}");
+            let looked = std::fs::symlink_metadata(tree.path().join(link)).unwrap();
+            assert_eq!(meta.ino(), looked.ino(), "{link}");
         }
-        assert!(meta(&dir, &name("file")).unwrap().is_file());
-        assert_eq!(
-            meta(&dir, &name("missing")).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+        assert!(meta("file").unwrap().is_file());
+        assert_eq!(meta("missing").unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
     /// An object held says what it is now by itself, whatever became of

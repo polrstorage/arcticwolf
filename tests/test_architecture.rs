@@ -1013,6 +1013,8 @@ const CHANGING: &[&str] = &[
     "mkdir_checked",
     "symlink_checked",
     "mknod_checked",
+    "rename_checked",
+    "link_checked",
 ];
 
 /// What the operation of a backend method answers, as the rules below
@@ -1022,9 +1024,15 @@ const CHANGING: &[&str] = &[
 /// through) `Result<T>`, and of a pair or a triple, its first: what the
 /// call it checks answers.
 fn operation_answer(answers: &str) -> String {
-    let inner = ["Result<Result<", "Result<Checked<", "Result<Changed<"]
-        .iter()
-        .find_map(|start| answers.strip_prefix(start)?.strip_suffix(">,Stopped>"));
+    let inner = [
+        ("Result<Result<", ">,Stopped>"),
+        ("Result<Checked<", ">,Stopped>"),
+        ("Result<Changed<", ">,Stopped>"),
+        ("Result<Renamed<", ">,StoppedAt>"),
+        ("Result<Linked<", ">,StoppedAt>"),
+    ]
+    .iter()
+    .find_map(|(start, end)| answers.strip_prefix(start)?.strip_suffix(end));
     let Some(inner) = inner else {
         return answers.to_string();
     };
@@ -1164,6 +1172,14 @@ fn operation_answer_reads_a_checked_call_as_its_operation() {
         operation_answer("Result<Changed<Durable<()>>,Stopped>"),
         "Result<Durable<()>>"
     );
+    assert_eq!(
+        operation_answer("Result<Renamed<Durable<()>>,StoppedAt>"),
+        "Result<Durable<()>>"
+    );
+    assert_eq!(
+        operation_answer("Result<Linked<Durable<()>>,StoppedAt>"),
+        "Result<Durable<()>>"
+    );
 }
 
 /// The calls of the backend that judge no gate (`Filesystem::read`,
@@ -1171,16 +1187,17 @@ fn operation_answer_reads_a_checked_call_as_its_operation() {
 /// one, with how many times: none. A handler serving a client makes the
 /// checked call, which judges the caller on the object it acts on
 /// (`read_checked` and the others). The forwarders of `stale.rs`, which
-/// pass every call of the trait on, are not handlers.
-///
-/// `.lookup(` is still made where the handler has judged its caller on
-/// the directory already: the entry the sticky rule and RENAME look at
-/// (`access_check::entry`).
+/// pass every call of the trait on, are not handlers. Nor is a LOOKUP made
+/// any more for a rule of the handler's own: the entries the sticky rule
+/// and RENAME's rule on a directory moved judge are held by the backend
+/// (`rename_checked`).
 const UNCHECKED: &[(&str, &[(&str, usize)])] = &[
     (".read(", &[]),
     (".write(", &[]),
     (".commit(", &[]),
-    (".lookup(", &[("src/nfs/access_check.rs", 1)]),
+    (".lookup(", &[]),
+    (".rename(", &[]),
+    (".link(", &[]),
 ];
 
 /// No shipped line of the NFS layer makes an unchecked call of the
@@ -1292,6 +1309,23 @@ fn the_checked_procedures_call_only_the_checked_operation() {
             "src/nfs/mknod.rs",
             ".mknod_checked(",
             &[".mknod(", ".getattr(", ".setattr("],
+        ),
+        (
+            "src/nfs/rename.rs",
+            ".rename_checked(",
+            &[
+                ".rename(",
+                ".getattr(",
+                ".lookup(",
+                "check_sticky(",
+                "entry_attrs(",
+                "check_moved_directory(",
+            ],
+        ),
+        (
+            "src/nfs/link.rs",
+            ".link_checked(",
+            &[".link(", ".getattr(", ".lookup("],
         ),
     ];
     let gates = ["require(", "require_io(", "attributes(", "require_read("];

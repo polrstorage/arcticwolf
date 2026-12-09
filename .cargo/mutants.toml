@@ -27,6 +27,9 @@ exclude_re = [
     # The same two bits, WRITE | EXEC, that deleting an entry of a
     # directory takes, in what ACCESS grants: `^` gives the same value.
     'src/fsal/access\.rs:\d+:\d+: replace \| with \^ in granted$',
+    # The same two bits, WRITE | EXEC, that RENAME's and LINK's gates ask
+    # of their directories: `^` gives the same value.
+    'src/nfs/(rename|link)\.rs:\d+:\d+: replace \| with \^ in handle_(rename|link)$',
     # READ's reply keeps room for what READ3resok says before its data
     # (`BEFORE_DATA`), and what is packed there afterwards is of that
     # length, the fields being of fixed sizes: the guard that compares the

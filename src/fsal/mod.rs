@@ -569,6 +569,109 @@ pub struct Changed<T> {
     pub done: Result<T>,
 }
 
+/// Which of the two objects of a call that takes two stopped it
+/// ([`StoppedAt`]), in the order the call judges them, which is nfsd's:
+///
+/// - [`Filesystem::rename_checked`]: `First` is the directory the entry
+///   leaves, `Second` the one it goes to (`nfsd_rename`, fs/nfsd/vfs.c:
+///   `fh_verify` of `ffhp`, then of `tfhp`);
+/// - [`Filesystem::link_checked`]: `First` is the directory the new name
+///   goes in, `Second` the object that gets it (`nfsd_link`: `fh_verify`
+///   of the directory, then of the file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    First,
+    Second,
+}
+
+/// Why a call of two objects (RENAME's two directories, LINK's directory
+/// and file) did not start its operation: which object stopped it and
+/// why ([`Stopped`]: refused by its gate, with the attributes judged, or
+/// not to be had), and, when the second stopped it, the first's attributes
+/// as its gate judged them (`other`). Nothing was done, so neither object
+/// carries attributes from before.
+///
+/// So each object carries what nfsd's reply carries of it: one its gates
+/// reached, its attributes; one they never reached, nothing. nfsd sends
+/// fresh attributes after for a handle it verified, and none for one it
+/// never verified (`svcxdr_encode_wcc_data` and
+/// `svcxdr_encode_post_op_attr`, fs/nfsd/nfs3xdr.c v6.8: a handle with no
+/// dentry is "neither", with no attributes).
+#[derive(Debug)]
+pub struct StoppedAt {
+    pub at: Which,
+    pub stopped: Stopped,
+    /// The first object's attributes as its gate judged them: only when
+    /// `at` is [`Which::Second`], and then whether the second was refused
+    /// or could not be had.
+    pub other: Option<FileAttributes>,
+}
+
+impl StoppedAt {
+    /// Stopped by the first object: nothing of the second.
+    pub fn first(stopped: Stopped) -> Self {
+        StoppedAt {
+            at: Which::First,
+            stopped,
+            other: None,
+        }
+    }
+
+    /// Stopped by the second object, the first having been judged with
+    /// the attributes `other`.
+    pub fn second(stopped: Stopped, other: Option<FileAttributes>) -> Self {
+        StoppedAt {
+            at: Which::Second,
+            stopped,
+            other,
+        }
+    }
+}
+
+impl From<StoppedAt> for anyhow::Error {
+    fn from(stopped: StoppedAt) -> Self {
+        stopped.stopped.into()
+    }
+}
+
+/// What RENAME's checked call came to once both gates let it through:
+/// what the rename came to, and the attributes around it of the directory
+/// the entry left (`from`) and of the one it went to (`to`). Within one
+/// directory the two are one: `to` is `from`, read once, as nfsd fills
+/// both of its file handles of one directory under one lock
+/// (`nfsd_rename`, fs/nfsd/vfs.c v6.8, lines 1838 and 1841), and as the
+/// Linux client folds them one after the other into one inode
+/// (`nfs3_proc_rename_done`, fs/nfs/nfs3proc.c): the second, being the
+/// first again, finds the change it says already taken and undoes nothing.
+#[derive(Debug)]
+pub struct Renamed<T> {
+    pub from: Around,
+    pub to: Around,
+    pub done: Result<T>,
+}
+
+/// What LINK's checked call came to once both gates let it through: what
+/// the link came to, the file's attributes read after it (on a failure
+/// too; `None` when they could not be read), and the directory's around
+/// it. The file's are attributes after only: NFSv3 has no `wcc_data` for
+/// it (`LINK3res`, RFC 1813 3.3.15).
+#[derive(Debug)]
+pub struct Linked<T> {
+    pub file: Option<FileAttributes>,
+    pub dir: Around,
+    pub done: Result<T>,
+}
+
+/// One end of a RENAME: the directory, the gate the request is judged by
+/// on it (its export's squash and read-only flag are its own), and the
+/// entry's name.
+#[derive(Debug, Clone)]
+pub struct RenameEnd<'a> {
+    pub dir: &'a FileHandle,
+    pub gate: Gate,
+    pub name: &'a EntryName,
+}
+
 /// How CREATE makes its file (RFC 1813 3.3.8, `createhow3`), with what
 /// each mode carries. NFSv4's OPEN with CREATE has the same three modes
 /// and a fourth (`EXCLUSIVE4_1`, a verifier with attributes), which this
@@ -1175,6 +1278,43 @@ pub trait Filesystem: Send + Sync {
         sent: SetAttributes,
     ) -> Result<Changed<Durable<Made>>, Stopped> {
         by_parts::mknod(self, dir_handle, gate, name, node, sent).await
+    }
+
+    /// [`rename`](Self::rename) of `from`'s entry to `to`'s, once each
+    /// directory's gate lets it through (`from`'s first), and the rules
+    /// that judge the entries: the sticky rule on the entry moved and on
+    /// the entry it replaces ([`access::may_unname`]), and write
+    /// permission on a directory moved to another parent
+    /// ([`access::may_reparent`]), as `from`'s gate's caller. With both
+    /// directories' attributes around the change ([`Renamed`]).
+    ///
+    /// A refusal by a gate, or a directory not to be had, is
+    /// [`StoppedAt`]; a refusal by a rule is the operation's error
+    /// ([`Refused::Sticky`], [`Refused::Denied`]), with the attributes
+    /// around it.
+    async fn rename_checked(
+        &self,
+        from: RenameEnd<'_>,
+        to: RenameEnd<'_>,
+    ) -> Result<Renamed<Durable<()>>, StoppedAt> {
+        by_parts::rename(self, from, to).await
+    }
+
+    /// [`link`](Self::link) of the object `file` names to `name` in the
+    /// directory `dir` names, once `dir_gate` lets it through on the
+    /// directory and then `file_gate` on the object (its kind, its
+    /// export), with the object's attributes after and the directory's
+    /// around the change ([`Linked`]). A refusal by a gate, or an object
+    /// not to be had, is [`StoppedAt`], the directory being the first.
+    async fn link_checked(
+        &self,
+        file: &FileHandle,
+        file_gate: Gate,
+        dir: &FileHandle,
+        dir_gate: Gate,
+        name: &EntryName,
+    ) -> Result<Linked<Durable<()>>, StoppedAt> {
+        by_parts::link(self, file, file_gate, dir, dir_gate, name).await
     }
 }
 

@@ -4,7 +4,9 @@
 
 use tracing::{debug, warn};
 
-use crate::fsal::{NfsBackend, Requires};
+use crate::fsal::{
+    Durable, NfsBackend, RenameEnd, Renamed, Requires, Stopped, StoppedAt, Want, Which,
+};
 use crate::protocol::v3::nfs::{NfsMessage, RENAME3args, nfsstat3};
 use crate::protocol::v3::reply::{RenameReply, WccData};
 use crate::rpc::auth::Credentials;
@@ -13,7 +15,13 @@ use super::access_check::ReadOnly;
 
 /// Handle NFS RENAME request
 ///
-/// Renames or moves a file/directory from one location to another.
+/// Renames or moves a file/directory from one location to another, in one
+/// call of the backend (`Filesystem::rename_checked`): both directories
+/// held and judged by their gates, the rules judged on the entries as the
+/// section of both directories holds them, the rename, and each
+/// directory's attributes around it, read in that section. So the reply's
+/// two `wcc_data` carry each directory before and after (RFC 1813 2.6),
+/// and a client that sees only its own change keeps what it cached.
 pub async fn handle_rename(
     args: &RENAME3args,
     filesystem: &dyn NfsBackend,
@@ -32,7 +40,7 @@ pub async fn handle_rename(
         Ok(name) => name,
         Err(status) => {
             debug!("RENAME refused the name: {:?}", status);
-            return reply(status, None, None);
+            return reply(status);
         }
     };
 
@@ -41,7 +49,7 @@ pub async fn handle_rename(
         Ok(name) => name,
         Err(status) => {
             debug!("RENAME refused the name: {:?}", status);
-            return reply(status, None, None);
+            return reply(status);
         }
     };
 
@@ -49,153 +57,107 @@ pub async fn handle_rename(
     // directory, in an export that is not read-only, with write + search
     // permission on it, asked in that order of the source and then of the
     // target, as nfsd verifies one handle and then the other
-    // (`nfsd_rename` in vfs.c). POSIX rename(2) writes both directories,
-    // so a read-only source export rejects the operation even when the
-    // target export would accept the write. Then comes the sticky-bit
-    // ownership rule on the source entry and on the target entry it would
-    // replace — the backend's rename(2) runs as the daemon and would
-    // otherwise overwrite it regardless of its owner.
-    let from_attrs = match super::access_check::require(
-        filesystem,
-        &args.from_dir.0,
-        cred,
-        Requires::Directory,
-        ReadOnly::Refuses,
-        super::perm::WRITE | super::perm::EXEC,
-    )
-    .await
-    {
-        Ok(attrs) => attrs,
-        Err(status) => {
-            debug!("RENAME denied on source dir: {:?}", status);
-            return reply(status, None, None);
-        }
-    };
-    let to_attrs = if args.from_dir.0 == args.to_dir.0 {
-        from_attrs.clone()
-    } else {
-        match super::access_check::require(
+    // (`nfsd_rename` in vfs.c: `NFSD_MAY_REMOVE`, then `NFSD_MAY_CREATE`,
+    // both write and search). POSIX rename(2) writes both directories, so
+    // a read-only source export rejects the operation even when the target
+    // export would accept the write. Each gate is the identity its own
+    // export leaves the caller; the backend judges the rules on the
+    // entries (the sticky rule on the entry moved and on the entry
+    // replaced, write permission on a directory moved to another parent)
+    // as the source's. Two exports are NFS3ERR_XDEV once both gates let
+    // the request through (the router: `MultiExportFilesystem`).
+    let gate = |dir: &crate::fsal::FileHandle| {
+        super::access_check::gate(
             filesystem,
-            &args.to_dir.0,
+            dir,
             cred,
             Requires::Directory,
             ReadOnly::Refuses,
-            super::perm::WRITE | super::perm::EXEC,
+            Want::Bits(super::perm::WRITE | super::perm::EXEC),
         )
-        .await
-        {
-            Ok(attrs) => attrs,
-            Err(status) => {
-                debug!("RENAME denied on target dir: {:?}", status);
-                return reply(status, None, None);
-            }
-        }
     };
-    // Two exports: NFS3ERR_XDEV, after both handles are verified and
-    // before anything about the entries, as `nfsd_rename` answers it.
-    // The handles say their exports; nothing is asked of the kernel.
-    if filesystem.export_for_handle(&args.from_dir.0)
-        != filesystem.export_for_handle(&args.to_dir.0)
-    {
-        debug!("RENAME refused: the two directories are of two exports");
-        return reply(nfsstat3::NFS3ERR_XDEV, None, None);
-    }
-    // The entry moved, looked up once, and only where the sticky rule or
-    // the check on a directory moved to another parent needs it.
-    let who = super::access_check::identity_for(filesystem, &args.from_dir.0, cred);
-    let source = if super::access_check::sticky_needs_entry(&from_attrs, &who)
-        || super::access_check::moved_needs_entry(&args.from_dir.0, &args.to_dir.0, &who)
-    {
-        super::access_check::entry_attrs(filesystem, &args.from_dir.0, &from_name).await
-    } else {
-        None
-    };
-    if let Err(status) = super::access_check::sticky_rule(&from_attrs, source.as_ref(), &who) {
-        debug!("RENAME denied by sticky bit on the source entry");
-        return reply(status, None, None);
-    }
-    if let Err(status) =
-        super::access_check::check_sticky(filesystem, &args.to_dir.0, &to_attrs, &to_name, cred)
-            .await
-    {
-        debug!("RENAME denied by sticky bit on the target entry");
-        return reply(status, None, None);
-    }
-    // Then write permission on a directory moved to another parent, whose
-    // `..` changes, as `vfs_rename` asks it after the checks above
-    // (`access_check::check_moved_directory`, which says when and why).
-    let from = super::access_check::RenameEnd {
+    let from = RenameEnd {
         dir: &args.from_dir.0,
+        gate: gate(&args.from_dir.0),
         name: &from_name,
     };
-    let to = super::access_check::RenameEnd {
+    let to = RenameEnd {
         dir: &args.to_dir.0,
+        gate: gate(&args.to_dir.0),
         name: &to_name,
     };
-    if let Err(status) =
-        super::access_check::check_moved_directory(filesystem, from, to, source.as_ref(), &who)
-            .await
-    {
-        debug!("RENAME denied: the directory moved is not writable");
-        return reply(status, None, None);
-    }
+    renamed(filesystem.rename_checked(from, to).await)
+}
 
-    // Perform rename operation
-    match filesystem
-        .rename(&args.from_dir.0, &from_name, &args.to_dir.0, &to_name)
-        .await
-    {
-        Ok(done) => {
-            debug!("RENAME OK: {} -> {}", args.from_name, args.to_name);
-
-            // Get source directory attributes after operation
-            let fromdir_after = match filesystem.getattr(&args.from_dir.0).await {
-                Ok(attr) => Some(NfsMessage::fsal_to_fattr3(&attr)),
+/// The reply to what RENAME's checked call came to:
+///
+/// - stopped by a directory (refused by its gate, before the backend's
+///   section or in it, or not to be had): its status; the directory that
+///   stopped it with the attributes its gate judged, if any, and the
+///   source, when the target stopped it, with the attributes its own gate
+///   judged; none before. nfsd sends a fresh `post_op_attr` for a handle
+///   it verified and nothing for one it never reached
+///   (`svcxdr_encode_wcc_data`, fs/nfsd/nfs3xdr.c);
+/// - anything once both gates let it through, a refusal by a rule and a
+///   rename that failed included: what the backend vouches for of each
+///   directory ([`crate::fsal::Renamed`]), both sides of both, as nfsd
+///   sends them from under `lock_rename`. That includes a source that is
+///   not there (NFS3ERR_NOENT): `nfsd_rename` fills both directories'
+///   attributes before ahead of its lookup of the source (fs/nfsd/vfs.c
+///   v6.8, lines 1838, 1841 and 1850), where REMOVE's `nfsd_unlink` looks
+///   the entry up first and sends none before for one that is not there.
+fn renamed(answer: Result<Renamed<Durable<()>>, StoppedAt>) -> RenameReply {
+    let after = |attrs: Option<&crate::fsal::FileAttributes>| WccData {
+        before: None,
+        after: attrs.map(NfsMessage::fsal_to_fattr3),
+    };
+    match answer {
+        Err(StoppedAt { at, stopped, other }) => {
+            let status = super::access_check::stopped_status(&stopped);
+            debug!("RENAME stopped at the {:?} directory: {:?}", at, status);
+            let seen = match &stopped {
+                Stopped::Refused { seen, .. } => seen.as_ref(),
+                Stopped::Failed(_) => None,
+            };
+            let (fromdir_wcc, todir_wcc) = match at {
+                Which::First => (after(seen), WccData::none()),
+                Which::Second => (after(other.as_ref()), after(seen)),
+            };
+            RenameReply {
+                status,
+                fromdir_wcc,
+                todir_wcc,
+            }
+        }
+        Ok(Renamed { from, to, done }) => {
+            let (fromdir_wcc, todir_wcc) = (NfsMessage::wcc_of(&from), NfsMessage::wcc_of(&to));
+            let status = match done {
+                Ok(done) => super::durable_ok(&done),
                 Err(e) => {
-                    warn!("Failed to get source dir attributes after rename: {}", e);
-                    None
-                }
-            };
-
-            // Get target directory attributes after operation
-            let todir_after = if args.from_dir.0 == args.to_dir.0 {
-                fromdir_after
-            } else {
-                match filesystem.getattr(&args.to_dir.0).await {
-                    Ok(attr) => Some(NfsMessage::fsal_to_fattr3(&attr)),
-                    Err(e) => {
-                        warn!("Failed to get target dir attributes after rename: {}", e);
-                        None
+                    let status = rename_error_status(&e);
+                    if refused(&e).is_some() {
+                        debug!("RENAME refused by a rule: {:?}", status);
+                    } else {
+                        warn!("RENAME failed: {:#}", e);
                     }
+                    status
                 }
             };
-
-            reply(super::durable_ok(&done), fromdir_after, todir_after)
-        }
-        Err(e) => {
-            warn!("RENAME failed for {}: {}", args.from_name, e);
-
-            let status = rename_error_status(&e);
-
-            // Try to get current directory attributes for wcc_data
-            let fromdir_after = filesystem
-                .getattr(&args.from_dir.0)
-                .await
-                .ok()
-                .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-            let todir_after = if args.from_dir.0 == args.to_dir.0 {
-                fromdir_after
-            } else {
-                filesystem
-                    .getattr(&args.to_dir.0)
-                    .await
-                    .ok()
-                    .map(|attr| NfsMessage::fsal_to_fattr3(&attr))
-            };
-
-            reply(status, fromdir_after, todir_after)
+            RenameReply {
+                status,
+                fromdir_wcc,
+                todir_wcc,
+            }
         }
     }
+}
+
+/// The refusal of a rule (`crate::fsal::Refused`) an error carries, if
+/// it is one.
+fn refused(e: &anyhow::Error) -> Option<crate::fsal::Refused> {
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<crate::fsal::Refused>())
+        .copied()
 }
 
 /// The status of a rename the backend failed: by the type of the error
@@ -204,6 +166,11 @@ pub async fn handle_rename(
 /// NFS3ERR_NOTEMPTY for any failure, and the words a real ENOTEMPTY was
 /// wrapped in hid it: NFS3ERR_IO).
 ///
+/// - A refusal by a rule the backend judged on the entries
+///   ([`crate::fsal::Refused`] in the error): its status
+///   ([`refused_status`]): the sticky rule NFS3ERR_PERM, as `may_delete`
+///   answers EPERM; write permission on a directory moved to another
+///   parent NFS3ERR_ACCES, as `vfs_rename` answers EACCES.
 /// - A handle that reaches no object: [`handle_status`] (a malformed
 ///   one, which carries no OS error, NFS3ERR_BADHANDLE; another export's,
 ///   NFS3ERR_STALE).
@@ -236,28 +203,23 @@ pub async fn handle_rename(
 /// [`handle_status`]: super::error::handle_status
 /// [`not_synced_status`]: super::error::not_synced_status
 /// [`os_error_status`]: super::error::os_error_status
+/// [`refused_status`]: super::error::refused_status
 fn rename_error_status(e: &anyhow::Error) -> nfsstat3 {
+    if let Some(refused) = refused(e) {
+        return super::error::refused_status(refused);
+    }
     super::error::handle_status(e)
         .or_else(|| super::error::os_error_status(e))
         .unwrap_or(nfsstat3::NFS3ERR_IO)
 }
 
-/// The reply for `status`, with the two directories' attributes after
-/// and none before.
-fn reply(
-    status: nfsstat3,
-    fromdir: Option<crate::protocol::v3::nfs::fattr3>,
-    todir: Option<crate::protocol::v3::nfs::fattr3>,
-) -> RenameReply {
-    debug!("RENAME response: status={:?}", status);
-    let after = |after| WccData {
-        before: None,
-        after,
-    };
+/// The reply for a name refused, before any handle is looked at: neither
+/// side of either directory.
+fn reply(status: nfsstat3) -> RenameReply {
     RenameReply {
         status,
-        fromdir_wcc: after(fromdir),
-        todir_wcc: after(todir),
+        fromdir_wcc: WccData::none(),
+        todir_wcc: WccData::none(),
     }
 }
 
@@ -632,6 +594,48 @@ mod tests {
         assert!(!dir.join("mine").exists());
     }
 
+    /// Each entry is judged by the sticky rule of its own directory: from
+    /// a plain directory onto another's entry in a sticky one is
+    /// NFS3ERR_PERM and nothing moves; from a sticky directory, an entry
+    /// the caller owns, onto another's entry in a plain one, NFS3_OK.
+    #[tokio::test]
+    async fn the_sticky_rule_of_each_directory_is_its_own() {
+        if !running_as_root() {
+            eprintln!("skipping: needs root to chown to another uid");
+            return;
+        }
+        let temp = tempfile::TempDir::new().unwrap();
+        let top = temp.path();
+        made(&top.join("plain"), Some(0o777), 0);
+        made(&top.join("sticky"), Some(0o1777), 0);
+        made(&top.join("plain/mine"), None, 1000);
+        made(&top.join("plain/theirs"), None, 2000);
+        made(&top.join("sticky/mine"), None, 1000);
+        made(&top.join("sticky/theirs"), None, 2000);
+        let fs = LocalFilesystem::new(top, 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let root = fs.root_file_handle();
+        let at = |name: &'static str| {
+            let (fs, root) = (&fs, &root);
+            async move {
+                let name = crate::fsal::name::checked_lookup(name);
+                crate::fsal::Filesystem::lookup(fs, root, &name)
+                    .await
+                    .unwrap()
+            }
+        };
+        let (plain, sticky) = (at("plain").await, at("sticky").await);
+        let user = Credentials::sys(1000, 1000);
+        let args = rename_between(&plain, "mine", &sticky, "theirs");
+        let reply = handle_rename(1, &args, &fs, &user).await.unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_PERM as i32);
+        assert!(top.join("plain/mine").exists());
+        assert_eq!(fs::read(top.join("sticky/theirs")).unwrap(), b"x");
+        let args = rename_between(&sticky, "mine", &plain, "theirs");
+        let reply = handle_rename(2, &args, &fs, &user).await.unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        assert!(!top.join("sticky/mine").exists() && top.join("plain/theirs").exists());
+    }
+
     /// RENAME3args from `from`'s entry `f` to `to`'s entry `t`.
     fn rename_between(
         from: &crate::fsal::FileHandle,
@@ -840,7 +844,7 @@ mod tests {
     }
 
     /// Where this server's order is not nfsd's, today's answers, each with
-    /// nfsd's (`access_check::check_moved_directory` says why):
+    /// nfsd's (`crate::fsal::access::may_reparent` says why):
     ///
     /// - onto the source's own parent: the backend's answer, as before
     ///   the check, NFS3ERR_NOTEMPTY (nfsd's too, from its own check);
@@ -850,7 +854,11 @@ mod tests {
     ///   NFS3ERR_INVAL);
     /// - an immutable source, or an append-only target directory:
     ///   NFS3ERR_ACCES for a source the caller may not write (nfsd:
-    ///   NFS3ERR_PERM, from `may_delete`).
+    ///   NFS3ERR_PERM, from `may_delete`);
+    /// - a source that is not there, onto another's entry in a sticky
+    ///   directory: NFS3ERR_PERM, main's (nfsd: NFS3ERR_NOENT, its lookup
+    ///   of the source first, `nfsd_rename` in fs/nfsd/vfs.c v6.8, line
+    ///   1850).
     #[tokio::test]
     async fn where_the_order_is_not_nfsds() {
         if !running_as_root() {
@@ -925,18 +933,28 @@ mod tests {
         assert!(set_flags(&target, 0));
         assert_eq!(append_only, acces);
         assert!(theirs.is_dir());
+
+        // A source that is not there, onto another's entry in a sticky
+        // directory: NFS3ERR_PERM, the sticky rule on the entry replaced
+        // judged whatever became of the source (nfsd: NFS3ERR_NOENT, its
+        // lookup of the source comes before `vfs_rename`).
+        made(&top.join("st"), Some(0o1777), 0);
+        made(&top.join("st/theirs"), None, 2000);
+        let st = at("st").await;
+        let missing = status(rename_between(&st, "none", &st, "theirs")).await;
+        assert_eq!(missing, nfsstat3::NFS3ERR_PERM as i32);
+        assert!(top.join("st/theirs").is_file());
     }
 
-    /// The check looks up only what it needs, counted by the objects the
-    /// backend takes hold of for one RENAME: an unsquashed root's move of
-    /// a directory to another parent looks nothing up for the check; the
-    /// target is looked at only for a directory the caller may not write
-    /// (a writable one moved onto an empty directory costs what one moved
-    /// to a free name does); and in a sticky parent the entry moved is
-    /// looked up once for the sticky rule and the check together (it costs
-    /// what the same move from a parent that is not sticky does).
+    /// The rules cost no look of their own, counted by the objects the
+    /// backend takes hold of by a handle for one RENAME: the two
+    /// directories, and nothing else, whoever moves what where (an
+    /// unsquashed root or a user, to a free name or onto an empty
+    /// directory, from a sticky parent or another). The entries the rules
+    /// judge are held in the backend's one trip by their names, never by
+    /// a handle and a LOOKUP of the handler's own.
     #[tokio::test]
-    async fn the_check_looks_up_only_what_it_needs() {
+    async fn the_rules_cost_no_look_of_their_own() {
         if !running_as_root() {
             eprintln!("skipping: needs root to chown to another uid");
             return;
@@ -990,16 +1008,12 @@ mod tests {
             };
         let by_root = cost(&plain, "by-root", "by-root", &Credentials::root()).await;
         let by_user = cost(&plain, "by-user", "by-user", &user).await;
-        assert!(by_root < by_user, "root {by_root}, user {by_user}");
         let free = cost(&plain, "free", "free-2", &user).await;
         let onto = cost(&plain, "onto", "empty", &user).await;
-        assert_eq!(onto, free, "onto an empty directory, to a free name");
         let from_sticky = cost(&sticky, "from-sticky", "s", &user).await;
         let from_plain = cost(&plain, "from-plain", "p", &user).await;
-        assert_eq!(
-            from_sticky, from_plain,
-            "from a sticky parent, from another"
-        );
+        let costs = [by_root, by_user, free, onto, from_sticky, from_plain];
+        assert_eq!(costs, [2; 6], "root, a user, free, onto, sticky, plain");
     }
 
     const FS_IMMUTABLE_FL: libc::c_int = 0x10;

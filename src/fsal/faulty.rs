@@ -17,8 +17,9 @@ use super::listing::{Entry, Look, Taken};
 use super::name::{EntryName, LookupName};
 use super::{
     Caller, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
-    FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Listing, Made, ReadRange,
-    SetAttributes, SquashPolicy, Stopped, Verifier, WriteAt, Written,
+    FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Linked, Listing, Made,
+    ReadRange, RenameEnd, Renamed, SetAttributes, SquashPolicy, Stopped, StoppedAt, Verifier,
+    WriteAt, Written,
 };
 
 /// One operation of [`Filesystem`].
@@ -52,6 +53,8 @@ pub enum Op {
     MkdirChecked,
     SymlinkChecked,
     MknodChecked,
+    RenameChecked,
+    LinkChecked,
 }
 
 /// The removal `op` names (REMOVE or RMDIR, unchecked or checked) of
@@ -80,6 +83,72 @@ pub async fn take_away_as<F: Filesystem + ?Sized>(
         }
         other => Err(anyhow::anyhow!("{other:?} is no removal")),
     }
+}
+
+/// The gate of this process on a directory, which asks no permission: its
+/// caller is this process, as the unchecked calls act as the daemon, so
+/// that the rules RENAME judges as the caller (the sticky rule, a
+/// directory moved to another parent) refuse what they would refuse it.
+fn daemons(kind: super::Requires) -> Gate {
+    Gate {
+        kind,
+        read_only: false,
+        who: super::Identity::new(
+            nix::unistd::geteuid().as_raw(),
+            nix::unistd::getegid().as_raw(),
+            [],
+        ),
+        want: super::Want::Nothing,
+    }
+}
+
+/// RENAME of `from`'s `from_name` to `to`'s `to_name`, by `fs`, through the
+/// unchecked call (`op` is [`Op::Rename`]) or the checked one (any other),
+/// answered as the unchecked call answers: for a test that holds the
+/// checked call to what it holds the unchecked one. The checked call is
+/// given the gates of this process ([`daemons`]).
+pub async fn rename_as<F: Filesystem + ?Sized>(
+    op: Op,
+    fs: &F,
+    (from, from_name): (&FileHandle, &EntryName),
+    (to, to_name): (&FileHandle, &EntryName),
+) -> Result<Durable<()>> {
+    if op == Op::Rename {
+        return fs.rename(from, from_name, to, to_name).await;
+    }
+    let end = |dir, name| RenameEnd {
+        dir,
+        gate: daemons(super::Requires::Directory),
+        name,
+    };
+    let renamed = fs
+        .rename_checked(end(from, from_name), end(to, to_name))
+        .await;
+    renamed
+        .map_err(anyhow::Error::from)
+        .and_then(|renamed| renamed.done)
+}
+
+/// LINK of what `file` names to `name` in `dir`, by `fs`, as
+/// [`rename_as`] is RENAME: unchecked for [`Op::Link`], checked otherwise,
+/// answered with the file's handle as the unchecked call answers.
+pub async fn link_as<F: Filesystem + ?Sized>(
+    op: Op,
+    fs: &F,
+    file: &FileHandle,
+    dir: &FileHandle,
+    name: &EntryName,
+) -> Result<Durable<FileHandle>> {
+    if op == Op::Link {
+        return fs.link(file, dir, name).await;
+    }
+    let file_gate = Gate::without_permission(super::Requires::NotDirectory, false);
+    let dir_gate = daemons(super::Requires::Directory);
+    let linked = fs.link_checked(file, file_gate, dir, dir_gate, name).await;
+    let done = linked
+        .map_err(anyhow::Error::from)
+        .and_then(|linked| linked.done)?;
+    Ok(done.map(|()| file.clone()))
 }
 
 /// What a making makes, for [`make_as`]: a regular file of a mode (CREATE
@@ -204,7 +273,9 @@ pub fn operation_after(op: Option<Op>) -> Option<Op> {
         Some(Op::CreateChecked) => Some(Op::MkdirChecked),
         Some(Op::MkdirChecked) => Some(Op::SymlinkChecked),
         Some(Op::SymlinkChecked) => Some(Op::MknodChecked),
-        Some(Op::MknodChecked) => None,
+        Some(Op::MknodChecked) => Some(Op::RenameChecked),
+        Some(Op::RenameChecked) => Some(Op::LinkChecked),
+        Some(Op::LinkChecked) => None,
     }
 }
 
@@ -308,6 +379,9 @@ pub struct FaultyBackend<B> {
     stats_as: Mutex<Option<StatsAs>>,
     attributes_as: Mutex<Option<AttributesAs>>,
     held: Mutex<HashMap<Op, Held>>,
+    /// The checked calls told to be answered by parts
+    /// ([`answer_by_parts`](Self::answer_by_parts)).
+    by_parts: Mutex<std::collections::HashSet<Op>>,
 }
 
 impl<B> FaultyBackend<B> {
@@ -320,6 +394,7 @@ impl<B> FaultyBackend<B> {
             stats_as: Mutex::new(None),
             attributes_as: Mutex::new(None),
             held: Mutex::new(HashMap::new()),
+            by_parts: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -405,6 +480,14 @@ impl<B> FaultyBackend<B> {
             .insert(op, Fault::Partly(kind, set));
     }
 
+    /// From now on the checked call `checked` is answered by parts (the
+    /// trait's default body, `super::by_parts`), through this backend's
+    /// own unchecked calls, though none is told to fail: for a test of
+    /// the default body through a whole request.
+    pub fn answer_by_parts(&self, checked: Op) {
+        self.by_parts.lock().unwrap().insert(checked);
+    }
+
     /// From now on `op` fails as a backend fails for a handle that
     /// reaches no object, saying `why` ([`HandleError`]).
     pub fn refuse(&self, op: Op, why: Unusable) {
@@ -478,7 +561,8 @@ impl<B: Filesystem> FaultyBackend<B> {
         checked: Op,
         parts: &[Op],
     ) -> std::result::Result<bool, Stopped> {
-        if parts.iter().any(|part| self.check(*part).is_err()) {
+        let told = self.by_parts.lock().unwrap().contains(&checked);
+        if told || parts.iter().any(|part| self.check(*part).is_err()) {
             return Ok(true);
         }
         for op in std::iter::once(checked).chain(parts.iter().copied()) {
@@ -831,6 +915,41 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
             .mknod_checked(dir_handle, gate, name, node, sent)
             .await;
         self.done(Op::Mknod);
+        answer
+    }
+
+    async fn rename_checked(
+        &self,
+        from: RenameEnd<'_>,
+        to: RenameEnd<'_>,
+    ) -> std::result::Result<Renamed<Durable<()>>, StoppedAt> {
+        let parts = [Op::Rename, Op::Lookup];
+        let by_parts = self.enter_checked_of(Op::RenameChecked, &parts).await;
+        if by_parts.map_err(StoppedAt::first)? {
+            return super::by_parts::rename(self, from, to).await;
+        }
+        let answer = self.inner.rename_checked(from, to).await;
+        self.done(Op::Rename);
+        answer
+    }
+
+    async fn link_checked(
+        &self,
+        file: &FileHandle,
+        file_gate: Gate,
+        dir: &FileHandle,
+        dir_gate: Gate,
+        name: &EntryName,
+    ) -> std::result::Result<Linked<Durable<()>>, StoppedAt> {
+        let by_parts = self.enter_checked(Op::LinkChecked, Op::Link).await;
+        if by_parts.map_err(StoppedAt::first)? {
+            return super::by_parts::link(self, file, file_gate, dir, dir_gate, name).await;
+        }
+        let answer = self
+            .inner
+            .link_checked(file, file_gate, dir, dir_gate, name)
+            .await;
+        self.done(Op::Link);
         answer
     }
 }

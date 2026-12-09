@@ -20,9 +20,11 @@
 // table has no place to give), and the file that gave its place, until it
 // is closed. Three. REMOVE holds the directory and the entry it takes
 // away (to see whether that was its last name), let go before the
-// directory is opened to be synced: two. RENAME holds its two directories
-// and the entry it replaces, let go before the directories are opened to
-// be synced, one at a time: three.
+// directory is opened to be synced: two. RENAME holds its two directories,
+// the entry it moves (seen, and let go, before the entry it replaces is
+// held), then the entry it replaces, let go before the directories are
+// opened to be synced, one at a time: three. LINK holds its directory and
+// the object it names again: two.
 //
 // Implements the Filesystem trait for local filesystem access.
 //
@@ -51,9 +53,9 @@ use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
     Applied, Around, Before, Boundary, Caller, Changed, Checked, CreateHow, Durable,
-    FileAttributes, FileTime, FileType, Filesystem, FsStats, Fsid, Gate, Identity, Made, ReadRange,
-    Requires, SetAttributes, Stability, Stopped, Subject, Synced, Verifier, WriteAt, Written,
-    access,
+    FileAttributes, FileTime, FileType, Filesystem, FsStats, Fsid, Gate, Identity, Linked, Made,
+    ReadRange, RenameEnd, Renamed, Requires, SetAttributes, Stability, Stopped, StoppedAt, Subject,
+    Synced, Verifier, WriteAt, Written, access,
     durable::{Canary, NotSynced, WriteVerifier, WriteVerifiers},
     listing::{
         CookieRefused, DirCookie, DirSink, Ended, Entry, Listing, Looked, NotLooked, Taken, Which,
@@ -865,78 +867,13 @@ impl Filesystem for LocalFilesystem {
         let (canary, files) = (self.canary(), Arc::clone(&self.open_files));
         let (from_dir_handle, to_dir_handle) = (from_dir_handle.clone(), to_dir_handle.clone());
         let (from, to) = (from_name.clone(), to_name.clone());
-
-        // What moves, and what it replaces, are read just before: once
-        // moved, the old name says nothing and the new one no longer says
-        // what was there.
+        // The work of `rename_checked`, judged by no gate.
         self.on_pool(move |pool| {
-            let from_dir = pool.open(&from_dir_handle, Requires::Directory)?;
-            let to_dir = pool.open(&to_dir_handle, Requires::Directory)?;
-            let handles = pool.scheme();
-            in_context(
-                || {
-                    // Both directories in one section, given up before the
-                    // syncs; what moves and what is replaced read inside it,
-                    // where no other change the server makes comes between.
-                    let section = Pair::of(&from_dir, &to_dir)?;
-                    let object = calls::meta(&from_dir, &from).map(|meta| ObjectId::of(&meta));
-                    // What is replaced is held across the call, to be asked
-                    // after it whether that was its last name
-                    // ([`forget_unnamed`]).
-                    let replacing = calls::hold(&to_dir, &to).ok();
-                    let replaced = replacing
-                        .as_ref()
-                        .and_then(|held| calls::links_of(held).ok())
-                        .map(|held| held.object);
-                    let renamed = calls::rename(&section, &from, &to);
-                    drop(section.ended());
-                    renamed.with_context(|| format!("{:?} to {:?}", from.as_str(), to.as_str()))?;
-                    if let Some(held) = replacing {
-                        forget_unnamed(&files, &held);
-                    }
-                    match object {
-                        Ok(object) => tell(
-                            handles,
-                            Change::Renamed {
-                                from_dir: from_dir.id(),
-                                from_name: from.as_str().to_string(),
-                                to_dir: to_dir.id(),
-                                to_name: to.as_str().to_string(),
-                                object,
-                                replaced,
-                            },
-                        ),
-                        Err(error) => warn!(
-                            "{:?} was renamed {:?}, but not told to the handle scheme: {}",
-                            from, to, error
-                        ),
-                    }
-                    debug!(
-                        "RENAME: {:?} in {} -> {:?} in {}",
-                        from,
-                        from_dir.id(),
-                        to,
-                        to_dir.id()
-                    );
-                    // The directory the name went to, then the one it left,
-                    // as nfsd commits them; one directory once.
-                    let synced = if from_dir.id() == to_dir.id() {
-                        calls::sync(&canary, &[Sync::Itself(&to_dir)])
-                    } else {
-                        calls::sync(&canary, &[Sync::Itself(&to_dir), Sync::Itself(&from_dir)])
-                    };
-                    durable((), synced, || {
-                        format!("RENAME from {} to {}", from_dir.id(), to_dir.id())
-                    })
-                },
-                || {
-                    format!(
-                        "Failed to rename an entry of {} to an entry of {}",
-                        from_dir.id(),
-                        to_dir.id()
-                    )
-                },
-            )
+            let from = (&from_dir_handle, None, &from);
+            let to = (&to_dir_handle, None, &to);
+            rename_held(pool, (&canary, &files), from, to)
+                .map_err(anyhow::Error::from)
+                .and_then(|renamed| renamed.done)
         })
         .await?
     }
@@ -1013,60 +950,19 @@ impl Filesystem for LocalFilesystem {
         let canary = self.canary();
         let (file_handle, dir_handle, name) =
             (file_handle.clone(), dir_handle.clone(), name.clone());
-
+        // The work of `link_checked`, judged by no gate. The answer is the
+        // file's own handle: a second name is the same object.
         self.on_pool(move |pool| {
-            // Cannot create hard link to a directory (POSIX restriction).
-            // Anything else gets the second name itself: a symbolic link is
-            // not followed to what it points at.
-            let file = pool.open(&file_handle, Requires::NotDirectory)?;
-            let dir = pool.open(&dir_handle, Requires::Directory)?;
-
-            // In the directory's section, given up before the syncs.
-            let (linked, _) = within(&dir, |section| {
-                // Check if target already exists, without following it: a
-                // dangling link has the name as well. Refused with the kind
-                // link(2) itself would give.
-                if calls::meta(&dir, &name).is_ok() {
-                    return Err(io::Error::from(io::ErrorKind::AlreadyExists))
-                        .with_context(|| format!("{:?}", name.as_str()))
-                        .context(format!("File already exists in {}", dir.id()));
-                }
-                calls::link(&file, section, &name)
-                    .with_context(|| format!("{:?}", name.as_str()))
-                    .context(format!(
-                        "Failed to create hard link in {} to {}",
-                        dir.id(),
-                        file.id()
-                    ))
-            })?;
-            linked?;
-            tell(
-                pool.scheme(),
-                Change::Linked {
-                    object: file.id(),
-                    dir: dir.id(),
-                    name: name.as_str().to_string(),
-                },
-            );
-            // The directory of the new name, then the object, whose link
-            // count and ctime changed, as nfsd commits them. An object
-            // that cannot be opened to be synced is synced with its
-            // filesystem, which takes the directory too: on btrfs a sync
-            // of the directory alone kept a FIFO's new link count but not
-            // its ctime, which the reply carries (`crash_tests`).
-            let synced = if syncs_by_itself(&file) {
-                calls::sync(&canary, &[Sync::Itself(&dir), Sync::Itself(&file)])
-            } else {
-                calls::sync(&canary, &[Sync::Filesystem(&dir)])
-            };
-
-            let (file_id, dir_id) = (file.id(), dir.id());
-            debug!("LINK: an entry of {} -> {}", dir_id, file_id);
-
-            // Return the same file handle (hard links share the same inode)
-            durable(file_handle, synced, || {
-                format!("LINK of {file_id} in {dir_id}")
-            })
+            link_held(
+                pool,
+                &canary,
+                (&file_handle, None),
+                (&dir_handle, None),
+                &name,
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|linked| linked.done)
+            .map(|done| done.map(|()| file_handle.clone()))
         })
         .await?
     }
@@ -1441,6 +1337,401 @@ impl Filesystem for LocalFilesystem {
         trip.await
             .unwrap_or_else(|error| Err(Stopped::Failed(error)))
     }
+
+    async fn rename_checked(
+        &self,
+        from: RenameEnd<'_>,
+        to: RenameEnd<'_>,
+    ) -> Result<Renamed<Durable<()>>, StoppedAt> {
+        let (canary, files) = (self.canary(), Arc::clone(&self.open_files));
+        let (from_dir, from_gate, from_name) = (from.dir.clone(), from.gate, from.name.clone());
+        let (to_dir, to_gate, to_name) = (to.dir.clone(), to.gate, to.name.clone());
+        let trip = self.on_pool(move |pool| {
+            let from = (&from_dir, Some(&from_gate), &from_name);
+            let to = (&to_dir, Some(&to_gate), &to_name);
+            rename_held(pool, (&canary, &files), from, to)
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(StoppedAt::first(Stopped::Failed(error))))
+    }
+
+    async fn link_checked(
+        &self,
+        file: &FileHandle,
+        file_gate: Gate,
+        dir: &FileHandle,
+        dir_gate: Gate,
+        name: &EntryName,
+    ) -> Result<Linked<Durable<()>>, StoppedAt> {
+        let canary = self.canary();
+        let (file, dir, name) = (file.clone(), dir.clone(), name.clone());
+        let trip = self.on_pool(move |pool| {
+            link_held(
+                pool,
+                &canary,
+                (&file, Some(&file_gate)),
+                (&dir, Some(&dir_gate)),
+                &name,
+            )
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(StoppedAt::first(Stopped::Failed(error))))
+    }
+}
+
+/// The object `handle` names, held: once `gate` lets the request through
+/// on what its open read ([`opened_judged`]), or, with no gate (an
+/// unchecked call), as `requires` says.
+fn held_for(
+    pool: &pool::Opener,
+    handle: &FileHandle,
+    gate: Option<&Gate>,
+    requires: Requires,
+) -> Result<Pinned, Stopped> {
+    match gate {
+        Some(gate) => opened_judged(pool, handle, gate),
+        None => pool.open(handle, requires).map_err(Stopped::Failed),
+    }
+}
+
+/// The attributes of `object` as the `fstat` `meta` read them, whole, as
+/// a refusal carries them; `None` where its `fsid` cannot be had.
+fn seen_as(pool: &pool::Opener, object: &Pinned, meta: &fs::Metadata) -> Option<FileAttributes> {
+    let fsid = pool.scheme().fsids().of(object).ok()?;
+    Some(LocalFilesystem::metadata_to_attr(meta, fsid))
+}
+
+/// One end of a RENAME, as the backend works on it: the directory's
+/// handle, the gate it is judged by (none for the unchecked call), the
+/// entry's name.
+type End<'a> = (&'a FileHandle, Option<&'a Gate>, &'a EntryName);
+
+/// What an entry held came to be seen as ([`calls::links_of`]), or why it
+/// could not be.
+type Seen = io::Result<calls::Links>;
+
+/// `seen`, for a rule that has to see the entry: what it is, `None` for an
+/// entry that is not there (which passes on to the rename's own answer),
+/// and any other failure to see it the error (the rule fails closed: the
+/// rename runs as the daemon, which the kernel asks nothing of, so a
+/// stranger's entry no rule saw would be renamed).
+fn for_a_rule<'a>(seen: &'a Seen, which: &str) -> Result<Option<&'a calls::Links>> {
+    match seen {
+        Ok(links) => Ok(Some(links)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(anyhow::Error::from(io::Error::new(
+            error.kind(),
+            error.to_string(),
+        )))
+        .with_context(|| format!("Could not see the entry {which}, which a rule judges")),
+    }
+}
+
+/// RENAME's rules on its entries, judged as `who` on what the section
+/// `pair` read of the two directories and on the entries held in it:
+/// `moved` (the entry `from` names) and `replaced` (what `to` names). In
+/// `vfs_rename`'s order (fs/namei.c v6.8: `may_delete` of the source,
+/// then of the target, then the write permission of a directory moved to
+/// another parent): the sticky rule on the entry moved and on the entry
+/// replaced ([`access::may_unname`], [`Refused::Sticky`](crate::fsal::Refused::Sticky)),
+/// then [`access::may_reparent`] ([`Refused::Denied`](crate::fsal::Refused::Denied)).
+/// The directories are compared as the objects held, as `Pair::of`
+/// compares them, and as the kernel compares inodes.
+fn judge_rename(
+    pair: &Pair<'_>,
+    from_dir: &Pinned,
+    who: &Identity,
+    (moved, replaced): (&Seen, &Seen),
+) -> Result<()> {
+    let (from_now, to_now) = (subject_of(pair.before_from()), subject_of(pair.before_to()));
+    let parents_differ = !pair.is_one();
+    if access::sticky_asks_owner(&from_now, who)
+        && let Some(moved) = for_a_rule(moved, "moved")?
+    {
+        access::may_unname(&from_now, moved.owner, who)?;
+    }
+    if access::sticky_asks_owner(&to_now, who)
+        && let Some(replaced) = for_a_rule(replaced, "replaced")?
+    {
+        access::may_unname(&to_now, replaced.owner, who)?;
+    }
+    if !access::reparent_asks_moved(parents_differ, who) {
+        return Ok(());
+    }
+    let Some(moved) = for_a_rule(moved, "moved")?.map(|moved| moved.subject) else {
+        return Ok(());
+    };
+    let target = if access::reparent_asks_target(&moved, parents_differ, who) {
+        Some(match for_a_rule(replaced, "replaced")? {
+            None => access::Target::Free,
+            Some(found) if found.subject.ftype != FileType::Directory => {
+                access::Target::NotDirectory
+            }
+            Some(found) if found.object == from_dir.id() => access::Target::SourceParent,
+            Some(_) => access::Target::Directory,
+        })
+    } else {
+        None
+    };
+    access::may_reparent(&moved, parents_differ, who, target)?;
+    Ok(())
+}
+
+/// RENAME's work, in one trip, for [`Filesystem::rename_checked`] (and,
+/// judged by no gate, [`Filesystem::rename`]):
+///
+/// 1. the directory `from` names held, its gate judged on what its open
+///    read; then `to`'s, its gate judged the same way (one handle given
+///    twice is opened once; one directory or two is told by the objects
+///    held, as [`Pair::of`] tells it, never by the handles);
+/// 2. the section of both directories ([`Pair`]), and both gates judged
+///    again on the section's own `fstat`s, `from`'s first: a chmod or
+///    chown completed since the opens is not missed, as nfsd's
+///    `vfs_rename` asks `may_delete` and `may_create` again under
+///    `lock_rename`;
+/// 3. in the section, the entry moved and the entry replaced held, and
+///    the rules judged on them ([`judge_rename`]): the rename runs as the
+///    daemon, which the kernel asks nothing of, so these are the only
+///    refusals of a stranger's rename there are;
+/// 4. `renameat(2)`, then the section ended, its attributes after read
+///    while the stripes are held;
+/// 5. outside the section: the replaced file's kept descriptor let go if
+///    that was its last name ([`forget_unnamed`]), the handle scheme told,
+///    and the syncs, of the directory the name went to and then of the one
+///    it left, one directory once, as nfsd commits them. nfsd commits
+///    inside its lock (`nfsd_rename`, fs/nfsd/vfs.c v6.8, lines 1888 to
+///    1890); here no sync is made inside a section, so that concurrent
+///    changes of one directory still share a journal commit.
+///
+/// What it answers. A directory not to be had, or refused by its gate
+/// before the section or in it, is [`StoppedAt`] (nothing before; the
+/// first's attributes as judged when the second stopped it). Anything
+/// once the rules are judged is answered with both sides of both
+/// directories from the section ([`around`]), as nfsd sends them: a
+/// success, a refusal by a rule, and a rename that failed, NOENT for a
+/// source that is not there included. That one is not REMOVE's: nfsd
+/// fills the attributes before of both directories under `lock_rename`,
+/// before it looks the source up (lines 1838 and 1841, ENOENT at 1850),
+/// and after on its way out (1901 and 1902), where `nfsd_unlink` looks the
+/// entry up first and sends none before for one that is not there.
+/// Within one directory both are the one pair ([`Renamed`]).
+#[expect(
+    clippy::result_large_err,
+    reason = "the answer of one request, built once and moved once into its reply, as the trait call it serves answers it"
+)]
+fn rename_held(
+    pool: &pool::Opener,
+    (canary, files): (&Canary, &OpenFiles),
+    (from_handle, from_gate, from_name): End<'_>,
+    (to_handle, to_gate, to_name): End<'_>,
+) -> Result<Renamed<Durable<()>>, StoppedAt> {
+    let from_dir =
+        held_for(pool, from_handle, from_gate, Requires::Directory).map_err(StoppedAt::first)?;
+    let judged_from = || attributes(pool, &from_dir).ok();
+    let other_dir = if to_handle == from_handle {
+        if let Some(gate) = to_gate
+            && let Err(refused) = gate.judge(&subject_of(from_dir.meta()))
+        {
+            let seen = judged_from();
+            let stopped = Stopped::Refused {
+                refused,
+                seen: seen.clone(),
+            };
+            return Err(StoppedAt::second(stopped, seen));
+        }
+        None
+    } else {
+        let held = held_for(pool, to_handle, to_gate, Requires::Directory);
+        Some(held.map_err(|stopped| StoppedAt::second(stopped, judged_from()))?)
+    };
+    let to_dir = other_dir.as_ref().unwrap_or(&from_dir);
+
+    let pair = Pair::of(&from_dir, to_dir)
+        .map_err(|error| StoppedAt::first(Stopped::Failed(error.into())))?;
+    if let Some(gate) = from_gate
+        && let Err(refused) = gate.judge(&subject_of(pair.before_from()))
+    {
+        let seen = seen_as(pool, &from_dir, pair.before_from());
+        return Err(StoppedAt::first(Stopped::Refused { refused, seen }));
+    }
+    if let Some(gate) = to_gate
+        && let Err(refused) = gate.judge(&subject_of(pair.before_to()))
+    {
+        let seen = seen_as(pool, to_dir, pair.before_to());
+        let other = seen_as(pool, &from_dir, pair.before_from());
+        return Err(StoppedAt::second(Stopped::Refused { refused, seen }, other));
+    }
+    let seen = |held: &io::Result<handles::Reached>| -> Seen {
+        held.as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
+            .and_then(calls::links_of)
+    };
+    // What is moved is held only to be seen, and let go before what is
+    // replaced is held: the request holds three descriptors at most, its
+    // two directories and one entry (`DESCRIPTORS_PER_REQUEST`). What is
+    // replaced stays held, to be asked after the rename whether that was
+    // its last name ([`forget_unnamed`]).
+    let moved = seen(&calls::hold(&from_dir, from_name));
+    let target = calls::hold(to_dir, to_name);
+    let replaced = seen(&target);
+    let judged = match from_gate {
+        Some(gate) => judge_rename(&pair, &from_dir, &gate.who, (&moved, &replaced)),
+        None => Ok(()),
+    };
+    let renamed = judged.and_then(|()| {
+        calls::rename(&pair, from_name, to_name)
+            .with_context(|| format!("{:?} to {:?}", from_name.as_str(), to_name.as_str()))
+    });
+    let one = pair.is_one();
+    let (from_ends, to_ends) = pair.ended();
+    let from_around = around(pool, &from_dir, &from_ends, true);
+    let to_around = match &to_ends {
+        Some(ends) => around(pool, to_dir, ends, true),
+        None => from_around.clone(),
+    };
+    let done = renamed.and_then(|()| {
+        if let Ok(held) = target {
+            forget_unnamed(files, &held);
+        }
+        match moved {
+            Ok(moved) => tell(
+                pool.scheme(),
+                Change::Renamed {
+                    from_dir: from_dir.id(),
+                    from_name: from_name.as_str().to_string(),
+                    to_dir: to_dir.id(),
+                    to_name: to_name.as_str().to_string(),
+                    object: moved.object,
+                    replaced: replaced.ok().map(|replaced| replaced.object),
+                },
+            ),
+            Err(error) => warn!(
+                "{:?} was renamed {:?}, but not told to the handle scheme: {}",
+                from_name, to_name, error
+            ),
+        }
+        debug!(
+            "RENAME: {:?} in {} -> {:?} in {}",
+            from_name,
+            from_dir.id(),
+            to_name,
+            to_dir.id()
+        );
+        // The directory the name went to, then the one it left, as nfsd
+        // commits them; one directory once.
+        let synced = if one {
+            calls::sync(canary, &[Sync::Itself(to_dir)])
+        } else {
+            calls::sync(canary, &[Sync::Itself(to_dir), Sync::Itself(&from_dir)])
+        };
+        durable((), synced, || {
+            format!("RENAME from {} to {}", from_dir.id(), to_dir.id())
+        })
+    });
+    let done = done.with_context(|| {
+        format!(
+            "Failed to rename an entry of {} to an entry of {}",
+            from_dir.id(),
+            to_dir.id()
+        )
+    });
+    Ok(Renamed {
+        from: from_around,
+        to: to_around,
+        done,
+    })
+}
+
+/// LINK's work, in one trip, for [`Filesystem::link_checked`] (and, judged
+/// by no gate, [`Filesystem::link`]): the directory held and its gate
+/// judged on what its open read, then the object `file` names held (any
+/// kind but a directory: a symbolic link itself, not what it points at)
+/// and its gate judged, as nfsd verifies the directory and then the file
+/// (`nfsd_link`, fs/nfsd/vfs.c v6.8); the directory's section, its gate
+/// judged again there; the link (a name that is taken is link(2)'s own
+/// EEXIST), given up the section; then the object's attributes
+/// as they are after the link, the handle scheme told, and the syncs (the
+/// directory, then the object; or, for an object that cannot be opened to
+/// be synced, its filesystem). The object is in no section of its own: it
+/// only gains a name (`handles::sections`).
+///
+/// What it answers. An object not to be had, or refused by its gate
+/// before the section or in it, is [`StoppedAt`], the directory first.
+/// Anything once the section's judgment let it through is answered with
+/// the directory's both sides from the section and the object's
+/// attributes after, as nfsd sends them (it fills the directory's before
+/// under its lock, line 1740, and after at 1744, whatever `vfs_link` came
+/// to; the object's are read as its reply is encoded): a success, a name
+/// that is taken, a link that failed.
+#[expect(
+    clippy::result_large_err,
+    reason = "the answer of one request, built once and moved once into its reply, as the trait call it serves answers it"
+)]
+fn link_held(
+    pool: &pool::Opener,
+    canary: &Canary,
+    (file_handle, file_gate): (&FileHandle, Option<&Gate>),
+    (dir_handle, dir_gate): (&FileHandle, Option<&Gate>),
+    name: &EntryName,
+) -> Result<Linked<Durable<()>>, StoppedAt> {
+    let dir =
+        held_for(pool, dir_handle, dir_gate, Requires::Directory).map_err(StoppedAt::first)?;
+    let file = held_for(pool, file_handle, file_gate, Requires::NotDirectory)
+        .map_err(|stopped| StoppedAt::second(stopped, attributes(pool, &dir).ok()))?;
+    let section =
+        Section::of(&dir).map_err(|error| StoppedAt::first(Stopped::Failed(error.into())))?;
+    if let Some(gate) = dir_gate {
+        judged_again(pool, &dir, &section, gate).map_err(StoppedAt::first)?;
+    }
+    // A name that is taken, a dangling link's included, is link(2)'s own
+    // EEXIST: `do_linkat` makes the new name with `filename_create`, which
+    // refuses a positive dentry before anything else is asked of either
+    // object (fs/namei.c v6.8, lines 3901 and 3902; `do_linkat` from line
+    // 4632). So every failure of the link is an OS error.
+    let linked = calls::link(&file, &section, name)
+        .with_context(|| format!("{:?}", name.as_str()))
+        .context(format!(
+            "Failed to create hard link in {} to {}",
+            dir.id(),
+            file.id()
+        ));
+    let ends = section.ended();
+    let dir_around = around(pool, &dir, &ends, true);
+    // The object as it is after the link, whatever it came to: its link
+    // count is the one the reply tells.
+    let file_after = file
+        .meta_now()
+        .ok()
+        .and_then(|meta| seen_as(pool, &file, &meta));
+    let done = linked.and_then(|()| {
+        tell(
+            pool.scheme(),
+            Change::Linked {
+                object: file.id(),
+                dir: dir.id(),
+                name: name.as_str().to_string(),
+            },
+        );
+        // The directory of the new name, then the object, whose link
+        // count and ctime changed, as nfsd commits them. An object that
+        // cannot be opened to be synced is synced with its filesystem,
+        // which takes the directory too: on btrfs a sync of the directory
+        // alone kept a FIFO's new link count but not its ctime, which the
+        // reply carries (`crash_tests`).
+        let synced = if syncs_by_itself(&file) {
+            calls::sync(canary, &[Sync::Itself(&dir), Sync::Itself(&file)])
+        } else {
+            calls::sync(canary, &[Sync::Filesystem(&dir)])
+        };
+        let (file_id, dir_id) = (file.id(), dir.id());
+        debug!("LINK: an entry of {} -> {}", dir_id, file_id);
+        durable((), synced, || format!("LINK of {file_id} in {dir_id}"))
+    });
+    Ok(Linked {
+        file: file_after,
+        dir: dir_around,
+        done,
+    })
 }
 
 /// REMOVE's and RMDIR's work, in one trip: the directory `dir_handle`
@@ -2957,6 +3248,8 @@ impl ExportRegistry for LocalFilesystem {
 mod crash_tests;
 #[cfg(test)]
 mod listing_tests;
+#[cfg(test)]
+mod rename_tests;
 #[cfg(test)]
 mod section_tests;
 #[cfg(test)]
@@ -5388,6 +5681,7 @@ mod tests {
             | Op::Mkdir
             | Op::Rmdir
             | Op::Rename
+            | Op::RenameChecked
             | Op::Symlink
             | Op::Mknod
             | Op::LookupChecked
@@ -5397,9 +5691,10 @@ mod tests {
             | Op::MkdirChecked
             | Op::SymlinkChecked
             | Op::MknodChecked => Held::Dir,
-            Op::Link if second => Held::Dir,
+            Op::Link | Op::LinkChecked if second => Held::Dir,
             Op::Readlink => Held::Link,
             Op::Link
+            | Op::LinkChecked
             | Op::Getattr
             | Op::Read
             | Op::Write
@@ -5707,13 +6002,23 @@ mod tests {
                 Op::Rmdir | Op::RmdirChecked => done(
                     crate::fsal::faulty::take_away_as(op, fs, dir, &checked_entry("sub")).await,
                 ),
-                Op::Rename if second => done(
-                    fs.rename(root, &checked_entry("spare"), dir, &checked_entry("new"))
-                        .await,
+                Op::Rename | Op::RenameChecked if second => done(
+                    crate::fsal::faulty::rename_as(
+                        op,
+                        fs,
+                        (root, &checked_entry("spare")),
+                        (dir, &checked_entry("new")),
+                    )
+                    .await,
                 ),
-                Op::Rename => done(
-                    fs.rename(dir, &checked_entry("entry"), root, &checked_entry("new"))
-                        .await,
+                Op::Rename | Op::RenameChecked => done(
+                    crate::fsal::faulty::rename_as(
+                        op,
+                        fs,
+                        (dir, &checked_entry("entry")),
+                        (root, &checked_entry("new")),
+                    )
+                    .await,
                 ),
                 Op::Symlink | Op::SymlinkChecked => made(
                     make_as(
@@ -5726,8 +6031,13 @@ mod tests {
                     .await,
                 ),
                 Op::Readlink => said(fs.readlink(&self.link).await),
-                Op::Link if second => made(fs.link(&self.spare, dir, &checked_entry("new")).await),
-                Op::Link => made(fs.link(file, root, &checked_entry("new")).await),
+                Op::Link | Op::LinkChecked if second => made(
+                    crate::fsal::faulty::link_as(op, fs, &self.spare, dir, &checked_entry("new"))
+                        .await,
+                ),
+                Op::Link | Op::LinkChecked => made(
+                    crate::fsal::faulty::link_as(op, fs, file, root, &checked_entry("new")).await,
+                ),
                 Op::Commit => said(fs.commit(file, 0, 0).await.map(|_| "done".to_string())),
                 Op::ReadChecked => said(
                     unchecked(
@@ -5906,7 +6216,12 @@ mod tests {
         while let Some(op) = next {
             next = operation_after(Some(op));
             for second in [false, true] {
-                if second && !matches!(op, Op::Rename | Op::Link) {
+                if second
+                    && !matches!(
+                        op,
+                        Op::Rename | Op::RenameChecked | Op::Link | Op::LinkChecked
+                    )
+                {
                     continue;
                 }
                 cases += 1;
@@ -5935,8 +6250,8 @@ mod tests {
             }
         }
 
-        // Twenty-eight operations, two of them with two handles.
-        assert_eq!(cases, 30);
+        // Thirty operations, four of them with two handles.
+        assert_eq!(cases, 34);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -6189,6 +6504,7 @@ pub(crate) mod descriptors_per_request {
             std::fs::write(path.join("d/gone"), b"").unwrap();
             std::fs::write(path.join("d/gone-checked"), b"").unwrap();
             std::fs::write(path.join("taken"), b"replaced").unwrap();
+            std::fs::write(path.join("taken-checked"), b"replaced").unwrap();
             std::os::unix::fs::symlink("f", path.join("d/l")).unwrap();
             let fs = LocalFilesystem::new(path, 1, crate::fsal::HandleKey::for_test()).unwrap();
             let root = fs.root_file_handle();
@@ -6292,18 +6608,22 @@ pub(crate) mod descriptors_per_request {
                     };
                     crate::fsal::faulty::take_away_as(op, fs, dir, &entry(empty)).await?;
                 }
-                Op::Rename => {
+                Op::Rename | Op::RenameChecked => {
                     // Between two directories, onto a name that is taken
                     // by a file kept open: the entry replaced is held
                     // across the call, beside the two directories.
-                    let taken = fs.lookup(&self.root, &checked_lookup("taken")).await?;
+                    let name = if op == Op::Rename {
+                        "taken"
+                    } else {
+                        "taken-checked"
+                    };
+                    let taken = fs.lookup(&self.root, &checked_lookup(name)).await?;
                     fs.read(&taken, ReadRange::clamped(0, 4), Vec::new())
                         .await
                         .map(|read| read.0)?;
-                    fs.rename(dir, &entry("f"), &self.root, &entry("taken"))
-                        .await?;
-                    fs.rename(&self.root, &entry("taken"), dir, &entry("f"))
-                        .await?;
+                    let (f, taken) = (entry("f"), entry(name));
+                    crate::fsal::faulty::rename_as(op, fs, (dir, &f), (&self.root, &taken)).await?;
+                    crate::fsal::faulty::rename_as(op, fs, (&self.root, &taken), (dir, &f)).await?;
                 }
                 Op::Symlink => {
                     fs.symlink(dir, &entry("sym"), "f", &crate::fsal::Caller::DAEMON)
@@ -6312,8 +6632,19 @@ pub(crate) mod descriptors_per_request {
                 Op::Readlink => {
                     fs.readlink(&self.link).await?;
                 }
-                Op::Link => {
-                    fs.link(file, &self.root, &entry("second")).await?;
+                Op::Link | Op::LinkChecked => {
+                    crate::fsal::faulty::link_as(
+                        op,
+                        fs,
+                        file,
+                        &self.root,
+                        &entry(if op == Op::Link {
+                            "second"
+                        } else {
+                            "second-checked"
+                        }),
+                    )
+                    .await?;
                 }
                 Op::Commit => {
                     fs.commit(file, 0, 0).await?;
@@ -6580,7 +6911,7 @@ pub(crate) mod descriptors_per_request {
                 }
                 done += 1;
             }
-            assert_eq!(done, 28, "every operation of the backend");
+            assert_eq!(done, 30, "every operation of the backend");
             assert!(failed.is_empty(), "\n{}\n", failed.join("\n"));
         });
     }
@@ -6637,7 +6968,13 @@ mod trips {
             // directories; the file and the directory of its new name; the
             // directory, and the export root a new link or FIFO is synced
             // through once the rest is set on it.
-            Op::Setattr | Op::Rename | Op::Link | Op::SymlinkChecked | Op::MknodChecked => 2,
+            Op::Setattr
+            | Op::Rename
+            | Op::RenameChecked
+            | Op::Link
+            | Op::LinkChecked
+            | Op::SymlinkChecked
+            | Op::MknodChecked => 2,
         }
     }
 
@@ -6789,6 +7126,12 @@ mod trips {
                     fs.rename(dir, &entry("new"), &self.root, &entry("moved"))
                         .await?;
                 }
+                Op::RenameChecked => {
+                    // Back where the unchecked call took it from.
+                    let (moved, new) = (entry("moved"), entry("new"));
+                    let from = (&self.root, &moved);
+                    crate::fsal::faulty::rename_as(op, fs, from, (dir, &new)).await?;
+                }
                 Op::Symlink => {
                     fs.symlink(dir, &entry("sym"), "f", daemon).await?;
                 }
@@ -6797,6 +7140,10 @@ mod trips {
                 }
                 Op::Link => {
                     fs.link(file, &self.root, &entry("second")).await?;
+                }
+                Op::LinkChecked => {
+                    let second = entry("second-checked");
+                    crate::fsal::faulty::link_as(op, fs, file, &self.root, &second).await?;
                 }
                 Op::Commit => {
                     fs.commit(file, 0, 0).await?;
@@ -6886,7 +7233,7 @@ mod trips {
             .map(|&(op, _, _)| (op, TRIPS, opened(op)))
             .collect();
         assert_eq!(made, stated);
-        assert_eq!(made.len(), 28, "every operation of the backend");
+        assert_eq!(made.len(), 30, "every operation of the backend");
 
         // The forms that take another way through their call: a WRITE
         // answered unsynced, through the descriptor kept since the calls
@@ -6912,8 +7259,9 @@ mod trips {
     /// GETATTR and of a SETATTR (the object before the export root it may
     /// be synced through), as the first directory of a RENAME and as its
     /// second, which is opened after the first and leaves the entry where
-    /// it was; as the file of a LINK (nothing opened) and as its
-    /// directory (the file opened first).
+    /// it was; as the directory of a LINK (nothing opened) and as its file
+    /// (the directory opened first, as nfsd verifies the directory first:
+    /// `nfsd_link`, fs/nfsd/vfs.c).
     #[tokio::test]
     async fn a_call_whose_handle_opens_nothing_makes_one_trip() {
         let stage = Stage::new().await;
@@ -6942,9 +7290,9 @@ mod trips {
         assert_eq!((why(done.map(drop)), trips, opens), (gone, 1, 1));
         assert!(stage.export.path().join("d/f").exists());
 
-        let (done, trips, opens) = stage.counted(fs.link(&gone_fifo, dir, &g)).await;
-        assert_eq!((why(done.map(drop)), trips, opens), (gone, 1, 0));
         let (done, trips, opens) = stage.counted(fs.link(file, &doomed, &g)).await;
+        assert_eq!((why(done.map(drop)), trips, opens), (gone, 1, 0));
+        let (done, trips, opens) = stage.counted(fs.link(&gone_fifo, dir, &g)).await;
         assert_eq!((why(done.map(drop)), trips, opens), (gone, 1, 1));
         assert!(!stage.export.path().join("d/g").exists());
     }
