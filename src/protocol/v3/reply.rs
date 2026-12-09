@@ -189,6 +189,48 @@ impl NfsReply for RmdirReply {
     }
 }
 
+/// `RENAME3res` (RFC 1813 §3.3.14): the status, then the `wcc_data` of
+/// the directory the entry left and of the one it went to, in either arm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameReply {
+    pub status: nfsstat3,
+    pub fromdir_wcc: WccData,
+    pub todir_wcc: WccData,
+}
+
+impl NfsReply for RenameReply {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        (self.status as i32).pack(out)?;
+        self.fromdir_wcc.encode(out)?;
+        self.todir_wcc.encode(out)
+    }
+}
+
+/// `LINK3res` (RFC 1813 §3.3.15): the status, the file's attributes
+/// (`post_op_attr`), then the directory's `wcc_data`, in either arm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkReply {
+    pub status: nfsstat3,
+    pub file_attributes: Option<fattr3>,
+    pub linkdir_wcc: WccData,
+}
+
+impl NfsReply for LinkReply {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        (self.status as i32).pack(out)?;
+        match &self.file_attributes {
+            Some(attr) => {
+                true.pack(out)?;
+                attr.pack(out)?;
+            }
+            None => {
+                false.pack(out)?;
+            }
+        }
+        self.linkdir_wcc.encode(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::nfs::ftype3;
@@ -370,6 +412,90 @@ mod tests {
             0, 0, 0, 17, // NFS3ERR_EXIST
             0, 0, 0, 0,  // before: absent
             0, 0, 0, 0,  // after: absent
+        ]);
+    }
+
+    /// RENAME's reply is the status, the source directory's `wcc_data`,
+    /// then the target directory's, in either arm.
+    #[test]
+    fn rename_reply_is_the_status_then_the_two_directories() {
+        let from = WccData {
+            before: Some(WccAttr {
+                size: 1,
+                mtime: nfstime3 {
+                    seconds: 2,
+                    nseconds: 3,
+                },
+                ctime: nfstime3 {
+                    seconds: 4,
+                    nseconds: 5,
+                },
+            }),
+            after: None,
+        };
+        let to = WccData {
+            before: None,
+            after: Some(directory_attributes()),
+        };
+        for status in [nfsstat3::NFS3_OK, nfsstat3::NFS3ERR_NOENT] {
+            let mut expected = Vec::new();
+            (status as i32).pack(&mut expected).unwrap();
+            from.encode(&mut expected).unwrap();
+            to.encode(&mut expected).unwrap();
+            let reply = RenameReply {
+                status,
+                fromdir_wcc: from.clone(),
+                todir_wcc: to.clone(),
+            };
+            assert_eq!(encoded(&reply), expected, "{status:?}");
+        }
+        let bare = RenameReply {
+            status: nfsstat3::NFS3ERR_XDEV,
+            fromdir_wcc: WccData::none(),
+            todir_wcc: WccData::none(),
+        };
+        #[rustfmt::skip]
+        assert_eq!(encoded(&bare), [
+            0, 0, 0, 18, // NFS3ERR_XDEV
+            0, 0, 0, 0, 0, 0, 0, 0, // fromdir_wcc: neither side
+            0, 0, 0, 0, 0, 0, 0, 0, // todir_wcc: neither side
+        ]);
+    }
+
+    /// LINK's reply is the status, the file's attributes (a marker and the
+    /// whole `fattr3`), then the directory's `wcc_data`, in either arm.
+    #[test]
+    fn link_reply_is_the_file_then_the_directory() {
+        let attributes = directory_attributes();
+        let mut fattr3_bytes = Vec::new();
+        attributes.pack(&mut fattr3_bytes).unwrap();
+        for status in [nfsstat3::NFS3_OK, nfsstat3::NFS3ERR_EXIST] {
+            let reply = LinkReply {
+                status,
+                file_attributes: Some(attributes.clone()),
+                linkdir_wcc: WccData {
+                    before: None,
+                    after: Some(attributes.clone()),
+                },
+            };
+            let mut expected = Vec::new();
+            (status as i32).pack(&mut expected).unwrap();
+            expected.extend_from_slice(&[0, 0, 0, 1]);
+            expected.extend_from_slice(&fattr3_bytes);
+            expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+            expected.extend_from_slice(&fattr3_bytes);
+            assert_eq!(encoded(&reply), expected, "{status:?}");
+        }
+        let bare = LinkReply {
+            status: nfsstat3::NFS3ERR_ACCES,
+            file_attributes: None,
+            linkdir_wcc: WccData::none(),
+        };
+        #[rustfmt::skip]
+        assert_eq!(encoded(&bare), [
+            0, 0, 0, 13, // NFS3ERR_ACCES
+            0, 0, 0, 0,  // file_attributes: absent
+            0, 0, 0, 0, 0, 0, 0, 0, // linkdir_wcc: neither side
         ]);
     }
 

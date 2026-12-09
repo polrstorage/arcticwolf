@@ -7,13 +7,11 @@
 // - Returns updated file attributes (link count increases)
 // - Returns wcc_data for the target directory
 
-use anyhow::Result;
-use bytes::BytesMut;
 use tracing::{debug, warn};
 
 use crate::fsal::{NfsBackend, Requires};
-use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
-use crate::protocol::v3::rpc::RpcMessage;
+use crate::protocol::v3::nfs::{LINK3args, NfsMessage, nfsstat3};
+use crate::protocol::v3::reply::{LinkReply, WccData};
 use crate::rpc::auth::Credentials;
 
 use super::access_check::ReadOnly;
@@ -21,25 +19,11 @@ use super::access_check::ReadOnly;
 /// Handle NFS LINK procedure (15)
 ///
 /// Creates a hard link from `link_dir/name` pointing to `file`.
-///
-/// # Arguments
-/// * `xid` - RPC transaction ID
-/// * `args_data` - Serialized LINK3args
-/// * `filesystem` - Filesystem instance
-///
-/// # Returns
-/// Serialized LINK3res wrapped in RPC reply
 pub async fn handle_link(
-    xid: u32,
-    args_data: &[u8],
+    args: &LINK3args,
     filesystem: &dyn NfsBackend,
     cred: &Credentials,
-) -> Result<BytesMut> {
-    debug!("NFS LINK: xid={}", xid);
-
-    // Parse arguments
-    let args = NfsMessage::deserialize_link3args(args_data)?;
-
+) -> LinkReply {
     debug!(
         "  file: {} bytes, link_dir: {} bytes, name: {}",
         args.file.0.len(),
@@ -52,7 +36,7 @@ pub async fn handle_link(
         Ok(name) => name,
         Err(status) => {
             debug!("LINK refused the name: {:?}", status);
-            return create_link_response(xid, status, None, None);
+            return reply(status, None, None);
         }
     };
 
@@ -73,7 +57,7 @@ pub async fn handle_link(
     .await
     {
         debug!("LINK denied: {:?}", status);
-        return create_link_response(xid, status, None, None);
+        return reply(status, None, None);
     }
 
     // What gets the second name is the object `file` names, whatever it
@@ -92,7 +76,7 @@ pub async fn handle_link(
         Ok(attrs) => attrs,
         Err(status) => {
             debug!("LINK denied: {:?}", status);
-            return create_link_response(xid, status, None, None);
+            return reply(status, None, None);
         }
     };
 
@@ -122,7 +106,7 @@ pub async fn handle_link(
                 }
             };
 
-            create_link_response(xid, super::durable_ok(&done), file_after, dir_after)
+            reply(super::durable_ok(&done), file_after, dir_after)
         }
         Err(e) => {
             warn!("LINK failed: {}", e);
@@ -136,69 +120,26 @@ pub async fn handle_link(
                 .unwrap_or_else(|| super::error::backend_error_status(&e));
             let file_attr = Some(NfsMessage::fsal_to_fattr3(&file_before));
             let dir_attr = dir_before.map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-            create_link_response(xid, status, file_attr, dir_attr)
+            reply(status, file_attr, dir_attr)
         }
     }
 }
 
-/// Create LINK3res response
-///
-/// LINK3res structure (RFC 1813):
-/// ```text
-/// union LINK3res switch (nfsstat3 status) {
-///     case NFS3_OK:
-///         struct {
-///             post_op_attr file_attributes;
-///             wcc_data linkdir_wcc;
-///         } resok;
-///     default:
-///         struct {
-///             post_op_attr file_attributes;
-///             wcc_data linkdir_wcc;
-///         } resfail;
-/// };
-/// ```
-fn create_link_response(
-    xid: u32,
+/// The reply for `status`, with the file's attributes and the directory's
+/// after, and none before.
+fn reply(
     status: nfsstat3,
-    file_attr: Option<crate::protocol::v3::nfs::fattr3>,
-    dir_attr: Option<crate::protocol::v3::nfs::fattr3>,
-) -> Result<BytesMut> {
-    use xdr_codec::Pack;
-
-    let mut buf = Vec::new();
-
-    // 1. nfsstat3 status
-    (status as i32).pack(&mut buf)?;
-
-    // 2. post_op_attr (source file attributes)
-    match &file_attr {
-        Some(attr) => {
-            true.pack(&mut buf)?;
-            attr.pack(&mut buf)?;
-        }
-        None => {
-            false.pack(&mut buf)?;
-        }
+    file: Option<crate::protocol::v3::nfs::fattr3>,
+    dir: Option<crate::protocol::v3::nfs::fattr3>,
+) -> LinkReply {
+    LinkReply {
+        status,
+        file_attributes: file,
+        linkdir_wcc: WccData {
+            before: None,
+            after: dir,
+        },
     }
-
-    // 3. wcc_data (target directory)
-    // pre_op_attr (we don't track this, so set to false)
-    false.pack(&mut buf)?;
-
-    // post_op_attr (target directory)
-    match &dir_attr {
-        Some(attr) => {
-            true.pack(&mut buf)?;
-            attr.pack(&mut buf)?;
-        }
-        None => {
-            false.pack(&mut buf)?;
-        }
-    }
-
-    let res_data = BytesMut::from(&buf[..]);
-    RpcMessage::create_success_reply_with_data(xid, res_data)
 }
 
 #[cfg(test)]
@@ -209,6 +150,19 @@ mod tests {
     use crate::fsal::name::checked_lookup;
     use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;
+
+    /// LINK with the XDR `args`, through the handler, as the dispatcher
+    /// sends it: the whole RPC reply.
+    async fn handle_link(
+        xid: u32,
+        args: &[u8],
+        filesystem: &dyn NfsBackend,
+        cred: &Credentials,
+    ) -> anyhow::Result<bytes::BytesMut> {
+        let args = NfsMessage::deserialize_link3args(args)?;
+        let reply = super::handle_link(&args, filesystem, cred).await;
+        crate::protocol::v3::reply::to_rpc_reply(xid, &reply)
+    }
 
     /// LINK3args: a second name `name`, in the directory `dir` names, for
     /// what `file` names.
