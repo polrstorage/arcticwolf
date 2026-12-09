@@ -14,5 +14,4 @@ MKDIR NOTSUPP        the local backend supports the operation
 SYMLINK NOTSUPP      the local backend supports the operation
 RMDIR NOTSUPP        the local backend supports the operation
 RENAME NOTSUPP       the local backend supports the operation
-LINK NOTSUPP         the local backend supports the operation
 READDIRPLUS NOTSUPP  the local backend supports the operation

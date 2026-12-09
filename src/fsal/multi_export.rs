@@ -29,9 +29,10 @@ use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem, Shared};
 use super::name::{EntryName, LookupName};
 use super::{
-    Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
-    FileAttributes, FileType, Filesystem, FsStats, Gate, Listing, Made, ReadRange, SetAttributes,
-    SquashPolicy, Stopped, Verifier, WriteAt, Written,
+    Around, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
+    FileAttributes, FileType, Filesystem, FsStats, Gate, Linked, Listing, Made, ReadRange,
+    RenameEnd, Renamed, SetAttributes, SquashPolicy, Stopped, StoppedAt, Verifier, WriteAt,
+    Written, by_parts,
 };
 
 /// Normalize and validate an export name.
@@ -1290,6 +1291,109 @@ impl Filesystem for MultiExportFilesystem {
         count_changed(&metrics, &answer);
         answer
     }
+
+    async fn rename_checked(
+        &self,
+        from: RenameEnd<'_>,
+        to: RenameEnd<'_>,
+    ) -> Result<Renamed<Durable<()>>, StoppedAt> {
+        let from = RenameEnd {
+            gate: self.refusing_on_read_only(from.dir, from.gate),
+            ..from
+        };
+        let to = RenameEnd {
+            gate: self.refusing_on_read_only(to.dir, to.gate),
+            ..to
+        };
+        if let Some((inner, metrics)) = self.one_export(from.dir, to.dir) {
+            let answer = inner.rename_checked(from, to).await;
+            if answer.as_ref().is_ok_and(|renamed| failed(&renamed.done))
+                || matches!(
+                    &answer,
+                    Err(StoppedAt {
+                        stopped: Stopped::Failed(_),
+                        ..
+                    })
+                )
+            {
+                metrics
+                    .errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return answer;
+        }
+        let (from_attrs, to_attrs) = self
+            .across((from.dir, &from.gate), (to.dir, &to.gate))
+            .await?;
+        let after = |attrs| Around {
+            before: None,
+            after: Some(attrs),
+        };
+        Ok(Renamed {
+            from: after(from_attrs),
+            to: after(to_attrs),
+            done: Err(crosses("rename")),
+        })
+    }
+
+    async fn link_checked(
+        &self,
+        file: &FileHandle,
+        file_gate: Gate,
+        dir: &FileHandle,
+        dir_gate: Gate,
+        name: &EntryName,
+    ) -> Result<Linked<Durable<()>>, StoppedAt> {
+        let file_gate = self.refusing_on_read_only(file, file_gate);
+        let dir_gate = self.refusing_on_read_only(dir, dir_gate);
+        if let Some((inner, metrics)) = self.one_export(dir, file) {
+            let answer = inner
+                .link_checked(file, file_gate, dir, dir_gate, name)
+                .await;
+            if answer.as_ref().is_ok_and(|linked| failed(&linked.done))
+                || matches!(
+                    &answer,
+                    Err(StoppedAt {
+                        stopped: Stopped::Failed(_),
+                        ..
+                    })
+                )
+            {
+                metrics
+                    .errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return answer;
+        }
+        let (dir_attrs, file_attrs) = self.across((dir, &dir_gate), (file, &file_gate)).await?;
+        Ok(Linked {
+            file: Some(file_attrs),
+            dir: Around {
+                before: None,
+                after: Some(dir_attrs),
+            },
+            done: Err(crosses("link")),
+        })
+    }
+}
+
+/// What RENAME and LINK of two objects of two exports come to once both
+/// gates let them through: the error of kind `CrossesDevices`, the kind of
+/// rename(2)'s and link(2)'s own `EXDEV`, which NFSv3 answers
+/// NFS3ERR_XDEV (RFC 1813 3.3.14, 3.3.15). Nothing is attempted.
+fn crosses(op: &str) -> anyhow::Error {
+    anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+        .context(format!("cross-device {op} not supported: two exports"))
+}
+
+/// Whether a changing call's operation failed, as an export's error: a
+/// refusal by a rule (`Refused` in it) is none.
+fn failed<T>(done: &Result<T>) -> bool {
+    done.as_ref().is_err_and(|error| {
+        !error
+            .chain()
+            .any(|cause| cause.downcast_ref::<super::Refused>().is_some())
+    })
 }
 
 impl MultiExportFilesystem {
@@ -1304,6 +1408,76 @@ impl MultiExportFilesystem {
     fn refusing_on_read_only(&self, handle: &FileHandle, mut gate: Gate) -> Gate {
         gate.read_only |= self.is_read_only(handle);
         gate
+    }
+
+    /// The export that does the whole of a call of two objects (RENAME's
+    /// directories, LINK's directory and file), told by the handles alone:
+    /// the one both are of, counted one request. `None` when they are of
+    /// two exports, or either is of none: then each is judged through its
+    /// own export ([`across`](Self::across)).
+    fn one_export(
+        &self,
+        first: &FileHandle,
+        second: &FileHandle,
+    ) -> Option<(Arc<LocalFilesystem>, Arc<ExportMetrics>)> {
+        let snapshot = self.state.load();
+        match (
+            snapshot.entry_for_handle(first),
+            snapshot.entry_for_handle(second),
+        ) {
+            (Ok((a, _)), Ok((b, _))) if a == b => self.inner_for_handle(first).ok(),
+            _ => None,
+        }
+    }
+
+    /// A call of two objects that are not of one export: each judged by its
+    /// gate through its own export, the first first
+    /// (`by_parts::two_exports`), as nfsd answers NFS3ERR_XDEV only once
+    /// both handles are verified (`nfsd_rename`, fs/nfsd/vfs.c); their
+    /// attributes as judged, or what stopped it.
+    ///
+    /// Counted as main counted the two GATTRs its handler's gates made
+    /// before it answered XDEV itself: a request of each export reached
+    /// (the second's only once the first let the request through, and
+    /// none for a handle of no export), an error of the export whose object
+    /// could not be had; neither a refusal nor XDEV is an error.
+    async fn across(
+        &self,
+        (first, first_gate): (&FileHandle, &Gate),
+        (second, second_gate): (&FileHandle, &Gate),
+    ) -> Result<(FileAttributes, FileAttributes), StoppedAt> {
+        let had = self.inner_for_handle(first);
+        let first_metrics = had.as_ref().ok().map(|(_, metrics)| Arc::clone(metrics));
+        let second_metrics = std::sync::OnceLock::new();
+        let reach_second = || {
+            let had = self.inner_for_handle(second);
+            if let Ok((_, metrics)) = &had {
+                let _ = second_metrics.set(Arc::clone(metrics));
+            }
+            had.map(|(inner, _)| inner)
+        };
+        let answer = by_parts::two_exports(
+            (had.map(|(inner, _)| inner), first, first_gate),
+            (reach_second, second, second_gate),
+        )
+        .await;
+        if let Err(StoppedAt {
+            at,
+            stopped: Stopped::Failed(_),
+            ..
+        }) = &answer
+        {
+            let metrics = match at {
+                super::Which::First => first_metrics,
+                super::Which::Second => second_metrics.get().cloned(),
+            };
+            if let Some(metrics) = metrics {
+                metrics
+                    .errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        answer
     }
 }
 
@@ -1602,6 +1776,335 @@ mod tests {
         assert!(looked.await.unwrap().done.is_ok());
         let committed = router.commit_checked(&file, any_file(), 0, 0).await;
         assert!(committed.unwrap().done.is_ok());
+    }
+
+    /// RENAME and LINK of a read-only export, through gates that say
+    /// nothing of it: the router adds its read-only flag to each gate, so
+    /// the first object is refused `Refused::ReadOnly`, and nothing moves
+    /// or is linked.
+    #[tokio::test]
+    async fn a_read_only_export_refuses_a_rename_and_a_link_whatever_the_gates_say() {
+        use crate::fsal::{Refused, RenameEnd, Requires, StoppedAt, Which};
+        let (router, data_dir, backup) = build_two_export_router();
+        std::fs::write(backup.path().join("f"), b"content").unwrap();
+        let root = router.root_handle_for("/backup").unwrap();
+        let file = router.lookup(&root, &checked_lookup("f")).await.unwrap();
+        let writable = || Gate::without_permission(Requires::Directory, false);
+        let (f, g) = (checked_entry("f"), checked_entry("g"));
+        let end = |name| RenameEnd {
+            dir: &root,
+            gate: writable(),
+            name,
+        };
+        let renamed = router.rename_checked(end(&f), end(&g)).await.map(drop);
+        let files = Gate::without_permission(Requires::NotDirectory, false);
+        let linked = router
+            .link_checked(&file, files, &root, writable(), &g)
+            .await
+            .map(drop);
+        for answer in [renamed, linked] {
+            assert!(
+                matches!(
+                    answer,
+                    Err(StoppedAt {
+                        at: Which::First,
+                        stopped: Stopped::Refused {
+                            refused: Refused::ReadOnly,
+                            ..
+                        },
+                        ..
+                    })
+                ),
+                "{answer:?}"
+            );
+        }
+        assert!(backup.path().join("f").exists() && !backup.path().join("g").exists());
+
+        // From a writable export to the read-only one: the target's gate
+        // is refused for its export's flag, before the two exports are
+        // found apart (NFS3ERR_ROFS, not NFS3ERR_XDEV).
+        std::fs::write(data_dir.path().join("f"), b"content").unwrap();
+        let data = router.root_handle_for("/data").unwrap();
+        let from = RenameEnd {
+            dir: &data,
+            gate: writable(),
+            name: &f,
+        };
+        let answer = router.rename_checked(from, end(&g)).await.map(drop);
+        assert!(
+            matches!(
+                answer,
+                Err(StoppedAt {
+                    at: Which::Second,
+                    stopped: Stopped::Refused {
+                        refused: Refused::ReadOnly,
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+
+        // LINK of the read-only export's file into the writable one: the
+        // file's gate is refused for its export's flag, before the two
+        // exports are found apart (NFS3ERR_ROFS, main's order: the file's
+        // export before XDEV), with the directory's attributes and the
+        // file's as judged.
+        let files = Gate::without_permission(Requires::NotDirectory, false);
+        let answer = router
+            .link_checked(&file, files, &data, writable(), &g)
+            .await
+            .map(drop);
+        match answer {
+            Err(StoppedAt {
+                at: Which::Second,
+                stopped:
+                    Stopped::Refused {
+                        refused: Refused::ReadOnly,
+                        seen: Some(seen),
+                    },
+                other: Some(dir),
+            }) => {
+                assert_eq!(seen.size, 7, "the file as judged");
+                assert_eq!(dir.ftype, crate::fsal::FileType::Directory);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!data_dir.path().join("g").exists());
+    }
+
+    /// RENAME and LINK, checked, are an error of their export when the
+    /// operation failed (a source not there, a name taken) or an object
+    /// could not be had; neither one that worked, nor a refusal of a gate,
+    /// nor one of a rule (the sticky rule) is.
+    #[tokio::test]
+    async fn a_checked_rename_and_link_are_counted_for_their_export() {
+        use crate::fsal::access::{EXEC, Identity, WRITE, Want};
+        use crate::fsal::{RenameEnd, Requires};
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (router, data, _backup) = build_two_export_router();
+        for (name, mode) in [("open", 0o777), ("sticky", 0o1777), ("gone", 0o777)] {
+            std::fs::create_dir(data.path().join(name)).unwrap();
+            std::fs::set_permissions(
+                data.path().join(name),
+                std::os::unix::fs::PermissionsExt::from_mode(mode),
+            )
+            .unwrap();
+        }
+        std::fs::write(data.path().join("open/f"), b"f").unwrap();
+        std::fs::write(data.path().join("sticky/theirs"), b"t").unwrap();
+        let root = router.root_handle_for("/data").unwrap();
+        let at = |name: &'static str| {
+            let (router, root) = (&router, &root);
+            async move { router.lookup(root, &checked_lookup(name)).await.unwrap() }
+        };
+        let (open, sticky, gone) = (at("open").await, at("sticky").await, at("gone").await);
+        std::fs::remove_dir(data.path().join("gone")).unwrap();
+        let owner = std::fs::metadata(data.path()).unwrap().uid();
+        let caller = |uid: u32| Gate {
+            kind: Requires::Directory,
+            read_only: false,
+            who: Identity::new(uid, 65000, []),
+            want: Want::Bits(WRITE | EXEC),
+        };
+        let errors = || router.state.load().by_uid[&1].metrics.errors.load(Relaxed);
+        let rename = |from: &FileHandle, f: &str, to: &FileHandle, t: &str, uid: u32| {
+            let (from, to, f, t) = (from.clone(), to.clone(), checked_entry(f), checked_entry(t));
+            let router = &router;
+            async move {
+                let from = RenameEnd {
+                    dir: &from,
+                    gate: caller(uid),
+                    name: &f,
+                };
+                let to = RenameEnd {
+                    dir: &to,
+                    gate: caller(uid),
+                    name: &t,
+                };
+                let _ = router.rename_checked(from, to).await;
+            }
+        };
+        let file_gate = || Gate::without_permission(Requires::NotDirectory, false);
+        let file = router.lookup(&open, &checked_lookup("f")).await.unwrap();
+
+        // (what, the call, errors it adds)
+        let before = errors();
+        rename(&open, "f", &open, "g", owner).await;
+        assert_eq!(errors() - before, 0, "a rename that worked");
+        rename(&open, "none", &open, "x", owner).await;
+        assert_eq!(errors() - before, 1, "a source not there");
+        rename(&sticky, "theirs", &sticky, "mine", owner + 1).await;
+        assert_eq!(errors() - before, 1, "the sticky rule");
+        rename(&open, "g", &gone, "g", owner).await;
+        assert_eq!(errors() - before, 2, "a target gone");
+        let name = checked_entry("g");
+        let _ = router
+            .link_checked(&file, file_gate(), &open, caller(owner), &name)
+            .await;
+        assert_eq!(errors() - before, 3, "a name taken");
+        let _ = router
+            .link_checked(&file, file_gate(), &gone, caller(owner), &name)
+            .await;
+        assert_eq!(errors() - before, 4, "a directory gone");
+        let second = checked_entry("second");
+        let _ = router
+            .link_checked(&file, file_gate(), &open, caller(owner), &second)
+            .await;
+        assert_eq!(errors() - before, 4, "a link that worked");
+    }
+
+    /// RENAME and LINK of two objects of two exports are counted as main
+    /// counted them, with its two GETATTRs before its own XDEV: a request
+    /// of each export reached, the second's only once the first let the
+    /// request through, none for a handle of no export; an error of the
+    /// export whose object could not be had; neither a refusal nor XDEV is
+    /// an error. And they are judged before they are found apart: a caller
+    /// refused on the first is NFS3ERR_ACCES's refusal with the first's
+    /// attributes as judged, a first object gone a stop at the first, not
+    /// XDEV.
+    #[tokio::test]
+    async fn two_exports_are_judged_then_counted_as_main_counted_them() {
+        use crate::fsal::access::{EXEC, Identity, WRITE, Want};
+        use crate::fsal::{Refused, RenameEnd, Requires, StoppedAt, Which};
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (one, two) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let router = MultiExportFilesystem::build_from_config(
+            &[
+                export("/one", 1, one.path().to_path_buf(), false),
+                export("/two", 2, two.path().to_path_buf(), false),
+            ],
+            crate::fsal::HandleKey::for_test(),
+        )
+        .unwrap();
+        for (dir, mode) in [("open", 0o777), ("shut", 0o755), ("gone", 0o777)] {
+            std::fs::create_dir(one.path().join(dir)).unwrap();
+            std::fs::set_permissions(
+                one.path().join(dir),
+                std::os::unix::fs::PermissionsExt::from_mode(mode),
+            )
+            .unwrap();
+        }
+        std::fs::write(one.path().join("open/f"), b"f").unwrap();
+        let (top, other) = (
+            router.root_handle_for("/one").unwrap(),
+            router.root_handle_for("/two").unwrap(),
+        );
+        let at = |name: &'static str| {
+            let (router, top) = (&router, &top);
+            async move { router.lookup(top, &checked_lookup(name)).await.unwrap() }
+        };
+        let (open, shut, gone) = (at("open").await, at("shut").await, at("gone").await);
+        std::fs::remove_dir(one.path().join("gone")).unwrap();
+        let no_export = {
+            let mut handle = open.clone();
+            handle[..4].copy_from_slice(&9u32.to_be_bytes());
+            handle
+        };
+        let owner = std::fs::metadata(one.path()).unwrap().uid();
+        let caller = |uid: u32| Gate {
+            kind: Requires::Directory,
+            read_only: false,
+            who: Identity::new(uid, 65000, []),
+            want: Want::Bits(WRITE | EXEC),
+        };
+        let counts = |uid: u32| {
+            let metrics = &router.state.load().by_uid[&uid].metrics;
+            (metrics.requests.load(Relaxed), metrics.errors.load(Relaxed))
+        };
+        let f = checked_entry("f");
+        // (what, the first directory, the caller, where it stops, what
+        // each export counts: (requests, errors) of /one, then of /two)
+        let rows: [(
+            &str,
+            &FileHandle,
+            u32,
+            Option<Which>,
+            (u64, u64),
+            (u64, u64),
+        ); 4] = [
+            ("XDEV", &open, owner, None, (1, 0), (1, 0)),
+            (
+                "the first refused",
+                &shut,
+                owner + 1,
+                Some(Which::First),
+                (1, 0),
+                (0, 0),
+            ),
+            (
+                "the first gone",
+                &gone,
+                owner,
+                Some(Which::First),
+                (1, 1),
+                (0, 0),
+            ),
+            (
+                "the first of no export",
+                &no_export,
+                owner,
+                Some(Which::First),
+                (0, 0),
+                (0, 0),
+            ),
+        ];
+        for (what, from_dir, uid, stops, wanted_one, wanted_two) in rows {
+            let (before_one, before_two) = (counts(1), counts(2));
+            let from = RenameEnd {
+                dir: from_dir,
+                gate: caller(uid),
+                name: &f,
+            };
+            let to = RenameEnd {
+                dir: &other,
+                gate: caller(uid),
+                name: &f,
+            };
+            let answer = router.rename_checked(from, to).await;
+            let (after_one, after_two) = (counts(1), counts(2));
+            let delta =
+                |after: (u64, u64), before: (u64, u64)| (after.0 - before.0, after.1 - before.1);
+            assert_eq!(delta(after_one, before_one), wanted_one, "{what}: /one");
+            assert_eq!(delta(after_two, before_two), wanted_two, "{what}: /two");
+            match (stops, answer) {
+                (None, Ok(renamed)) => {
+                    let error = renamed.done.unwrap_err();
+                    let kind = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                        .map(std::io::Error::kind);
+                    assert_eq!(kind, Some(std::io::ErrorKind::CrossesDevices), "{what}");
+                    assert!(renamed.from.after.is_some() && renamed.to.after.is_some());
+                }
+                (
+                    Some(Which::First),
+                    Err(StoppedAt {
+                        at: Which::First,
+                        stopped,
+                        other,
+                    }),
+                ) => {
+                    assert!(other.is_none(), "{what}");
+                    if what == "the first refused" {
+                        match stopped {
+                            Stopped::Refused {
+                                refused: Refused::Denied,
+                                seen: Some(seen),
+                            } => assert_eq!(seen.mode & 0o7777, 0o755, "{what}"),
+                            stopped => panic!("{what}: {stopped:?}"),
+                        }
+                    } else {
+                        assert!(matches!(stopped, Stopped::Failed(_)), "{what}: {stopped:?}");
+                    }
+                }
+                (_, answer) => panic!("{what}: {answer:?}"),
+            }
+        }
+        assert!(one.path().join("open/f").exists());
     }
 
     /// A checked call is one request of its export, and an error of it

@@ -52,7 +52,18 @@
 //   does not lock the moved directory (`vfs_rename`, fs/namei.c v6.8,
 //   lines 4842-4846), so nfsd sends such pairs itself; `vfs_unlink` and
 //   `vfs_link` do lock the object (lines 4327 and 4599), with no
-//   consequence found for a client. NFSv4: a directory's own rename has
+//   consequence found for a client. A directory moved to another parent
+//   (which `vfs_rename` locks, `lock_old_subdir`) is the one whose own
+//   attributes a vouched pair of another request can span: a CREATE in it
+//   whose section our rename of it falls inside answers a pair that
+//   credits the client's CREATE with the rename's ctime too. What that
+//   pair lets a Linux client keep is the directory's entries and access
+//   cache (`nfs_wcc_update_inode`, fs/nfs/inode.c; its listing is dropped
+//   on every directory reply, `nfs_post_op_update_inode_locked`), and the
+//   rename changes neither: only its `..`, which a client keeps as the
+//   dentry's parent, judged by the two parents' own pairs, which are
+//   vouched; its mode and owner do not change, and every attribute after
+//   is whole. So nothing kept is stale. NFSv4: a directory's own rename has
 //   to move its change attribute (RFC 8881 5.8.1.4), so then either the
 //   rename takes that directory's stripe, or `atomic` pairs may span it:
 //   to be decided with NFSv4.
@@ -413,6 +424,26 @@ impl<'a> Pair<'a> {
     /// The two directories, for `calls::rename`.
     pub(super) fn directories(&self) -> (&'a Pinned, &'a Pinned) {
         (self.from, self.to)
+    }
+
+    /// Whether the two directories are one object, as held: one section,
+    /// one stripe, one read of each side.
+    pub(in crate::fsal::local) fn is_one(&self) -> bool {
+        self.before_to.is_none()
+    }
+
+    /// `from` as the section read it once its stripe was had: lent, for
+    /// what has to be judged on it as no other change of the server can
+    /// make it until the section ends (RENAME's gate, judged again; the
+    /// sticky rule).
+    pub(in crate::fsal::local) fn before_from(&self) -> &fs::Metadata {
+        &self.before_from
+    }
+
+    /// `to` as the section read it once its stripe was had: `from`'s read
+    /// when the two are one directory.
+    pub(in crate::fsal::local) fn before_to(&self) -> &fs::Metadata {
+        self.before_to.as_ref().unwrap_or(&self.before_from)
     }
 
     /// The section ended: what it read of `from`, and of `to` when it is

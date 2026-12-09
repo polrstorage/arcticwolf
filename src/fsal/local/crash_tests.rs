@@ -179,6 +179,12 @@ enum Step {
     /// RENAME from one directory to another.
     Rename,
     RenameWithin,
+    /// RENAME and LINK as their checked calls make them
+    /// (`Filesystem::rename_checked`, `link_checked`), on entries of
+    /// their own: across two directories, within one, a file linked.
+    RenameChecked,
+    RenameWithinChecked,
+    LinkChecked,
     LinkFile,
     LinkSymlink,
     LinkFifo,
@@ -224,6 +230,8 @@ fn steps_of(op: Op) -> &'static [Step] {
         Op::MkdirChecked => &[Step::MkdirChecked],
         Op::SymlinkChecked => &[Step::SymlinkChecked],
         Op::MknodChecked => &[Step::MknodChecked],
+        Op::RenameChecked => &[Step::RenameChecked, Step::RenameWithinChecked],
+        Op::LinkChecked => &[Step::LinkChecked],
         Op::Rename => &[Step::Rename, Step::RenameWithin],
         Op::Link => &[Step::LinkFile, Step::LinkSymlink, Step::LinkFifo],
         Op::Setattr => &[
@@ -253,6 +261,9 @@ fn set_up(export: &Path) {
         "gone-checked",
         "from/moving",
         "from/within",
+        "from/moving-checked",
+        "from/within-checked",
+        "linked-checked",
         "linked",
         "two-names",
     ] {
@@ -321,6 +332,14 @@ impl Step {
             Step::MknodChecked => (&["", "made-fifo-checked"], &[]),
             Step::Rename => (&["from", "to", "to/moved"], &["from/moving"]),
             Step::RenameWithin => (&["from", "from/within-2"], &["from/within"]),
+            Step::RenameChecked => (
+                &["from", "to", "to/moved-checked"],
+                &["from/moving-checked"],
+            ),
+            Step::RenameWithinChecked => {
+                (&["from", "from/within-checked-2"], &["from/within-checked"])
+            }
+            Step::LinkChecked => (&["to", "linked-checked", "to/linked-checked-2"], &[]),
             Step::LinkFile => (&["to", "linked", "to/linked-2"], &[]),
             Step::LinkSymlink => (&["to", "linked-sl", "to/linked-sl-2"], &[]),
             Step::LinkFifo => (&["to", "linked-pipe", "to/linked-pipe-2"], &[]),
@@ -492,6 +511,21 @@ impl Step {
             Step::RenameWithin => {
                 fs.rename(from, &entry("within"), from, &entry("within-2"))
                     .await?;
+            }
+            Step::RenameChecked => {
+                let op = crate::fsal::faulty::Op::RenameChecked;
+                let (moving, moved) = (entry("moving-checked"), entry("moved-checked"));
+                crate::fsal::faulty::rename_as(op, fs, (from, &moving), (to, &moved)).await?;
+            }
+            Step::RenameWithinChecked => {
+                let op = crate::fsal::faulty::Op::RenameChecked;
+                let (within, renamed) = (entry("within-checked"), entry("within-checked-2"));
+                crate::fsal::faulty::rename_as(op, fs, (from, &within), (from, &renamed)).await?;
+            }
+            Step::LinkChecked => {
+                let op = crate::fsal::faulty::Op::LinkChecked;
+                let file = handle(fs, "linked-checked").await;
+                crate::fsal::faulty::link_as(op, fs, &file, to, &entry("linked-checked-2")).await?;
             }
             Step::LinkFile | Step::LinkSymlink | Step::LinkFifo => {
                 let (object, name) = match self {

@@ -1,4 +1,4 @@
-//! What READ, WRITE, COMMIT, LOOKUP, REMOVE and RMDIR answer each caller,
+//! What READ, WRITE, COMMIT, LOOKUP, REMOVE, RMDIR, RENAME and LINK answer
 //! through the
 //! server's own entry (`crate::nfs::dispatch`), on objects whose modes
 //! give the owner, the group and the others different bits, and whose
@@ -129,6 +129,10 @@ mod tests {
         let (data, ro) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         for root in [data.path(), ro.path()] {
             std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Where RENAME moves a directory to: anyone may change it.
+            std::fs::create_dir(root.join("t")).unwrap();
+            std::fs::set_permissions(root.join("t"), std::fs::Permissions::from_mode(0o777))
+                .unwrap();
             for mode in FILES {
                 let file = root.join(format!("f{mode:04o}"));
                 std::fs::write(&file, b"content").unwrap();
@@ -145,6 +149,22 @@ mod tests {
                     let Credentials::Sys { uid, .. } = cred else {
                         unreachable!()
                     };
+                    // And to RENAME: the owner's file, the owner's
+                    // directory (moved to another parent), the caller's
+                    // own file.
+                    for (name, owner, directory) in
+                        [("v", OWNER, false), ("w", OWNER, true), ("y", *uid, false)]
+                    {
+                        let entry = dir.join(format!("{name}{at}"));
+                        if directory {
+                            std::fs::create_dir(&entry).unwrap();
+                            let mode = std::fs::Permissions::from_mode(0o755);
+                            std::fs::set_permissions(&entry, mode).unwrap();
+                        } else {
+                            std::fs::write(&entry, b"").unwrap();
+                        }
+                        std::os::unix::fs::chown(&entry, Some(owner), Some(GROUP)).unwrap();
+                    }
                     for (file, sub, owner) in [("r", "s", OWNER), ("m", "n", *uid)] {
                         let file = dir.join(format!("{file}{at}"));
                         std::fs::write(&file, b"").unwrap();
@@ -217,6 +237,45 @@ mod tests {
                     lines.push(format!("{export} dir {mode:04o} {what}: {cells}"));
                 }
             }
+            // RENAME within the directory (the owner's file; in a sticky
+            // one, the caller's own too) and of the owner's directory to
+            // another parent anyone may change; LINK of the owner's file
+            // into the directory.
+            let target = handle("t").await;
+            let file = handle("f0640").await;
+            for mode in DIRS.into_iter().chain(STICKY) {
+                let dir = handle(&format!("d{mode:04o}")).await;
+                let mut kinds = vec![
+                    ("RENAME", "v", &dir),
+                    ("RENAME a directory out", "w", &target),
+                ];
+                if STICKY.contains(&mode) {
+                    kinds.push(("RENAME own", "y", &dir));
+                }
+                for (what, entry, to) in kinds {
+                    let mut cells = String::new();
+                    for (at, (_, cred)) in callers.iter().enumerate() {
+                        let (from, new) = (format!("{entry}{at}"), format!("{entry}{at}-{mode:o}"));
+                        let arguments = Wire::default()
+                            .bytes(&dir)
+                            .bytes(from.as_bytes())
+                            .bytes(to)
+                            .bytes(new.as_bytes());
+                        cells.push(cell(status(&router, 14, &arguments, cred).await));
+                    }
+                    lines.push(format!("{export} dir {mode:04o} {what}: {cells}"));
+                }
+                let mut cells = String::new();
+                for (at, (_, cred)) in callers.iter().enumerate() {
+                    let name = format!("l{at}");
+                    let arguments = Wire::default()
+                        .bytes(&file)
+                        .bytes(&dir)
+                        .bytes(name.as_bytes());
+                    cells.push(cell(status(&router, 15, &arguments, cred).await));
+                }
+                lines.push(format!("{export} dir {mode:04o} LINK: {cells}"));
+            }
         }
         lines.join("\n")
     }
@@ -227,7 +286,13 @@ mod tests {
     /// NFS3ERR_ACCES, `R` NFS3ERR_ROFS, `P` NFS3ERR_PERM (the sticky rule).
     /// REMOVE and RMDIR ask write and search permission on the directory,
     /// and in a sticky one that the entry or the directory is the
-    /// caller's: the owner's entries, then the caller's own.
+    /// caller's: the owner's entries, then the caller's own. RENAME asks
+    /// the same of both its directories and of the entry moved, and, of a
+    /// directory moved to another parent, write permission on it (the
+    /// owner's, 0755: its owner alone moves it); LINK write and search on
+    /// the directory of the new name. Written on `upstream/main` as it
+    /// was before RENAME and LINK were judged in the backend, and answered
+    /// the same after.
     const WRITTEN: &str = r"
 rw file 0640 READ: ...A
 rw file 0640 WRITE: .AAA
@@ -270,6 +335,29 @@ rw dir 1770 REMOVE: .PPA
 rw dir 1770 RMDIR: .PPA
 rw dir 1770 REMOVE own: ...A
 rw dir 1770 RMDIR own: ...A
+rw dir 0710 RENAME: .AAA
+rw dir 0710 RENAME a directory out: .AAA
+rw dir 0710 LINK: .AAA
+rw dir 0740 RENAME: .AAA
+rw dir 0740 RENAME a directory out: .AAA
+rw dir 0740 LINK: .AAA
+rw dir 0701 RENAME: .AAA
+rw dir 0701 RENAME a directory out: .AAA
+rw dir 0701 LINK: .AAA
+rw dir 0071 RENAME: A..A
+rw dir 0071 RENAME a directory out: AAAA
+rw dir 0071 LINK: A..A
+rw dir 0470 RENAME: A..A
+rw dir 0470 RENAME a directory out: AAAA
+rw dir 0470 LINK: A..A
+rw dir 1777 RENAME: .PPP
+rw dir 1777 RENAME a directory out: .PPP
+rw dir 1777 RENAME own: ....
+rw dir 1777 LINK: ....
+rw dir 1770 RENAME: .PPA
+rw dir 1770 RENAME a directory out: .PPA
+rw dir 1770 RENAME own: ...A
+rw dir 1770 LINK: ...A
 ro file 0640 READ: ...A
 ro file 0640 WRITE: RRRR
 ro file 0640 COMMIT: .AAA
@@ -311,6 +399,29 @@ ro dir 1770 REMOVE: RRRR
 ro dir 1770 RMDIR: RRRR
 ro dir 1770 REMOVE own: RRRR
 ro dir 1770 RMDIR own: RRRR
+ro dir 0710 RENAME: RRRR
+ro dir 0710 RENAME a directory out: RRRR
+ro dir 0710 LINK: RRRR
+ro dir 0740 RENAME: RRRR
+ro dir 0740 RENAME a directory out: RRRR
+ro dir 0740 LINK: RRRR
+ro dir 0701 RENAME: RRRR
+ro dir 0701 RENAME a directory out: RRRR
+ro dir 0701 LINK: RRRR
+ro dir 0071 RENAME: RRRR
+ro dir 0071 RENAME a directory out: RRRR
+ro dir 0071 LINK: RRRR
+ro dir 0470 RENAME: RRRR
+ro dir 0470 RENAME a directory out: RRRR
+ro dir 0470 LINK: RRRR
+ro dir 1777 RENAME: RRRR
+ro dir 1777 RENAME a directory out: RRRR
+ro dir 1777 RENAME own: RRRR
+ro dir 1777 LINK: RRRR
+ro dir 1770 RENAME: RRRR
+ro dir 1770 RENAME a directory out: RRRR
+ro dir 1770 RENAME own: RRRR
+ro dir 1770 LINK: RRRR
 ";
 
     #[tokio::test]

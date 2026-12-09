@@ -105,7 +105,7 @@ mod tests {
         use nfsstat3::{
             NFS3_OK as OK, NFS3ERR_ACCES as ACCES, NFS3ERR_ISDIR as ISDIR, NFS3ERR_NOENT as NOENT,
             NFS3ERR_NOTDIR as NOTDIR, NFS3ERR_PERM as PERM, NFS3ERR_ROFS as ROFS,
-            NFS3ERR_STALE as STALE,
+            NFS3ERR_STALE as STALE, NFS3ERR_XDEV as XDEV,
         };
         &[
             ("NULL", OK, 0),
@@ -157,12 +157,15 @@ mod tests {
             ("REMOVE, sticky, another's entry", PERM, 1),
             ("RMDIR", OK, 1),
             ("RMDIR, no permission", ACCES, 1),
-            ("RENAME in a directory", OK, 3),
-            ("RENAME across directories", OK, 5),
+            ("RENAME in a directory", OK, 1),
+            ("RENAME across directories", OK, 1),
             ("RENAME, no permission", ACCES, 1),
             ("RENAME, gone", STALE, 1),
-            ("LINK", OK, 6),
+            ("RENAME across two exports", XDEV, 2),
+            ("LINK", OK, 1),
             ("LINK, no permission", ACCES, 1),
+            ("LINK, gone", STALE, 1),
+            ("LINK across two exports", XDEV, 2),
             ("READDIR", OK, 2),
             ("READDIR, no permission", ACCES, 1),
             ("READDIR, gone", STALE, 1),
@@ -180,6 +183,7 @@ mod tests {
     async fn each_request_makes_the_trips_the_table_says() {
         let data = TempDir::new().unwrap();
         let ro = TempDir::new().unwrap();
+        let other = TempDir::new().unwrap();
         let path = |name: &str| data.path().join(name);
         std::fs::write(path("file"), b"content").unwrap();
         std::fs::set_permissions(path("file"), PermissionsExt::from_mode(0o600)).unwrap();
@@ -204,12 +208,14 @@ mod tests {
             &[
                 export("/data", 1, data.path().to_path_buf(), false),
                 export("/ro", 2, ro.path().to_path_buf(), true),
+                export("/other", 3, other.path().to_path_buf(), false),
             ],
             crate::fsal::HandleKey::for_test(),
         )
         .unwrap();
         let root = router.root_handle_for("/data").unwrap();
         let ro_root = router.root_handle_for("/ro").unwrap();
+        let other_root = router.root_handle_for("/other").unwrap();
         let handle = async |dir: &FileHandle, name: &str| {
             router.lookup(dir, &checked_lookup(name)).await.unwrap()
         };
@@ -314,8 +320,11 @@ mod tests {
             (14, rename(&root, "renamed", &dir, "moved"), &owner),
             (14, rename(&dir, "entry", &dir, "moved-too"), &stranger),
             (14, rename(&gone_dir, "entry", &root, "moved-too"), &owner),
+            (14, rename(&root, "file", &other_root, "file"), &owner),
             (15, link_to(&file, &root, "second"), &owner),
             (15, link_to(&file, &dir, "second"), &stranger),
+            (15, link_to(&gone, &root, "second"), &owner),
+            (15, link_to(&file, &other_root, "second"), &owner),
             (16, readdir(&root), &owner),
             (16, readdir(&dir), &stranger),
             (16, readdir(&gone_dir), &owner),

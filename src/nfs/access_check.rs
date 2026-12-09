@@ -33,15 +33,11 @@
 
 use crate::fsal::Stopped;
 use crate::fsal::access::{Gate, Identity, Subject, Want};
-use crate::fsal::{
-    EntryName, ExportRegistry, FileAttributes, FileHandle, FileType, LookupName, NfsBackend,
-    Requires,
-};
+use crate::fsal::{ExportRegistry, FileAttributes, FileHandle, NfsBackend, Requires};
 use crate::protocol::v3::nfs::nfsstat3;
 use crate::rpc::auth::Credentials;
 
 use super::error::{classify_handle_error, refused_status};
-use super::perm;
 
 /// Whether a read-only export stands in the way of a request. Every gate
 /// is told, so that it asks at the right moment: after the kind of the
@@ -185,12 +181,12 @@ async fn judged(
 /// the kind `kind`, in an export that takes the request.
 ///
 /// On its own this is the gate for an argument no permission is asked on:
-/// LINK's `file`, and SETATTR's `object`, whose rules are
-/// [`perm::check_setattr`]. It is also how [`require`]
+/// SETATTR's `object`, whose rules are
+/// [`super::perm::check_setattr`]. It is also how [`require`]
 /// begins, so the order is the same at every gate: a handle the backend
 /// cannot resolve maps through [`classify_handle_error`] (usually
 /// `NFS3ERR_STALE`); then an object of another kind gets the status of
-/// [`perm::of_kind`]; then a read-only export refuses what `read_only`
+/// [`super::perm::of_kind`]; then a read-only export refuses what `read_only`
 /// says it refuses, with `NFS3ERR_ROFS`.
 pub async fn attributes(
     backend: &dyn NfsBackend,
@@ -222,189 +218,6 @@ pub async fn require(
     judged(backend, handle, &gate).await
 }
 
-/// Sticky-bit rule for REMOVE / RMDIR / RENAME: in a directory with
-/// `S_ISVTX` set, an entry may only be removed or renamed by its owner,
-/// the directory's owner or root (`NFS3ERR_PERM` otherwise). `dir_attrs`
-/// are the ones [`require`] already fetched. An entry that cannot be
-/// looked up passes, so the backend call reports `NFS3ERR_NOENT` itself.
-/// `name` is checked: `.` and `..` never get here, so the rule is about
-/// an entry of the directory and nothing else.
-pub async fn check_sticky(
-    backend: &dyn NfsBackend,
-    dir_handle: &FileHandle,
-    dir_attrs: &FileAttributes,
-    name: &EntryName,
-    cred: &Credentials,
-) -> Result<(), nfsstat3> {
-    let who = identity_for(backend, dir_handle, cred);
-    if !sticky_needs_entry(dir_attrs, &who) {
-        return Ok(());
-    }
-    let entry = entry_attrs(backend, dir_handle, name).await;
-    sticky_rule(dir_attrs, entry.as_ref(), &who)
-}
-
-/// Whether [`sticky_rule`] has to see the entry: in a sticky directory,
-/// for a caller who is neither the superuser nor the directory's owner.
-pub fn sticky_needs_entry(dir_attrs: &FileAttributes, who: &Identity) -> bool {
-    crate::fsal::access::sticky_asks_owner(&Subject::from(dir_attrs), who)
-}
-
-/// [`check_sticky`]'s rule, given the entry's attributes: `None` for one
-/// that was not looked up (the rule does not need it) or could not be.
-pub fn sticky_rule(
-    dir_attrs: &FileAttributes,
-    entry: Option<&FileAttributes>,
-    who: &Identity,
-) -> Result<(), nfsstat3> {
-    match entry {
-        Some(attrs) => crate::fsal::access::may_unname(&Subject::from(dir_attrs), attrs.uid, who)
-            .map_err(refused_status),
-        None => Ok(()),
-    }
-}
-
-/// The attributes of the entry `name` of `dir`, or `None` where it cannot
-/// be looked up (the backend's own call then answers for it).
-pub async fn entry_attrs(
-    backend: &dyn NfsBackend,
-    dir: &FileHandle,
-    name: &EntryName,
-) -> Option<FileAttributes> {
-    entry(backend, dir, name).await.map(|(_, attrs)| attrs)
-}
-
-/// The handle and the attributes of the entry `name` of `dir`, or `None`
-/// where it cannot be looked up: [`entry_attrs`], with the handle that
-/// says which object the entry is ([`same_object`]).
-async fn entry(
-    backend: &dyn NfsBackend,
-    dir: &FileHandle,
-    name: &EntryName,
-) -> Option<(FileHandle, FileAttributes)> {
-    let entry = LookupName::Entry(name.clone());
-    let handle = backend.lookup(dir, &entry).await.ok()?;
-    let attrs = backend.getattr(&handle).await.ok()?;
-    Some((handle, attrs))
-}
-
-/// One end of a RENAME: the directory's handle and the entry's name.
-pub struct RenameEnd<'a> {
-    pub dir: &'a FileHandle,
-    pub name: &'a EntryName,
-}
-
-/// RENAME of a directory to another parent needs write permission on the
-/// directory moved, whose `..` changes: `NFS3ERR_ACCES` otherwise. This is
-/// Linux's rule (fs/namei.c, `vfs_rename`: "If we are going to change the
-/// parent - check write permissions, we'll need to flip '..'", an
-/// `inode_permission(source, MAY_WRITE)` when `new_dir != old_dir` and the
-/// source is a directory), which nfsd reaches by running `vfs_rename`
-/// with the caller's credentials (fs/nfsd/vfs.c, `nfsd_rename`), EACCES
-/// becoming `nfserr_acces`. RFC 1813 3.3.14 does not say it.
-///
-/// When the kernel asks it: only when the parents differ (compared here
-/// as objects, by their handles, as the kernel compares inodes:
-/// [`same_object`]), only for a directory, and never for the target, which only an exchange
-/// (`RENAME_EXCHANGE`, which NFSv3 has not) checks. What nfsd answers
-/// first, in its order, and how this check stands with each:
-///
-/// - both parents' write and search permission (`fh_verify`), then
-///   NFS3ERR_XDEV for two exports (`nfsd_rename`): the handler's gates,
-///   before this check;
-/// - the source moved into its own subtree, EINVAL, and the target an
-///   ancestor of the source, ENOTEMPTY (`lock_rename`'s trap, before
-///   `vfs_rename`): telling either needs a walk up the tree, which this
-///   check does not make. The one corner it tells without a walk, a
-///   target that is the source's own parent, is left to the backend's
-///   rename(2); a deeper ancestor, and the subtree, are answered
-///   NFS3ERR_ACCES where nfsd answers NFS3ERR_NOTEMPTY and NFS3ERR_INVAL;
-/// - `may_delete` of the source and of an existing target: the sticky
-///   rule (the handler's [`check_sticky`], before this check), then
-///   EPERM for an append-only parent or an append-only or immutable
-///   source or target, which this check does not read (it answers
-///   NFS3ERR_ACCES there for a source the caller may not write), then
-///   ENOTDIR for a target that is no directory, which it leaves to the
-///   backend's rename(2).
-///
-/// The caller is the identity the export leaves it ([`identity_for`]): an
-/// unsquashed root passes, as the kernel's `CAP_DAC_OVERRIDE` does; a
-/// squashed one is the anonymous id, which needs the bit like anyone.
-///
-/// What it is, and is not: a check the server makes before a rename the
-/// daemon then makes by name (only the creating procedures act as the
-/// caller, `Caller::of` the gate's `who`). So a caller who may write both parents
-/// can put another directory under the name between the check and the
-/// rename; before this check there was none at all. It reads the mode
-/// bits alone: an ACL that grants write is refused, and one that denies
-/// it is let through. A source that cannot be looked up passes, and the
-/// rename then fails. The structural answer is to make the rename as the
-/// caller (`src/fsal/local/handles/as_caller.rs`), where the kernel
-/// judges the sticky rule, write permission and ACLs at once, in its own
-/// order: planned with the other procedures that still run as the daemon.
-///
-/// Its cost: within one directory, or for an unsquashed root, nothing.
-/// Across directories, the source's lookup and getattr, which the handler
-/// makes once for this check and the sticky rule (`moved`); and the
-/// target's, only for a directory the caller may not write.
-pub async fn check_moved_directory(
-    backend: &dyn NfsBackend,
-    from: RenameEnd<'_>,
-    to: RenameEnd<'_>,
-    moved: Option<&FileAttributes>,
-    who: &Identity,
-) -> Result<(), nfsstat3> {
-    if !moved_needs_entry(from.dir, to.dir, who) {
-        return Ok(());
-    }
-    let Some(moved) = moved else {
-        return Ok(());
-    };
-    if moved.ftype != FileType::Directory {
-        return Ok(());
-    }
-    if crate::fsal::access::allows(&Subject::from(moved), who, perm::WRITE) {
-        return Ok(());
-    }
-    // Refused: unless the kernel would answer for the target first.
-    if let Some((handle, target)) = entry(backend, to.dir, to.name).await
-        && (target.ftype != FileType::Directory || same_object(&handle, from.dir))
-    {
-        return Ok(());
-    }
-    Err(nfsstat3::NFS3ERR_ACCES)
-}
-
-/// Whether [`check_moved_directory`] has to see the entry moved: for a
-/// rename to another parent by a caller who is not the superuser (who
-/// may write any directory, as the kernel's `CAP_DAC_OVERRIDE` lets it).
-/// The RENAME handler looks the entry up once, for this and for
-/// [`sticky_rule`].
-pub fn moved_needs_entry(from_dir: &FileHandle, to_dir: &FileHandle, who: &Identity) -> bool {
-    !same_object(from_dir, to_dir) && !who.is_superuser()
-}
-
-/// Whether two handles of one export name one object, as the kernel
-/// compares inodes: whether they are equal. A backend never gives two
-/// objects one handle, and gives an object one however it was reached,
-/// with one known exception below ([`crate::fsal::Filesystem`];
-/// `nfs::handle_promises` holds both), and the router has already found both handles to be of
-/// one export (RENAME's NFS3ERR_XDEV comes first).
-///
-/// Never by the attributes the server reports, `(fsid, fileid)`: those
-/// are what a client is told of an object, chosen for the client (an
-/// `fsid` per inode-number space), and a permission decision must not
-/// change when what is reported changes. Measured on btrfs: two
-/// subvolumes' directories have one inode number, and an `fsid` that did
-/// not tell the subvolumes apart turned this check's ACCES into a move
-/// of another user's directory. Where a backend gives one object two
-/// handles (an XFS mounted again with `inode32`, [`crate::fsal::Filesystem`]
-/// says), this takes two parents for two and asks the write permission
-/// the kernel would not: it errs towards refusing.
-fn same_object(a: &FileHandle, b: &FileHandle) -> bool {
-    a == b
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +225,7 @@ mod tests {
     use crate::fsal::Caller;
     use crate::fsal::MultiExportFilesystem;
     use crate::fsal::name::{checked_entry, checked_lookup};
+    use crate::nfs::perm;
     use tempfile::TempDir;
 
     /// [`require`] with the owner override ([`Want::Io`]): the gate of a

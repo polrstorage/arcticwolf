@@ -430,6 +430,35 @@ fn no_stripe_is_held_at_any_sync(_alone) {
         fs.rmdir(&top, &new("gone-dir")).await.unwrap();
         at = each("RMDIR", at);
         let directory = || Gate::without_permission(Requires::Directory, false);
+        // The checked RENAME and LINK: within one directory, across two,
+        // onto a name that is taken, and LINK of a file and of a FIFO.
+        fn end<'a>(
+            dir: &'a crate::fsal::FileHandle,
+            name: &'a crate::fsal::EntryName,
+        ) -> crate::fsal::RenameEnd<'a> {
+            crate::fsal::RenameEnd {
+                dir,
+                gate: making(),
+                name,
+            }
+        }
+        let renamed = fs
+            .rename_checked(end(&sub, &new("moved")), end(&sub, &new("moved-in")))
+            .await;
+        renamed.unwrap().done.unwrap();
+        at = each("RENAME in a directory, checked", at);
+        let renamed = fs
+            .rename_checked(end(&sub, &new("moved-in")), end(&top, &new("made")))
+            .await;
+        renamed.unwrap().done.unwrap();
+        at = each("RENAME across directories onto a name taken, checked", at);
+        let files = || Gate::without_permission(Requires::NotDirectory, false);
+        let linked = fs.link_checked(&file, files(), &sub, making(), &new("third")).await;
+        linked.unwrap().done.unwrap();
+        at = each("LINK of a file, checked", at);
+        let linked = fs.link_checked(&pipe, files(), &sub, making(), &new("third-fifo")).await;
+        linked.unwrap().done.unwrap();
+        at = each("LINK of a FIFO, checked, synced with its filesystem", at);
         let removed = fs.remove_checked(&top, directory(), &new("gone-too")).await;
         removed.unwrap().done.unwrap();
         at = each("REMOVE, checked", at);

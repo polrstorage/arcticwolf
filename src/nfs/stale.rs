@@ -49,8 +49,9 @@ use std::sync::OnceLock;
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
     Caller, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
-    FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Listing, Made, NfsBackend,
-    ReadRange, SetAttributes, SquashPolicy, Stopped, Verifier, WriteAt, Written,
+    FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Linked, Listing, Made,
+    NfsBackend, ReadRange, RenameEnd, Renamed, SetAttributes, SquashPolicy, Stopped, StoppedAt,
+    Verifier, Which, WriteAt, Written,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -433,6 +434,64 @@ impl Filesystem for Watched<'_> {
             .await;
         self.checked(answer, dir_handle, |changed| changed.done.as_ref().err())
     }
+
+    async fn rename_checked(
+        &self,
+        from: RenameEnd<'_>,
+        to: RenameEnd<'_>,
+    ) -> Result<Renamed<Durable<()>>, StoppedAt> {
+        let handles = [from.dir, to.dir];
+        let answer = self.backend.rename_checked(from, to).await;
+        self.checked_two(answer, handles, |renamed| renamed.done.as_ref().err())
+    }
+
+    async fn link_checked(
+        &self,
+        file: &FileHandle,
+        file_gate: Gate,
+        dir: &FileHandle,
+        dir_gate: Gate,
+        name: &EntryName,
+    ) -> Result<Linked<Durable<()>>, StoppedAt> {
+        let answer = self
+            .backend
+            .link_checked(file, file_gate, dir, dir_gate, name)
+            .await;
+        self.checked_two(answer, [dir, file], |linked| linked.done.as_ref().err())
+    }
+}
+
+impl Watched<'_> {
+    /// [`checked`](Self::checked), of a call of two objects, `[first,
+    /// second]` in the order the call judges them: a failure to have one
+    /// is noted of that one; one of the operation, of either.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the answer of one request, passed through once, as the trait call it watches answers it"
+    )]
+    fn checked_two<A>(
+        &self,
+        answer: std::result::Result<A, StoppedAt>,
+        [first, second]: [&FileHandle; 2],
+        failed: impl FnOnce(&A) -> Option<&anyhow::Error>,
+    ) -> std::result::Result<A, StoppedAt> {
+        match &answer {
+            Err(StoppedAt {
+                stopped: Stopped::Failed(error),
+                at,
+                ..
+            }) => {
+                let handle = match at {
+                    Which::First => first,
+                    Which::Second => second,
+                };
+                self.notice(Some(error), &[handle]);
+            }
+            Err(_) => {}
+            Ok(answered) => self.notice(failed(answered), &[first, second]),
+        }
+        answer
+    }
 }
 
 impl Watched<'_> {
@@ -702,14 +761,16 @@ mod tests {
                 (9, w().fh(dir).name("new").sattr(None, None, None), "dir")
             }
             Op::Rmdir | Op::RmdirChecked => (13, w().fh(dir).name("sub"), "dir"),
-            Op::Rename => (14, w().fh(dir).name("entry").fh(dir).name("moved"), "dir"),
+            Op::Rename | Op::RenameChecked => {
+                (14, w().fh(dir).name("entry").fh(dir).name("moved"), "dir")
+            }
             Op::Symlink | Op::SymlinkChecked => (
                 10,
                 w().fh(dir).name("new").sattr(None, None, None).name("x"),
                 "dir",
             ),
             Op::Readlink => (5, w().fh(link), "link"),
-            Op::Link => (15, w().fh(file).fh(dir).name("second"), "file"),
+            Op::Link | Op::LinkChecked => (15, w().fh(file).fh(dir).name("second"), "file"),
             Op::Commit | Op::CommitChecked => (21, w().fh(file).long(0).word(0), "file"),
             Op::Mknod | Op::MknodChecked => (
                 11,
@@ -779,7 +840,13 @@ mod tests {
 
             // GETATTR is the gate itself, FSSTAT has none before its
             // operation, and the checked calls judge theirs on the object
-            // they hold: none leaves a moment to remove in.
+            // they hold: none leaves a moment to remove in. RENAME and
+            // LINK are checked calls, whichever of their operations is
+            // named: a handle of theirs that reaches nothing is held by
+            // the cases above for each, and through the dispatcher, with
+            // what each `wcc_data` then carries, by
+            // `rename_wire::a_handle_gone_or_of_a_file_stops_at_that_object`
+            // and `a_rename_stopped_answers_what_was_judged_and_nothing_before`.
             if matches!(
                 op,
                 Op::Getattr
@@ -805,6 +872,10 @@ mod tests {
                     | Op::SymlinkChecked
                     | Op::Mknod
                     | Op::MknodChecked
+                    | Op::Rename
+                    | Op::RenameChecked
+                    | Op::Link
+                    | Op::LinkChecked
             ) {
                 continue;
             }
@@ -823,7 +894,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(cases, 28);
+        assert_eq!(cases, 30);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -833,14 +904,17 @@ mod tests {
     /// the client sent is good (and a client told STALE drops it). Each
     /// request answers what its handler answers of such a failure, as it
     /// did before the dispatcher watched the backend: RENAME by someone
-    /// who does not own the entry in a sticky directory NOENT (REMOVE
-    /// makes no handle of the entry: the backend holds it and judges the
-    /// sticky rule on it, `Filesystem::remove_checked`),
-    /// READDIRPLUS the listing (the entry without its handle). LOOKUP
-    /// holds the entry it reaches and reads its attributes from it in one
-    /// call, which leaves no moment between: its entry removed after it
-    /// is answered as it was found, NFS3_OK. The directory handle sent
-    /// still names its directory.
+    /// who does not own the entry in a sticky directory, answered by the
+    /// trait's default body (`by_parts::rename`, which looks the entry up
+    /// and reads it by the handle it got: the entry not there, the rename
+    /// NOENT), READDIRPLUS the listing (the entry without its handle).
+    /// REMOVE, and RENAME in the local backend, make no handle of an
+    /// entry: the backend holds it and judges the sticky rule on it
+    /// (`Filesystem::remove_checked`, `rename_checked`). LOOKUP holds the
+    /// entry it reaches and reads its attributes from it in one call,
+    /// which leaves no moment between: its entry removed after it is
+    /// answered as it was found, NFS3_OK. The directory handle sent still
+    /// names its directory.
     #[tokio::test]
     async fn a_handle_the_handler_made_is_not_the_clients() {
         use crate::rpc::auth::Credentials;
@@ -849,12 +923,18 @@ mod tests {
         let root = Credentials::root();
         let cases: [(&str, u32, nfsstat3, &Credentials); 3] = [
             ("LOOKUP victim", 3, nfsstat3::NFS3_OK, &root),
-            ("RENAME victim", 14, nfsstat3::NFS3ERR_NOENT, &stranger),
+            (
+                "RENAME victim, by parts",
+                14,
+                nfsstat3::NFS3ERR_NOENT,
+                &stranger,
+            ),
             ("READDIRPLUS", 17, nfsstat3::NFS3_OK, &root),
         ];
         let mut failures = Vec::new();
         for (what, procedure, wanted, cred) in cases {
             let s = Stage::new().await;
+            s.backend.answer_by_parts(Op::RenameChecked);
             let victim = s.path.join("dir/victim");
             std::fs::write(&victim, b"").unwrap();
             let sticky = std::fs::Permissions::from_mode(0o1777);
