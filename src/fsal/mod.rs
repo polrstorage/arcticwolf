@@ -569,6 +569,76 @@ pub struct Changed<T> {
     pub done: Result<T>,
 }
 
+/// How CREATE makes its file (RFC 1813 3.3.8, `createhow3`), with what
+/// each mode carries. NFSv4's OPEN with CREATE has the same three modes
+/// and a fourth (`EXCLUSIVE4_1`, a verifier with attributes), which this
+/// does not have yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateHow {
+    /// Made, or an existing file kept, with these attributes.
+    Unchecked(SetAttributes),
+    /// Made with these attributes, or refused if the name is taken.
+    Guarded(SetAttributes),
+    /// Made with no attributes, and the verifier.
+    Exclusive([u8; 8]),
+}
+
+/// The mtime and atime seconds CREATE EXCLUSIVE's verifier is stored as:
+/// its first and second four bytes, big-endian, as nfsd stores them
+/// (`nfsd3_create_file`, fs/nfsd/nfs3proc.c). The one place both what is
+/// stored and what a retransmission is compared with come from
+/// ([`carries_verifier`]), so that the two cannot differ.
+pub fn verifier_times(verifier: [u8; 8]) -> (u32, u32) {
+    let [m0, m1, m2, m3, a0, a1, a2, a3] = verifier;
+    (
+        u32::from_be_bytes([m0, m1, m2, m3]),
+        u32::from_be_bytes([a0, a1, a2, a3]),
+    )
+}
+
+/// Whether an object of the type `ftype`, the size `size` and the mtime
+/// and atime seconds `times` is what CREATE EXCLUSIVE with `verifier`
+/// made: an empty regular file whose times are the verifier's
+/// ([`verifier_times`]), as nfsd tells a retransmission
+/// (`nfsd3_create_file`, fs/nfsd/nfs3proc.c v6.8, lines 298 to 303: the
+/// mtime's and the atime's seconds, and `i_size == 0`).
+pub fn carries_verifier(verifier: [u8; 8], ftype: FileType, size: u64, times: (i64, i64)) -> bool {
+    let (mtime, atime) = verifier_times(verifier);
+    ftype == FileType::RegularFile && size == 0 && times == (i64::from(mtime), i64::from(atime))
+}
+
+/// What a creating checked call (`create_checked`, `mkdir_checked`,
+/// `symlink_checked`, `mknod_checked`) answers with once it is made: the
+/// object it made, or the one CREATE found at the name, held.
+#[derive(Debug)]
+pub struct Made {
+    /// The handle of the object, from the descriptor it is held by.
+    pub handle: FileHandle,
+    /// The object's attributes, read from that descriptor after the last
+    /// change made to it (after the rest of what was sent is set, when
+    /// any is); `None` when they could not be read.
+    pub attrs: Option<FileAttributes>,
+    /// The rest of what the request was sent ([`access::rest_on_new`]),
+    /// refused with nothing of it set: the object stands as it was made,
+    /// and the answer (`Durable`) is that of its making. One of:
+    /// - a refusal by [`access::may_set`], judged on the new object as
+    ///   its own section read it ([`Refused::Kind`] for a size on what is
+    ///   no regular file, [`Refused::TooLarge`]; and, where the object has
+    ///   stopped being the caller's between the directory's section and
+    ///   its own, [`Refused::NotOwner`] or [`Refused::Denied`]. The rest
+    ///   is set by the server, which the kernel asks nothing of, so this
+    ///   judgment is the only one it gets);
+    /// - the OS error of a change that failed having set nothing and
+    ///   synced nothing (EPERM, EINVAL);
+    /// - by parts ([`by_parts`]) only: the new object's attributes, to
+    ///   judge them on, that could not be had.
+    ///
+    /// A change that set something and failed, or whose sync failed, is
+    /// no `Made`: the call's `done` is that error, since nothing of the
+    /// object is then known to be on stable storage.
+    pub not_set: Option<anyhow::Error>,
+}
+
 /// For tests: a checked call's answer as the call it checks answers it,
 /// what was not done as the error it was.
 #[cfg(test)]
@@ -1026,6 +1096,74 @@ pub trait Filesystem: Send + Sync {
         name: &EntryName,
     ) -> Result<Changed<Durable<()>>, Stopped> {
         by_parts::take_away(self, dir_handle, gate, name, by_parts::Unnamed::Directory).await
+    }
+
+    /// [`create`](Self::create) or [`create_exclusive`](Self::create_exclusive),
+    /// as `how` says, once `gate` lets it through, with the rest of the
+    /// attributes `how` carries set on the new file
+    /// ([`access::rest_on_new`]), and the directory's attributes around
+    /// the change ([`Changed`], [`Around`]).
+    ///
+    /// `gate` is the gate of making a file: a directory, an export that
+    /// takes a change, write and search permission. It is asked in two
+    /// halves, as nfsd asks it (`nfsd3_create_file`, fs/nfsd/nfs3proc.c:
+    /// `fh_verify` with `NFSD_MAY_EXEC`, then, for a name that is free,
+    /// with `NFSD_MAY_CREATE`): first [`Gate::searching`], then the whole
+    /// gate only where the name is free. A name that is taken asks
+    /// nothing more of the directory: UNCHECKED answers what is there (a
+    /// regular file with its size set, when one was sent, as a change of
+    /// the file: its own gate, [`Gate::writing`]), GUARDED is
+    /// `AlreadyExists`, EXCLUSIVE answers the file that carries its
+    /// verifier and is `AlreadyExists` otherwise (in a read-only export,
+    /// always: [`by_parts::create`] says why).
+    async fn create_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        how: CreateHow,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        by_parts::create(self, dir_handle, gate, name, how).await
+    }
+
+    /// [`mkdir`](Self::mkdir), once `gate` lets it through, with the mode
+    /// `sent` gives ([`access::mode_for_new`]), the rest of `sent` set on
+    /// the new directory ([`access::rest_on_new`]), and the directory's
+    /// attributes around the change.
+    async fn mkdir_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        by_parts::mkdir(self, dir_handle, gate, name, sent).await
+    }
+
+    /// [`symlink`](Self::symlink), as [`mkdir_checked`](Self::mkdir_checked)
+    /// is [`mkdir`](Self::mkdir) (a link has no mode of its own).
+    async fn symlink_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        target: &str,
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        by_parts::symlink(self, dir_handle, gate, name, target, sent).await
+    }
+
+    /// [`mknod`](Self::mknod) of the kind and device numbers `node` gives,
+    /// as [`mkdir_checked`](Self::mkdir_checked) is [`mkdir`](Self::mkdir).
+    async fn mknod_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        node: (FileType, (u32, u32)),
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        by_parts::mknod(self, dir_handle, gate, name, node, sent).await
     }
 }
 

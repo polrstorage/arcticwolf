@@ -312,6 +312,38 @@ impl Gate {
         }
     }
 
+    /// The first half of CREATE's gate, this being the whole of it (a
+    /// directory, an export that takes a change, write and search): the
+    /// same kind and caller, search permission alone, and an export that
+    /// serves the request whatever it takes. nfsd asks this much of the
+    /// directory before it looks the name up, and the rest only of a name
+    /// that is free (`nfsd3_create_file`, fs/nfsd/nfs3proc.c: `fh_verify`
+    /// with `NFSD_MAY_EXEC`, then with `NFSD_MAY_CREATE`, which is
+    /// `NFSD_MAY_EXEC | NFSD_MAY_WRITE`, fs/nfsd/vfs.h).
+    pub fn searching(&self) -> Gate {
+        Gate {
+            kind: self.kind,
+            read_only: false,
+            who: self.who.clone(),
+            want: Want::Bits(EXEC),
+        }
+    }
+
+    /// The gate of setting the size of a file CREATE UNCHECKED finds at
+    /// its name, this being CREATE's gate: a regular file, the same export
+    /// and caller, write permission with the owner override. What nfsd
+    /// asks of a SETATTR of the size (`nfsd_setattr`, fs/nfsd/vfs.c:
+    /// `NFSD_MAY_SATTR | NFSD_MAY_WRITE | NFSD_MAY_OWNER_OVERRIDE`), which
+    /// is what its CREATE makes of one (`nfsd_create_setattr`).
+    pub fn writing(&self) -> Gate {
+        Gate {
+            kind: Requires::RegularFile,
+            read_only: self.read_only,
+            who: self.who.clone(),
+            want: Want::Io(WRITE),
+        }
+    }
+
     /// Whether the request may act on the object `on` describes. Asked in
     /// the order of Linux nfsd, which RFC 1813 leaves open: the kind of the
     /// object, then the read-only export, then the caller's permission.

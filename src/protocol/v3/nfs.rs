@@ -51,17 +51,8 @@ pub struct NfsMessage;
 /// request (see [`NfsMessage::sattr3_to_fsal`]).
 pub type Requested = std::result::Result<fsal::SetAttributes, nfsstat3>;
 
-/// How CREATE makes its file (RFC 1813 3.3.8, `createhow3`), with what
-/// each mode carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CreateHow {
-    /// Made, or an existing file kept, with these attributes.
-    Unchecked(fsal::SetAttributes),
-    /// Made with these attributes, or refused if the name is taken.
-    Guarded(fsal::SetAttributes),
-    /// Made with no attributes, and the verifier.
-    Exclusive([u8; 8]),
-}
+/// How CREATE makes its file (RFC 1813 3.3.8, `createhow3`): the FSAL's.
+pub use crate::fsal::CreateHow;
 
 /// Raw XDR, read a word at a time and skipped over: what
 /// [`NfsMessage::symlink3_target_length`] walks arguments with. It copies

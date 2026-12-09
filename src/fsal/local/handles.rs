@@ -492,7 +492,7 @@ mod tests {
 
     use super::super::tests::{exchange, operation_after};
     use super::super::{LocalFilesystem, identity_at};
-    use crate::fsal::faulty::Op;
+    use crate::fsal::faulty::{Making, Op, make_as};
     use crate::fsal::listing::collect;
     use crate::fsal::{FileType, Filesystem, ReadRange, WriteAt};
     use std::sync::{Arc, Mutex};
@@ -1541,65 +1541,25 @@ mod tests {
                 failed.extend(t.failed(fs.setattr(&never_issued, &owner).await)?);
                 (nothing, worked, failed)
             }
-            Op::Create => {
-                let worked = t.worked(
-                    fs.create(
-                        root,
-                        &checked_entry("new"),
-                        0o644,
-                        &crate::fsal::Caller::DAEMON,
-                    )
-                    .await,
-                )?;
+            Op::Create | Op::CreateChecked => {
+                let file = Making::File(0o644);
+                let worked = t.worked(make_as(op, fs, root, &checked_entry("new"), file).await)?;
                 (
                     vec![created(t.id("."), "new", t.id("new"))],
                     worked,
-                    t.failed(
-                        fs.create(
-                            root,
-                            &checked_entry("file"),
-                            0o644,
-                            &crate::fsal::Caller::DAEMON,
-                        )
-                        .await,
-                    )?,
+                    t.failed(make_as(op, fs, root, &checked_entry("file"), file).await)?,
                 )
             }
             Op::CreateExclusive => {
-                let verifier = [7; 8];
-                let mut worked = t.worked(
-                    fs.create_exclusive(
-                        dir,
-                        &checked_entry("new"),
-                        &crate::fsal::Caller::DAEMON,
-                        verifier,
-                    )
-                    .await,
-                )?;
+                let exclusive = Making::Exclusive([7; 8]);
+                let new = checked_entry("new");
+                let mut worked = t.worked(make_as(op, fs, dir, &new, exclusive).await)?;
                 // A retransmit makes nothing, and tells nothing.
-                worked.extend(
-                    t.worked(
-                        fs.create_exclusive(
-                            dir,
-                            &checked_entry("new"),
-                            &crate::fsal::Caller::DAEMON,
-                            verifier,
-                        )
-                        .await,
-                    )?,
-                );
+                worked.extend(t.worked(make_as(op, fs, dir, &new, exclusive).await)?);
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
-                    t.failed(
-                        fs.create_exclusive(
-                            root,
-                            &checked_entry("file"),
-                            &crate::fsal::Caller::DAEMON,
-                            verifier,
-                        )
-                        .await,
-                    )?,
+                    t.failed(make_as(op, fs, root, &checked_entry("file"), exclusive).await)?,
                 )
             }
             Op::Remove | Op::RemoveChecked => {
@@ -1622,28 +1582,14 @@ mod tests {
                 worked.extend(t.worked(remove(dir, "again").await)?);
                 (wanted, worked, t.failed(remove(root, "missing").await)?)
             }
-            Op::Mkdir => {
-                let worked = t.worked(
-                    fs.mkdir(
-                        dir,
-                        &checked_entry("new"),
-                        0o755,
-                        &crate::fsal::Caller::DAEMON,
-                    )
-                    .await,
-                )?;
+            Op::Mkdir | Op::MkdirChecked => {
+                let directory = Making::Directory(0o755);
+                let worked =
+                    t.worked(make_as(op, fs, dir, &checked_entry("new"), directory).await)?;
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
-                    t.failed(
-                        fs.mkdir(
-                            root,
-                            &checked_entry("dir"),
-                            0o755,
-                            &crate::fsal::Caller::DAEMON,
-                        )
-                        .await,
-                    )?,
+                    t.failed(make_as(op, fs, root, &checked_entry("dir"), directory).await)?,
                 )
             }
             Op::Rmdir | Op::RmdirChecked => {
@@ -1712,28 +1658,13 @@ mod tests {
                     )?,
                 )
             }
-            Op::Symlink => {
-                let worked = t.worked(
-                    fs.symlink(
-                        dir,
-                        &checked_entry("new"),
-                        "anywhere",
-                        &crate::fsal::Caller::DAEMON,
-                    )
-                    .await,
-                )?;
+            Op::Symlink | Op::SymlinkChecked => {
+                let link = Making::Symlink("anywhere");
+                let worked = t.worked(make_as(op, fs, dir, &checked_entry("new"), link).await)?;
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
-                    t.failed(
-                        fs.symlink(
-                            root,
-                            &checked_entry("file"),
-                            "anywhere",
-                            &crate::fsal::Caller::DAEMON,
-                        )
-                        .await,
-                    )?,
+                    t.failed(make_as(op, fs, root, &checked_entry("file"), link).await)?,
                 )
             }
             Op::Readlink => (
@@ -1794,32 +1725,13 @@ mod tests {
                     t.failed(done(commit(dir).await))?,
                 )
             }
-            Op::Mknod => {
-                let worked = t.worked(
-                    fs.mknod(
-                        dir,
-                        &checked_entry("new"),
-                        fifo,
-                        0o644,
-                        (0, 0),
-                        &crate::fsal::Caller::DAEMON,
-                    )
-                    .await,
-                )?;
+            Op::Mknod | Op::MknodChecked => {
+                let node = Making::Node(fifo, 0o644, (0, 0));
+                let worked = t.worked(make_as(op, fs, dir, &checked_entry("new"), node).await)?;
                 (
                     vec![created(t.id("dir"), "new", t.id("dir/new"))],
                     worked,
-                    t.failed(
-                        fs.mknod(
-                            root,
-                            &checked_entry("file"),
-                            fifo,
-                            0o644,
-                            (0, 0),
-                            &crate::fsal::Caller::DAEMON,
-                        )
-                        .await,
-                    )?,
+                    t.failed(make_as(op, fs, root, &checked_entry("file"), node).await)?,
                 )
             }
             Op::FsStats => (
@@ -1857,7 +1769,7 @@ mod tests {
             }
         }
 
-        assert_eq!(cases, 24);
+        assert_eq!(cases, 28);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -1895,66 +1807,31 @@ mod tests {
             | Op::WriteChecked
             | Op::CommitChecked
             | Op::LookupChecked => return Ok(None),
-            Op::Create => {
-                let told = t.worked(
-                    fs.create(
-                        dir,
-                        &checked_entry("new"),
-                        0o644,
-                        &crate::fsal::Caller::DAEMON,
-                    )
-                    .await,
-                )?;
+            Op::Create | Op::CreateChecked => {
+                let file = Making::File(0o644);
+                let told = t.worked(make_as(op, fs, dir, &checked_entry("new"), file).await)?;
                 (vec![made(&t)], told)
             }
             Op::CreateExclusive => {
-                let told = t.worked(
-                    fs.create_exclusive(
-                        dir,
-                        &checked_entry("new"),
-                        &crate::fsal::Caller::DAEMON,
-                        [7; 8],
-                    )
-                    .await,
-                )?;
+                let exclusive = Making::Exclusive([7; 8]);
+                let told =
+                    t.worked(make_as(op, fs, dir, &checked_entry("new"), exclusive).await)?;
                 (vec![made(&t)], told)
             }
-            Op::Mkdir => {
-                let told = t.worked(
-                    fs.mkdir(
-                        dir,
-                        &checked_entry("new"),
-                        0o755,
-                        &crate::fsal::Caller::DAEMON,
-                    )
-                    .await,
-                )?;
+            Op::Mkdir | Op::MkdirChecked => {
+                let directory = Making::Directory(0o755);
+                let told =
+                    t.worked(make_as(op, fs, dir, &checked_entry("new"), directory).await)?;
                 (vec![made(&t)], told)
             }
-            Op::Symlink => {
-                let told = t.worked(
-                    fs.symlink(
-                        dir,
-                        &checked_entry("new"),
-                        "anywhere",
-                        &crate::fsal::Caller::DAEMON,
-                    )
-                    .await,
-                )?;
+            Op::Symlink | Op::SymlinkChecked => {
+                let link = Making::Symlink("anywhere");
+                let told = t.worked(make_as(op, fs, dir, &checked_entry("new"), link).await)?;
                 (vec![made(&t)], told)
             }
-            Op::Mknod => {
-                let told = t.worked(
-                    fs.mknod(
-                        dir,
-                        &checked_entry("new"),
-                        fifo,
-                        0o644,
-                        (0, 0),
-                        &crate::fsal::Caller::DAEMON,
-                    )
-                    .await,
-                )?;
+            Op::Mknod | Op::MknodChecked => {
+                let node = Making::Node(fifo, 0o644, (0, 0));
+                let told = t.worked(make_as(op, fs, dir, &checked_entry("new"), node).await)?;
                 (vec![made(&t)], told)
             }
             Op::Remove | Op::RemoveChecked => (
@@ -2064,8 +1941,8 @@ mod tests {
             }
         }
 
-        // The eleven operations that change a name.
-        assert_eq!(cases, 11);
+        // The fifteen operations that change a name.
+        assert_eq!(cases, 15);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 

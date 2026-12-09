@@ -991,6 +991,10 @@ const CHANGING: &[&str] = &[
     "commit_checked",
     "remove_checked",
     "rmdir_checked",
+    "create_checked",
+    "mkdir_checked",
+    "symlink_checked",
+    "mknod_checked",
 ];
 
 /// What the operation of a backend method answers, as the rules below
@@ -1362,8 +1366,9 @@ fn a_sync_is_shared_out_in_one_place() {
 }
 
 /// `Durable::unchanged` (an answer that no sync made, for a request that
-/// changed nothing) is named in one place: CREATE UNCHECKED of a name taken
-/// by what is no regular file, which nfsd does not sync either.
+/// changed nothing) is named in one place, `by_parts::left_as_found`:
+/// CREATE UNCHECKED of a name taken by what is no regular file, which
+/// nfsd does not sync either.
 #[test]
 fn an_unchanged_answer_is_made_in_one_place() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1374,7 +1379,10 @@ fn an_unchanged_answer_is_made_in_one_place() {
         let shown = file.strip_prefix(root).unwrap().display().to_string();
         let code = code_of(&fs::read_to_string(&file).unwrap());
         for (number, line) in production_lines(&code) {
-            if line.contains("Durable::unchanged(") && shown != "src/nfs/create.rs" {
+            if line.contains("Durable::unchanged(")
+                && shown != "src/fsal/by_parts.rs"
+                && shown != "src/nfs/create.rs"
+            {
                 found.push(format!("{shown}:{number}"));
             }
         }

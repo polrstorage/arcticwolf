@@ -67,6 +67,40 @@ fn caller() -> Caller {
     Caller::client(OWNER.0, OWNER.1, Vec::new())
 }
 
+/// The gate of making an entry, for the client the objects are made as:
+/// one that asks no permission, of a directory.
+fn making() -> crate::fsal::Gate {
+    crate::fsal::Gate {
+        kind: crate::fsal::Requires::Directory,
+        read_only: false,
+        who: crate::fsal::Identity::new(OWNER.0, OWNER.1, []),
+        want: crate::fsal::Want::Nothing,
+    }
+}
+
+/// What a creating procedure is sent: the mode `mode` alone.
+fn mode(mode: u32) -> SetAttributes {
+    SetAttributes {
+        mode: Some(mode),
+        ..Default::default()
+    }
+}
+
+/// What a creating checked call came to, as an error when it made
+/// nothing or set less than it was sent.
+fn made_checked(
+    made: Result<
+        crate::fsal::Changed<crate::fsal::Durable<crate::fsal::Made>>,
+        crate::fsal::Stopped,
+    >,
+) -> anyhow::Result<()> {
+    let made = crate::fsal::unchecked(made.map(|changed| changed.done))?;
+    if let Some(not_set) = &made.not_set {
+        anyhow::bail!("not set: {not_set:#}");
+    }
+    Ok(())
+}
+
 /// The superuser, in the client's group: who alone may make a device.
 fn superuser() -> Caller {
     Caller::client(0, OWNER.1, Vec::new())
@@ -133,6 +167,15 @@ enum Step {
     /// their own.
     RemoveChecked,
     RmdirChecked,
+    /// CREATE, MKDIR, SYMLINK and MKNOD as their checked calls make them
+    /// (`Filesystem::create_checked` and the others), on names of their
+    /// own: CREATE sent a size and times, set on the file in the same
+    /// call; EXCLUSIVE; a directory; a link; a FIFO.
+    CreateChecked,
+    CreateExclusiveChecked,
+    MkdirChecked,
+    SymlinkChecked,
+    MknodChecked,
     /// RENAME from one directory to another.
     Rename,
     RenameWithin,
@@ -177,6 +220,10 @@ fn steps_of(op: Op) -> &'static [Step] {
         Op::Rmdir => &[Step::Rmdir],
         Op::RemoveChecked => &[Step::RemoveChecked],
         Op::RmdirChecked => &[Step::RmdirChecked],
+        Op::CreateChecked => &[Step::CreateChecked, Step::CreateExclusiveChecked],
+        Op::MkdirChecked => &[Step::MkdirChecked],
+        Op::SymlinkChecked => &[Step::SymlinkChecked],
+        Op::MknodChecked => &[Step::MknodChecked],
         Op::Rename => &[Step::Rename, Step::RenameWithin],
         Op::Link => &[Step::LinkFile, Step::LinkSymlink, Step::LinkFifo],
         Op::Setattr => &[
@@ -267,6 +314,11 @@ impl Step {
             Step::Rmdir => (&[""], &["gone-dir"]),
             Step::RemoveChecked => (&[""], &["gone-checked"]),
             Step::RmdirChecked => (&[""], &["gone-dir-checked"]),
+            Step::CreateChecked => (&["", "created-checked"], &[]),
+            Step::CreateExclusiveChecked => (&["", "exclusive-checked"], &[]),
+            Step::MkdirChecked => (&["", "made-dir-checked"], &[]),
+            Step::SymlinkChecked => (&["", "made-link-checked"], &[]),
+            Step::MknodChecked => (&["", "made-fifo-checked"], &[]),
             Step::Rename => (&["from", "to", "to/moved"], &["from/moving"]),
             Step::RenameWithin => (&["from", "from/within-2"], &["from/within"]),
             Step::LinkFile => (&["to", "linked", "to/linked-2"], &[]),
@@ -391,6 +443,47 @@ impl Step {
                     .rmdir_checked(root, gate, &entry("gone-dir-checked"))
                     .await;
                 crate::fsal::unchecked(removed.map(|changed| changed.done))?;
+            }
+            Step::CreateChecked => {
+                let sent = SetAttributes {
+                    mode: Some(0o600),
+                    size: Some(5),
+                    atime: at(1_000_000, 1),
+                    mtime: at(2_000_000, 2),
+                    ..Default::default()
+                };
+                let how = crate::fsal::CreateHow::Guarded(sent);
+                let made = fs
+                    .create_checked(root, making(), &entry("created-checked"), how)
+                    .await;
+                made_checked(made)?;
+            }
+            Step::CreateExclusiveChecked => {
+                let how = crate::fsal::CreateHow::Exclusive(VERIFIER);
+                let made = fs
+                    .create_checked(root, making(), &entry("exclusive-checked"), how)
+                    .await;
+                made_checked(made)?;
+            }
+            Step::MkdirChecked => {
+                let made = fs
+                    .mkdir_checked(root, making(), &entry("made-dir-checked"), mode(0o750))
+                    .await;
+                made_checked(made)?;
+            }
+            Step::SymlinkChecked => {
+                let name = entry("made-link-checked");
+                let made = fs
+                    .symlink_checked(root, making(), &name, "some/target", mode(0o777))
+                    .await;
+                made_checked(made)?;
+            }
+            Step::MknodChecked => {
+                let (name, node) = (entry("made-fifo-checked"), (fifo, (0, 0)));
+                let made = fs
+                    .mknod_checked(root, making(), &name, node, mode(0o604))
+                    .await;
+                made_checked(made)?;
             }
             Step::Rename => {
                 fs.rename(from, &entry("moving"), to, &entry("moved"))
@@ -573,6 +666,12 @@ fn contents(runtime: &tokio::runtime::Runtime, export: &Path, step: Step) -> Vec
         Step::Symlink => {
             if fs::read_link(export.join("made-link")).ok() != Some("some/target".into()) {
                 wrong.push("\"made-link\": the link's text is not there".to_string());
+            }
+        }
+        Step::SymlinkChecked => {
+            let text = fs::read_link(export.join("made-link-checked")).ok();
+            if text != Some("some/target".into()) {
+                wrong.push("\"made-link-checked\": the link's text is not there".to_string());
             }
         }
         Step::SymlinkLong => {

@@ -489,6 +489,14 @@ impl<T> Durable<T> {
         let Durable(_) = later;
         self
     }
+
+    /// The answer made of this one by `into`, from the same sync: what a
+    /// creating call answers of the handle its making answered (the
+    /// handle, with the object's attributes: `crate::fsal::Made`). Spends
+    /// this one, as [`after`](Self::after) does.
+    pub(in crate::fsal) fn map<U>(self, into: impl FnOnce(T) -> U) -> Durable<U> {
+        Durable(into(self.0))
+    }
 }
 
 impl Durable<()> {

@@ -48,8 +48,8 @@ use std::sync::OnceLock;
 
 use crate::fsal::name::{EntryName, LookupName};
 use crate::fsal::{
-    Caller, Changed, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
-    FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Listing, NfsBackend,
+    Caller, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
+    FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Listing, Made, NfsBackend,
     ReadRange, SetAttributes, SquashPolicy, Stopped, Verifier, WriteAt, Written,
 };
 use crate::protocol::v3::nfs::nfsstat3;
@@ -375,6 +375,64 @@ impl Filesystem for Watched<'_> {
         let answer = self.backend.rmdir_checked(dir_handle, gate, name).await;
         self.checked(answer, dir_handle, |changed| changed.done.as_ref().err())
     }
+
+    async fn create_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        how: CreateHow,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let answer = self
+            .backend
+            .create_checked(dir_handle, gate, name, how)
+            .await;
+        self.checked(answer, dir_handle, |changed| changed.done.as_ref().err())
+    }
+
+    async fn mkdir_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let answer = self
+            .backend
+            .mkdir_checked(dir_handle, gate, name, sent)
+            .await;
+        self.checked(answer, dir_handle, |changed| changed.done.as_ref().err())
+    }
+
+    async fn symlink_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        target: &str,
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let answer = self
+            .backend
+            .symlink_checked(dir_handle, gate, name, target, sent)
+            .await;
+        self.checked(answer, dir_handle, |changed| changed.done.as_ref().err())
+    }
+
+    async fn mknod_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        node: (FileType, (u32, u32)),
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let answer = self
+            .backend
+            .mknod_checked(dir_handle, gate, name, node, sent)
+            .await;
+        self.checked(answer, dir_handle, |changed| changed.done.as_ref().err())
+    }
 }
 
 impl Watched<'_> {
@@ -633,17 +691,19 @@ mod tests {
                 w().fh(file).sattr(Some(0o600), Some(0), Some(1)).word(0),
                 "file",
             ),
-            Op::Create => (
+            Op::Create | Op::CreateChecked => (
                 8,
                 w().fh(dir).name("new").word(0).sattr(None, None, None),
                 "dir",
             ),
             Op::CreateExclusive => (8, w().fh(dir).name("new").word(2).long(7), "dir"),
             Op::Remove | Op::RemoveChecked => (12, w().fh(dir).name("entry"), "dir"),
-            Op::Mkdir => (9, w().fh(dir).name("new").sattr(None, None, None), "dir"),
+            Op::Mkdir | Op::MkdirChecked => {
+                (9, w().fh(dir).name("new").sattr(None, None, None), "dir")
+            }
             Op::Rmdir | Op::RmdirChecked => (13, w().fh(dir).name("sub"), "dir"),
             Op::Rename => (14, w().fh(dir).name("entry").fh(dir).name("moved"), "dir"),
-            Op::Symlink => (
+            Op::Symlink | Op::SymlinkChecked => (
                 10,
                 w().fh(dir).name("new").sattr(None, None, None).name("x"),
                 "dir",
@@ -651,7 +711,7 @@ mod tests {
             Op::Readlink => (5, w().fh(link), "link"),
             Op::Link => (15, w().fh(file).fh(dir).name("second"), "file"),
             Op::Commit | Op::CommitChecked => (21, w().fh(file).long(0).word(0), "file"),
-            Op::Mknod => (
+            Op::Mknod | Op::MknodChecked => (
                 11,
                 w().fh(dir).name("new").word(7).sattr(None, None, None),
                 "dir",
@@ -692,6 +752,10 @@ mod tests {
         while let Some(op) = next {
             next = after(Some(op));
             cases += 1;
+            // No handler calls these yet.
+            if crate::fsal::faulty::makes_checked(op) {
+                continue;
+            }
 
             for (why, wanted) in [
                 (Unusable::Malformed, nfsstat3::NFS3ERR_BADHANDLE),
@@ -754,7 +818,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(cases, 24);
+        assert_eq!(cases, 28);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 

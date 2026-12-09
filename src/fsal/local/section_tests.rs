@@ -11,7 +11,7 @@
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tempfile::TempDir;
 
@@ -436,6 +436,42 @@ fn no_stripe_is_held_at_any_sync(_alone) {
         let removed = fs.rmdir_checked(&top, directory(), &new("gone-dir-too")).await;
         removed.unwrap().done.unwrap();
         at = each("RMDIR, checked", at);
+        // The creating checked calls, in every mode and with the rest of
+        // what they were sent set on what they made (a second sync of it,
+        // with its filesystem for a link and a FIFO).
+        use crate::fsal::CreateHow::{Exclusive, Guarded, Unchecked};
+        let made = |answer: Result<crate::fsal::Changed<crate::fsal::Durable<crate::fsal::Made>>, Stopped>| {
+            let made = answer.unwrap().done.unwrap().into_inner();
+            assert!(made.not_set.is_none(), "{:?}", made.not_set);
+        };
+        let none = SetAttributes::default();
+        let sized = SetAttributes { size: Some(1), ..client_times() };
+        made(fs.create_checked(&top, making(), &new("made-c"), Guarded(none)).await);
+        at = each("CREATE GUARDED, checked", at);
+        made(fs.create_checked(&top, making(), &new("made-c2"), Unchecked(sized)).await);
+        at = each("CREATE UNCHECKED with the rest, checked", at);
+        made(fs.create_checked(&top, making(), &new("excl-c"), Exclusive([2; 8])).await);
+        at = each("CREATE EXCLUSIVE, checked", at);
+        made(fs.create_checked(&top, making(), &new("excl-c"), Exclusive([2; 8])).await);
+        at = each("CREATE EXCLUSIVE, checked, retransmitted", at);
+        let size = SetAttributes { size: Some(0), ..Default::default() };
+        made(fs.create_checked(&top, making(), &new("file"), Unchecked(size)).await);
+        at = each("CREATE UNCHECKED of a file there, its size set, checked", at);
+        made(fs.create_checked(&top, making(), &new("file"), Unchecked(none)).await);
+        at = each("CREATE UNCHECKED of a file there, checked", at);
+        made(fs.mkdir_checked(&top, making(), &new("dir-c"), none).await);
+        at = each("MKDIR, checked", at);
+        made(fs.mkdir_checked(&top, making(), &new("dir-c2"), client_times()).await);
+        at = each("MKDIR with the rest, checked", at);
+        made(fs.symlink_checked(&top, making(), &new("link-c"), "file", none).await);
+        at = each("SYMLINK, checked", at);
+        made(fs.symlink_checked(&top, making(), &new("link-c2"), "file", client_times()).await);
+        at = each("SYMLINK with the rest, checked", at);
+        let node = (FileType::NamedPipe, (0, 0));
+        made(fs.mknod_checked(&top, making(), &new("fifo-c"), node, none).await);
+        at = each("MKNOD, checked", at);
+        made(fs.mknod_checked(&top, making(), &new("fifo-c2"), node, client_times()).await);
+        at = each("MKNOD with the rest, checked", at);
         let stable = WriteAt::new(0, b"x").unwrap().asking(Stability::FileSync);
         fs.write(&file, stable).await.unwrap();
         at = each("WRITE FILE_SYNC", at);
@@ -452,6 +488,725 @@ fn no_stripe_is_held_at_any_sync(_alone) {
 
         assert!(silent.is_empty(), "made no sync: {silent:?}");
         assert_eq!(held.load(Ordering::SeqCst), 0, "a sync with a stripe held");
+    });
+}
+}
+
+/// The gate of the daemon itself making an entry: this process, which
+/// asks no permission but search (CREATE's first half).
+fn making() -> Gate {
+    Gate {
+        kind: Requires::Directory,
+        read_only: false,
+        who: Identity::new(
+            nix::unistd::geteuid().as_raw(),
+            nix::unistd::getegid().as_raw(),
+            [],
+        ),
+        want: Want::Nothing,
+    }
+}
+
+/// The gate of a stranger to the directory at `path` making an entry in
+/// it: write and search asked.
+fn strangers(path: &std::path::Path) -> Gate {
+    let owner = std::fs::metadata(path).unwrap().uid();
+    Gate {
+        kind: Requires::Directory,
+        read_only: false,
+        who: Identity::new(owner.wrapping_add(1).max(1), 65000, []),
+        want: Want::Bits(WRITE | EXEC),
+    }
+}
+
+/// Times a client sets, and nothing else: the rest of what a creating
+/// procedure sends, as a client's `touch` of what it made.
+fn client_times() -> SetAttributes {
+    let time = SetTime::ClientTime(crate::fsal::FileTime {
+        seconds: 1_000_000,
+        nseconds: 0,
+    });
+    SetAttributes {
+        atime: time,
+        mtime: time,
+        ..SetAttributes::default()
+    }
+}
+
+/// Which creating procedure a test makes its entry with.
+#[derive(Clone, Copy, Debug)]
+enum Maker {
+    Create,
+    Exclusive,
+    Mkdir,
+    Symlink,
+    Mknod,
+}
+
+const MAKERS: [Maker; 5] = [
+    Maker::Create,
+    Maker::Exclusive,
+    Maker::Mkdir,
+    Maker::Symlink,
+    Maker::Mknod,
+];
+
+/// `maker`'s checked call of `name` in `dir`, by `gate`, the rest `sent`.
+async fn make(
+    fs: &LocalFilesystem,
+    dir: &crate::fsal::FileHandle,
+    gate: Gate,
+    name: &str,
+    maker: Maker,
+    sent: SetAttributes,
+) -> Result<crate::fsal::Changed<crate::fsal::Durable<crate::fsal::Made>>, Stopped> {
+    let name = &checked_entry(name);
+    match maker {
+        Maker::Create => {
+            let how = crate::fsal::CreateHow::Guarded(sent);
+            fs.create_checked(dir, gate, name, how).await
+        }
+        Maker::Exclusive => {
+            let how = crate::fsal::CreateHow::Exclusive([3; 8]);
+            fs.create_checked(dir, gate, name, how).await
+        }
+        Maker::Mkdir => fs.mkdir_checked(dir, gate, name, sent).await,
+        Maker::Symlink => fs.symlink_checked(dir, gate, name, "x", sent).await,
+        Maker::Mknod => {
+            let node = (FileType::NamedPipe, (0, 0));
+            fs.mknod_checked(dir, gate, name, node, sent).await
+        }
+    }
+}
+
+/// An export whose root holds a directory `d` of mode `mode`, and the
+/// handle of `d`.
+async fn with_a_directory(mode: u32) -> (TempDir, LocalFilesystem, crate::fsal::FileHandle) {
+    let tree = TempDir::new().unwrap();
+    let path = tree.path().join("d");
+    std::fs::create_dir(&path).unwrap();
+    chmod(&path, mode);
+    let fs = LocalFilesystem::new(tree.path(), 1, HandleKey::for_test()).unwrap();
+    let dir = fs
+        .lookup(&fs.root_file_handle(), &checked_lookup("d"))
+        .await
+        .unwrap();
+    (tree, fs, dir)
+}
+
+/// The directory's attributes before a creating call are read once its
+/// stripe is had, and those after before it is given up: a chmod made the
+/// moment the stripe is had shows in both (its ctime before, its mode
+/// after), and one made as the section ends shows in neither. Each
+/// creating call, on a directory of the test's own.
+#[tokio::test]
+async fn a_making_reads_its_directory_once_had_and_before_it_goes() {
+    for maker in MAKERS {
+        let (tree, fs, dir) = with_a_directory(0o777).await;
+        let path = tree.path().join("d");
+        std::thread::sleep(Duration::from_millis(20));
+        let id = identity(&path);
+        let (inside, leaving) = (path.clone(), path.clone());
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let noted = Arc::clone(&seen);
+        sections::inside::set(Some(Arc::new(move |of| {
+            if of == id {
+                chmod(&inside, 0o775);
+                let meta = std::fs::metadata(&inside).unwrap();
+                *noted.lock().unwrap() = Some((meta.ctime(), meta.ctime_nsec()));
+            }
+        })));
+        sections::leaving::set(Some(Arc::new(move |of| {
+            if of == id {
+                chmod(&leaving, 0o770);
+            }
+        })));
+        let answer = make(&fs, &dir, making(), "new", maker, SetAttributes::default()).await;
+        sections::inside::set(None);
+        sections::leaving::set(None);
+        let around = answer.unwrap().around;
+        let before = around.before.expect("before, from the section");
+        let after = around.after.expect("after, from the section");
+        let ctime = seen.lock().unwrap().expect("the hook ran");
+        assert_eq!(
+            (before.ctime.seconds, i64::from(before.ctime.nseconds)),
+            ctime,
+            "{maker:?}: before, read once had"
+        );
+        assert_eq!(
+            after.mode & 0o7777,
+            0o775,
+            "{maker:?}: after, read before it goes"
+        );
+        assert_eq!(mode_of(&path), 0o770, "{maker:?}");
+    }
+}
+
+/// The gate of each creating call is judged again on the directory as
+/// the section read it: write permission taken away between the open and
+/// the section refuses the making, `Stopped::Refused` with the directory
+/// as the section read it (none before: nothing was changed), and nothing
+/// is made. A caller refused on what the open read takes no stripe.
+#[tokio::test]
+async fn a_making_is_judged_again_in_the_directorys_section() {
+    for maker in MAKERS {
+        let (tree, fs, dir) = with_a_directory(0o777).await;
+        let path = tree.path().join("d");
+        let gate = strangers(&path);
+        let id = identity(&path);
+        let changed = path.clone();
+        sections::inside::set(Some(Arc::new(move |of| {
+            if of == id {
+                chmod(&changed, 0o755);
+            }
+        })));
+        let answer = make(
+            &fs,
+            &dir,
+            gate.clone(),
+            "new",
+            maker,
+            SetAttributes::default(),
+        )
+        .await;
+        sections::inside::set(None);
+        match answer {
+            Err(Stopped::Refused {
+                refused: Refused::Denied,
+                seen: Some(seen),
+            }) => assert_eq!(seen.mode & 0o7777, 0o755, "{maker:?}"),
+            other => panic!("{maker:?}: {other:?}"),
+        }
+        assert!(!path.join("new").exists(), "{maker:?}: nothing made");
+
+        // Refused on what the open read: no section of the directory.
+        let entered = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&entered);
+        sections::inside::set(Some(Arc::new(move |of| {
+            if of == id {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        let answer = make(&fs, &dir, gate, "new", maker, SetAttributes::default()).await;
+        sections::inside::set(None);
+        assert!(
+            matches!(answer, Err(Stopped::Refused { .. })),
+            "{maker:?}: {answer:?}"
+        );
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            0,
+            "{maker:?}: a stripe taken"
+        );
+    }
+}
+
+/// Give the directory at `path` a POSIX ACL that lets the user `uid` do
+/// anything, its other entries all `rwx` (so its mode reads 0o777);
+/// `false` where the filesystem has no ACLs.
+fn grant_by_acl(path: &std::path::Path, uid: u32) -> bool {
+    // `system.posix_acl_access`: a version, then (tag, permission, id)
+    // for the owner, the user, the group, the mask, the others
+    // (include/uapi/linux/posix_acl_xattr.h, posix_acl.h).
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, id) in [
+        (1u16, u32::MAX),
+        (2, uid),
+        (4, u32::MAX),
+        (0x10, u32::MAX),
+        (0x20, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&7u16.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let name = c"system.posix_acl_access";
+    // SAFETY: both strings are NUL-terminated and the value is `acl`'s.
+    let rc = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            acl.as_ptr().cast(),
+            acl.len(),
+            0,
+        )
+    };
+    rc == 0
+}
+
+/// The gate judged again in the directory's section stops the making,
+/// even where the filesystem itself would let the caller in: an ACL
+/// grants the stranger write, and the directory's mode, changed between
+/// the backend's open and its section, no longer does. The making as the
+/// caller would work (the kernel reads the ACL); the gate, which reads the
+/// mode, refuses it first, and nothing is made. A gate judged only after
+/// the making would leave the object made and answer a refusal.
+#[tokio::test]
+async fn the_gate_in_the_section_comes_before_the_making() {
+    if !nix::unistd::geteuid().is_root() {
+        eprintln!("skipping: needs root to act as another uid");
+        return;
+    }
+    for maker in MAKERS {
+        let (tree, fs, dir) = with_a_directory(0o777).await;
+        let path = tree.path().join("d");
+        let gate = strangers(&path);
+        if !grant_by_acl(&path, gate.who.uid) {
+            eprintln!("skipping: no POSIX ACLs here");
+            return;
+        }
+        let id = identity(&path);
+        let changed = path.clone();
+        sections::inside::set(Some(Arc::new(move |of| {
+            if of == id {
+                // The group's bits are the ACL's mask: the user entry
+                // keeps rwx, the others lose write.
+                chmod(&changed, 0o775);
+            }
+        })));
+        let answer = make(&fs, &dir, gate, "new", maker, SetAttributes::default()).await;
+        sections::inside::set(None);
+        assert!(
+            matches!(
+                answer,
+                Err(Stopped::Refused {
+                    refused: Refused::Denied,
+                    ..
+                })
+            ),
+            "{maker:?}: {answer:?}"
+        );
+        assert!(
+            !path.join("new").exists(),
+            "{maker:?}: made before the gate"
+        );
+    }
+}
+
+/// CREATE UNCHECKED of a name that is taken acts on the object the
+/// directory's section held for the name, never on what the name is by
+/// the time that section is given up: the file held there has its size
+/// set, and another put at the name as the section ends is left alone.
+/// EXCLUSIVE answers the file held there by its verifier the same way.
+#[tokio::test]
+async fn a_taken_name_is_acted_on_as_the_section_held_it() {
+    use crate::fsal::CreateHow::{Exclusive, Unchecked};
+    let (tree, fs, dir) = with_a_directory(0o777).await;
+    let path = tree.path().join("d");
+    std::fs::write(path.join("taken"), b"held").unwrap();
+    let id = identity(&path);
+    let swapped = path.clone();
+    sections::leaving::set(Some(Arc::new(move |of| {
+        if of == id {
+            std::fs::rename(swapped.join("taken"), swapped.join("kept")).unwrap();
+            std::fs::write(swapped.join("taken"), b"put there").unwrap();
+        }
+    })));
+    let sized = SetAttributes {
+        size: Some(1),
+        ..SetAttributes::default()
+    };
+    let name = checked_entry("taken");
+    let answer = fs
+        .create_checked(&dir, making(), &name, Unchecked(sized))
+        .await;
+    sections::leaving::set(None);
+    let made = answer.unwrap().done.unwrap().into_inner();
+    assert_eq!(std::fs::read(path.join("kept")).unwrap(), b"h");
+    assert_eq!(std::fs::read(path.join("taken")).unwrap(), b"put there");
+    assert_eq!(made.attrs.unwrap().fileid, identity(&path.join("kept")).ino);
+
+    // EXCLUSIVE: the first made, then a retransmission whose name is
+    // given to another file as the section ends.
+    let excl = checked_entry("excl");
+    let first = fs
+        .create_checked(&dir, making(), &excl, Exclusive([5; 8]))
+        .await;
+    first.unwrap().done.unwrap();
+    let swapped = path.clone();
+    sections::leaving::set(Some(Arc::new(move |of| {
+        if of == id {
+            std::fs::rename(swapped.join("excl"), swapped.join("excl-kept")).unwrap();
+            std::fs::write(swapped.join("excl"), b"").unwrap();
+        }
+    })));
+    let again = fs
+        .create_checked(&dir, making(), &excl, Exclusive([5; 8]))
+        .await;
+    sections::leaving::set(None);
+    let found = again.unwrap().done.unwrap().into_inner();
+    assert_eq!(
+        found.attrs.unwrap().fileid,
+        identity(&path.join("excl-kept")).ino
+    );
+}
+
+/// The rest of what a creating call was sent is judged by `may_set` on
+/// the new object before anything of it is set: a size too large for a
+/// file, or a size on a directory, a link or a FIFO, is refused as such
+/// (`Made::not_set`), the object stays as made, and the answer stands.
+#[tokio::test]
+async fn the_rest_is_judged_before_it_is_set() {
+    for maker in MAKERS {
+        if matches!(maker, Maker::Exclusive) {
+            continue;
+        }
+        let (tree, fs, dir) = with_a_directory(0o777).await;
+        let size = match maker {
+            Maker::Create => crate::limits::MAX_FILE_SIZE + 1,
+            _ => 1,
+        };
+        let sent = SetAttributes {
+            size: Some(size),
+            ..SetAttributes::default()
+        };
+        let made = make(&fs, &dir, making(), "new", maker, sent).await;
+        let made = made.unwrap().done.unwrap().into_inner();
+        let refused = made.not_set.expect("refused");
+        let refused = refused.downcast_ref::<Refused>().copied();
+        match maker {
+            Maker::Create => assert_eq!(refused, Some(Refused::TooLarge)),
+            _ => assert!(
+                matches!(refused, Some(Refused::Kind(..))),
+                "{maker:?}: {refused:?}"
+            ),
+        }
+        let new = std::fs::symlink_metadata(tree.path().join("d/new")).unwrap();
+        assert_eq!(made.attrs.unwrap().fileid, new.ino(), "{maker:?}");
+        assert!(!new.is_file() || new.len() == 0, "{maker:?}");
+    }
+}
+
+/// A change of the rest that fails having set nothing (a time the kernel
+/// refuses, EINVAL) leaves the object as made and says so
+/// (`Made::not_set`), the answer standing; one that fails having set
+/// something first (the size, then that time) is the request's error,
+/// nothing of the change being known to be on stable storage.
+#[tokio::test]
+async fn the_rest_failing_part_way_is_an_error_and_failing_whole_is_not_set() {
+    let (_tree, fs, dir) = with_a_directory(0o777).await;
+    let refused_time = SetTime::ClientTime(crate::fsal::FileTime {
+        seconds: 1,
+        nseconds: 2_000_000_000,
+    });
+    let times = SetAttributes {
+        mtime: refused_time,
+        ..SetAttributes::default()
+    };
+    let made = make(&fs, &dir, making(), "times", Maker::Create, times).await;
+    let made = made.unwrap().done.unwrap().into_inner();
+    assert!(made.not_set.is_some(), "nothing set: the object stands");
+    let sized = SetAttributes {
+        size: Some(1),
+        ..times
+    };
+    let failed = make(&fs, &dir, making(), "sized", Maker::Create, sized).await;
+    let error = failed.unwrap().done.unwrap_err();
+    assert!(
+        crate::fsal::applied(&error).is_some_and(|set| set.size == Some(1)),
+        "{error:#}"
+    );
+}
+
+/// Whether this process may act as another uid (the creating calls are
+/// made as the caller).
+fn may_act_as_others() -> bool {
+    if nix::unistd::geteuid().is_root() {
+        return true;
+    }
+    eprintln!("skipping: needs root to act as another uid");
+    false
+}
+
+/// A hook for the sections of the object at `path` alone: `then` done
+/// inside each, on the thread that holds it, once that object exists and
+/// is the section's.
+fn on_the_section_of(
+    path: std::path::PathBuf,
+    then: impl Fn(&std::path::Path) + Send + Sync + 'static,
+) -> sections::inside::Hook {
+    Arc::new(move |of| {
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && (ObjectId {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }) == of
+        {
+            then(&path);
+        }
+    })
+}
+
+/// The rest of what a creating call was sent is judged by `may_set` on
+/// the new object as its own section reads it: given to another uid by
+/// then (here, the moment that section has its stripe), the caller's
+/// client times are refused as only the owner's to set
+/// (`Refused::NotOwner`), and the object keeps the times of its making.
+/// The change would be made by the server, which the kernel asks nothing
+/// of: this judgment is the only one.
+#[tokio::test]
+async fn the_rest_is_judged_on_the_object_as_its_own_section_reads_it() {
+    if !may_act_as_others() {
+        return;
+    }
+    for maker in [Maker::Create, Maker::Mkdir] {
+        let (tree, fs, dir) = with_a_directory(0o777).await;
+        let path = tree.path().join("d");
+        let gate = strangers(&path);
+        sections::inside::set(Some(on_the_section_of(path.join("new"), |new| {
+            std::os::unix::fs::lchown(new, Some(5555), None).unwrap();
+        })));
+        let made = make(&fs, &dir, gate, "new", maker, client_times()).await;
+        sections::inside::set(None);
+        let made = made.unwrap().done.unwrap().into_inner();
+        let refused = made.not_set.expect("refused");
+        assert_eq!(
+            refused.downcast_ref::<Refused>(),
+            Some(&Refused::NotOwner),
+            "{maker:?}"
+        );
+        let meta = std::fs::symlink_metadata(path.join("new")).unwrap();
+        assert_ne!(meta.mtime(), 1_000_000, "{maker:?}: the times were set");
+        assert_eq!(meta.uid(), 5555, "{maker:?}");
+    }
+}
+
+/// The mode a new object is made with is judged on the directory as its
+/// section read it (`access::mode_for_new`), not as the open read it: a
+/// set-gid directory whose bit is taken away between the open and the
+/// section no longer takes the set-gid bit from a caller outside its
+/// group, and the object keeps the mode it was sent (CREATE, and MKNOD
+/// for the three others' shared section).
+#[tokio::test]
+async fn a_new_mode_is_judged_on_the_directory_as_its_section_reads_it() {
+    if !may_act_as_others() {
+        return;
+    }
+    for maker in [Maker::Create, Maker::Mknod] {
+        let (tree, fs, dir) = with_a_directory(0o777).await;
+        let path = tree.path().join("d");
+        std::os::unix::fs::chown(&path, None, Some(4242)).unwrap();
+        chmod(&path, 0o2777);
+        let gate = strangers(&path);
+        let id = identity(&path);
+        let changed = path.clone();
+        sections::inside::set(Some(Arc::new(move |of| {
+            if of == id {
+                chmod(&changed, 0o777);
+            }
+        })));
+        let sent = SetAttributes {
+            mode: Some(0o2755),
+            ..SetAttributes::default()
+        };
+        let made = make(&fs, &dir, gate, "new", maker, sent).await;
+        sections::inside::set(None);
+        made.unwrap().done.unwrap();
+        assert_eq!(mode_of(&path.join("new")), 0o2755, "{maker:?}");
+    }
+}
+
+/// CREATE UNCHECKED of a taken file with a size judges the file's gate
+/// again in the file's own section: the file given to another uid, and
+/// made unwritable for the caller, between the look and that section is
+/// refused the truncate (`Refused::Denied`), and keeps its size.
+#[tokio::test]
+async fn a_taken_files_gate_is_judged_again_in_its_section() {
+    if !may_act_as_others() {
+        return;
+    }
+    let (tree, fs, dir) = with_a_directory(0o777).await;
+    let path = tree.path().join("d");
+    let gate = strangers(&path);
+    let file = path.join("taken");
+    std::fs::write(&file, b"held").unwrap();
+    std::os::unix::fs::chown(&file, Some(gate.who.uid), None).unwrap();
+    chmod(&file, 0o644);
+    sections::inside::set(Some(on_the_section_of(file.clone(), |file| {
+        std::os::unix::fs::chown(file, Some(5555), None).unwrap();
+    })));
+    let sized = SetAttributes {
+        size: Some(0),
+        ..SetAttributes::default()
+    };
+    let how = crate::fsal::CreateHow::Unchecked(sized);
+    let answer = fs
+        .create_checked(&dir, gate, &checked_entry("taken"), how)
+        .await;
+    sections::inside::set(None);
+    let error = answer.unwrap().done.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Refused>(),
+        Some(&Refused::Denied),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"held");
+}
+
+/// EXCLUSIVE tells its own file by all of the verifier's marks: a file
+/// that is no longer empty, or whose atime no longer carries the
+/// verifier (its mtime still does), is another file's, `AlreadyExists`.
+/// In a read-only export the file that carries them is answered found,
+/// as nfsd answers it, and nothing is made.
+#[tokio::test]
+async fn exclusive_finds_its_file_by_every_mark_of_the_verifier() {
+    use crate::fsal::CreateHow::Exclusive;
+    let (tree, fs, dir) = with_a_directory(0o777).await;
+    let path = tree.path().join("d");
+    let verifier = [6; 8];
+    let exists =
+        |answer: Result<crate::fsal::Changed<crate::fsal::Durable<crate::fsal::Made>>, Stopped>| {
+            let error = answer.unwrap().done.unwrap_err();
+            error
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .any(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+        };
+    for name in ["written", "touched", "kept"] {
+        let entry = checked_entry(name);
+        let first = fs
+            .create_checked(&dir, making(), &entry, Exclusive(verifier))
+            .await;
+        first.unwrap().done.unwrap();
+    }
+    std::fs::write(path.join("written"), b"x").unwrap();
+    let touched = std::fs::File::options()
+        .write(true)
+        .open(path.join("touched"))
+        .unwrap();
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(12345);
+    touched
+        .set_times(std::fs::FileTimes::new().set_accessed(at))
+        .unwrap();
+    for name in ["written", "touched"] {
+        let entry = checked_entry(name);
+        let again = fs
+            .create_checked(&dir, making(), &entry, Exclusive(verifier))
+            .await;
+        assert!(exists(again), "{name}");
+    }
+    let read_only = Gate {
+        read_only: true,
+        ..making()
+    };
+    let kept = checked_entry("kept");
+    let found = fs
+        .create_checked(&dir, read_only.clone(), &kept, Exclusive(verifier))
+        .await;
+    let found = found.unwrap();
+    assert!(found.done.is_ok(), "read-only: its own file, found");
+    assert!(found.around.before.is_none() && found.around.after.is_some());
+    let other = fs
+        .create_checked(&dir, read_only, &kept, Exclusive([7; 8]))
+        .await;
+    assert!(exists(other), "read-only: another verifier");
+}
+
+/// What is put at the name behind the server's back (a process on the
+/// host) after CREATE found it free, and before it makes the file, is
+/// answered as a name taken: UNCHECKED answers the file there, never
+/// EXIST; EXCLUSIVE answers a file that carries its verifier as found;
+/// either with the directory after alone, nothing of it made by this
+/// request.
+#[tokio::test]
+async fn what_is_put_at_the_name_before_the_making_is_a_name_taken() {
+    use crate::fsal::CreateHow::{Exclusive, Unchecked};
+    let verifier = [8; 8];
+    for (how, put) in [
+        (Unchecked(SetAttributes::default()), "behind"),
+        (Exclusive(verifier), ""),
+    ] {
+        let (tree, fs, dir) = with_a_directory(0o777).await;
+        let path = tree.path().join("d");
+        let id = identity(&path);
+        let at = path.join("new");
+        crate::fsal::local::before_making::set(Some(Arc::new(move |of| {
+            if of == id {
+                std::fs::write(&at, put).unwrap();
+                let (mtime, atime) = crate::fsal::verifier_times(verifier);
+                let time = |s: u32| SystemTime::UNIX_EPOCH + Duration::from_secs(s.into());
+                let file = std::fs::File::options().write(true).open(&at).unwrap();
+                let times = std::fs::FileTimes::new()
+                    .set_modified(time(mtime))
+                    .set_accessed(time(atime));
+                file.set_times(times).unwrap();
+            }
+        })));
+        let answer = fs
+            .create_checked(&dir, making(), &checked_entry("new"), how)
+            .await;
+        crate::fsal::local::before_making::set(None);
+        let changed = answer.unwrap();
+        assert!(changed.done.is_ok(), "{how:?}: {:?}", changed.done.err());
+        assert!(changed.around.before.is_none(), "{how:?}: vouched for");
+        assert!(changed.around.after.is_some(), "{how:?}");
+        assert_eq!(std::fs::read(path.join("new")).unwrap(), put.as_bytes());
+    }
+}
+
+/// What a making answers of the new object is read from the descriptor
+/// it is held by, after the last change made to it: the times the rest
+/// set, for each creating call, and the handle of that object.
+#[tokio::test]
+async fn the_new_object_is_answered_after_the_rest_is_set() {
+    for maker in MAKERS {
+        if matches!(maker, Maker::Exclusive) {
+            continue;
+        }
+        let (tree, fs, dir) = with_a_directory(0o777).await;
+        let made = make(&fs, &dir, making(), "new", maker, client_times()).await;
+        let made = made.unwrap().done.unwrap().into_inner();
+        assert!(made.not_set.is_none(), "{maker:?}");
+        let attrs = made.attrs.expect("attributes");
+        assert_eq!(attrs.mtime.seconds, 1_000_000, "{maker:?}");
+        let new = std::fs::symlink_metadata(tree.path().join("d/new")).unwrap();
+        assert_eq!(
+            (attrs.fileid, new.mtime()),
+            (new.ino(), 1_000_000),
+            "{maker:?}"
+        );
+        assert_eq!(fs.getattr(&made.handle).await.unwrap().fileid, new.ino());
+    }
+}
+
+crate::test_children::alone_test! {
+crate::test_children::Setup::Plain,
+/// What CREATE has to see of a name fails closed: where it cannot look
+/// for want of a descriptor (`EMFILE`), whether in the directory's
+/// section or, its making gate refused, without one, or where it cannot
+/// ask EXCLUSIVE's verifier of the file held, the request fails with that
+/// error: neither "free" (a refusal, or a file made) nor "taken".
+/// Alone in its process: it lowers the descriptor limit.
+fn create_fails_closed_when_it_cannot_see_the_name(_alone) {
+    use crate::fsal::CreateHow::{Exclusive, Guarded};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (tree, fs, dir) = with_a_directory(0o755).await;
+        let path = tree.path().join("d");
+        let none = SetAttributes::default();
+        let name = checked_entry("new");
+        // The directory's descriptor alone: the name cannot be held.
+        for gate in [making(), strangers(&path)] {
+            let was = super::descriptors_per_request::leave_free(1);
+            let answer = fs.create_checked(&dir, gate, &name, Guarded(none)).await;
+            super::descriptors_per_request::restore(was);
+            let error = answer.unwrap().done.unwrap_err();
+            assert!(error.downcast_ref::<Refused>().is_none(), "{error:#}");
+            assert!(format!("{error:#}").contains("Could not see"), "{error:#}");
+        }
+        assert!(!path.join("new").exists());
+        // A file there, held, whose verifier cannot be asked of it.
+        std::fs::write(path.join("excl"), b"").unwrap();
+        let excl = checked_entry("excl");
+        let was = super::descriptors_per_request::leave_free(2);
+        let answer = fs.create_checked(&dir, making(), &excl, Exclusive([9; 8])).await;
+        super::descriptors_per_request::restore(was);
+        let error = answer.unwrap().done.unwrap_err();
+        assert!(format!("{error:#}").contains("Could not see"), "{error:#}");
     });
 }
 }
