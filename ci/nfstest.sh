@@ -877,6 +877,83 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
     exit 1
   fi
 
+  # RENAME and LINK answer each directory's attributes before and after,
+  # read in the section of their directories (`Filesystem::rename_checked`,
+  # `link_checked`), and the client, finding only its own change, keeps
+  # the directories' entries and access cache. Without them it dropped
+  # both after each RENAME (fs/nfs/inode.c, `nfs_update_inode`) and sent
+  # an ACCESS and a second LOOKUP before the next. So, in one process
+  # under one sudo for the reason above: files renamed one by one within
+  # a directory just listed, files moved one by one between two, and
+  # files linked one by one. Held, on both kernels the CI runs: one
+  # RENAME each and at most one ACCESS for all of them, and no more than
+  # one LOOKUP each (mv's look at the new name, which the client has never
+  # seen); one LINK each, and at most one ACCESS each and one more. LINK's
+  # are the client's own: with fs.protected_hardlinks it asks read and
+  # write permission of each file linked that it has not asked before
+  # (`may_linkat`, `safe_hardlink_source`, fs/namei.c), whatever the server
+  # answers; the directory's are kept. LINK's LOOKUP is shown, not held:
+  # kernel 6.8 sends none for these, 7.0 one each, before and after this
+  # change alike.
+  log "Verify files renamed and linked one by one keep their directories"
+  local moving=20 moved_ops
+  sudo mkdir -p /mnt/nfs_mv
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache "${ip}:/data" /mnt/nfs_mv
+  sudo mkdir /mnt/nfs_mv/a /mnt/nfs_mv/b /mnt/nfs_mv/l
+  for at in $(seq "${moving}"); do
+    sudo touch "/mnt/nfs_mv/a/r${at}" "/mnt/nfs_mv/a/m${at}" "/mnt/nfs_mv/l/f${at}"
+  done
+  # LOOKUP, ACCESS, RENAME and LINK, in the order mountstats lists them:
+  # the counts before and after each of the three.
+  moved_ops="$(sudo sh -c '
+    ops() {
+      awk -v at=/mnt/nfs_mv "\$1 == \"device\" { here = (\$5 == at) }
+        here && (\$1 == \"LOOKUP:\" || \$1 == \"ACCESS:\" || \$1 == \"RENAME:\" || \$1 == \"LINK:\") { printf \"%s,\", \$2 }" \
+        /proc/self/mountstats
+    }
+    M=/mnt/nfs_mv
+    ls -l $M/a > /dev/null
+    b=$(ops)
+    for at in $(seq "$1"); do mv "$M/a/r${at}" "$M/a/s${at}"; done
+    echo "within ${b} $(ops)"
+    ls -l $M/a $M/b > /dev/null
+    b=$(ops)
+    for at in $(seq "$1"); do mv "$M/a/m${at}" "$M/b/m${at}"; done
+    echo "across ${b} $(ops)"
+    ls -l $M/l > /dev/null
+    b=$(ops)
+    for at in $(seq "$1"); do ln "$M/l/f${at}" "$M/l/g${at}"; done
+    echo "link ${b} $(ops)"' sh "${moving}")"
+  sudo rm -rf /mnt/nfs_mv/a /mnt/nfs_mv/b /mnt/nfs_mv/l
+  sudo umount /mnt/nfs_mv
+  sudo rmdir /mnt/nfs_mv
+  local what before after lookups access renames links failed=0
+  while read -r what before after; do
+    local l0 a0 r0 k0 l1 a1 r1 k1
+    IFS=, read -r l0 a0 r0 k0 _ <<<"${before}"
+    IFS=, read -r l1 a1 r1 k1 _ <<<"${after}"
+    lookups=$((l1 - l0)) access=$((a1 - a0)) renames=$((r1 - r0)) links=$((k1 - k0))
+    echo "${moving} ${what}, one by one after a listing: ${lookups} LOOKUP, ${access} ACCESS, ${renames} RENAME, ${links} LINK"
+    case "${what}" in
+      within | across)
+        if [ "${renames}" -ne "${moving}" ] || [ "${access}" -gt 1 ] ||
+          [ "${lookups}" -gt "${moving}" ]; then
+          echo "FAILURE: ${what}: not ${moving} RENAME, at most one ACCESS and at most one LOOKUP each: the client did not keep the directories it renamed in" >&2
+          failed=1
+        fi
+        ;;
+      link)
+        if [ "${links}" -ne "${moving}" ] || [ "${access}" -gt $((moving + 1)) ]; then
+          echo "FAILURE: link: not ${moving} LINK and at most one ACCESS each and one more: the client did not keep the directory it linked in" >&2
+          failed=1
+        fi
+        ;;
+    esac
+  done <<<"${moved_ops}"
+  if [ "${failed}" -ne 0 ]; then
+    exit 1
+  fi
+
   log "Verify root squash on /scratch"
   sudo mkdir -p /mnt/nfs_scratch
   sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/scratch" /mnt/nfs_scratch
