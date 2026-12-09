@@ -836,6 +836,47 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
     exit 1
   fi
 
+  # CREATE answers the directory's attributes before and after the same
+  # way (`Filesystem::create_checked`), and the client, finding only its
+  # own change, keeps the directory's access cache: without them it
+  # dropped it after each CREATE and sent an ACCESS before the next. So:
+  # a directory listed through a mount of its own, then files made in it
+  # one by one by the same process (a shell's `: >`, no process of its
+  # own each), under one sudo for the reason above; the client sends one
+  # CREATE each and at most one ACCESS for all of them. LOOKUP is counted
+  # and shown, not held: whether the client looks a new name up before
+  # it creates it is its own choice (from 6.10 `nfs_atomic_open_v23`,
+  # fs/nfs/dir.c, sends CREATE without one).
+  log "Verify files created one by one after a listing take no ACCESS"
+  local creating=20 made_ops
+  sudo mkdir -p /mnt/nfs_mk
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache "${ip}:/data" /mnt/nfs_mk
+  sudo mkdir /mnt/nfs_mk/creating
+  local creates_before creates_after
+  # LOOKUP, ACCESS and CREATE, in the order mountstats lists them.
+  read -r before_ops made_ops < <(sudo sh -c '
+    ops() {
+      awk -v at=/mnt/nfs_mk "\$1 == \"device\" { here = (\$5 == at) }
+        here && (\$1 == \"LOOKUP:\" || \$1 == \"ACCESS:\" || \$1 == \"CREATE:\") { printf \"%s,\", \$2 }" \
+        /proc/self/mountstats
+    }
+    ls -l /mnt/nfs_mk/creating > /dev/null
+    before=$(ops)
+    for at in $(seq "$1"); do : > "/mnt/nfs_mk/creating/f${at}"; done
+    echo "${before} $(ops)"' sh "${creating}")
+  sudo rm -rf /mnt/nfs_mk/creating
+  sudo umount /mnt/nfs_mk
+  sudo rmdir /mnt/nfs_mk
+  IFS=, read -r lookups_before access_before creates_before _ <<<"${before_ops}"
+  IFS=, read -r lookups_after access_after creates_after _ <<<"${made_ops}"
+  counted="$((lookups_after - lookups_before)) LOOKUP, $((access_after - access_before)) ACCESS, $((creates_after - creates_before)) CREATE"
+  echo "${creating} files created one by one after a listing: ${counted}"
+  if [ $((creates_after - creates_before)) -ne "${creating}" ] ||
+    [ $((access_after - access_before)) -gt 1 ]; then
+    echo "FAILURE: ${counted}, not ${creating} CREATE and at most one ACCESS: the client did not keep the directory it created in" >&2
+    exit 1
+  fi
+
   log "Verify root squash on /scratch"
   sudo mkdir -p /mnt/nfs_scratch
   sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/scratch" /mnt/nfs_scratch
@@ -1296,6 +1337,8 @@ cmd_cleanup() {
   sudo rmdir /mnt/nfs_append 2>/dev/null || true
   sudo umount /mnt/nfs_rm 2>/dev/null || true
   sudo rmdir /mnt/nfs_rm 2>/dev/null || true
+  sudo umount /mnt/nfs_mk 2>/dev/null || true
+  sudo rmdir /mnt/nfs_mk 2>/dev/null || true
   # Only this run's namespace goes, PVC included; anything deployed from
   # the manifest elsewhere on the cluster is not ours to touch.
   kc_cluster delete namespace "${NS}" --ignore-not-found --wait --timeout=120s || true
