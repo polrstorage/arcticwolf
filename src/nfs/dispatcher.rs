@@ -168,8 +168,16 @@ pub async fn dispatch_procedure(
             let reply = rmdir::handle_rmdir(&args, backend, cred).await;
             to_rpc_reply(xid, &reply)
         }
-        Procedure::Rename => rename::handle_rename(xid, args_data, backend, cred).await,
-        Procedure::Link => link::handle_link(xid, args_data, backend, cred).await,
+        Procedure::Rename => {
+            let args = NfsMessage::deserialize_rename3args(args_data)?;
+            let reply = rename::handle_rename(&args, backend, cred).await;
+            to_rpc_reply(xid, &reply)
+        }
+        Procedure::Link => {
+            let args = NfsMessage::deserialize_link3args(args_data)?;
+            let reply = link::handle_link(&args, backend, cred).await;
+            to_rpc_reply(xid, &reply)
+        }
         Procedure::Readdir => readdir::handle_readdir(xid, args_data, backend, cred).await,
         Procedure::Readdirplus => {
             readdirplus::handle_readdirplus(xid, args_data, backend, cred).await

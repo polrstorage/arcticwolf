@@ -2,13 +2,11 @@
 //
 // Rename a file or directory
 
-use anyhow::Result;
-use bytes::BytesMut;
 use tracing::{debug, warn};
 
 use crate::fsal::{NfsBackend, Requires};
-use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
-use crate::protocol::v3::rpc::RpcMessage;
+use crate::protocol::v3::nfs::{NfsMessage, RENAME3args, nfsstat3};
+use crate::protocol::v3::reply::{RenameReply, WccData};
 use crate::rpc::auth::Credentials;
 
 use super::access_check::ReadOnly;
@@ -16,32 +14,15 @@ use super::access_check::ReadOnly;
 /// Handle NFS RENAME request
 ///
 /// Renames or moves a file/directory from one location to another.
-///
-/// # Arguments
-/// * `xid` - Transaction ID from RPC call
-/// * `args_data` - Serialized RENAME3args
-/// * `filesystem` - Filesystem instance
-///
-/// # Returns
-/// Serialized RPC reply with RENAME3res
 pub async fn handle_rename(
-    xid: u32,
-    args_data: &[u8],
+    args: &RENAME3args,
     filesystem: &dyn NfsBackend,
     cred: &Credentials,
-) -> Result<BytesMut> {
-    debug!("NFS RENAME: xid={}", xid);
-
-    // Parse arguments
-    let args = NfsMessage::deserialize_rename3args(args_data)?;
-
+) -> RenameReply {
     debug!(
-        "  from: dir {} bytes, name {}",
+        "NFS RENAME: from dir {} bytes, name {}; to dir {} bytes, name {}",
         args.from_dir.0.len(),
-        args.from_name
-    );
-    debug!(
-        "  to: dir {} bytes, name {}",
+        args.from_name,
         args.to_dir.0.len(),
         args.to_name
     );
@@ -51,7 +32,7 @@ pub async fn handle_rename(
         Ok(name) => name,
         Err(status) => {
             debug!("RENAME refused the name: {:?}", status);
-            return create_rename_response(xid, status, None, None);
+            return reply(status, None, None);
         }
     };
 
@@ -60,7 +41,7 @@ pub async fn handle_rename(
         Ok(name) => name,
         Err(status) => {
             debug!("RENAME refused the name: {:?}", status);
-            return create_rename_response(xid, status, None, None);
+            return reply(status, None, None);
         }
     };
 
@@ -87,7 +68,7 @@ pub async fn handle_rename(
         Ok(attrs) => attrs,
         Err(status) => {
             debug!("RENAME denied on source dir: {:?}", status);
-            return create_rename_response(xid, status, None, None);
+            return reply(status, None, None);
         }
     };
     let to_attrs = if args.from_dir.0 == args.to_dir.0 {
@@ -106,7 +87,7 @@ pub async fn handle_rename(
             Ok(attrs) => attrs,
             Err(status) => {
                 debug!("RENAME denied on target dir: {:?}", status);
-                return create_rename_response(xid, status, None, None);
+                return reply(status, None, None);
             }
         }
     };
@@ -117,7 +98,7 @@ pub async fn handle_rename(
         != filesystem.export_for_handle(&args.to_dir.0)
     {
         debug!("RENAME refused: the two directories are of two exports");
-        return create_rename_response(xid, nfsstat3::NFS3ERR_XDEV, None, None);
+        return reply(nfsstat3::NFS3ERR_XDEV, None, None);
     }
     // The entry moved, looked up once, and only where the sticky rule or
     // the check on a directory moved to another parent needs it.
@@ -131,14 +112,14 @@ pub async fn handle_rename(
     };
     if let Err(status) = super::access_check::sticky_rule(&from_attrs, source.as_ref(), &who) {
         debug!("RENAME denied by sticky bit on the source entry");
-        return create_rename_response(xid, status, None, None);
+        return reply(status, None, None);
     }
     if let Err(status) =
         super::access_check::check_sticky(filesystem, &args.to_dir.0, &to_attrs, &to_name, cred)
             .await
     {
         debug!("RENAME denied by sticky bit on the target entry");
-        return create_rename_response(xid, status, None, None);
+        return reply(status, None, None);
     }
     // Then write permission on a directory moved to another parent, whose
     // `..` changes, as `vfs_rename` asks it after the checks above
@@ -156,7 +137,7 @@ pub async fn handle_rename(
             .await
     {
         debug!("RENAME denied: the directory moved is not writable");
-        return create_rename_response(xid, status, None, None);
+        return reply(status, None, None);
     }
 
     // Perform rename operation
@@ -178,7 +159,7 @@ pub async fn handle_rename(
 
             // Get target directory attributes after operation
             let todir_after = if args.from_dir.0 == args.to_dir.0 {
-                fromdir_after // Same directory (Copy type)
+                fromdir_after
             } else {
                 match filesystem.getattr(&args.to_dir.0).await {
                     Ok(attr) => Some(NfsMessage::fsal_to_fattr3(&attr)),
@@ -189,7 +170,7 @@ pub async fn handle_rename(
                 }
             };
 
-            create_rename_response(xid, super::durable_ok(&done), fromdir_after, todir_after)
+            reply(super::durable_ok(&done), fromdir_after, todir_after)
         }
         Err(e) => {
             warn!("RENAME failed for {}: {}", args.from_name, e);
@@ -203,7 +184,7 @@ pub async fn handle_rename(
                 .ok()
                 .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
             let todir_after = if args.from_dir.0 == args.to_dir.0 {
-                fromdir_after // Copy type
+                fromdir_after
             } else {
                 filesystem
                     .getattr(&args.to_dir.0)
@@ -212,7 +193,7 @@ pub async fn handle_rename(
                     .map(|attr| NfsMessage::fsal_to_fattr3(&attr))
             };
 
-            create_rename_response(xid, status, fromdir_after, todir_after)
+            reply(status, fromdir_after, todir_after)
         }
     }
 }
@@ -261,63 +242,23 @@ fn rename_error_status(e: &anyhow::Error) -> nfsstat3 {
         .unwrap_or(nfsstat3::NFS3ERR_IO)
 }
 
-/// Create RENAME response
-fn create_rename_response(
-    xid: u32,
+/// The reply for `status`, with the two directories' attributes after
+/// and none before.
+fn reply(
     status: nfsstat3,
-    fromdir_attr: Option<crate::protocol::v3::nfs::fattr3>,
-    todir_attr: Option<crate::protocol::v3::nfs::fattr3>,
-) -> Result<BytesMut> {
-    use xdr_codec::Pack;
-
-    let mut buf = Vec::new();
-
-    // 1. nfsstat3 status
-    (status as i32).pack(&mut buf)?;
-
-    // 2. wcc_data for source directory (fromdir_wcc)
-    // wcc_data = pre_op_attr + post_op_attr
-
-    // 2.1 pre_op_attr (before the operation) - we don't track this, so send FALSE
-    false.pack(&mut buf)?;
-
-    // 2.2 post_op_attr (after the operation)
-    match &fromdir_attr {
-        Some(attr) => {
-            true.pack(&mut buf)?;
-            attr.pack(&mut buf)?;
-        }
-        None => {
-            false.pack(&mut buf)?;
-        }
-    }
-
-    // 3. wcc_data for target directory (todir_wcc)
-    // wcc_data = pre_op_attr + post_op_attr
-
-    // 3.1 pre_op_attr (before the operation) - we don't track this, so send FALSE
-    false.pack(&mut buf)?;
-
-    // 3.2 post_op_attr (after the operation)
-    match &todir_attr {
-        Some(attr) => {
-            true.pack(&mut buf)?;
-            attr.pack(&mut buf)?;
-        }
-        None => {
-            false.pack(&mut buf)?;
-        }
-    }
-
-    let res_data = BytesMut::from(&buf[..]);
-
-    debug!(
-        "RENAME response: status={:?}, response size: {} bytes",
+    fromdir: Option<crate::protocol::v3::nfs::fattr3>,
+    todir: Option<crate::protocol::v3::nfs::fattr3>,
+) -> RenameReply {
+    debug!("RENAME response: status={:?}", status);
+    let after = |after| WccData {
+        before: None,
+        after,
+    };
+    RenameReply {
         status,
-        res_data.len()
-    );
-
-    RpcMessage::create_success_reply_with_data(xid, res_data)
+        fromdir_wcc: after(fromdir),
+        todir_wcc: after(todir),
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +267,19 @@ mod tests {
     use crate::fsal::local::LocalFilesystem;
     use std::fs;
     use std::io::Write;
+
+    /// RENAME with the XDR `args`, through the handler, as the dispatcher
+    /// sends it: the whole RPC reply.
+    async fn handle_rename(
+        xid: u32,
+        args: &[u8],
+        filesystem: &dyn NfsBackend,
+        cred: &Credentials,
+    ) -> anyhow::Result<bytes::BytesMut> {
+        let args = NfsMessage::deserialize_rename3args(args)?;
+        let reply = super::handle_rename(&args, filesystem, cred).await;
+        crate::protocol::v3::reply::to_rpc_reply(xid, &reply)
+    }
 
     #[tokio::test]
     async fn test_rename_file() {
