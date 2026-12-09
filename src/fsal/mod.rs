@@ -584,15 +584,26 @@ pub enum CreateHow {
 }
 
 /// The mtime and atime seconds CREATE EXCLUSIVE's verifier is stored as:
-/// its first and second four bytes, big-endian, as nfsd stores them
-/// (`nfsd3_create_file`, fs/nfsd/nfs3proc.c). The one place both what is
-/// stored and what a retransmission is compared with come from
-/// ([`carries_verifier`]), so that the two cannot differ.
+/// its first and second four bytes, each without its high bit, as nfsd
+/// stores them (`nfsd3_create_file`, fs/nfsd/nfs3proc.c v6.8, lines 274 to
+/// 283: "Solaris 7 gets confused (bugid 4218508) if these have the high
+/// bit set, as do xfs filesystems without the "bigtime" feature. So just
+/// clear the high bits"). A time of 2^31 seconds or more is past 2038,
+/// which a filesystem whose times end there clamps when it stores it, so
+/// a retransmission would find another time than it asks for and its own
+/// file answered EXIST. The Linux client's first word is `jiffies`
+/// (fs/nfs/nfs3proc.c v6.8, line 361), whose high bit is set half the
+/// time. (nfsd reads each word in the host's byte order, this one
+/// big-endian: which bits go to which time is the server's own, as only
+/// it reads them back.) The one place both what is stored and what a
+/// retransmission is compared with come from ([`carries_verifier`]), so
+/// that the two cannot differ.
 pub fn verifier_times(verifier: [u8; 8]) -> (u32, u32) {
+    const LOW_31: u32 = 0x7fff_ffff;
     let [m0, m1, m2, m3, a0, a1, a2, a3] = verifier;
     (
-        u32::from_be_bytes([m0, m1, m2, m3]),
-        u32::from_be_bytes([a0, a1, a2, a3]),
+        u32::from_be_bytes([m0, m1, m2, m3]) & LOW_31,
+        u32::from_be_bytes([a0, a1, a2, a3]) & LOW_31,
     )
 }
 
@@ -1324,6 +1335,37 @@ impl BackendConfig {
 mod tests {
     use super::*;
     use std::io::ErrorKind::{InvalidInput, IsADirectory, NotADirectory};
+
+    /// EXCLUSIVE's verifier is stored without the high bit of either word,
+    /// as nfsd stores it, and a retransmission is compared with what is
+    /// stored, not with all 32 bits: a file whose times are the masked
+    /// words carries the verifier; one whose times are the whole words
+    /// (beyond 2^31) does not.
+    #[test]
+    fn a_verifier_loses_its_high_bits_where_it_is_stored_and_compared() {
+        let verifier = [0x80, 0, 0, 1, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(verifier_times(verifier), (1, 0x7fff_ffff));
+        assert_eq!(
+            verifier_times([0x12, 0x34, 0x56, 0x78, 0, 0, 0, 2]),
+            (0x1234_5678, 2)
+        );
+        let regular = FileType::RegularFile;
+        assert!(carries_verifier(verifier, regular, 0, (1, 0x7fff_ffff)));
+        assert!(!carries_verifier(
+            verifier,
+            regular,
+            0,
+            (0x8000_0001, 0xffff_ffff)
+        ));
+        assert!(!carries_verifier(verifier, regular, 1, (1, 0x7fff_ffff)));
+        assert!(!carries_verifier(verifier, regular, 0, (1, 0)));
+        assert!(!carries_verifier(
+            verifier,
+            FileType::Directory,
+            0,
+            (1, 0x7fff_ffff)
+        ));
+    }
 
     /// Every kind against every type of object, written out: a kind that
     /// took one type too many would let an operation act on it.

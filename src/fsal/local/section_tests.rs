@@ -1103,6 +1103,31 @@ async fn exclusive_finds_its_file_by_every_mark_of_the_verifier() {
     assert!(exists(other), "read-only: another verifier");
 }
 
+/// A verifier with the high bit of both words set makes a file whose
+/// mtime and atime are below 2^31 seconds (what a filesystem whose times
+/// end in 2038 can store), and the same request again finds that file and
+/// is answered with it.
+#[tokio::test]
+async fn a_verifier_with_its_high_bits_set_is_stored_below_2038_and_found() {
+    use crate::fsal::CreateHow::Exclusive;
+    let (tree, fs, dir) = with_a_directory(0o777).await;
+    let verifier = [0xc0, 1, 2, 3, 0x80, 4, 5, 6];
+    let name = checked_entry("high");
+    let first = fs
+        .create_checked(&dir, making(), &name, Exclusive(verifier))
+        .await;
+    let first = first.unwrap().done.unwrap().into_inner();
+    let meta = std::fs::metadata(tree.path().join("d/high")).unwrap();
+    assert!(meta.mtime() < 1 << 31 && meta.atime() < 1 << 31);
+    assert_eq!(meta.mtime(), 0x4001_0203);
+    assert_eq!(meta.atime(), 0x0004_0506);
+    let again = fs
+        .create_checked(&dir, making(), &name, Exclusive(verifier))
+        .await;
+    let again = again.unwrap().done.unwrap().into_inner();
+    assert_eq!(again.handle, first.handle);
+}
+
 /// What is put at the name behind the server's back (a process on the
 /// host) after CREATE found it free, and before it makes the file, is
 /// answered as a name taken: UNCHECKED answers the file there, never
