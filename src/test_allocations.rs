@@ -127,10 +127,17 @@ mod tests {
         assert_eq!(largest, 0);
     }
 
-    #[test]
-    fn it_counts_what_is_held() {
-        // Other tests allocate meanwhile; a megabyte held shows above
-        // their noise only as a lower bound on the rise.
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// In a process of its own, as every test that reads the sum runs:
+    /// the sum is the whole process's. While this test shared its process
+    /// with the others, one of them freeing 72 bytes between the reading
+    /// of `base` and the allocation left the peak that far short of the
+    /// 32 MiB then held, and the test failed (seen once, 2026-12-09).
+    fn it_counts_what_is_held(_alone) {
+        // Twice what is asked for is held each time: what else the
+        // process allocates or frees meanwhile (the test harness's own
+        // threads) leaves the rise a lower bound, not an exact figure.
         let before = live_bytes();
         let held = vec![1u8; 64 << 20];
         assert!(
@@ -142,7 +149,8 @@ mod tests {
         // The peak keeps what was held.
         peak_reset();
         let base = live_bytes();
-        drop(std::hint::black_box(vec![1u8; 32 << 20]));
+        drop(std::hint::black_box(vec![1u8; 64 << 20]));
         assert!(peak_bytes() - base >= (32 << 20), "{}", peak_bytes() - base);
+    }
     }
 }
