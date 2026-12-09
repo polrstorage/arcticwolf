@@ -50,9 +50,10 @@ use rustix::fs::AtFlags;
 use super::handle::FileHandle;
 use super::name::{EntryName, LookupName};
 use super::{
-    Applied, Around, Before, Boundary, Caller, Changed, Checked, Durable, FileAttributes, FileTime,
-    FileType, Filesystem, FsStats, Fsid, Gate, ReadRange, Requires, SetAttributes, Stability,
-    Stopped, Subject, Synced, Verifier, WriteAt, Written,
+    Applied, Around, Before, Boundary, Caller, Changed, Checked, CreateHow, Durable,
+    FileAttributes, FileTime, FileType, Filesystem, FsStats, Fsid, Gate, Identity, Made, ReadRange,
+    Requires, SetAttributes, Stability, Stopped, Subject, Synced, Verifier, WriteAt, Written,
+    access,
     durable::{Canary, NotSynced, WriteVerifier, WriteVerifiers},
     listing::{
         CookieRefused, DirCookie, DirSink, Ended, Entry, Listing, Looked, NotLooked, Taken, Which,
@@ -732,7 +733,6 @@ impl Filesystem for LocalFilesystem {
         let canary = self.canary();
         let (dir_handle, name) = (dir_handle.clone(), name.clone());
 
-        let times = verifier_times(verifier);
         let made_as = made_as.clone();
         self.on_pool(move |pool| {
             let dir = pool.open(&dir_handle, Requires::Directory)?;
@@ -740,7 +740,7 @@ impl Filesystem for LocalFilesystem {
             in_context(
                 || {
                     let (made, _) = within(&dir, |section| {
-                        calls::create_exclusive(section, &name, &made_as, times)
+                        calls::create_exclusive(section, &name, &made_as, verifier)
                     })?;
                     let held = match at(made, &name)? {
                         Exclusive::Made(made) => {
@@ -1129,29 +1129,7 @@ impl Filesystem for LocalFilesystem {
                 rdev.1
             );
 
-            let (kind, dev, failed) = match file_type {
-                FileType::NamedPipe => (rustix::fs::FileType::Fifo, 0, "Failed to create FIFO"),
-                FileType::CharDevice => (
-                    rustix::fs::FileType::CharacterDevice,
-                    rustix::fs::makedev(rdev.0, rdev.1),
-                    "Failed to create device",
-                ),
-                FileType::BlockDevice => (
-                    rustix::fs::FileType::BlockDevice,
-                    rustix::fs::makedev(rdev.0, rdev.1),
-                    "Failed to create device",
-                ),
-                // A name and nothing behind it, as nfsd's `vfs_mknod` of
-                // an `S_IFSOCK` makes one (`nfsd_create_locked`): nothing
-                // listens on it. What a client's bind(2) of a UNIX socket
-                // on the export asks the server for is this name; the
-                // socket itself lives in the client's kernel. Made like a
-                // FIFO, as the caller, with no device number.
-                FileType::Socket => (rustix::fs::FileType::Socket, 0, "Failed to create socket"),
-                _ => {
-                    return Err(anyhow!("Invalid file type for MKNOD: {:?}", file_type));
-                }
-            };
+            let (kind, dev, failed) = node_kind(file_type, rdev)?;
             // Made and held in the directory's section: what is held is
             // what was made, against any other change the server makes.
             let (node, _) = within(&dir, |section| {
@@ -1306,6 +1284,163 @@ impl Filesystem for LocalFilesystem {
         trip.await
             .unwrap_or_else(|error| Err(Stopped::Failed(error)))
     }
+
+    async fn create_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        how: CreateHow,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let (canary, root) = (self.canary(), self.handles.root());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
+        let trip = self.on_pool(move |pool| {
+            // The search half of the gate first, on what the open read.
+            let dir = opened_judged(pool, &dir_handle, &gate.searching())?;
+            let creating = Creating {
+                pool,
+                canary: &canary,
+                root: &root,
+                dir: &dir,
+                name: &name,
+                gate: &gate,
+            };
+            match gate.judge(&subject_of(dir.meta())) {
+                Err(refused) => creating.refused_unless_taken(refused, how),
+                Ok(()) => creating.in_section(how),
+            }
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+
+    async fn mkdir_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let (canary, root) = (self.canary(), self.handles.root());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
+        let trip = self.on_pool(move |pool| {
+            let made_as = Caller::of(&gate.who);
+            let (dir, made, ends) = make_checked(pool, &dir_handle, &gate, |section, now| {
+                let mode = access::mode_for_new(sent.mode.unwrap_or(0), &gate.who, now);
+                calls::make_directory(section, &name, mode, &made_as)
+            })?;
+            let around = around(pool, &dir, &ends, true);
+            let handles = pool.scheme();
+            let done = in_context(
+                || {
+                    let new = handles.reached(at(made, &name)?)?;
+                    created(handles, &dir, &name, &new);
+                    debug!("MKDIR: {:?} in {}", name, dir.id());
+                    // The new directory, then the one it is in.
+                    let synced = calls::sync(&canary, &[Sync::Itself(&new), Sync::Itself(&dir)]);
+                    let made = durable(handles.handle(&new)?, synced, || {
+                        format!("MKDIR in {}", dir.id())
+                    })?;
+                    let rest = Rest::of(pool, &canary, &root, &new);
+                    rest.set(made, &gate.who, &sent)
+                },
+                || format!("Failed to create directory in {}", dir.id()),
+            );
+            Ok(Changed { around, done })
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+
+    async fn symlink_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        target: &str,
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let (canary, root) = (self.canary(), self.handles.root());
+        let (dir_handle, name, text) = (dir_handle.clone(), name.clone(), target.to_string());
+        let trip = self.on_pool(move |pool| {
+            let made_as = Caller::of(&gate.who);
+            let (dir, made, ends) = make_checked(pool, &dir_handle, &gate, |section, _| {
+                calls::make_symlink(section, &name, &text, &made_as)
+            })?;
+            let around = around(pool, &dir, &ends, true);
+            let handles = pool.scheme();
+            let done = in_context(
+                || {
+                    let new = handles.reached(at(made, &name)?)?;
+                    created(handles, &dir, &name, &new);
+                    debug!("SYMLINK: {:?} in {} -> {}", name, dir.id(), text);
+                    // The directory, whose fsync commits the transaction
+                    // that made the link with its entry: a link cannot be
+                    // opened to be synced (`calls::Sync`).
+                    let synced = calls::sync(&canary, &[Sync::Itself(&dir)]);
+                    let made = durable(handles.handle(&new)?, synced, || {
+                        format!("SYMLINK in {}", dir.id())
+                    })?;
+                    let rest = Rest::of(pool, &canary, &root, &new);
+                    rest.set(made, &gate.who, &sent)
+                },
+                || format!("Failed to create symlink in {}", dir.id()),
+            );
+            Ok(Changed { around, done })
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+
+    async fn mknod_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        (file_type, rdev): (FileType, (u32, u32)),
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let (canary, root) = (self.canary(), self.handles.root());
+        let (dir_handle, name) = (dir_handle.clone(), name.clone());
+        let trip = self.on_pool(move |pool| {
+            let (kind, dev, failed) = node_kind(file_type, rdev).map_err(Stopped::Failed)?;
+            let made_as = Caller::of(&gate.who);
+            // Made and held in the directory's section: what is held is
+            // what was made, against any other change the server makes.
+            let (dir, made, ends) = make_checked(pool, &dir_handle, &gate, |section, now| {
+                let mode = access::mode_for_new(sent.mode.unwrap_or(0), &gate.who, now);
+                if let Err(error) = calls::make_node(section, &name, kind, mode, dev, &made_as) {
+                    let said = format!("{failed}: {error}");
+                    return Err(anyhow::Error::from(error).context(said));
+                }
+                Ok(calls::hold_node(
+                    section.object(),
+                    &name,
+                    file_type,
+                    &made_as,
+                )?)
+            })?;
+            let around = around(pool, &dir, &ends, true);
+            let handles = pool.scheme();
+            let done = (|| {
+                let new = handles.reached(made?)?;
+                created(handles, &dir, &name, &new);
+                debug!("MKNOD: {:?} in {} type={:?}", name, dir.id(), file_type);
+                // The directory, whose fsync commits the transaction that
+                // made the node with its entry: a node cannot be opened to
+                // be synced (`calls::Sync`).
+                let synced = calls::sync(&canary, &[Sync::Itself(&dir)]);
+                let made = durable(handles.handle(&new)?, synced, || {
+                    format!("MKNOD in {}", dir.id())
+                })?;
+                let rest = Rest::of(pool, &canary, &root, &new);
+                rest.set(made, &gate.who, &sent)
+            })();
+            Ok(Changed { around, done })
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
 }
 
 /// REMOVE's and RMDIR's work, in one trip: the directory `dir_handle`
@@ -1338,15 +1473,7 @@ fn take_away_checked(
     name: &EntryName,
     (flags, failed): (AtFlags, &str),
 ) -> Result<Changed<Durable<()>>, Stopped> {
-    let dir = pool
-        .open(dir_handle, Requires::Any)
-        .map_err(Stopped::Failed)?;
-    if let Err(refused) = gate.judge(&subject_of(dir.meta())) {
-        return Err(Stopped::Refused {
-            refused,
-            seen: attributes(pool, &dir).ok(),
-        });
-    }
+    let dir = opened_judged(pool, dir_handle, gate)?;
     let taken = from
         .take_away(&dir, name, flags, Some(gate))
         .map_err(|error| Stopped::Failed(anyhow::Error::from(error)))?;
@@ -1396,6 +1523,624 @@ fn around(pool: &pool::Opener, object: &Pinned, ends: &Ends, vouched: bool) -> A
     Around {
         before,
         after: Some(after),
+    }
+}
+
+/// The directory `dir_handle` names, held, once `gate` lets the request
+/// through on what its open read (the kind, the export, the caller's
+/// permission: `Gate::judge`), before any section is taken, so that a
+/// refused caller takes no stripe. A handle that opens nothing is
+/// [`Stopped::Failed`]; a refusal is [`Stopped::Refused`] with the
+/// directory's attributes as that open read them, and nothing before
+/// (nfsd's "neither" branch: `svcxdr_encode_wcc_data`, fs/nfsd/nfs3xdr.c,
+/// which sends fresh attributes after).
+fn opened_judged(
+    pool: &pool::Opener,
+    dir_handle: &FileHandle,
+    gate: &Gate,
+) -> Result<Pinned, Stopped> {
+    let dir = pool
+        .open(dir_handle, Requires::Any)
+        .map_err(Stopped::Failed)?;
+    if let Err(refused) = gate.judge(&subject_of(dir.meta())) {
+        return Err(Stopped::Refused {
+            refused,
+            seen: attributes(pool, &dir).ok(),
+        });
+    }
+    Ok(dir)
+}
+
+/// `gate` judged again on the directory `dir` as `section` read it once
+/// its stripe was had ([`Section::before`]): a chmod or chown of the
+/// directory another request completed since the open is not missed. A
+/// refusal is [`Stopped::Refused`] with those attributes, and nothing
+/// before, as a refusal before the section is: nothing was changed.
+fn judged_again(
+    pool: &pool::Opener,
+    dir: &Pinned,
+    section: &Section<'_>,
+    gate: &Gate,
+) -> Result<(), Stopped> {
+    gate.judge(&subject_of(section.before()))
+        .map_err(|refused| Stopped::Refused {
+            refused,
+            seen: pool
+                .scheme()
+                .fsids()
+                .of(dir)
+                .ok()
+                .map(|fsid| LocalFilesystem::metadata_to_attr(section.before(), fsid)),
+        })
+}
+
+/// MKDIR's, SYMLINK's and MKNOD's work in their directory, in one trip:
+/// the directory `dir_handle` names held, `gate` judged on what its open
+/// read ([`opened_judged`]), then, in the directory's section, the gate
+/// judged again on the section's own `fstat` ([`judged_again`]) and the
+/// object made by `make`, which is given the section and the directory as
+/// that `fstat` read it (the mode of a new object is judged on it:
+/// `access::mode_for_new`). The section is given up before this answers,
+/// with what it read of the directory around the making ([`Ends`]):
+/// whatever the making came to, both sides, as nfsd sends them for these
+/// three (`nfsd_create` and `nfsd_symlink`, fs/nfsd/vfs.c v6.8:
+/// `fh_fill_pre_attrs` at lines 1572 and 1669, `fh_fill_post_attrs` at
+/// 1576 and 1677, a failure of the making included).
+///
+/// The second judgment is nfsd's: under the directory's lock, MKDIR and
+/// MKNOD ask `nfsd_permission(..., NFSD_MAY_CREATE)` (`nfsd_create_locked`,
+/// line 1459), and the kernel's `vfs_mkdir`, `vfs_mknod` and
+/// `vfs_symlink` ask `may_create` (fs/namei.c v6.8, lines 3016 to 3027:
+/// `inode_permission(dir, MAY_WRITE | MAY_EXEC)`, after EEXIST), which
+/// the making as the caller asks here too. nfsd answers a refusal there
+/// with both sides (its check comes after `fh_fill_pre_attrs`); this
+/// answers it as one before the section, with the attributes judged and
+/// none before: nothing was changed, so they would tell the client
+/// nothing.
+fn make_checked<T>(
+    pool: &pool::Opener,
+    dir_handle: &FileHandle,
+    gate: &Gate,
+    make: impl FnOnce(&Section<'_>, &Subject) -> T,
+) -> Result<(Pinned, T, Ends), Stopped> {
+    let dir = opened_judged(pool, dir_handle, gate)?;
+    let (made, ends) = {
+        let section = Section::of(&dir).map_err(|error| Stopped::Failed(error.into()))?;
+        judged_again(pool, &dir, &section, gate)?;
+        let now = subject_of(section.before());
+        let made = make(&section, &now);
+        (made, section.ended())
+    };
+    Ok((dir, made, ends))
+}
+
+/// The kind of node MKNOD makes of `file_type`, its device number from
+/// `rdev`, and what its failure says; anything but a FIFO, a device or a
+/// socket is refused.
+fn node_kind(
+    file_type: FileType,
+    rdev: (u32, u32),
+) -> Result<(rustix::fs::FileType, rustix::fs::Dev, &'static str)> {
+    Ok(match file_type {
+        FileType::NamedPipe => (rustix::fs::FileType::Fifo, 0, "Failed to create FIFO"),
+        FileType::CharDevice => (
+            rustix::fs::FileType::CharacterDevice,
+            rustix::fs::makedev(rdev.0, rdev.1),
+            "Failed to create device",
+        ),
+        FileType::BlockDevice => (
+            rustix::fs::FileType::BlockDevice,
+            rustix::fs::makedev(rdev.0, rdev.1),
+            "Failed to create device",
+        ),
+        // A name and nothing behind it, as nfsd's `vfs_mknod` of an
+        // `S_IFSOCK` makes one (`nfsd_create_locked`): nothing listens on
+        // it. What a client's bind(2) of a UNIX socket on the export asks
+        // the server for is this name; the socket itself lives in the
+        // client's kernel. Made like a FIFO, as the caller, with no device
+        // number.
+        FileType::Socket => (rustix::fs::FileType::Socket, 0, "Failed to create socket"),
+        _ => return Err(anyhow!("Invalid file type for MKNOD: {:?}", file_type)),
+    })
+}
+
+/// The rest of what a creating procedure was sent, to be set on the
+/// object it has just made, `new` ([`Rest::set`]).
+struct Rest<'a> {
+    pool: &'a pool::Opener,
+    canary: &'a Canary,
+    /// The export root, through which what cannot be synced by itself is
+    /// synced with its filesystem, as SETATTR syncs it.
+    root: &'a FileHandle,
+    new: &'a Pinned,
+}
+
+impl<'a> Rest<'a> {
+    fn of(
+        pool: &'a pool::Opener,
+        canary: &'a Canary,
+        root: &'a FileHandle,
+        new: &'a Pinned,
+    ) -> Self {
+        Rest {
+            pool,
+            canary,
+            root,
+            new,
+        }
+    }
+
+    /// What of `sent` is set on the new object for `who`
+    /// ([`access::rest_on_new`]), set, and the object's handle and
+    /// attributes, read from the descriptor it is held by after the last
+    /// change made to it. `made` is its making's answer, on stable
+    /// storage.
+    ///
+    /// Nothing to set: `made` answers, with the attributes the object was
+    /// held with once made. Otherwise, in the new object's own section,
+    /// taken after the directory's was given up (a second set of stripes
+    /// is never taken inside a first): the rest judged by
+    /// [`access::may_set`], with no guard, on the object as the section
+    /// read it, and set ([`set_attributes`], as SETATTR sets it). The
+    /// change is made by the server, through `/proc`, which the kernel
+    /// asks nothing of (`calls::set_times`); only the making was the
+    /// caller's. So `may_set` is the one judgment of it: on an object the
+    /// caller still owns it refuses only what `set_size` refuses by itself,
+    /// but where the object stopped being the caller's between the two
+    /// sections (another request's chown) it is what refuses the change
+    /// (`Refused::NotOwner`). Then the section is given up; then the object synced as SETATTR syncs it (a
+    /// directory or a regular file by itself, anything else with its
+    /// filesystem through the export root), and the answer is that sync's.
+    /// A refusal, or a change that failed having set nothing (EPERM,
+    /// EINVAL), leaves the object as made and says so ([`Made::not_set`]);
+    /// a change that set something and failed, or a sync that failed, is
+    /// the error.
+    ///
+    /// Between the directory's section and the object's, another client
+    /// that finds the new name (a READDIR, a LOOKUP) sees the object as it
+    /// was made: its mode, its owner, a size of zero, the times of its
+    /// making; and a WRITE or SETATTR of it can come in before the rest is
+    /// set, which then sets over it. nfsd sets the rest under the parent's
+    /// lock (`nfsd_create_setattr`, called from `nfsd3_create_file` and
+    /// `nfsd_create_locked`), but its LOOKUP takes no lock
+    /// (`lookup_one_len_unlocked`, `nfsd_lookup_dentry` in fs/nfsd/vfs.c
+    /// v6.8, line 269), and the new entry is in the dentry cache from the
+    /// making: the same window, without the sync in it.
+    fn set(
+        &self,
+        made: Durable<FileHandle>,
+        who: &Identity,
+        sent: &SetAttributes,
+    ) -> Result<Durable<Made>> {
+        let new = self.new;
+        let rest = access::rest_on_new(who, sent);
+        let fsid = self.pool.scheme().fsids().of(new)?;
+        let (answer, not_set, meta) = if rest.is_empty() {
+            (made, None, Some(new.meta().clone()))
+        } else {
+            let filesystem = if syncs_by_itself(new) {
+                None
+            } else {
+                Some(self.pool.open(self.root, Requires::Directory)?)
+            };
+            let section = Section::of(new)?;
+            let now = LocalFilesystem::metadata_to_attr(section.before(), fsid);
+            match access::may_set(&now, who, &rest, None) {
+                Err(refused) => {
+                    let ends = section.ended();
+                    (
+                        made,
+                        Some(anyhow::Error::new(refused)),
+                        ends.after().ok().cloned(),
+                    )
+                }
+                Ok(rest) => {
+                    let set = set_attributes(&section, rest);
+                    let ends = section.ended();
+                    let meta = ends.after().ok().cloned();
+                    match set {
+                        Err(error) => {
+                            let set_something =
+                                crate::fsal::applied(&error).is_some_and(|set| !set.is_empty());
+                            let error = error
+                                .context(format!("Failed to set the attributes of {}", new.id()));
+                            if set_something {
+                                return Err(error);
+                            }
+                            (made, Some(error), meta)
+                        }
+                        Ok(()) => {
+                            let dir = filesystem.as_ref().unwrap_or(new);
+                            let synced = calls::sync(self.canary, &[Sync::of(new, dir)]);
+                            let set = durable((), synced, || format!("SETATTR of {}", new.id()))?;
+                            (made.after(set), None, meta)
+                        }
+                    }
+                }
+            }
+        };
+        let attrs = meta.map(|meta| LocalFilesystem::metadata_to_attr(&meta, fsid));
+        Ok(answer.map(|handle| Made {
+            handle,
+            attrs,
+            not_set,
+        }))
+    }
+}
+
+/// For tests: what a test does in CREATE's section once the name was
+/// found free and the gate judged again, before the file is made: where
+/// something put at the name behind the server's back (a process on the
+/// host) meets the making. Every test of the process meets the hook: one
+/// that sets it acts only on its own directory.
+#[cfg(test)]
+pub(in crate::fsal::local) mod before_making {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::ObjectId;
+    use super::handles::sections::inside::Hook;
+
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// From now on, do `hook` there; `None`, nothing.
+    pub(in crate::fsal::local) fn set(hook: Option<Hook>) {
+        *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    /// Called with the directory CREATE makes its file in.
+    pub(super) fn now(dir: ObjectId) {
+        let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(dir);
+        }
+    }
+}
+
+/// CREATE's work once its directory is held and the search half of its
+/// gate let it through ([`Filesystem::create_checked`]).
+struct Creating<'a> {
+    pool: &'a pool::Opener,
+    canary: &'a Canary,
+    root: &'a FileHandle,
+    dir: &'a Pinned,
+    name: &'a EntryName,
+    gate: &'a Gate,
+}
+
+impl Creating<'_> {
+    /// The directory's attributes now, and none before: what CREATE
+    /// answers where it made nothing.
+    fn after_only(&self) -> Around {
+        let fsid = self.pool.scheme().fsids().of(self.dir).ok();
+        let after = self.dir.meta_now().ok();
+        Around {
+            before: None,
+            after: after
+                .zip(fsid)
+                .map(|(meta, fsid)| LocalFilesystem::metadata_to_attr(&meta, fsid)),
+        }
+    }
+
+    /// `error`, as CREATE fails: in the context of its directory.
+    fn failed(&self, error: anyhow::Error) -> anyhow::Error {
+        error.context(format!("Failed to create file in {}", self.dir.id()))
+    }
+
+    /// The error of a name that is taken (GUARDED; EXCLUSIVE by another
+    /// file, or in a read-only export), as the creating call answers it.
+    fn exists(&self) -> anyhow::Error {
+        self.failed(named(
+            io::Error::from(io::ErrorKind::AlreadyExists),
+            self.name,
+        ))
+    }
+
+    /// The error of a look at the name that failed for anything but the
+    /// name's not being there: the request's, neither "free" nor "taken".
+    fn unseen(&self, error: io::Error) -> anyhow::Error {
+        self.failed(anyhow::Error::from(error).context("Could not see the entry CREATE would make"))
+    }
+
+    /// Where the whole gate (write and search, an export that takes a
+    /// change) refuses on what the open read: a name that is free is that
+    /// refusal, before any section is taken; a name that is taken asks
+    /// nothing more of the directory, as nfsd asks `NFSD_MAY_CREATE` only
+    /// of a negative dentry (`nfsd3_create_file`, fs/nfsd/nfs3proc.c v6.8,
+    /// lines 261 to 266), and is answered by the mode ([`taken`]), with
+    /// the directory's attributes after and none before (nfsd fills none:
+    /// lines 285 to 306 go to `out` before `fh_fill_pre_attrs`). The name
+    /// is looked at without a section, nothing of the directory being
+    /// changed, and fails closed: only its not being there is "free".
+    ///
+    /// EXCLUSIVE in a read-only export too: the file held is asked for
+    /// the request's verifier and, carrying it, answered found and synced
+    /// ([`found_exclusive`](Self::found_exclusive)), as nfsd compares the
+    /// verifier of a positive dentry without asking `NFSD_MAY_CREATE`
+    /// (nfs3proc.c v6.8, lines 261 to 265 and 298 to 303); nothing is made.
+    ///
+    /// [`taken`]: Self::taken
+    fn refused_unless_taken(
+        &self,
+        refused: crate::fsal::Refused,
+        how: CreateHow,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let held = match calls::hold(self.dir, self.name) {
+            Ok(held) => held,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Stopped::Refused {
+                    refused,
+                    seen: attributes(self.pool, self.dir).ok(),
+                });
+            }
+            Err(error) => {
+                return Ok(Changed {
+                    around: self.after_only(),
+                    done: Err(self.unseen(error)),
+                });
+            }
+        };
+        Ok(Changed {
+            around: self.after_only(),
+            done: self.taken(held, how),
+        })
+    }
+
+    /// CREATE in the directory's section: the name held, as nfsd looks it
+    /// up under the directory's lock (`nfsd3_create_file`, line 255). A
+    /// name that is taken gives the section up with nothing changed and is
+    /// answered by the mode ([`taken`](Self::taken); EXCLUSIVE's verifier
+    /// asked of the object held, in the section, as nfsd asks it under the
+    /// lock), with the directory's attributes after and none before. A
+    /// name that is free has the whole gate judged again on the section's
+    /// own `fstat` (nfsd's `fh_verify(..., NFSD_MAY_CREATE)` under the
+    /// lock, line 262; the kernel asks the same permission again in the
+    /// `openat(O_CREAT)` made as the caller: `lookup_open` calls
+    /// `may_o_create`, fs/namei.c v6.8 lines 3463 and 3318 to 3334,
+    /// `inode_permission(dir, MAY_WRITE | MAY_EXEC)`, before
+    /// `i_op->create` at 3500; nfsd's `vfs_create` asks it through
+    /// `may_create`, 3191 and 3016 to 3027); a refusal is [`Stopped::Refused`] with those attributes
+    /// and none before, as nfsd's comes before `fh_fill_pre_attrs` (line
+    /// 311). Then the file is made as the caller, with the mode it was
+    /// sent (`access::mode_for_new`, on the directory as the section read
+    /// it), or with EXCLUSIVE's verifier in its times, and the section is
+    /// given up: both sides once the file is made (lines 311 and 319),
+    /// the directory after alone when the making failed (`vfs_create`
+    /// failing goes to `out` before `fh_fill_post_attrs`, lines 315 to
+    /// 317, so nfsd sends none before).
+    fn in_section(&self, how: CreateHow) -> Result<Changed<Durable<Made>>, Stopped> {
+        let section = Section::of(self.dir).map_err(|error| Stopped::Failed(error.into()))?;
+        match calls::hold(self.dir, self.name) {
+            Ok(held) => {
+                let carries = match how {
+                    CreateHow::Exclusive(verifier) => {
+                        Some(calls::carries_verifier(&held, verifier))
+                    }
+                    CreateHow::Unchecked(_) | CreateHow::Guarded(_) => None,
+                };
+                let ends = section.ended();
+                let done = match carries {
+                    None => self.taken(held, how),
+                    Some(Ok(true)) => self.found_exclusive(held),
+                    Some(Ok(false)) => Err(self.exists()),
+                    Some(Err(error)) => Err(self.unseen(error)),
+                };
+                return Ok(Changed {
+                    around: around(self.pool, self.dir, &ends, false),
+                    done,
+                });
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                let ends = section.ended();
+                return Ok(Changed {
+                    around: around(self.pool, self.dir, &ends, false),
+                    done: Err(self.unseen(error)),
+                });
+            }
+            Err(_) => {}
+        }
+        judged_again(self.pool, self.dir, &section, self.gate)?;
+        #[cfg(test)]
+        before_making::now(self.dir.id());
+        let now = subject_of(section.before());
+        let who = &self.gate.who;
+        let made_as = Caller::of(who);
+        let (made, sent) = match how {
+            CreateHow::Unchecked(sent) | CreateHow::Guarded(sent) => {
+                let mode = access::mode_for_new(sent.mode.unwrap_or(0), who, &now);
+                let made = calls::create(&section, self.name, mode, &made_as);
+                // Taken behind the server's back since the look (a process
+                // on the host): what is there is held now, still in the
+                // section, and UNCHECKED answers it as a name taken.
+                if let (Err(error), CreateHow::Unchecked(_)) = (&made, how)
+                    && error.kind() == io::ErrorKind::AlreadyExists
+                {
+                    let held = calls::hold(self.dir, self.name);
+                    let ends = section.ended();
+                    let done = held
+                        .map_err(|error| self.unseen(error))
+                        .and_then(|held| self.taken(held, how));
+                    return Ok(Changed {
+                        around: around(self.pool, self.dir, &ends, false),
+                        done,
+                    });
+                }
+                // "A newly created file already has a file size of zero"
+                // (`nfsd3_create_file`, line 322): a size of 0 is not set
+                // again.
+                let sent = SetAttributes {
+                    size: sent.size.filter(|size| *size != 0),
+                    ..sent
+                };
+                (made.map(Exclusive::Made), sent)
+            }
+            // EXCLUSIVE was sent nothing; its times hold the verifier,
+            // set on the file just made (`calls::create_exclusive`).
+            CreateHow::Exclusive(verifier) => {
+                let made = calls::create_exclusive(&section, self.name, &made_as, verifier);
+                (made, SetAttributes::default())
+            }
+        };
+        let ends = section.ended();
+        let (vouched, done) = match made {
+            Err(error) => (false, Err(self.failed(named(error, self.name)))),
+            Ok(Exclusive::Made(made)) => (true, self.made(made, &sent)),
+            // A file with the verifier, put at the name behind the
+            // server's back since the look: nothing was made.
+            Ok(Exclusive::Found(found)) => (false, self.found_exclusive(found)),
+        };
+        Ok(Changed {
+            around: around(self.pool, self.dir, &ends, vouched),
+            done,
+        })
+    }
+
+    /// What follows a file made, outside the directory's section: the
+    /// handle scheme told, the file synced and then its directory, then
+    /// the rest of what was sent set ([`Rest::set`]).
+    ///
+    /// The file, then its directory, as nfsd commits them
+    /// (`nfsd_create_setattr`: the child's `commit_metadata`, then the
+    /// parent's), and a third sync of the file when the rest sets
+    /// anything. That is deliberate. Measured 2026-12-08
+    /// (`.claude/design/ganesha-bench-2026-12-08/`,
+    /// `perf-remeasure-2026-12-08/`): arcticwolf and knfsd make about 4.1
+    /// device flushes per created file (the file, the directory, and the
+    /// file again on the client's SETATTR), NFS-Ganesha 2.1 (the directory
+    /// only). The difference is a choice of durability, not a cost to
+    /// remove: a file answered as made is on stable storage with its owner
+    /// and mode, and so is the entry that names it.
+    fn made(&self, made: handles::Reached, sent: &SetAttributes) -> Result<Durable<Made>> {
+        let (dir, handles) = (self.dir, self.pool.scheme());
+        let done = (|| {
+            let new = handles.reached(made)?;
+            created(handles, dir, self.name, &new);
+            debug!("CREATE: {:?} in {}", self.name, dir.id());
+            let synced = calls::sync(self.canary, &[Sync::Itself(&new), Sync::Itself(dir)]);
+            let made = durable(handles.handle(&new)?, synced, || {
+                format!("CREATE in {}", dir.id())
+            })?;
+            Rest::of(self.pool, self.canary, self.root, &new).set(made, &self.gate.who, sent)
+        })();
+        done.map_err(|error| self.failed(error))
+    }
+
+    /// A file EXCLUSIVE found at its name carrying its verifier: what an
+    /// earlier request with the same verifier made, held, told nothing
+    /// of, and synced, then its directory, before the answer (RFC 1813
+    /// 3.3.8: "The verifier must be stored in stable storage"). nfsd
+    /// answers such a file as it is, with no sync (`nfsd3_create_file`);
+    /// this syncs it, as the request that made it may have failed its sync
+    /// and answered so, and this one answers a success, which is to come
+    /// from a sync that worked.
+    fn found_exclusive(&self, found: handles::Reached) -> Result<Durable<Made>> {
+        let (dir, handles) = (self.dir, self.pool.scheme());
+        let done = (|| {
+            let held = handles.reached(found)?;
+            debug!(
+                "CREATE EXCLUSIVE: {:?} in {} carries the verifier, retransmit",
+                self.name,
+                dir.id()
+            );
+            let synced = calls::sync(self.canary, &[Sync::Itself(&held), Sync::Itself(dir)]);
+            let handle = handles.handle(&held)?;
+            let attrs = attributes(self.pool, &held).ok();
+            let answer = durable(handle, synced, || {
+                format!("CREATE EXCLUSIVE in {}", dir.id())
+            })?;
+            Ok(answer.map(|handle| Made {
+                handle,
+                attrs,
+                not_set: None,
+            }))
+        })();
+        done.map_err(|error| self.failed(error))
+    }
+
+    /// CREATE of a name found taken by what `held` holds, by the mode
+    /// (RFC 1813 3.3.8, as nfsd decides it in `nfsd3_create_file`):
+    ///
+    /// - UNCHECKED answers what is held as it is: what is no regular file
+    ///   is left alone and not synced (`if (!d_is_reg(child)) break;`); a
+    ///   regular file has the size it was sent set, as a change of the
+    ///   file, with the file's own gate ([`Gate::writing`]: nfsd's
+    ///   `nfsd_setattr` of the size, `NFSD_MAY_WRITE |
+    ///   NFSD_MAY_OWNER_OVERRIDE`), judged on what the descriptor held
+    ///   read and again in the file's own section, taken after the
+    ///   directory's was given up; then the file is synced, and then its
+    ///   directory, in two syncs, whether or not anything was set (nfsd's
+    ///   `nfsd_create_setattr`: "Callers expect new file metadata to be
+    ///   committed even if the attributes have not changed");
+    /// - GUARDED is `AlreadyExists`;
+    /// - EXCLUSIVE answers the file that carries its verifier, asked of
+    ///   the descriptor held, and is `AlreadyExists` otherwise.
+    ///
+    /// What is acted on is the object held when the name was looked at,
+    /// through that descriptor, never a second look by the name.
+    fn taken(&self, held: handles::Reached, how: CreateHow) -> Result<Durable<Made>> {
+        let sent = match how {
+            CreateHow::Guarded(_) => return Err(self.exists()),
+            CreateHow::Exclusive(verifier) => {
+                return match calls::carries_verifier(&held, verifier) {
+                    Ok(true) => self.found_exclusive(held),
+                    Ok(false) => Err(self.exists()),
+                    Err(error) => Err(self.unseen(error)),
+                };
+            }
+            CreateHow::Unchecked(sent) => sent,
+        };
+        let (dir, handles, canary) = (self.dir, self.pool.scheme(), self.canary);
+        let file = handles
+            .reached(held)
+            .map_err(|error| self.failed(error.into()))?;
+        let handle = handles
+            .handle(&file)
+            .map_err(|error| self.failed(error.into()))?;
+        if !file.meta().is_file() {
+            return Ok(crate::fsal::by_parts::left_as_found(
+                handle,
+                attributes(self.pool, &file).ok(),
+            ));
+        }
+        let writing = self.gate.writing();
+        let mut meta = file.meta().clone();
+        if let Some(size) = sent.size {
+            // Judged on what the descriptor held read, before the file's
+            // section, so that a caller refused takes no stripe; what
+            // decides is the judgment in the section, on its own `fstat`.
+            writing
+                .judge(&subject_of(file.meta()))
+                .map_err(anyhow::Error::new)?;
+            let (set, ends) = within(&file, |section| {
+                writing
+                    .judge(&subject_of(section.before()))
+                    .map_err(anyhow::Error::new)?;
+                calls::set_size(section, size)
+                    .with_context(|| format!("Failed to set the size to {size}"))
+                    .with_context(|| format!("Failed to set the attributes of {}", file.id()))
+            })?;
+            set?;
+            meta = ends
+                .after()
+                .map_err(|error| io::Error::new(error.kind(), error.to_string()))?
+                .clone();
+        }
+        // The file, then its directory, each in a sync of its own.
+        let synced = calls::sync(canary, &[Sync::Itself(&file)]);
+        let file_synced = durable((), synced, || format!("SETATTR of {}", file.id()))?;
+        let synced = calls::sync(canary, &[Sync::Itself(dir)]);
+        let dir_synced = durable((), synced, || format!("SETATTR of {}", dir.id()))?;
+        let attrs = self
+            .pool
+            .scheme()
+            .fsids()
+            .of(&file)
+            .ok()
+            .map(|fsid| LocalFilesystem::metadata_to_attr(&meta, fsid));
+        Ok(file_synced.after(dir_synced).carrying(Made {
+            handle,
+            attrs,
+            not_set: None,
+        }))
     }
 }
 
@@ -1807,7 +2552,12 @@ fn within<T>(object: &Pinned, change: impl FnOnce(&Section<'_>) -> T) -> io::Res
 
 /// `done`, with the name of the entry it was about in its error.
 fn at<T>(done: io::Result<T>, name: &EntryName) -> Result<T> {
-    done.with_context(|| format!("{:?}", name.as_str()))
+    done.map_err(|error| named(error, name))
+}
+
+/// `error`, with the name of the entry it was about ([`at`]).
+fn named(error: io::Error, name: &EntryName) -> anyhow::Error {
+    anyhow::Error::from(error).context(format!("{:?}", name.as_str()))
 }
 
 /// Tell the handle scheme of `change`; if it fails to take note, say so.
@@ -2093,16 +2843,6 @@ fn set_attributes(within: &Section<'_>, attrs: SetAttributes) -> Result<()> {
         .context("Failed to set the times")
         .map_err(|error| stop(error, applied))?;
     Ok(())
-}
-
-/// The mtime and atime seconds a CREATE EXCLUSIVE verifier is stored as:
-/// its first and second four bytes, big-endian, as knfsd does.
-fn verifier_times(verifier: [u8; 8]) -> (u32, u32) {
-    let [m0, m1, m2, m3, a0, a1, a2, a3] = verifier;
-    (
-        u32::from_be_bytes([m0, m1, m2, m3]),
-        u32::from_be_bytes([a0, a1, a2, a3]),
-    )
 }
 
 /// For a test that hands a FIFO to something that has to refuse it
@@ -4589,8 +5329,8 @@ mod tests {
 
     // ===== What stands at the path once the object is held =====
 
-    use crate::fsal::faulty::Op;
     pub(super) use crate::fsal::faulty::operation_after;
+    use crate::fsal::faulty::{Making, Op, make_as};
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -4652,7 +5392,11 @@ mod tests {
             | Op::Mknod
             | Op::LookupChecked
             | Op::RemoveChecked
-            | Op::RmdirChecked => Held::Dir,
+            | Op::RmdirChecked
+            | Op::CreateChecked
+            | Op::MkdirChecked
+            | Op::SymlinkChecked
+            | Op::MknodChecked => Held::Dir,
             Op::Link if second => Held::Dir,
             Op::Readlink => Held::Link,
             Op::Link
@@ -4942,15 +5686,9 @@ mod tests {
                     };
                     done(fs.setattr(file, &attrs).await)
                 }
-                Op::Create => made(
-                    fs.create(
-                        dir,
-                        &checked_entry("new"),
-                        0o644,
-                        &crate::fsal::Caller::DAEMON,
-                    )
-                    .await,
-                ),
+                Op::Create | Op::CreateChecked => {
+                    made(make_as(op, fs, dir, &checked_entry("new"), Making::File(0o644)).await)
+                }
                 Op::CreateExclusive => made(
                     fs.create_exclusive(
                         dir,
@@ -4963,14 +5701,8 @@ mod tests {
                 Op::Remove | Op::RemoveChecked => done(
                     crate::fsal::faulty::take_away_as(op, fs, dir, &checked_entry("entry")).await,
                 ),
-                Op::Mkdir => made(
-                    fs.mkdir(
-                        dir,
-                        &checked_entry("new"),
-                        0o755,
-                        &crate::fsal::Caller::DAEMON,
-                    )
-                    .await,
+                Op::Mkdir | Op::MkdirChecked => made(
+                    make_as(op, fs, dir, &checked_entry("new"), Making::Directory(0o755)).await,
                 ),
                 Op::Rmdir | Op::RmdirChecked => done(
                     crate::fsal::faulty::take_away_as(op, fs, dir, &checked_entry("sub")).await,
@@ -4983,12 +5715,13 @@ mod tests {
                     fs.rename(dir, &checked_entry("entry"), root, &checked_entry("new"))
                         .await,
                 ),
-                Op::Symlink => made(
-                    fs.symlink(
+                Op::Symlink | Op::SymlinkChecked => made(
+                    make_as(
+                        op,
+                        fs,
                         dir,
                         &checked_entry("new"),
-                        "anywhere",
-                        &crate::fsal::Caller::DAEMON,
+                        Making::Symlink("anywhere"),
                     )
                     .await,
                 ),
@@ -5018,14 +5751,13 @@ mod tests {
                     )
                     .map(|_| "done".to_string()),
                 ),
-                Op::Mknod => made(
-                    fs.mknod(
+                Op::Mknod | Op::MknodChecked => made(
+                    make_as(
+                        op,
+                        fs,
                         dir,
                         &checked_entry("new"),
-                        pipe,
-                        0o644,
-                        (0, 0),
-                        &crate::fsal::Caller::DAEMON,
+                        Making::Node(pipe, 0o644, (0, 0)),
                     )
                     .await,
                 ),
@@ -5203,8 +5935,8 @@ mod tests {
             }
         }
 
-        // Twenty-four operations, two of them with two handles.
-        assert_eq!(cases, 26);
+        // Twenty-eight operations, two of them with two handles.
+        assert_eq!(cases, 30);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -5395,6 +6127,42 @@ pub(crate) mod descriptors_per_request {
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &was) }, 0);
     }
 
+    /// The gate of the daemon making an entry: this process, which asks
+    /// no permission but search.
+    pub(super) fn daemon_making() -> Gate {
+        Gate {
+            kind: Requires::Directory,
+            read_only: false,
+            who: crate::fsal::Identity::new(
+                nix::unistd::geteuid().as_raw(),
+                nix::unistd::getegid().as_raw(),
+                [],
+            ),
+            want: crate::fsal::Want::Nothing,
+        }
+    }
+
+    /// Times a client sets, and nothing else.
+    pub(super) fn client_times() -> SetAttributes {
+        let time = SetTime::ClientTime(FileTime {
+            seconds: 1_000_000,
+            nseconds: 0,
+        });
+        SetAttributes {
+            atime: time,
+            mtime: time,
+            ..SetAttributes::default()
+        }
+    }
+
+    /// A creating checked call's answer, as an error when it made nothing
+    /// or set less than it was sent.
+    pub(super) fn made(answer: Result<Changed<Durable<Made>>, Stopped>) -> Result<()> {
+        let made = unchecked(answer.map(|changed| changed.done))?;
+        anyhow::ensure!(made.not_set.is_none(), "not set: {:?}", made.not_set);
+        Ok(())
+    }
+
     /// An export to run every operation in, and the handles they need.
     struct Stage {
         _export: tempfile::TempDir,
@@ -5578,6 +6346,54 @@ pub(crate) mod descriptors_per_request {
                         &crate::fsal::Caller::DAEMON,
                     )
                     .await?;
+                }
+                // The creating checked calls with the rest set: the
+                // directory, the new object, and for what cannot be synced
+                // by itself the export root, all held at once; CREATE also
+                // a regular file found at its name, its size set, and
+                // EXCLUSIVE's retransmission, its verifier asked of the
+                // file held.
+                Op::CreateChecked => {
+                    use crate::fsal::CreateHow::{Exclusive, Unchecked};
+                    let gate = daemon_making;
+                    let sent = SetAttributes {
+                        size: Some(1),
+                        ..client_times()
+                    };
+                    made(
+                        fs.create_checked(dir, gate(), &entry("new-c"), Unchecked(sent))
+                            .await,
+                    )?;
+                    made(
+                        fs.create_checked(dir, gate(), &entry("f"), Unchecked(sent))
+                            .await,
+                    )?;
+                    for _ in 0..2 {
+                        let how = Exclusive([7; 8]);
+                        made(fs.create_checked(dir, gate(), &entry("excl-c"), how).await)?;
+                    }
+                }
+                Op::MkdirChecked => {
+                    let sent = client_times();
+                    made(
+                        fs.mkdir_checked(dir, daemon_making(), &entry("sub-c"), sent)
+                            .await,
+                    )?;
+                }
+                Op::SymlinkChecked => {
+                    let (name, sent) = (entry("sym-c"), client_times());
+                    made(
+                        fs.symlink_checked(dir, daemon_making(), &name, "f", sent)
+                            .await,
+                    )?;
+                }
+                Op::MknodChecked => {
+                    let (name, sent) = (entry("fifo-c"), client_times());
+                    let node = (FileType::NamedPipe, (0, 0));
+                    made(
+                        fs.mknod_checked(dir, daemon_making(), &name, node, sent)
+                            .await,
+                    )?;
                 }
                 Op::FsStats => {
                     fs.fs_stats(dir).await?;
@@ -5764,7 +6580,7 @@ pub(crate) mod descriptors_per_request {
                 }
                 done += 1;
             }
-            assert_eq!(done, 24, "every operation of the backend");
+            assert_eq!(done, 28, "every operation of the backend");
             assert!(failed.is_empty(), "\n{}\n", failed.join("\n"));
         });
     }
@@ -5779,6 +6595,7 @@ pub(crate) mod descriptors_per_request {
 /// trip (an object opened in one and acted on in the next) fails here.
 #[cfg(test)]
 mod trips {
+    use super::descriptors_per_request::{client_times, daemon_making, made};
     use super::*;
     use crate::fsal::faulty::{Op, operation_after};
     use crate::fsal::name::{checked_entry, checked_lookup};
@@ -5813,10 +6630,14 @@ mod trips {
             | Op::CommitChecked
             | Op::LookupChecked
             | Op::RemoveChecked
-            | Op::RmdirChecked => 1,
+            | Op::RmdirChecked
+            | Op::CreateChecked
+            | Op::MkdirChecked => 1,
             // The FIFO, and the export root it is synced through; the two
-            // directories; the file and the directory of its new name.
-            Op::Setattr | Op::Rename | Op::Link => 2,
+            // directories; the file and the directory of its new name; the
+            // directory, and the export root a new link or FIFO is synced
+            // through once the rest is set on it.
+            Op::Setattr | Op::Rename | Op::Link | Op::SymlinkChecked | Op::MknodChecked => 2,
         }
     }
 
@@ -6002,6 +6823,43 @@ mod trips {
                     fs.mknod(dir, &entry("fifo"), fifo, 0o644, (0, 0), daemon)
                         .await?;
                 }
+                // The creating checked calls, the rest set on what each
+                // makes in the same trip: a link and a FIFO, which cannot
+                // be synced by themselves, with the export root opened by
+                // its handle beside the directory.
+                Op::CreateChecked => {
+                    let sent = SetAttributes {
+                        size: Some(1),
+                        ..client_times()
+                    };
+                    let how = crate::fsal::CreateHow::Unchecked(sent);
+                    made(
+                        fs.create_checked(dir, daemon_making(), &entry("new-c"), how)
+                            .await,
+                    )?;
+                }
+                Op::MkdirChecked => {
+                    let sent = client_times();
+                    made(
+                        fs.mkdir_checked(dir, daemon_making(), &entry("sub-c"), sent)
+                            .await,
+                    )?;
+                }
+                Op::SymlinkChecked => {
+                    let (name, sent) = (entry("sym-c"), client_times());
+                    made(
+                        fs.symlink_checked(dir, daemon_making(), &name, "f", sent)
+                            .await,
+                    )?;
+                }
+                Op::MknodChecked => {
+                    let (name, sent) = (entry("fifo-c"), client_times());
+                    let node = (FileType::NamedPipe, (0, 0));
+                    made(
+                        fs.mknod_checked(dir, daemon_making(), &name, node, sent)
+                            .await,
+                    )?;
+                }
                 Op::FsStats => {
                     fs.fs_stats(dir).await?;
                 }
@@ -6028,7 +6886,7 @@ mod trips {
             .map(|&(op, _, _)| (op, TRIPS, opened(op)))
             .collect();
         assert_eq!(made, stated);
-        assert_eq!(made.len(), 24, "every operation of the backend");
+        assert_eq!(made.len(), 28, "every operation of the backend");
 
         // The forms that take another way through their call: a WRITE
         // answered unsynced, through the descriptor kept since the calls

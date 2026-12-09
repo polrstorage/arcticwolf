@@ -179,6 +179,97 @@ async fn holds_as<T>(
     );
 }
 
+/// `run` on `stage` made a change, synced `first`, made another change,
+/// and synced `second` (names and how, in order), and nothing else of the
+/// export: a creating call that sets the rest of what it was sent on the
+/// object it made, once the making is synced, and syncs the object again
+/// (`Rest::set`), as the CREATE handler's two calls did before it.
+async fn holds_in_two_turns<T>(
+    stage: &Stage,
+    what: &str,
+    first: &[(&str, How)],
+    second: &[(&str, How)],
+    run: impl Future<Output = T>,
+) {
+    let before = stage.objects();
+    let mark = record::mark();
+    run.await;
+    let events = done(stage, mark, &before);
+    let synced: Vec<(usize, (String, How))> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (name, event))| match event {
+            Event::Synced(how) => Some((at, (name.clone(), *how))),
+            Event::Changed => None,
+        })
+        .collect();
+    let want: Vec<(String, How)> = first
+        .iter()
+        .chain(second)
+        .map(|(n, h)| (n.to_string(), *h))
+        .collect();
+    let names: Vec<(String, How)> = synced.iter().map(|(_, sync)| sync.clone()).collect();
+    assert_eq!(names, want, "{what}: {events:?}");
+    let changes: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, event))| *event == Event::Changed)
+        .map(|(at, _)| at)
+        .collect();
+    let (first_sync, second_sync) = (synced[0].0, synced[first.len()].0);
+    let last_of_first = synced[first.len() - 1].0;
+    assert!(changes.first() < Some(&first_sync), "{what}: {events:?}");
+    assert!(
+        changes
+            .iter()
+            .any(|at| *at > last_of_first && *at < second_sync),
+        "{what}: no change between the two turns: {events:?}"
+    );
+    assert!(changes.last() < Some(&second_sync), "{what}: {events:?}");
+}
+
+/// The gate of the daemon itself making an entry: the caller is this
+/// process, as the unchecked calls make what they make as
+/// `Caller::DAEMON`, and no permission is asked but search.
+fn making() -> crate::fsal::Gate {
+    crate::fsal::Gate {
+        kind: crate::fsal::Requires::Directory,
+        read_only: false,
+        who: crate::fsal::Identity::new(
+            nix::unistd::geteuid().as_raw(),
+            nix::unistd::getegid().as_raw(),
+            [],
+        ),
+        want: crate::fsal::Want::Nothing,
+    }
+}
+
+/// What a creating checked call came to: its answer once made, or the
+/// error.
+fn made_of(
+    answer: Result<
+        crate::fsal::Changed<crate::fsal::Durable<crate::fsal::Made>>,
+        crate::fsal::Stopped,
+    >,
+) -> anyhow::Result<crate::fsal::Durable<crate::fsal::Made>> {
+    unchecked(answer.map(|changed| changed.done))
+}
+
+/// Times a client sets, and nothing else: what the rest of a creating
+/// procedure sets on what it made (the mode it was made with; the owner
+/// is the caller's).
+fn times() -> SetAttributes {
+    let time = SetTime::ClientTime(FileTime {
+        seconds: 1_000,
+        nseconds: 1,
+    });
+    SetAttributes {
+        atime: time,
+        mtime: time,
+        ..SetAttributes::default()
+    }
+}
+
 /// [`holds_as`] an operation that changes something when it syncs
 /// anything, and nothing when it syncs nothing.
 async fn holds<T>(stage: &Stage, what: &str, want: &[(&str, How)], run: impl Future<Output = T>) {
@@ -371,6 +462,115 @@ async fn every_change_is_synced_before_it_is_answered() {
                 let removed = fs.rmdir_checked(root, directory(), &gone_dir);
                 let removed = async { unchecked(removed.await.map(|changed| changed.done)) };
                 holds(s, "RMDIR, checked", &[("", Fsync)], removed).await;
+            }
+            Op::CreateChecked => {
+                use crate::fsal::CreateHow::{Exclusive, Guarded, Unchecked};
+                let want = [("new", Fsync), ("", Fsync)];
+                let none = SetAttributes::default();
+                let made = fs.create_checked(root, making(), &new, Guarded(none));
+                holds(s, "CREATE GUARDED, checked", &want, async {
+                    made_of(made.await)
+                })
+                .await;
+                // A size of 0 sent: a new file has it, so nothing more is
+                // set, and the file is not synced a third time.
+                let zero = SetAttributes {
+                    size: Some(0),
+                    ..SetAttributes::default()
+                };
+                let fifo_name = checked_entry("new-fifo");
+                let want_zero = [("new-fifo", Fsync), ("", Fsync)];
+                let made = fs.create_checked(root, making(), &fifo_name, Guarded(zero));
+                let what = "CREATE GUARDED of size 0, checked";
+                holds(s, what, &want_zero, async { made_of(made.await) }).await;
+                // EXCLUSIVE, and its retransmission, which finds the file
+                // and syncs it again.
+                let verifier = [1, 2, 3, 4, 5, 6, 7, 8];
+                let other = checked_entry("new-dir");
+                let want = [("new-dir", Fsync), ("", Fsync)];
+                let made = fs.create_checked(root, making(), &other, Exclusive(verifier));
+                holds(s, "CREATE EXCLUSIVE, checked", &want, async {
+                    made_of(made.await)
+                })
+                .await;
+                let again = fs.create_checked(root, making(), &other, Exclusive(verifier));
+                let what = "CREATE EXCLUSIVE, checked, again";
+                holds_as(s, what, Changes::Nothing, &want, async {
+                    made_of(again.await)
+                })
+                .await;
+                // A size and times sent: the file and its directory, then
+                // the file again once the rest is set on it.
+                let sent = SetAttributes {
+                    size: Some(1),
+                    ..times()
+                };
+                let made = fs.create_checked(root, making(), &new_link, Unchecked(sent));
+                let (first, second) = ([("new-link", Fsync), ("", Fsync)], [("new-link", Fsync)]);
+                let what = "CREATE UNCHECKED with a size and times, checked";
+                holds_in_two_turns(s, what, &first, &second, async { made_of(made.await) }).await;
+                // UNCHECKED on a name taken by a regular file: the file,
+                // then its directory, in two syncs, set or not; by what is
+                // no regular file: nothing.
+                let sized = SetAttributes {
+                    size: Some(0),
+                    ..SetAttributes::default()
+                };
+                let want = [("file", Fsync), ("", Fsync)];
+                let kept = fs.create_checked(root, making(), &file_name, Unchecked(sized));
+                let what = "CREATE UNCHECKED of a file there, a size sent, checked";
+                holds(s, what, &want, async { made_of(kept.await) }).await;
+                let kept = fs.create_checked(root, making(), &file_name, Unchecked(none));
+                let what = "CREATE UNCHECKED of a file there, checked";
+                holds_as(s, what, Changes::Nothing, &want, async {
+                    made_of(kept.await)
+                })
+                .await;
+                let fifo = checked_entry("fifo");
+                let kept = fs.create_checked(root, making(), &fifo, Unchecked(sized));
+                let what = "CREATE UNCHECKED of a FIFO there, checked";
+                holds(s, what, &[], async { made_of(kept.await) }).await;
+            }
+            Op::MkdirChecked => {
+                let none = SetAttributes::default();
+                let made = fs.mkdir_checked(root, making(), &new_dir, none);
+                let want = [("new-dir", Fsync), ("", Fsync)];
+                holds(s, "MKDIR, checked", &want, async { made_of(made.await) }).await;
+                let made = fs.mkdir_checked(root, making(), &new, times());
+                let (first, second) = ([("new", Fsync), ("", Fsync)], [("new", Fsync)]);
+                let what = "MKDIR with times, checked";
+                holds_in_two_turns(s, what, &first, &second, async { made_of(made.await) }).await;
+            }
+            Op::SymlinkChecked => {
+                let none = SetAttributes::default();
+                let made = fs.symlink_checked(root, making(), &new_link, "file", none);
+                holds(s, "SYMLINK, checked", &[("", Fsync)], async {
+                    made_of(made.await)
+                })
+                .await;
+                // The rest set on a link: its filesystem synced, as a
+                // SETATTR of a link syncs it.
+                let made = fs.symlink_checked(root, making(), &new, "file", times());
+                let (first, second) = ([("", Fsync)], [("", Syncfs)]);
+                let what = "SYMLINK with times, checked";
+                holds_in_two_turns(s, what, &first, &second, async { made_of(made.await) }).await;
+            }
+            Op::MknodChecked => {
+                let node = (FileType::NamedPipe, (0, 0));
+                let none = SetAttributes::default();
+                let made = fs.mknod_checked(root, making(), &new_fifo, node, none);
+                holds(s, "MKNOD, checked", &[("", Fsync)], async {
+                    made_of(made.await)
+                })
+                .await;
+                let socket = (FileType::Socket, (0, 0));
+                let made = fs.mknod_checked(root, making(), &new_dir, socket, none);
+                let what = "MKNOD of a socket, checked";
+                holds(s, what, &[("", Fsync)], async { made_of(made.await) }).await;
+                let made = fs.mknod_checked(root, making(), &new, node, times());
+                let (first, second) = ([("", Fsync)], [("", Syncfs)]);
+                let what = "MKNOD with times, checked";
+                holds_in_two_turns(s, what, &first, &second, async { made_of(made.await) }).await;
             }
             Op::Rename => {
                 let moved = fs.rename(root, &file_name, sub, &moved);
@@ -568,6 +768,38 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
                 eio(removed.done.unwrap_err());
                 assert!(removed.around.before.is_some() && removed.around.after.is_some());
                 assert!(!there("gone-dir"));
+            }
+            Op::CreateChecked | Op::MkdirChecked | Op::SymlinkChecked | Op::MknodChecked => {
+                let _failing = failing("");
+                let none = SetAttributes::default();
+                let (name, made) = match op {
+                    Op::CreateChecked => {
+                        let how = crate::fsal::CreateHow::Guarded(none);
+                        ("new", fs.create_checked(root, making(), &new, how).await)
+                    }
+                    Op::MkdirChecked => (
+                        "new-dir",
+                        fs.mkdir_checked(root, making(), &new_dir, none).await,
+                    ),
+                    Op::SymlinkChecked => (
+                        "new-link",
+                        fs.symlink_checked(root, making(), &new_link, "file", none)
+                            .await,
+                    ),
+                    _ => {
+                        let node = (FileType::NamedPipe, (0, 0));
+                        (
+                            "new-fifo",
+                            fs.mknod_checked(root, making(), &new_fifo, node, none)
+                                .await,
+                        )
+                    }
+                };
+                let made = made.unwrap();
+                eio(made.done.unwrap_err());
+                // Both sides, from the section: the sync failed after it.
+                assert!(made.around.before.is_some() && made.around.after.is_some());
+                assert!(there(name));
             }
             Op::Rename => {
                 // The second of the two syncs fails: the first is made.

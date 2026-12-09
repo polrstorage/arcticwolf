@@ -20,7 +20,10 @@
 //   SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, LINK): that directory,
 //   exclusive; RENAME both of its directories, in one call ([`Pair`]);
 // - SETATTR's calls (the size, the mode, the owner, the times): the
-//   object, exclusive;
+//   object, exclusive; and the same calls where a creating procedure
+//   sets the rest of what it was sent on what it made, or CREATE
+//   UNCHECKED the size of a file it found at its name: that object, in a
+//   section of its own taken once the directory's is given up;
 // - WRITE's `pwrite`: the file, shared ([`Shared`]). WRITE answers no
 //   attributes from before (nfsd and NFS-Ganesha send none either; the
 //   Linux client makes them up from its cache, `nfs_post_op_update_inode_
@@ -355,7 +358,7 @@ impl<'a> Section<'a> {
 
     /// The object the section is of: for the calls of `calls`, which act
     /// on it alone.
-    pub(super) fn object(&self) -> &'a Pinned {
+    pub(in crate::fsal::local) fn object(&self) -> &'a Pinned {
         self.object
     }
 

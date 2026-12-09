@@ -16,8 +16,8 @@ use super::handle::{HandleError, Unusable};
 use super::listing::{Entry, Look, Taken};
 use super::name::{EntryName, LookupName};
 use super::{
-    Caller, Changed, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
-    FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Listing, ReadRange,
+    Caller, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
+    FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Listing, Made, ReadRange,
     SetAttributes, SquashPolicy, Stopped, Verifier, WriteAt, Written,
 };
 
@@ -48,6 +48,10 @@ pub enum Op {
     LookupChecked,
     RemoveChecked,
     RmdirChecked,
+    CreateChecked,
+    MkdirChecked,
+    SymlinkChecked,
+    MknodChecked,
 }
 
 /// The removal `op` names (REMOVE or RMDIR, unchecked or checked) of
@@ -76,6 +80,94 @@ pub async fn take_away_as<F: Filesystem + ?Sized>(
         }
         other => Err(anyhow::anyhow!("{other:?} is no removal")),
     }
+}
+
+/// What a making makes, for [`make_as`]: a regular file of a mode (CREATE
+/// GUARDED, or the unchecked `create`), one with a verifier (EXCLUSIVE), a
+/// directory of a mode, a symbolic link holding a text, or a node of a
+/// kind, a mode and device numbers.
+#[derive(Clone, Copy, Debug)]
+pub enum Making<'a> {
+    File(u32),
+    Exclusive([u8; 8]),
+    Directory(u32),
+    Symlink(&'a str),
+    Node(FileType, u32, (u32, u32)),
+}
+
+/// Whether `op` is one of the creating checked calls.
+pub fn makes_checked(op: Op) -> bool {
+    matches!(
+        op,
+        Op::CreateChecked | Op::MkdirChecked | Op::SymlinkChecked | Op::MknodChecked
+    )
+}
+
+/// The making `making` of `name` in `dir`, by `fs`, through the unchecked
+/// call or, when `op` is a creating checked call ([`makes_checked`]),
+/// through the checked one, answered as the unchecked call answers: for a
+/// test that holds the checked calls to what it holds the unchecked ones.
+/// The checked calls are given a gate that asks no permission of the
+/// directory but search (CREATE asks that half first) and whose caller is
+/// this process, as the unchecked calls make what they make as
+/// [`Caller::DAEMON`]; the rest of the attributes is none. Something of
+/// the rest not set ([`Made::not_set`]) is an error here: none was sent.
+pub async fn make_as<F: Filesystem + ?Sized>(
+    op: Op,
+    fs: &F,
+    dir: &FileHandle,
+    name: &EntryName,
+    making: Making<'_>,
+) -> Result<Durable<FileHandle>> {
+    let daemon = &Caller::DAEMON;
+    if !makes_checked(op) {
+        return match making {
+            Making::File(mode) => fs.create(dir, name, mode, daemon).await,
+            Making::Exclusive(verifier) => fs.create_exclusive(dir, name, daemon, verifier).await,
+            Making::Directory(mode) => fs.mkdir(dir, name, mode, daemon).await,
+            Making::Symlink(text) => fs.symlink(dir, name, text, daemon).await,
+            Making::Node(kind, mode, rdev) => fs.mknod(dir, name, kind, mode, rdev, daemon).await,
+        };
+    }
+    let who = super::Identity::new(
+        nix::unistd::geteuid().as_raw(),
+        nix::unistd::getegid().as_raw(),
+        [],
+    );
+    let gate = Gate {
+        kind: super::Requires::Directory,
+        read_only: false,
+        who,
+        want: super::Want::Nothing,
+    };
+    let sent = |mode| SetAttributes {
+        mode: Some(mode),
+        ..SetAttributes::default()
+    };
+    let changed = match making {
+        Making::File(mode) => {
+            let how = CreateHow::Guarded(sent(mode));
+            fs.create_checked(dir, gate, name, how).await
+        }
+        Making::Exclusive(verifier) => {
+            let how = CreateHow::Exclusive(verifier);
+            fs.create_checked(dir, gate, name, how).await
+        }
+        Making::Directory(mode) => fs.mkdir_checked(dir, gate, name, sent(mode)).await,
+        Making::Symlink(text) => {
+            let none = SetAttributes::default();
+            fs.symlink_checked(dir, gate, name, text, none).await
+        }
+        Making::Node(kind, mode, rdev) => {
+            fs.mknod_checked(dir, gate, name, (kind, rdev), sent(mode))
+                .await
+        }
+    };
+    let made = super::unchecked(changed.map(|changed| changed.done))?;
+    if let Some(not_set) = &made.not_set {
+        return Err(anyhow::anyhow!("nothing was sent to set, and {not_set:#}"));
+    }
+    Ok(made.map(|made| made.handle))
 }
 
 /// The operation of the backend that comes after `op`: the first when
@@ -108,7 +200,11 @@ pub fn operation_after(op: Option<Op>) -> Option<Op> {
         Some(Op::CommitChecked) => Some(Op::LookupChecked),
         Some(Op::LookupChecked) => Some(Op::RemoveChecked),
         Some(Op::RemoveChecked) => Some(Op::RmdirChecked),
-        Some(Op::RmdirChecked) => None,
+        Some(Op::RmdirChecked) => Some(Op::CreateChecked),
+        Some(Op::CreateChecked) => Some(Op::MkdirChecked),
+        Some(Op::MkdirChecked) => Some(Op::SymlinkChecked),
+        Some(Op::SymlinkChecked) => Some(Op::MknodChecked),
+        Some(Op::MknodChecked) => None,
     }
 }
 
@@ -368,10 +464,24 @@ impl<B: Filesystem> FaultyBackend<B> {
     /// the call goes to the backend's own checked call: a request a test
     /// holds is served as the backend serves it, in its one trip.
     async fn enter_checked(&self, checked: Op, twin: Op) -> std::result::Result<bool, Stopped> {
-        if self.check(twin).is_err() {
+        self.enter_checked_of(checked, &[twin]).await
+    }
+
+    /// [`enter_checked`](Self::enter_checked) for a checked call made of
+    /// several operations (a creating one: the making, then the rest set
+    /// with a SETATTR, and CREATE's look at a name that is taken): by
+    /// parts when any of `parts` is told to fail; otherwise each hold of
+    /// the checked call and of its parts is waited for, on the production
+    /// path.
+    async fn enter_checked_of(
+        &self,
+        checked: Op,
+        parts: &[Op],
+    ) -> std::result::Result<bool, Stopped> {
+        if parts.iter().any(|part| self.check(*part).is_err()) {
             return Ok(true);
         }
-        for op in [checked, twin] {
+        for op in std::iter::once(checked).chain(parts.iter().copied()) {
             let held = self.held.lock().unwrap().get(&op).cloned();
             if let Some(held) = held {
                 held.wait().await;
@@ -645,6 +755,82 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         }
         let answer = self.inner.rmdir_checked(dir_handle, gate, name).await;
         self.done(Op::Rmdir);
+        answer
+    }
+
+    async fn create_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        how: CreateHow,
+    ) -> std::result::Result<Changed<Durable<Made>>, Stopped> {
+        let making = match how {
+            CreateHow::Exclusive(_) => Op::CreateExclusive,
+            CreateHow::Unchecked(_) | CreateHow::Guarded(_) => Op::Create,
+        };
+        let parts = [making, Op::Setattr, Op::Lookup];
+        if self.enter_checked_of(Op::CreateChecked, &parts).await? {
+            return super::by_parts::create(self, dir_handle, gate, name, how).await;
+        }
+        let answer = self.inner.create_checked(dir_handle, gate, name, how).await;
+        self.done(making);
+        answer
+    }
+
+    async fn mkdir_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        sent: SetAttributes,
+    ) -> std::result::Result<Changed<Durable<Made>>, Stopped> {
+        let parts = [Op::Mkdir, Op::Setattr];
+        if self.enter_checked_of(Op::MkdirChecked, &parts).await? {
+            return super::by_parts::mkdir(self, dir_handle, gate, name, sent).await;
+        }
+        let answer = self.inner.mkdir_checked(dir_handle, gate, name, sent).await;
+        self.done(Op::Mkdir);
+        answer
+    }
+
+    async fn symlink_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        target: &str,
+        sent: SetAttributes,
+    ) -> std::result::Result<Changed<Durable<Made>>, Stopped> {
+        let parts = [Op::Symlink, Op::Setattr];
+        if self.enter_checked_of(Op::SymlinkChecked, &parts).await? {
+            return super::by_parts::symlink(self, dir_handle, gate, name, target, sent).await;
+        }
+        let answer = self
+            .inner
+            .symlink_checked(dir_handle, gate, name, target, sent)
+            .await;
+        self.done(Op::Symlink);
+        answer
+    }
+
+    async fn mknod_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        node: (FileType, (u32, u32)),
+        sent: SetAttributes,
+    ) -> std::result::Result<Changed<Durable<Made>>, Stopped> {
+        let parts = [Op::Mknod, Op::Setattr];
+        if self.enter_checked_of(Op::MknodChecked, &parts).await? {
+            return super::by_parts::mknod(self, dir_handle, gate, name, node, sent).await;
+        }
+        let answer = self
+            .inner
+            .mknod_checked(dir_handle, gate, name, node, sent)
+            .await;
+        self.done(Op::Mknod);
         answer
     }
 }

@@ -29,9 +29,9 @@ use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem, Shared};
 use super::name::{EntryName, LookupName};
 use super::{
-    Changed, Checked, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry, FileAttributes,
-    FileType, Filesystem, FsStats, Gate, Listing, ReadRange, SetAttributes, SquashPolicy, Stopped,
-    Verifier, WriteAt, Written,
+    Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
+    FileAttributes, FileType, Filesystem, FsStats, Gate, Listing, Made, ReadRange, SetAttributes,
+    SquashPolicy, Stopped, Verifier, WriteAt, Written,
 };
 
 /// Normalize and validate an export name.
@@ -1228,6 +1228,68 @@ impl Filesystem for MultiExportFilesystem {
         count_changed(&metrics, &answer);
         answer
     }
+
+    async fn create_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        how: CreateHow,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let (inner, metrics) = self.inner_for_handle(dir_handle).map_err(Stopped::Failed)?;
+        let gate = self.refusing_on_read_only(dir_handle, gate);
+        let answer = inner.create_checked(dir_handle, gate, name, how).await;
+        count_changed(&metrics, &answer);
+        answer
+    }
+
+    async fn mkdir_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let (inner, metrics) = self.inner_for_handle(dir_handle).map_err(Stopped::Failed)?;
+        let gate = self.refusing_on_read_only(dir_handle, gate);
+        let answer = inner.mkdir_checked(dir_handle, gate, name, sent).await;
+        count_changed(&metrics, &answer);
+        answer
+    }
+
+    async fn symlink_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        target: &str,
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let (inner, metrics) = self.inner_for_handle(dir_handle).map_err(Stopped::Failed)?;
+        let gate = self.refusing_on_read_only(dir_handle, gate);
+        let answer = inner
+            .symlink_checked(dir_handle, gate, name, target, sent)
+            .await;
+        count_changed(&metrics, &answer);
+        answer
+    }
+
+    async fn mknod_checked(
+        &self,
+        dir_handle: &FileHandle,
+        gate: Gate,
+        name: &EntryName,
+        node: (FileType, (u32, u32)),
+        sent: SetAttributes,
+    ) -> Result<Changed<Durable<Made>>, Stopped> {
+        let (inner, metrics) = self.inner_for_handle(dir_handle).map_err(Stopped::Failed)?;
+        let gate = self.refusing_on_read_only(dir_handle, gate);
+        let answer = inner
+            .mknod_checked(dir_handle, gate, name, node, sent)
+            .await;
+        count_changed(&metrics, &answer);
+        answer
+    }
 }
 
 impl MultiExportFilesystem {
@@ -1448,8 +1510,11 @@ mod tests {
     /// The router refuses a change of a read-only export whatever the gate
     /// it is handed says: a gate that says "writable" is answered
     /// [`Refused::ReadOnly`](crate::fsal::Refused::ReadOnly) for WRITE,
-    /// REMOVE and RMDIR, and nothing is changed; READ, LOOKUP and COMMIT
-    /// are served.
+    /// REMOVE, RMDIR, CREATE of a name that is free, MKDIR, SYMLINK and
+    /// MKNOD, and nothing is changed; READ, LOOKUP and COMMIT are served,
+    /// and CREATE UNCHECKED of a name that is taken answers what is there,
+    /// unchanged, as it asks nothing more of the directory, but refuses
+    /// the size of the file it was sent ([`Gate::writing`]).
     #[tokio::test]
     async fn a_read_only_export_refuses_a_change_whatever_the_gate_says() {
         use crate::fsal::{ReadRange, Refused, Requires, WriteAt, any_file};
@@ -1480,6 +1545,53 @@ mod tests {
             .rmdir_checked(&root, writable(), &checked_entry("d"))
             .await;
         assert!(read_only(&removed.map(|_| ())));
+        let none = crate::fsal::SetAttributes::default();
+        let new = checked_entry("new");
+        let made = [
+            router
+                .create_checked(
+                    &root,
+                    writable(),
+                    &new,
+                    crate::fsal::CreateHow::Guarded(none),
+                )
+                .await,
+            router.mkdir_checked(&root, writable(), &new, none).await,
+            router
+                .symlink_checked(&root, writable(), &new, "f", none)
+                .await,
+            router
+                .mknod_checked(
+                    &root,
+                    writable(),
+                    &new,
+                    (crate::fsal::FileType::NamedPipe, (0, 0)),
+                    none,
+                )
+                .await,
+        ];
+        for made in made {
+            assert!(read_only(&made.map(|_| ())));
+        }
+        assert!(!backup.path().join("new").exists());
+        let sized = crate::fsal::SetAttributes {
+            size: Some(0),
+            ..none
+        };
+        let unchecked = |sent| crate::fsal::CreateHow::Unchecked(sent);
+        let f = checked_entry("f");
+        let kept = router
+            .create_checked(&root, writable(), &f, unchecked(none))
+            .await;
+        let kept = kept.unwrap();
+        assert!(kept.done.is_ok());
+        // Nothing of the directory changed: its attributes after alone.
+        assert!(kept.around.before.is_none() && kept.around.after.is_some());
+        let truncated = router
+            .create_checked(&root, writable(), &f, unchecked(sized))
+            .await;
+        let refused = truncated.unwrap().done.unwrap_err();
+        assert_eq!(refused.downcast_ref::<Refused>(), Some(&Refused::ReadOnly));
         assert_eq!(std::fs::read(backup.path().join("f")).unwrap(), b"content");
         assert!(backup.path().join("d").exists());
 

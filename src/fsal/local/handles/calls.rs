@@ -244,7 +244,7 @@ pub(in crate::fsal::local) enum Exclusive {
 }
 
 /// CREATE EXCLUSIVE of `name` in the directory `within` is of: a new empty file with mode 0 and
-/// the verifier `(mtime, atime)` in its times; or, when the name is taken
+/// `verifier` in its times (`crate::fsal::verifier_times`); or, when the name is taken
 /// by an empty regular file that carries the same verifier, that file, as
 /// an earlier request whose reply was lost left it. Anything else at the
 /// name, and any other failure, is the error it was.
@@ -260,9 +260,10 @@ pub(in crate::fsal::local) fn create_exclusive(
     within: &Section<'_>,
     name: &EntryName,
     made_as: &Caller,
-    (mtime, atime): (u32, u32),
+    verifier: [u8; 8],
 ) -> io::Result<Exclusive> {
     let dir = within.object();
+    let (mtime, atime) = crate::fsal::verifier_times(verifier);
     let taken = match create_new(dir, name, 0, made_as) {
         Ok(file) => {
             let times = fs::FileTimes::new()
@@ -278,16 +279,27 @@ pub(in crate::fsal::local) fn create_exclusive(
     };
     let found = open(dir, name, HOLD).and_then(|file| file.metadata().map(|meta| (file, meta)));
     match found {
-        Ok((file, meta))
-            if meta.file_type().is_file()
-                && meta.len() == 0
-                && meta.mtime() == i64::from(mtime)
-                && meta.atime() == i64::from(atime) =>
-        {
-            Ok(Exclusive::Found(Reached(file.into())))
-        }
+        Ok((file, meta)) if carries(verifier, &meta) => Ok(Exclusive::Found(Reached(file.into()))),
         _ => Err(taken),
     }
+}
+
+/// Whether the object `meta` describes is what CREATE EXCLUSIVE with
+/// `verifier` made (`crate::fsal::carries_verifier`).
+fn carries(verifier: [u8; 8], meta: &fs::Metadata) -> bool {
+    let kind = ftype_of(meta.file_type());
+    crate::fsal::carries_verifier(verifier, kind, meta.len(), (meta.mtime(), meta.atime()))
+}
+
+/// Whether the object `reached` holds is what CREATE EXCLUSIVE with
+/// `verifier` made ([`carries`]), asked of the descriptor it is held by.
+/// A failure to ask is the error, neither yes nor no.
+pub(in crate::fsal::local) fn carries_verifier(
+    reached: &Reached,
+    verifier: [u8; 8],
+) -> io::Result<bool> {
+    let meta = fs::File::from(reached.0.try_clone()?).metadata()?;
+    Ok(carries(verifier, &meta))
 }
 
 /// Hold the object just made as the entry `name` of `dir`, itself (an
