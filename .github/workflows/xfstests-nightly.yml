@@ -6,9 +6,8 @@ name: xfstests nightly
 # run on pull requests: every night, and on demand.
 on:
   schedule:
-    # GitHub's cron is UTC: 17:23 UTC is 01:23 in Asia/Taipei (UTC+8, no
-    # daylight saving), every day.
-    - cron: '23 17 * * *'
+    - cron: '11 11 * * *'
+      timezone: 'Asia/Taipei'
   workflow_dispatch:
 
 permissions:
