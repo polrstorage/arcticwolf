@@ -160,7 +160,7 @@ pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
 ///
 /// These are the errors a creating call can answer once it is made as the
 /// caller. The mapping is not complete: any other failure falls to each
-/// handler's own, and CREATE's, MKDIR's and MKNOD's still choose by the
+/// handler's own, and CREATE's and MKNOD's still choose by the
 /// words of the error, so that a name the client chose (a file called
 /// "Read-only") can pick the status of an error outside this list. Making
 /// every handler answer by the error is issue #28.

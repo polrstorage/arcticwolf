@@ -840,13 +840,22 @@ fn ok_named_in(source: &str) -> Vec<usize> {
 /// WRITE, whose answer is a `Written` (`crate::nfs::written_ok`): the one
 /// answer that says how far the data got and carries the write verifier
 /// (`src/fsal/durable.rs`). WRITE is held to its own type, not let off.
+/// CREATE, MKDIR, SYMLINK and MKNOD answer through one reply of the four
+/// (`crate::nfs::making::made_reply`), which answers from the `Durable`
+/// the backend made the object with ([`MADE_BY_ONE_REPLY`]).
 fn success_of(name: &str) -> (&'static str, &'static str) {
     if name == "write" {
         ("super::written_ok(", "Written")
+    } else if MADE_BY_ONE_REPLY.contains(&name) {
+        ("made_reply(", "Durable")
     } else {
         ("super::durable_ok(", "Durable")
     }
 }
+
+/// The creating procedures, which answer through
+/// `crate::nfs::making::made_reply`.
+const MADE_BY_ONE_REPLY: [&str; 4] = ["create", "mkdir", "symlink", "mknod"];
 
 /// A modifying procedure answers its success only once the backend has
 /// put the change on stable storage: from the `Durable` the backend
@@ -883,6 +892,15 @@ fn a_modifying_procedure_answers_success_only_from_a_durable_change() {
                 ));
             }
         }
+    }
+    // The one reply of the creating procedures answers from the `Durable`,
+    // and names NFS3_OK nowhere.
+    let making = fs::read_to_string(root.join("src/nfs/making.rs")).unwrap();
+    if !code_of(&making).contains("super::durable_ok(&made)") {
+        violations.push("src/nfs/making.rs: answers no success from the `Durable`".to_string());
+    }
+    for number in ok_named_in(&making) {
+        violations.push(format!("src/nfs/making.rs:{number}: NFS3_OK named"));
     }
     assert!(violations.is_empty(), "\n{}\n", violations.join("\n"));
 }
@@ -1156,17 +1174,13 @@ fn operation_answer_reads_a_checked_call_as_its_operation() {
 /// pass every call of the trait on, are not handlers.
 ///
 /// `.lookup(` is still made where the handler has judged its caller on
-/// the directory already: CREATE's looks at the name it makes (twice),
-/// and the entry the sticky rule and RENAME look at
+/// the directory already: the entry the sticky rule and RENAME look at
 /// (`access_check::entry`).
 const UNCHECKED: &[(&str, &[(&str, usize)])] = &[
     (".read(", &[]),
     (".write(", &[]),
     (".commit(", &[]),
-    (
-        ".lookup(",
-        &[("src/nfs/create.rs", 2), ("src/nfs/access_check.rs", 1)],
-    ),
+    (".lookup(", &[("src/nfs/access_check.rs", 1)]),
 ];
 
 /// No shipped line of the NFS layer makes an unchecked call of the
@@ -1252,6 +1266,32 @@ fn the_checked_procedures_call_only_the_checked_operation() {
             "src/nfs/rmdir.rs",
             ".rmdir_checked(",
             &[".rmdir(", ".getattr(", ".lookup(", "check_sticky("],
+        ),
+        (
+            "src/nfs/create.rs",
+            ".create_checked(",
+            &[
+                ".create(",
+                ".create_exclusive(",
+                ".getattr(",
+                ".lookup(",
+                ".setattr(",
+            ],
+        ),
+        (
+            "src/nfs/mkdir.rs",
+            ".mkdir_checked(",
+            &[".mkdir(", ".getattr(", ".setattr("],
+        ),
+        (
+            "src/nfs/symlink.rs",
+            ".symlink_checked(",
+            &[".symlink(", ".getattr(", ".setattr("],
+        ),
+        (
+            "src/nfs/mknod.rs",
+            ".mknod_checked(",
+            &[".mknod(", ".getattr(", ".setattr("],
         ),
     ];
     let gates = ["require(", "require_io(", "attributes(", "require_read("];
@@ -1379,10 +1419,7 @@ fn an_unchanged_answer_is_made_in_one_place() {
         let shown = file.strip_prefix(root).unwrap().display().to_string();
         let code = code_of(&fs::read_to_string(&file).unwrap());
         for (number, line) in production_lines(&code) {
-            if line.contains("Durable::unchanged(")
-                && shown != "src/fsal/by_parts.rs"
-                && shown != "src/nfs/create.rs"
-            {
+            if line.contains("Durable::unchanged(") && shown != "src/fsal/by_parts.rs" {
                 found.push(format!("{shown}:{number}"));
             }
         }

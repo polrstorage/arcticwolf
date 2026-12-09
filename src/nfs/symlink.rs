@@ -4,16 +4,30 @@
 
 use anyhow::Result;
 use bytes::BytesMut;
-use tracing::{debug, warn};
+use tracing::debug;
 
-use crate::fsal::{NfsBackend, Requires};
+use crate::fsal::{NfsBackend, Requires, Want};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
-use crate::protocol::v3::rpc::RpcMessage;
+use crate::protocol::v3::reply::{MadeReply, WccData, to_rpc_reply};
 use crate::rpc::auth::Credentials;
 
 use super::access_check::ReadOnly;
+use super::making::{RestRefused, made_reply};
+
+/// The reply of a SYMLINK refused before anything was looked at.
+fn refused(xid: u32, status: nfsstat3) -> Result<BytesMut> {
+    to_rpc_reply(xid, &MadeReply::failed(status, WccData::none()))
+}
 
 /// Handle SYMLINK procedure
+///
+/// Makes the link in one call of the backend
+/// (`Filesystem::symlink_checked`): the directory held, the gate judged on
+/// it and again in its section, the link made as the caller, the rest of
+/// what was sent set on it, and the directory's attributes around the
+/// change. Once the making was attempted the reply carries the directory
+/// before and after, a failure included, as nfsd sends them
+/// (`nfsd_symlink`, fs/nfsd/vfs.c).
 ///
 /// # Arguments
 /// * `xid` - RPC transaction ID
@@ -40,11 +54,11 @@ pub async fn handle_symlink(
     match NfsMessage::symlink3_target_length(args_data) {
         Some(0) => {
             debug!("SYMLINK refused a target of no length");
-            return create_symlink_response(xid, nfsstat3::NFS3ERR_INVAL, None, None, None);
+            return refused(xid, nfsstat3::NFS3ERR_INVAL);
         }
         Some(length) if length > crate::limits::MAX_PATH => {
             debug!("SYMLINK refused a target of {length} bytes");
-            return create_symlink_response(xid, nfsstat3::NFS3ERR_NAMETOOLONG, None, None, None);
+            return refused(xid, nfsstat3::NFS3ERR_NAMETOOLONG);
         }
         _ => {}
     }
@@ -58,7 +72,7 @@ pub async fn handle_symlink(
         Ok(sent) => sent,
         Err(status) => {
             debug!("SYMLINK refused a value: {:?}", status);
-            return create_symlink_response(xid, status, None, None, None);
+            return refused(xid, status);
         }
     };
 
@@ -74,192 +88,50 @@ pub async fn handle_symlink(
         Ok(name) => name,
         Err(status) => {
             debug!("SYMLINK refused the name: {:?}", status);
-            return create_symlink_response(xid, status, None, None, None);
+            return refused(xid, status);
         }
     };
 
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
-    // order. The attributes double as the pre-op view for wcc_data.
-    let dir_before = match super::access_check::require(
+    // order.
+    let gate = super::access_check::gate(
         filesystem,
         &args.where_dir.0,
         cred,
         Requires::Directory,
         ReadOnly::Refuses,
-        super::perm::WRITE | super::perm::EXEC,
-    )
-    .await
-    {
-        Ok(attrs) => attrs,
-        Err(status) => {
-            debug!("SYMLINK denied: {:?}", status);
-            return create_symlink_response(xid, status, None, None, None);
-        }
-    };
-
-    // Perform symlink operation; the backend makes the link as the caller.
-    let made_as = super::access_check::caller_for_new(filesystem, &args.where_dir.0, cred);
-    match filesystem
-        .symlink(
+        Want::Bits(super::perm::MODIFY_ENTRIES),
+    );
+    // The rest of what it was sent, as nfsd sets it: its times, and an
+    // owner the superuser gives it; a link takes no mode. What cannot be
+    // set, nothing of it set (by the rules, or by the backend: EPERM,
+    // EINVAL), leaves the link made and the reply a success, its
+    // attributes saying what the link has: nfsd's `nfsd_symlink` does not
+    // look at what `nfsd_create_setattr` answers (fs/nfsd/vfs.c). Where we
+    // are stricter: a change of the rest that set something and failed,
+    // or whose sync failed, is answered its error, since a success would
+    // tell the client that change is on stable storage, which it is not
+    // known to be (nfsd answers success there, not looking).
+    let answer = filesystem
+        .symlink_checked(
             &args.where_dir.0,
+            gate,
             &name,
             &args.symlink.symlink_data.0,
-            &made_as,
+            sent,
         )
-        .await
-    {
-        Ok(made) => {
-            debug!("SYMLINK OK: created symlink {}", args.name);
-
-            // The rest of what it was sent, as nfsd sets it
-            // (`access_check::set_on_new`): its times, and an owner the
-            // superuser gives it; a link takes no mode. What cannot be set
-            // leaves the link made and the reply a success, its attributes
-            // saying what the link has: nfsd's `nfsd_symlink` does not
-            // look at what `nfsd_create_setattr` answers (fs/nfsd/vfs.c,
-            // `nfsd_symlink`). So here, for every refusal with nothing set
-            // (by the rules, or by the backend: EPERM, EINVAL), which
-            // hands back the link's own answer. Where we are stricter: a
-            // SETATTR that set something and failed, or whose sync failed,
-            // is answered its error, since a success would tell the client
-            // that change is on stable storage, which it is not known to
-            // be (nfsd answers success there, not looking). The reply is
-            // made from the last change's answer.
-            let new_symlink_handle =
-                match super::access_check::set_on_new(filesystem, made, sent, cred).await {
-                    Ok(set) => set,
-                    Err(super::access_check::NotSet::Refused(status, made)) => {
-                        debug!(
-                            "SYMLINK: the new link's attributes were refused: {:?}",
-                            status
-                        );
-                        made
-                    }
-                    Err(super::access_check::NotSet::Failed(status)) => {
-                        debug!("SYMLINK: the new link's attributes failed: {:?}", status);
-                        let dir_after = filesystem
-                            .getattr(&args.where_dir.0)
-                            .await
-                            .ok()
-                            .map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-                        return create_symlink_response(xid, status, None, None, dir_after);
-                    }
-                };
-
-            // Get new symlink attributes
-            let symlink_attr = match filesystem.getattr(&new_symlink_handle).await {
-                Ok(attr) => Some(NfsMessage::fsal_to_fattr3(&attr)),
-                Err(e) => {
-                    warn!("Failed to get symlink attributes: {}", e);
-                    None
-                }
-            };
-
-            // Get parent directory attributes after operation
-            let dir_after = match filesystem.getattr(&args.where_dir.0).await {
-                Ok(attr) => Some(NfsMessage::fsal_to_fattr3(&attr)),
-                Err(e) => {
-                    warn!("Failed to get directory attributes after symlink: {}", e);
-                    None
-                }
-            };
-
-            create_symlink_response(
-                xid,
-                super::durable_ok(&new_symlink_handle),
-                Some((*new_symlink_handle).clone()),
-                symlink_attr,
-                dir_after,
-            )
-        }
-        Err(e) => {
-            warn!("SYMLINK failed: {}", e);
-
-            // The kind of OS error decides, not what the message says:
-            // the message holds the name and the link text, which are the
-            // client's to choose. A name that is taken is NFS3ERR_EXIST
-            // whatever the link was to hold.
-            let status = super::error::creating_error_status(&e)
-                .unwrap_or_else(|| super::error::backend_error_status(&e));
-
-            // Get parent directory attributes for failure case
-            let dir_attr = Some(NfsMessage::fsal_to_fattr3(&dir_before));
-
-            create_symlink_response(xid, status, None, None, dir_attr)
-        }
-    }
-}
-
-/// Create SYMLINK3res response
-///
-/// # Arguments
-/// * `xid` - RPC transaction ID
-/// * `status` - NFS status code
-/// * `symlink_handle` - New symlink file handle (post_op_fh3)
-/// * `symlink_attr` - New symlink attributes (post_op_attr)
-/// * `dir_attr` - Parent directory attributes (wcc_data)
-fn create_symlink_response(
-    xid: u32,
-    status: nfsstat3,
-    symlink_handle: Option<Vec<u8>>,
-    symlink_attr: Option<crate::protocol::v3::nfs::fattr3>,
-    dir_attr: Option<crate::protocol::v3::nfs::fattr3>,
-) -> Result<BytesMut> {
-    use xdr_codec::Pack;
-
-    let mut buf = Vec::new();
-
-    // 1. nfsstat3 status
-    (status as i32).pack(&mut buf)?;
-
-    // 2. For success case: post_op_fh3 (new symlink handle) + post_op_attr
-    if status == nfsstat3::NFS3_OK {
-        // post_op_fh3 (new symlink handle)
-        match symlink_handle {
-            Some(handle) => {
-                true.pack(&mut buf)?;
-                // Pack handle as fhandle3 (opaque)
-                (handle.len() as u32).pack(&mut buf)?;
-                buf.extend_from_slice(&handle);
-                // Add padding to 4-byte boundary
-                let padding = (4 - (handle.len() % 4)) % 4;
-                buf.extend_from_slice(&vec![0u8; padding]);
-            }
-            None => {
-                false.pack(&mut buf)?;
-            }
-        }
-
-        // post_op_attr (new symlink attributes)
-        match &symlink_attr {
-            Some(attr) => {
-                true.pack(&mut buf)?;
-                attr.pack(&mut buf)?;
-            }
-            None => {
-                false.pack(&mut buf)?;
-            }
-        }
-    }
-
-    // 3. wcc_data (parent directory)
-    // pre_op_attr (we don't track this, so set to false)
-    false.pack(&mut buf)?;
-
-    // post_op_attr (parent directory)
-    match &dir_attr {
-        Some(attr) => {
-            true.pack(&mut buf)?;
-            attr.pack(&mut buf)?;
-        }
-        None => {
-            false.pack(&mut buf)?;
-        }
-    }
-
-    let res_data = BytesMut::from(&buf[..]);
-    RpcMessage::create_success_reply_with_data(xid, res_data)
+        .await;
+    // The kind of OS error decides, not what the message says: the message
+    // holds the name and the link text, which are the client's to choose.
+    // A name that is taken is NFS3ERR_EXIST whatever the link was to hold.
+    let failed = |e: &anyhow::Error| {
+        super::error::creating_error_status(e)
+            .unwrap_or_else(|| super::error::backend_error_status(e))
+    };
+    let reply = made_reply(answer, failed, RestRefused::Succeeds, tracing::Level::WARN);
+    debug!("SYMLINK of {}: {:?}", args.name, reply.status);
+    to_rpc_reply(xid, &reply)
 }
 
 #[cfg(test)]

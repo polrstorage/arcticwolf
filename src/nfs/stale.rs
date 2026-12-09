@@ -752,10 +752,6 @@ mod tests {
         while let Some(op) = next {
             next = after(Some(op));
             cases += 1;
-            // No handler calls these yet.
-            if crate::fsal::faulty::makes_checked(op) {
-                continue;
-            }
 
             for (why, wanted) in [
                 (Unusable::Malformed, nfsstat3::NFS3ERR_BADHANDLE),
@@ -800,6 +796,15 @@ mod tests {
                     | Op::RemoveChecked
                     | Op::Rmdir
                     | Op::RmdirChecked
+                    | Op::Create
+                    | Op::CreateExclusive
+                    | Op::CreateChecked
+                    | Op::Mkdir
+                    | Op::MkdirChecked
+                    | Op::Symlink
+                    | Op::SymlinkChecked
+                    | Op::Mknod
+                    | Op::MknodChecked
             ) {
                 continue;
             }

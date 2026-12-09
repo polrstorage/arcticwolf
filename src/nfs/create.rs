@@ -6,18 +6,43 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{
-    Durable, EntryName, FileHandle, FileType, LookupName, NfsBackend, Requires, SetAttributes,
-};
-use crate::protocol::v3::nfs::{CreateHow, NfsMessage, nfsstat3};
-use crate::protocol::v3::rpc::RpcMessage;
+use crate::fsal::{NfsBackend, Requires, Want};
+use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
+use crate::protocol::v3::reply::{MadeReply, WccData, to_rpc_reply};
 use crate::rpc::auth::Credentials;
 
 use super::access_check::ReadOnly;
+use super::making::{RestRefused, made_reply};
 
 /// Handle NFS CREATE procedure (procedure 8)
 ///
-/// Creates a new regular file.
+/// Makes a regular file, or answers the one the name names, as RFC 1813
+/// section 3.3.8 and nfsd decide by the mode (`nfsd3_create_file`,
+/// fs/nfsd/nfs3proc.c), in one call of the backend
+/// (`Filesystem::create_checked`): the directory held and searched, the
+/// name held in the directory's section, the gate of making a file judged
+/// again there where the name is free, the file made as the caller with
+/// the mode it was sent, the rest of what it was sent set on it, and the
+/// directory's attributes around the change. So the reply's `wcc_data`
+/// carries the directory before and after once the file is made (RFC 1813
+/// 2.6), and the client that sees only its own change keeps what it
+/// cached.
+///
+/// - UNCHECKED on a name that is taken answers that object as it is, only
+///   a requested size applied to a regular file the caller may write;
+/// - GUARDED on a name that is taken is NFS3ERR_EXIST;
+/// - EXCLUSIVE on a name that is taken answers the file a request with
+///   the same verifier made, and is NFS3ERR_EXIST otherwise.
+///
+/// A name that is taken asks nothing more of the directory than search
+/// permission, nor an export that is not read-only: nfsd asks those
+/// (`NFSD_MAY_CREATE`) only of a negative dentry. So the owner of a file
+/// in a directory it cannot write may still CREATE (UNCHECKED) it, which
+/// is how a Linux client from 6.10 on opens it with O_CREAT (`echo x >>
+/// file`: fs/nfs/dir.c, `nfs_atomic_open_v23`, sends CREATE without a
+/// LOOKUP). EXCLUSIVE on a taken name is answered by the file's verifier
+/// in a read-only export too: NFS3_OK for the file that carries it, as
+/// nfsd answers it (nfs3proc.c v6.8, lines 261 to 265 and 298 to 303).
 ///
 /// # Arguments
 /// * `xid` - Transaction ID from the request
@@ -48,430 +73,98 @@ pub async fn handle_create(
         Ok(how) => how,
         Err(status) => {
             debug!("CREATE refused a value: {:?}", status);
-            let res_data = NfsMessage::create_create_error_response(status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
+            return to_rpc_reply(xid, &MadeReply::failed(status, WccData::none()));
         }
     };
 
-    let filename = &args.name;
     debug!(
         "CREATE: dir_handle={} bytes, filename={}",
         args.where_dir.0.len(),
-        filename
+        args.name
     );
 
     // The name first, before the handle is looked at.
-    let filename = match super::error::entry_name(filename, super::error::NameIn::Create) {
+    let filename = match super::error::entry_name(&args.name, super::error::NameIn::Create) {
         Ok(name) => name,
         Err(status) => {
             debug!("CREATE refused the name: {:?}", status);
-            let res_data = NfsMessage::create_create_error_response(status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
+            return to_rpc_reply(xid, &MadeReply::failed(status, WccData::none()));
         }
     };
 
-    // A directory, and search permission on it: what nfsd asks before it
-    // looks the name up (`nfsd3_create_file`, fs/nfsd/nfs3proc.c:
-    // `fh_verify(rqstp, fhp, S_IFDIR, NFSD_MAY_EXEC)`). A read-only export
-    // and write permission are asked only of a request that is to make a
-    // file (`access_check::may_make_in`): a name that is taken asks
-    // nothing more of the directory, so the owner of a file in a directory
-    // it cannot write may still CREATE (UNCHECKED) it, which is how a
-    // Linux client from 6.10 on opens it with O_CREAT (`echo x >> file`:
-    // fs/nfs/dir.c, `nfs_atomic_open_v23`, sends CREATE without a LOOKUP).
-    let dir_before = match super::access_check::require(
+    // The gate of making a file: a directory, in an export that is not
+    // read-only, write and search permission on it, asked in that order.
+    // The backend asks it in nfsd's two halves (`Gate::searching` first,
+    // the whole only of a name that is free).
+    let gate = super::access_check::gate(
         filesystem,
         &args.where_dir.0,
         cred,
         Requires::Directory,
-        ReadOnly::Serves,
-        super::perm::EXEC,
-    )
-    .await
-    {
-        Ok(attrs) => attrs,
-        Err(status) => {
-            debug!("CREATE denied: {:?}", status);
-            let res_data = NfsMessage::create_create_error_response(status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    };
-
-    let made = make_or_find(
-        filesystem,
-        &args.where_dir.0,
-        &filename,
-        how,
-        &dir_before,
-        cred,
+        ReadOnly::Refuses,
+        Want::Bits(super::perm::MODIFY_ENTRIES),
     );
-    let file_handle = match made.await {
-        Ok(handle) => handle,
-        Err(Refused::Before(status)) => {
-            let res_data = NfsMessage::create_create_error_response(status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-        Err(Refused::AfterMaking(status)) => {
-            // The file is made: the directory is sent as it is now, as
-            // nfsd's reply carries it (`fh_fill_post_attrs` after
-            // `vfs_create`, `nfsd3_create_file`).
-            let dir_after = filesystem.getattr(&args.where_dir.0).await.ok();
-            return failure_with_directory(xid, status, dir_after);
-        }
-    };
-
-    // Get file attributes
-    let file_attrs = match filesystem.getattr(&file_handle).await {
-        Ok(attrs) => attrs,
-        Err(e) => {
-            debug!("CREATE: failed to get file attributes: {}", e);
-            let error_status = nfsstat3::NFS3ERR_IO;
-            let res_data = NfsMessage::create_create_error_response(error_status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    };
-
-    // Get directory attributes after create
-    let dir_attrs = match filesystem.getattr(&args.where_dir.0).await {
-        Ok(attrs) => attrs,
-        Err(e) => {
-            debug!("CREATE: failed to get dir attributes: {}", e);
-            let error_status = nfsstat3::NFS3ERR_IO;
-            let res_data = NfsMessage::create_create_error_response(error_status)?;
-            return RpcMessage::create_success_reply_with_data(xid, res_data);
-        }
-    };
-
-    debug!(
-        "CREATE success: new file handle {} bytes",
-        file_handle.len()
+    let answer = filesystem
+        .create_checked(&args.where_dir.0, gate, &filename, how)
+        .await;
+    let reply = made_reply(
+        answer,
+        creating_status,
+        RestRefused::Fails,
+        tracing::Level::DEBUG,
     );
-
-    // Convert FSAL attributes to NFS fattr3
-    let nfs_file_attrs = NfsMessage::fsal_to_fattr3(&file_attrs);
-    let nfs_dir_attrs = NfsMessage::fsal_to_fattr3(&dir_attrs);
-
-    // Create CREATE response
-    use xdr_codec::Pack;
-    let mut buf = Vec::new();
-
-    // 1. nfsstat3 status = NFS3_OK (0), the file and its directory being
-    // on stable storage
-    (super::durable_ok(&file_handle) as i32).pack(&mut buf)?;
-
-    // 2. CREATE3resok
-    // obj: post_op_fh3 (optional file handle)
-    true.pack(&mut buf)?; // handle_follows = TRUE
-
-    // file handle (variable-length opaque)
-    let handle_len = file_handle.len() as u32;
-    handle_len.pack(&mut buf)?;
-    buf.extend_from_slice(&file_handle);
-    // Add padding
-    let padding = (4 - (file_handle.len() % 4)) % 4;
-    buf.resize(buf.len() + padding, 0);
-
-    // obj_attributes: post_op_attr (optional attributes)
-    true.pack(&mut buf)?; // attributes_follow = TRUE
-    nfs_file_attrs.pack(&mut buf)?;
-
-    // dir_wcc: wcc_data (directory weak cache consistency)
-    // pre_op_attr
-    false.pack(&mut buf)?; // pre_op_attr = FALSE
-
-    // post_op_attr
-    true.pack(&mut buf)?; // attributes_follow = TRUE
-    nfs_dir_attrs.pack(&mut buf)?;
-
-    let res_data = BytesMut::from(&buf[..]);
-
-    // Wrap in RPC reply
-    RpcMessage::create_success_reply_with_data(xid, res_data)
+    debug!("CREATE of {}: {:?}", args.name, reply.status);
+    to_rpc_reply(xid, &reply)
 }
 
-/// Why [`make_or_find`] answers no file.
-enum Refused {
-    /// Nothing was made.
-    Before(nfsstat3),
-    /// The file was made, and what else it was sent was refused after.
-    AfterMaking(nfsstat3),
-}
-
-/// The file the request answers with: the one it makes, or the one the
-/// name already names, as RFC 1813 section 3.3.8 and nfsd decide by the
-/// mode (`nfsd3_create_file`, fs/nfsd/nfs3proc.c):
+/// The status of a CREATE whose making failed with `e`: a name that is
+/// taken NFS3ERR_EXIST (GUARDED; EXCLUSIVE of another file); what the
+/// filesystem answers the caller that makes an object by the error
+/// ([`super::error::creating_error_status`]); anything else as CREATE has
+/// answered it.
 ///
-/// - UNCHECKED on a name that is taken answers that object as it is,
-///   only a requested size applied to a regular file ([`reuse_existing`]);
-/// - GUARDED on a name that is taken is NFS3ERR_EXIST;
-/// - EXCLUSIVE on a name that is taken answers the file a request with
-///   the same verifier made, and is NFS3ERR_EXIST otherwise (the backend's
-///   `create_exclusive` tells which).
-///
-/// None of the three needs write permission on the directory, nor an
-/// export that is not read-only, for a name that is taken: nfsd asks
-/// those (`NFSD_MAY_CREATE`) only of a negative dentry. So a request the
-/// directory would refuse ([`access_check::may_make_in`]) looks the name
-/// up before it is answered with that refusal. A request the directory
-/// lets in goes straight to the backend, which refuses a name that is
-/// taken (`AlreadyExists`), and then the same rules apply. Either way the
-/// answer is the one nfsd gives; only where the lookup happens differs,
-/// and the common case, a caller who may write, does not pay for one.
-///
-/// One case differs from nfsd: EXCLUSIVE on a taken name in a read-only
-/// export is NFS3ERR_EXIST even when the file carries the request's
-/// verifier (nfsd answers NFS3_OK), because what tells the two apart is
-/// the backend's creating call, which is never made in a read-only
-/// export. Such a file was made before the export was made read-only, by
-/// the request whose retransmit this is.
-///
-/// [`access_check::may_make_in`]: super::access_check::may_make_in
-async fn make_or_find(
-    filesystem: &dyn NfsBackend,
-    dir: &FileHandle,
-    filename: &EntryName,
-    how: CreateHow,
-    dir_before: &crate::fsal::FileAttributes,
-    cred: &Credentials,
-) -> Result<Durable<FileHandle>, Refused> {
-    if let Err(refused) = super::access_check::may_make_in(filesystem, dir, dir_before, cred) {
-        // Any failure of this LOOKUP counts as "the name is free", and the
-        // request is answered with the directory's refusal (ACCES or
-        // ROFS): not only no such entry, but also a name that is a mount
-        // point (no handle crosses one) and a directory handle gone stale
-        // since the gate. Neither is a file to answer with, and the
-        // refusal is what the caller was owed for making one.
-        let found = LookupName::Entry(filename.clone());
-        let Ok(existing) = filesystem.lookup(dir, &found).await else {
-            debug!("CREATE denied: {:?}", refused);
-            return Err(Refused::Before(refused));
-        };
-        match how {
-            CreateHow::Unchecked(sent) => {
-                return reuse_existing(filesystem, dir, filename, existing, &sent, cred)
-                    .await
-                    .map_err(|status| {
-                        debug!("CREATE (UNCHECKED) on existing file denied: {:?}", status);
-                        Refused::Before(status)
-                    });
-            }
-            CreateHow::Guarded(_) => {
-                debug!("CREATE failed: {:?} exists", filename);
-                return Err(Refused::Before(nfsstat3::NFS3ERR_EXIST));
-            }
-            CreateHow::Exclusive(_) if refused == nfsstat3::NFS3ERR_ROFS => {
-                debug!("CREATE failed: {:?} exists in a read-only export", filename);
-                return Err(Refused::Before(nfsstat3::NFS3ERR_EXIST));
-            }
-            // The backend tells a retransmit from a collision. It makes
-            // the file as the caller, so should the name be removed since
-            // the lookup, the filesystem refuses the caller the directory.
-            CreateHow::Exclusive(_) => {}
-        }
+/// A handle that reaches nothing (a file found at the name, gone before
+/// its attributes were read) is answered by its type, NFS3ERR_STALE, as
+/// main answered it ([`super::error::handle_status`]). The words of the
+/// message still choose among NOENT, NOTDIR, ACCES, NOSPC and ROFS for an
+/// error that carries none of the kinds above (issue #28): kept as main
+/// had them, and only where the error says nothing by its type.
+fn creating_status(e: &anyhow::Error) -> nfsstat3 {
+    if let Some(status) = super::error::handle_status(e) {
+        return status;
     }
-
-    // The backend makes the new object as the caller: it is the caller's
-    // from the moment it exists, and the filesystem's own rules are
-    // applied to the caller, whatever the gate above let through.
-    let made_as = super::access_check::caller_for_new(filesystem, dir, cred);
-    let created = match how {
-        CreateHow::Unchecked(sent) | CreateHow::Guarded(sent) => {
-            let mode = super::access_check::mode_for_new(filesystem, dir, dir_before, cred, &sent);
-            filesystem.create(dir, filename, mode, &made_as).await
-        }
-        // EXCLUSIVE stores the verifier in the file's times, so a
-        // retransmit with the same verifier finds its file and succeeds.
-        CreateHow::Exclusive(verifier) => {
-            filesystem
-                .create_exclusive(dir, filename, &made_as, verifier)
-                .await
-        }
+    let taken = e
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|io| io.kind() == std::io::ErrorKind::AlreadyExists);
+    if taken {
+        return nfsstat3::NFS3ERR_EXIST;
+    }
+    let said = e.to_string();
+    let status = if said.contains("not found") {
+        nfsstat3::NFS3ERR_NOENT
+    } else if said.contains("Not a directory") {
+        nfsstat3::NFS3ERR_NOTDIR
+    } else if said.contains("Permission denied") {
+        nfsstat3::NFS3ERR_ACCES
+    } else if said.contains("No space") {
+        nfsstat3::NFS3ERR_NOSPC
+    } else if said.contains("Read-only") {
+        nfsstat3::NFS3ERR_ROFS
+    } else {
+        nfsstat3::NFS3ERR_IO
     };
-
-    // A name that is already taken is NFS3ERR_EXIST for GUARDED and for an
-    // EXCLUSIVE create with another verifier; UNCHECKED keeps that file as
-    // it is (see `reuse_existing`).
-    //
-    // Syncs: the backend's create syncs the new file, then the directory
-    // (two fsyncs); the rest of what was sent, set after, syncs the file
-    // again (a third), which covers the file's first sync but not the
-    // directory's. The create cannot know a SETATTR follows: that one
-    // fsync too many is on a CREATE sent a size or times, which Linux
-    // clients do not send (they set times with a SETATTR of their own).
-    match created {
-        Ok(handle) => {
-            // The rest of what an UNCHECKED or GUARDED create was sent,
-            // as nfsd sets it (`access_check::set_on_new`): "A newly
-            // created file already has a file size of zero", so a size
-            // of 0 is not set again (`nfsd3_create_file`, fs/nfsd/nfs3proc.c).
-            // EXCLUSIVE was sent nothing; its times hold the verifier.
-            // What the reply is made from is the last change's answer
-            // (`set_on_new`).
-            match how {
-                CreateHow::Unchecked(sent) | CreateHow::Guarded(sent) => {
-                    let sent = SetAttributes {
-                        size: sent.size.filter(|size| *size != 0),
-                        ..sent
-                    };
-                    super::access_check::set_on_new(filesystem, handle, sent, cred)
-                        .await
-                        .map_err(|refused| {
-                            let status = refused.status();
-                            debug!(
-                                "CREATE: the new file's attributes were refused: {:?}",
-                                status
-                            );
-                            Refused::AfterMaking(status)
-                        })
-                }
-                CreateHow::Exclusive(_) => Ok(handle),
-            }
-        }
-        Err(e) if is_exists(&e) => match how {
-            CreateHow::Unchecked(sent) => {
-                let found = LookupName::Entry(filename.clone());
-                let existing = filesystem.lookup(dir, &found).await.map_err(|e| {
-                    debug!(
-                        "CREATE: {:?} vanished after reporting EEXIST: {}",
-                        filename, e
-                    );
-                    Refused::Before(nfsstat3::NFS3ERR_IO)
-                })?;
-                reuse_existing(filesystem, dir, filename, existing, &sent, cred)
-                    .await
-                    .map_err(|status| {
-                        debug!("CREATE (UNCHECKED) on existing file denied: {:?}", status);
-                        Refused::Before(status)
-                    })
-            }
-            CreateHow::Guarded(_) | CreateHow::Exclusive(_) => {
-                debug!("CREATE failed: {:?} exists", filename);
-                Err(Refused::Before(nfsstat3::NFS3ERR_EXIST))
-            }
-        },
-        Err(e) => {
-            debug!("CREATE failed: {}", e);
-            let error_status = if e.to_string().contains("not found") {
-                nfsstat3::NFS3ERR_NOENT
-            } else if e.to_string().contains("Not a directory") {
-                nfsstat3::NFS3ERR_NOTDIR
-            } else if e.to_string().contains("Permission denied") {
-                nfsstat3::NFS3ERR_ACCES
-            } else if e.to_string().contains("No space") {
-                nfsstat3::NFS3ERR_NOSPC
-            } else if e.to_string().contains("Read-only") {
-                nfsstat3::NFS3ERR_ROFS
-            } else {
-                nfsstat3::NFS3ERR_IO
-            };
-            // What the filesystem answers the caller that makes an object
-            // (a name too long, no permission, no room, a quota) is
-            // answered by the error, whatever the message says.
-            let error_status = super::error::creating_error_status(&e).unwrap_or(error_status);
-            Err(Refused::Before(error_status))
-        }
-    }
-}
-
-/// A CREATE3resfail of `status` whose `dir_wcc` has the directory's
-/// attributes after, `dir_after`, when there are any, and none before.
-fn failure_with_directory(
-    xid: u32,
-    status: nfsstat3,
-    dir_after: Option<crate::fsal::FileAttributes>,
-) -> Result<BytesMut> {
-    use crate::protocol::v3::reply::{CreateFailure, WccData, to_rpc_reply};
-    let dir_wcc = WccData {
-        before: None,
-        after: dir_after.map(|attrs| NfsMessage::fsal_to_fattr3(&attrs)),
-    };
-    to_rpc_reply(xid, &CreateFailure { status, dir_wcc })
-}
-
-/// Did the backend refuse `create` because the name is already taken?
-fn is_exists(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<std::io::Error>()
-        .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
-}
-
-/// UNCHECKED on a name that already exists (RFC 1813 §3.3.8).
-///
-/// The file stays as it is, owner and mode included: the sattr3 describes
-/// the file the client meant to create, not a chmod of this one. Only a
-/// requested size is applied, as knfsd does, and only to a regular file
-/// the caller may write (owner override included, as for WRITE) in an
-/// export that is not read-only. The directory is asked nothing beyond
-/// the search permission that found the name: its `handle` is given.
-///
-/// A regular file found is synced, then its directory, before the answer,
-/// as nfsd commits them for UNCHECKED on a regular file whether or not
-/// anything was set (`nfsd3_create_file` goes to `nfsd_create_setattr`:
-/// "Callers expect new file metadata to be committed even if the
-/// attributes have not changed"): the file may be what an earlier CREATE
-/// made, whose sync failed and which was answered so. A SETATTR of nothing
-/// changes nothing and syncs the object ([`Filesystem::setattr`]). What is
-/// not a regular file nfsd leaves as it is, synced or not
-/// (fs/nfsd/nfs3proc.c, `if (!d_is_reg(child)) break;`): so do we, and
-/// answer it unchanged ([`Durable::unchanged`]).
-///
-/// [`Filesystem::setattr`]: crate::fsal::Filesystem::setattr
-async fn reuse_existing(
-    filesystem: &dyn NfsBackend,
-    dir_handle: &FileHandle,
-    name: &EntryName,
-    handle: FileHandle,
-    attrs: &SetAttributes,
-    cred: &Credentials,
-) -> Result<Durable<FileHandle>, nfsstat3> {
-    let existing = filesystem
-        .getattr(&handle)
-        .await
-        .map_err(|e| super::error::classify_handle_error(&e))?;
-    if existing.ftype != FileType::RegularFile {
-        return Ok(Durable::unchanged(handle));
-    }
-    let mut change = SetAttributes::default();
-    if let Some(size) = attrs.size {
-        // What a SETATTR of the size asks of the file (`nfsd_setattr`,
-        // fs/nfsd/vfs.c: `NFSD_MAY_SATTR | NFSD_MAY_WRITE |
-        // NFSD_MAY_OWNER_OVERRIDE`): a read-only export is NFS3ERR_ROFS,
-        // then the caller needs write permission, the owner override
-        // included. Nothing is asked of the directory.
-        super::access_check::require_io(
-            filesystem,
-            &handle,
-            cred,
-            Requires::RegularFile,
-            ReadOnly::Refuses,
-            super::perm::WRITE,
-        )
-        .await?;
-        change.size = Some(size);
-    }
-    // The file, then its directory; the answer is the directory's, the
-    // last sync.
-    let file = filesystem.setattr(&handle, &change).await.map_err(|e| {
-        debug!(
-            "CREATE: failed to truncate or sync existing {:?}: {}",
-            name, e
-        );
-        super::error::not_synced_status(&e).unwrap_or(nfsstat3::NFS3ERR_IO)
-    })?;
-    let directory = filesystem
-        .setattr(dir_handle, &SetAttributes::default())
-        .await
-        .map_err(|e| {
-            debug!("CREATE: failed to sync the directory of {:?}: {}", name, e);
-            super::error::not_synced_status(&e).unwrap_or(nfsstat3::NFS3ERR_IO)
-        })?;
-    Ok(file.after(directory).carrying(handle))
+    // What the filesystem answers the caller that makes an object (a name
+    // too long, no permission, no room, a quota, a sync that failed) is
+    // answered by the error, whatever the message says.
+    super::error::creating_error_status(e).unwrap_or(status)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fsal::BackendConfig;
     use crate::fsal::local::LocalFilesystem;
+    use crate::fsal::{BackendConfig, EntryName, FileHandle, LookupName};
     use crate::protocol::v3::nfs::{
         CREATE3args, createhow3, createverf3, fhandle3, filename3, nfstime3, sattr3, set_atime,
         set_gid3, set_mode3, set_mtime, set_size3, set_uid3,
@@ -948,8 +641,9 @@ mod tests {
     /// In a read-only export a taken name is no file to make either: the
     /// export refuses what would change it, a size (NFS3ERR_ROFS, as a
     /// SETATTR of the size), and nothing else. UNCHECKED without a size
-    /// answers the file; GUARDED and EXCLUSIVE that it exists; a free name
-    /// is NFS3ERR_ROFS.
+    /// answers the file; GUARDED that it exists; EXCLUSIVE the file that
+    /// carries its verifier (a retransmission, as nfsd answers it) and
+    /// that any other exists; a free name is NFS3ERR_ROFS.
     #[tokio::test]
     async fn in_a_read_only_export_a_taken_name_is_refused_only_a_size() {
         use crate::config::{DEFAULT_ANON_ID, ExportConfig, Handles, Squash};
@@ -1007,12 +701,14 @@ mod tests {
         assert_eq!(ask(4, exclusive).await, nfsstat3::NFS3ERR_EXIST as i32);
         let free = create_args(&root, "new", createhow3::UNCHECKED(sattr(0o644, 0)));
         assert_eq!(ask(5, free).await, nfsstat3::NFS3ERR_ROFS as i32);
-        // Its retransmit, now that the export is read-only, is EXIST: what
-        // tells it from a collision is the backend's creating call, which
-        // a read-only export is not sent (`make_or_find`; nfsd: NFS3_OK).
+        // Its retransmit, now that the export is read-only, finds it, as
+        // nfsd does; another verifier is EXIST.
         let retransmit = createhow3::EXCLUSIVE(createverf3(verifier));
         let retransmit = create_args(&root, "excl", retransmit);
-        assert_eq!(ask(6, retransmit).await, nfsstat3::NFS3ERR_EXIST as i32);
+        assert_eq!(ask(6, retransmit).await, nfsstat3::NFS3_OK as i32);
+        let other = createhow3::EXCLUSIVE(createverf3([9; 8]));
+        let other = create_args(&root, "excl", other);
+        assert_eq!(ask(7, other).await, nfsstat3::NFS3ERR_EXIST as i32);
 
         assert_eq!(fs::read(export.path().join("file")).unwrap(), b"old");
         assert!(!export.path().join("new").exists());
