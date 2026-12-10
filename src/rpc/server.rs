@@ -1725,6 +1725,390 @@ mod tests {
             (tmp, server)
         }
 
+        mod read_client {
+            use super::*;
+
+            #[derive(Debug, thiserror::Error)]
+            enum Error {
+                #[error("transport: {0}")]
+                Io(#[from] std::io::Error),
+                #[error("RPC deadline")]
+                Deadline,
+                #[error("invalid RPC/XDR: {0}")]
+                Wire(&'static str),
+                #[error("RPC accept status {0}")]
+                Accepted(u32),
+                #[error("RPC reject status {0}")]
+                Denied(u32),
+                #[error("MOUNT status {0}")]
+                Mount(u32),
+                #[error("NFS status {0}")]
+                Nfs(u32),
+            }
+
+            fn words(out: &mut Vec<u8>, values: &[u32]) {
+                for value in values {
+                    out.extend_from_slice(&value.to_be_bytes());
+                }
+            }
+
+            fn opaque(out: &mut Vec<u8>, value: &[u8]) {
+                words(out, &[value.len() as u32]);
+                out.extend_from_slice(value);
+                out.resize(out.len().next_multiple_of(4), 0);
+            }
+
+            struct Xdr<'a>(&'a [u8]);
+
+            impl<'a> Xdr<'a> {
+                fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+                    let (head, tail) = self.0.split_at_checked(n).ok_or(Error::Wire("truncated"))?;
+                    self.0 = tail;
+                    Ok(head)
+                }
+
+                fn word(&mut self) -> Result<u32, Error> {
+                    Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+                }
+
+                fn opaque(&mut self, max: usize) -> Result<&'a [u8], Error> {
+                    let len = self.word()? as usize;
+                    if len > max {
+                        return Err(Error::Wire("opaque length"));
+                    }
+                    let data = self.take(len)?;
+                    self.take((4 - len % 4) % 4)?;
+                    Ok(data)
+                }
+
+                fn boolean(&mut self) -> Result<bool, Error> {
+                    match self.word()? {
+                        0 => Ok(false),
+                        1 => Ok(true),
+                        _ => Err(Error::Wire("boolean")),
+                    }
+                }
+
+                fn attrs(&mut self) -> Result<(), Error> {
+                    if self.boolean()? {
+                        self.take(84)?; // RFC 1813 fattr3
+                    }
+                    Ok(())
+                }
+
+                fn end(&self) -> Result<(), Error> {
+                    if self.0.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(Error::Wire("trailing bytes"))
+                    }
+                }
+            }
+
+            fn call(xid: u32, program: u32, procedure: u32, args: &[u8]) -> Vec<u8> {
+                let mut cred = Vec::new();
+                words(&mut cred, &[0]);
+                opaque(&mut cred, b"client");
+                words(&mut cred, &[1234, 1234, 0]);
+                let mut body = Vec::new();
+                words(&mut body, &[xid, 0, 2, program, 3, procedure, 1]);
+                opaque(&mut body, &cred);
+                words(&mut body, &[0, 0]); // AUTH_NONE verifier
+                body.extend_from_slice(args);
+                let mut record = Vec::new();
+                words(&mut record, &[0x8000_0000 | body.len() as u32]);
+                record.extend(body);
+                record
+            }
+
+            async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, Error> {
+                let mut body = Vec::new();
+                loop {
+                    let mark = stream.read_u32().await?;
+                    let len = (mark & 0x7fff_ffff) as usize;
+                    if len > crate::limits::MAX_RECORD - body.len() {
+                        return Err(Error::Wire("record too large"));
+                    }
+                    let start = body.len();
+                    body.resize(start + len, 0);
+                    stream.read_exact(&mut body[start..]).await?;
+                    if mark & 0x8000_0000 != 0 {
+                        return Ok(body);
+                    }
+                }
+            }
+
+            fn reply_body(record: &[u8], xid: u32) -> Result<Xdr<'_>, Error> {
+                let mut x = Xdr(record);
+                if x.word()? != xid || x.word()? != 1 {
+                    return Err(Error::Wire("XID or message type"));
+                }
+                match x.word()? {
+                    0 => {
+                        x.word()?; // verifier flavor
+                        x.opaque(400)?;
+                        match x.word()? {
+                            0 => Ok(x),
+                            status => Err(Error::Accepted(status)),
+                        }
+                    }
+                    1 => Err(Error::Denied(x.word()?)),
+                    _ => Err(Error::Wire("reply status")),
+                }
+            }
+
+            struct Endpoint {
+                address: String,
+                program: u32,
+                stream: Option<turmoil::net::TcpStream>,
+            }
+
+            impl Endpoint {
+                fn new(address: &str, program: u32) -> Self {
+                    Self {
+                        address: address.into(),
+                        program,
+                        stream: None,
+                    }
+                }
+
+                async fn rpc(
+                    &mut self,
+                    xid: u32,
+                    procedure: u32,
+                    args: &[u8],
+                    deadline: Duration,
+                ) -> Result<Vec<u8>, Error> {
+                    // Taking the stream also discards it if the future is cancelled.
+                    let mut stream = self.stream.take();
+                    let result = tokio::time::timeout(deadline, async {
+                        if stream.is_none() {
+                            stream = Some(
+                                turmoil::net::TcpStream::connect(self.address.as_str()).await?,
+                            );
+                        }
+                        let stream = stream.as_mut().unwrap();
+                        stream
+                            .write_all(&call(xid, self.program, procedure, args))
+                            .await?;
+                        let reply = read_reply(stream).await?;
+                        let body = reply_body(&reply, xid)?.0.to_vec();
+                        Ok::<_, Error>(body)
+                    })
+                    .await
+                    .map_err(|_| Error::Deadline)?;
+                    if result.is_ok() {
+                        self.stream = stream;
+                    }
+                    result
+                }
+            }
+
+            struct Client {
+                mount: Endpoint,
+                nfs: Endpoint,
+                xid: u32,
+                deadline: Duration,
+            }
+
+            impl Client {
+                fn new(mount: &str, nfs: &str, deadline: Duration) -> Self {
+                    Self {
+                        mount: Endpoint::new(mount, 100005),
+                        nfs: Endpoint::new(nfs, 100003),
+                        xid: 0,
+                        deadline,
+                    }
+                }
+
+                async fn mount(&mut self, path: &str) -> Result<Vec<u8>, Error> {
+                    let mut args = Vec::new();
+                    opaque(&mut args, path.as_bytes());
+                    self.xid += 1;
+                    let reply = self.mount.rpc(self.xid, 1, &args, self.deadline).await?;
+                    let mut x = Xdr(&reply);
+                    let status = x.word()?;
+                    if status != 0 {
+                        return Err(Error::Mount(status));
+                    }
+                    let handle = x.opaque(64)?.to_vec();
+                    let mut sys = false;
+                    for _ in 0..x.word()? {
+                        sys |= x.word()? == 1;
+                    }
+                    x.end()?;
+                    if !sys {
+                        return Err(Error::Wire("AUTH_SYS not advertised"));
+                    }
+                    Ok(handle)
+                }
+
+                async fn lookup(&mut self, dir: &[u8], name: &str) -> Result<Vec<u8>, Error> {
+                    let mut args = Vec::new();
+                    opaque(&mut args, dir);
+                    opaque(&mut args, name.as_bytes());
+                    self.xid += 1;
+                    let reply = self.nfs.rpc(self.xid, 3, &args, self.deadline).await?;
+                    let mut x = Xdr(&reply);
+                    let status = x.word()?;
+                    if status != 0 {
+                        x.attrs()?;
+                        x.end()?;
+                        return Err(Error::Nfs(status));
+                    }
+                    let handle = x.opaque(64)?.to_vec();
+                    x.attrs()?;
+                    x.attrs()?;
+                    x.end()?;
+                    Ok(handle)
+                }
+
+                async fn read(
+                    &mut self,
+                    file: &[u8],
+                    offset: u64,
+                    count: u32,
+                ) -> Result<(Vec<u8>, bool), Error> {
+                    let mut args = Vec::new();
+                    opaque(&mut args, file);
+                    args.extend_from_slice(&offset.to_be_bytes());
+                    words(&mut args, &[count]);
+                    self.xid += 1;
+                    let reply = self.nfs.rpc(self.xid, 6, &args, self.deadline).await?;
+                    let mut x = Xdr(&reply);
+                    let status = x.word()?;
+                    x.attrs()?;
+                    if status != 0 {
+                        x.end()?;
+                        return Err(Error::Nfs(status));
+                    }
+                    let returned = x.word()?;
+                    let eof = x.boolean()?;
+                    let data = x.opaque(count as usize)?.to_vec();
+                    x.end()?;
+                    if returned as usize != data.len() || (returned == 0 && !eof) {
+                        return Err(Error::Wire("invalid READ count"));
+                    }
+                    Ok((data, eof))
+                }
+            }
+
+            #[tokio::test]
+            async fn independent_record_fixture() {
+                // Two fragments, split inside the XID; followed by a second record.
+                let wire = [
+                    0, 0, 0, 3, 0, 0, 0, 128, 0, 0, 21, 42, 0, 0, 0, 1, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 4, 1, 2, 3, 4,
+                ];
+                let mut stream = &wire[..];
+                let reply = read_reply(&mut stream).await.unwrap();
+                assert!(reply_body(&reply, 42).unwrap().0.is_empty());
+                assert!(matches!(reply_body(&reply, 43), Err(Error::Wire(_))));
+                assert_eq!(read_reply(&mut stream).await.unwrap(), [1, 2, 3, 4]);
+                assert!(matches!(
+                    read_reply(&mut &b"\x80\x00\x00\x04abc"[..]).await,
+                    Err(Error::Io(_))
+                ));
+                assert!(matches!(
+                    read_reply(&mut &b"\xff\xff\xff\xff"[..]).await,
+                    Err(Error::Wire(_))
+                ));
+            }
+
+            #[test]
+            fn rpc_status_fixtures() {
+                let accepted = [
+                    0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 3,
+                ];
+                let denied = [
+                    0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1,
+                ];
+                assert!(matches!(reply_body(&accepted, 7), Err(Error::Accepted(3))));
+                assert!(matches!(reply_body(&denied, 7), Err(Error::Denied(1))));
+            }
+
+            #[test]
+            fn turmoil_mount_lookup_and_read() -> turmoil::Result {
+                use std::os::unix::fs::PermissionsExt;
+
+                let (export, filesystem) = empty_backend();
+                let expected: Vec<u8> = (0..10003).map(|i| (i % 251) as u8).collect();
+                std::fs::set_permissions(export.path(), std::fs::Permissions::from_mode(0o755))?;
+                let path = export.path().join("known");
+                std::fs::write(&path, &expected)?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+                let mount = Arc::new(RpcService::new(
+                    Registry::new(),
+                    filesystem.clone(),
+                    vec![100005],
+                    Arc::new(Metrics::new()),
+                ));
+                let nfs = Arc::new(RpcService::new(
+                    Registry::new(),
+                    filesystem,
+                    vec![100003],
+                    Arc::new(Metrics::new()),
+                ));
+                let ready = Arc::new(tokio::sync::Notify::new());
+                let stopped = Arc::new(tokio::sync::Notify::new());
+                let shutdown = CancellationToken::new();
+                let mut sim = turmoil::Builder::new()
+                    .rng_seed(82)
+                    .simulation_duration(Duration::from_secs(30))
+                    .build();
+                sim.host("server", || {
+                    let (mount, nfs) = (mount.clone(), nfs.clone());
+                    let (ready, stopped, shutdown) =
+                        (ready.clone(), stopped.clone(), shutdown.clone());
+                    async move {
+                        let m = turmoil::net::TcpListener::bind("0.0.0.0:20048").await?;
+                        let n = turmoil::net::TcpListener::bind("0.0.0.0:2049").await?;
+                        ready.notify_one();
+                        tokio::join!(
+                            mount.serve_from(m, shutdown.clone(), Arc::new(InFlight::new())),
+                            nfs.serve_from(n, shutdown, Arc::new(InFlight::new())),
+                        );
+                        stopped.notify_one();
+                        Ok(())
+                    }
+                });
+                let (ready, stopped, shutdown) = (ready.clone(), stopped.clone(), shutdown.clone());
+                sim.client("client", async move {
+                    ready.notified().await;
+                    let mut client = Client::new(
+                        "server:20048",
+                        "server:2049",
+                        Duration::from_secs(5),
+                    );
+                    let root = client.mount("/data").await?;
+                    assert!(matches!(
+                        client.lookup(&root, "missing").await,
+                        Err(Error::Nfs(2))
+                    ));
+                    let file = client.lookup(&root, "known").await?;
+                    let mut actual = Vec::new();
+                    let mut requests = 0;
+                    loop {
+                        let (data, eof) = client.read(&file, actual.len() as u64, 4096).await?;
+                        actual.extend(data);
+                        requests += 1;
+                        assert!(actual.len() <= expected.len());
+                        if eof {
+                            break;
+                        }
+                    }
+                    assert!(requests > 1);
+                    assert_eq!(actual, expected);
+                    drop(client);
+                    shutdown.cancel();
+                    stopped.notified().await;
+                    Ok(())
+                });
+                sim.run()
+            }
+        }
+
         impl Listener for turmoil::net::TcpListener {
             type Stream = turmoil::net::TcpStream;
 
