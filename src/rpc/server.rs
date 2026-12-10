@@ -1762,7 +1762,10 @@ mod tests {
 
             impl<'a> Xdr<'a> {
                 fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-                    let (head, tail) = self.0.split_at_checked(n).ok_or(Error::Wire("truncated"))?;
+                    let (head, tail) = self
+                        .0
+                        .split_at_checked(n)
+                        .ok_or(Error::Wire("truncated"))?;
                     self.0 = tail;
                     Ok(head)
                 }
@@ -2026,6 +2029,50 @@ mod tests {
                 ];
                 assert!(matches!(reply_body(&accepted, 7), Err(Error::Accepted(3))));
                 assert!(matches!(reply_body(&denied, 7), Err(Error::Denied(1))));
+            }
+
+            #[test]
+            fn call_fixture() {
+                // XID, CALL, RPC v2, MOUNT v3 MNT, AUTH_SYS with a
+                // six-byte machine name, uid/gid 1234, no groups.
+                let expected = [
+                    0x8000_004cu32, 7, 0, 2, 100005, 3, 1, 1, 28, 0, 6, 0x636c6965,
+                    0x6e740000, 1234, 1234, 0, 0, 0, 4, 0x2f616263,
+                ]
+                .map(u32::to_be_bytes)
+                .concat();
+                let args = b"\x00\x00\x00\x04/abc";
+                assert_eq!(call(7, 100005, 1, args), expected);
+            }
+
+            #[test]
+            fn rpc_deadline_discards_connection() -> turmoil::Result {
+                let ready = Arc::new(tokio::sync::Notify::new());
+                let mut sim = turmoil::Builder::new()
+                    .rng_seed(82)
+                    .simulation_duration(Duration::from_secs(10))
+                    .build();
+                sim.host("silent", || {
+                    let ready = ready.clone();
+                    async move {
+                        let listener = turmoil::net::TcpListener::bind("0.0.0.0:2049").await?;
+                        ready.notify_one();
+                        let (mut stream, _) = listener.accept().await?;
+                        read_reply(&mut stream).await?;
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                });
+                let ready = ready.clone();
+                sim.client("client", async move {
+                    ready.notified().await;
+                    let mut endpoint = Endpoint::new("silent:2049", 100003);
+                    let result = endpoint.rpc(1, 0, &[], Duration::from_secs(1)).await;
+                    assert!(matches!(result, Err(Error::Deadline)));
+                    assert!(endpoint.stream.is_none());
+                    Ok(())
+                });
+                sim.run()
             }
 
             #[test]
