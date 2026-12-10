@@ -1762,10 +1762,8 @@ mod tests {
 
             impl<'a> Xdr<'a> {
                 fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-                    let (head, tail) = self
-                        .0
-                        .split_at_checked(n)
-                        .ok_or(Error::Wire("truncated"))?;
+                    let (head, tail) =
+                        self.0.split_at_checked(n).ok_or(Error::Wire("truncated"))?;
                     self.0 = tail;
                     Ok(head)
                 }
@@ -2000,8 +1998,8 @@ mod tests {
             async fn independent_record_fixture() {
                 // Two fragments, split inside the XID; followed by a second record.
                 let wire = [
-                    0, 0, 0, 3, 0, 0, 0, 128, 0, 0, 21, 42, 0, 0, 0, 1, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 4, 1, 2, 3, 4,
+                    0, 0, 0, 3, 0, 0, 0, 128, 0, 0, 21, 42, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 4, 1, 2, 3, 4,
                 ];
                 let mut stream = &wire[..];
                 let reply = read_reply(&mut stream).await.unwrap();
@@ -2021,12 +2019,9 @@ mod tests {
             #[test]
             fn rpc_status_fixtures() {
                 let accepted = [
-                    0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 3,
+                    0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
                 ];
-                let denied = [
-                    0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1,
-                ];
+                let denied = [0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1];
                 assert!(matches!(reply_body(&accepted, 7), Err(Error::Accepted(3))));
                 assert!(matches!(reply_body(&denied, 7), Err(Error::Denied(1))));
             }
@@ -2036,8 +2031,26 @@ mod tests {
                 // XID, CALL, RPC v2, MOUNT v3 MNT, AUTH_SYS with a
                 // six-byte machine name, uid/gid 1234, no groups.
                 let expected = [
-                    0x8000_004cu32, 7, 0, 2, 100005, 3, 1, 1, 28, 0, 6, 0x636c6965,
-                    0x6e740000, 1234, 1234, 0, 0, 0, 4, 0x2f616263,
+                    0x8000_004cu32,
+                    7,
+                    0,
+                    2,
+                    100005,
+                    3,
+                    1,
+                    1,
+                    28,
+                    0,
+                    6,
+                    0x636c6965,
+                    0x6e740000,
+                    1234,
+                    1234,
+                    0,
+                    0,
+                    0,
+                    4,
+                    0x2f616263,
                 ]
                 .map(u32::to_be_bytes)
                 .concat();
@@ -2123,11 +2136,8 @@ mod tests {
                 let (ready, stopped, shutdown) = (ready.clone(), stopped.clone(), shutdown.clone());
                 sim.client("client", async move {
                     ready.notified().await;
-                    let mut client = Client::new(
-                        "server:20048",
-                        "server:2049",
-                        Duration::from_secs(5),
-                    );
+                    let mut client =
+                        Client::new("server:20048", "server:2049", Duration::from_secs(5));
                     let root = client.mount("/data").await?;
                     assert!(matches!(
                         client.lookup(&root, "missing").await,
