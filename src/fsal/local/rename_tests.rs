@@ -196,22 +196,22 @@ async fn a_rename_reads_both_directories_once_had_and_before_they_go() {
     let (a, b) = (t.path("a"), t.path("b"));
     let seen = Arc::new(std::sync::Mutex::new(None));
     let (noted, inside_a, inside_b) = (Arc::clone(&seen), a.clone(), b.clone());
-    sections::inside::set(Some(in_section_of(identity(&a), move || {
+    let inside_hook = sections::inside::add(in_section_of(identity(&a), move || {
         chmod(&inside_a, 0o775);
         std::thread::sleep(Duration::from_millis(20));
         chmod(&inside_b, 0o775);
         *noted.lock().unwrap() = Some((ctime_of(&inside_a), ctime_of(&inside_b)));
-    })));
+    }));
     let (leaving_a, leaving_b) = (a.clone(), b.clone());
-    sections::leaving::set(Some(in_section_of(identity(&a), move || {
+    let leaving_hook = sections::leaving::add(in_section_of(identity(&a), move || {
         chmod(&leaving_a, 0o770);
         chmod(&leaving_b, 0o770);
-    })));
+    }));
     let renamed = t
         .rename((&t.a, daemons(), "f"), (&t.b, daemons(), "moved"))
         .await;
-    sections::inside::set(None);
-    sections::leaving::set(None);
+    drop(inside_hook);
+    drop(leaving_hook);
     let renamed = renamed.unwrap();
     renamed.done.unwrap();
     let (a_ctime, b_ctime) = seen.lock().unwrap().expect("the hook ran");
@@ -278,13 +278,12 @@ async fn each_gate_of_a_rename_is_judged_again_in_the_section() {
         let owner = std::fs::metadata(t.path("a")).unwrap().uid();
         let stranger = owner.wrapping_add(1).max(1);
         let (a, path) = (t.path("a"), t.path(shut));
-        sections::inside::set(Some(in_section_of(identity(&a), move || {
-            chmod(&path, 0o755)
-        })));
+        let inside_hook =
+            sections::inside::add(in_section_of(identity(&a), move || chmod(&path, 0o755)));
         let answer = t
             .rename((&t.a, of(stranger), "f"), (&t.b, of(stranger), "moved"))
             .await;
-        sections::inside::set(None);
+        drop(inside_hook);
         match answer {
             Err(StoppedAt {
                 at: stopped_at,
@@ -438,13 +437,13 @@ async fn one_handle_given_twice_is_judged_by_both_gates() {
     let stranger = owner.wrapping_add(1).max(1);
     let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&entered);
-    sections::inside::set(Some(in_section_of(identity(&t.path("b")), move || {
+    let inside_hook = sections::inside::add(in_section_of(identity(&t.path("b")), move || {
         counted.fetch_add(1, Ordering::SeqCst);
-    })));
+    }));
     let answer = t
         .rename((&t.b, daemons(), "f"), (&t.b, of(stranger), "g"))
         .await;
-    sections::inside::set(None);
+    drop(inside_hook);
     assert_eq!(entered.load(Ordering::SeqCst), 0, "a stripe taken");
     match answer {
         Err(StoppedAt {
@@ -489,13 +488,13 @@ async fn the_rules_judge_what_is_at_the_names_in_the_section() {
         std::fs::write(&spare, b"theirs").unwrap();
         std::os::unix::fs::lchown(&spare, Some(other), Some(other)).unwrap();
         let name = t.path(dir).join("f");
-        sections::inside::set(Some(in_section_of(identity(&t.path("a")), move || {
+        let inside_hook = sections::inside::add(in_section_of(identity(&t.path("a")), move || {
             std::fs::rename(&spare, &name).unwrap();
-        })));
+        }));
         let answer = t
             .rename((&t.a, of(caller), "f"), (&t.b, of(caller), "f"))
             .await;
-        sections::inside::set(None);
+        drop(inside_hook);
         let error = answer.unwrap().done.unwrap_err();
         assert_eq!(
             error.downcast_ref::<Refused>(),
@@ -600,17 +599,17 @@ async fn the_rules_judge_the_entries_as_the_section_holds_them() {
             }
         }
         let changed = path.clone();
-        sections::inside::set(Some(in_section_of(identity(&t.path("a")), move || {
+        let inside_hook = sections::inside::add(in_section_of(identity(&t.path("a")), move || {
             std::os::unix::fs::lchown(&changed, Some(inside), None).unwrap();
             if let Some(mode) = mode {
                 chmod(&changed, mode);
             }
-        })));
+        }));
         let moved = if entry == "a/sub" { "sub" } else { "f" };
         let answer = t
             .rename((&t.a, of(caller), moved), (&t.b, of(caller), moved))
             .await;
-        sections::inside::set(None);
+        drop(inside_hook);
         let renamed = answer.unwrap();
         match refusal {
             Some(refusal) => {
@@ -710,12 +709,12 @@ async fn a_change_of_either_directory_waits_for_the_rename() {
         let (go_on, gone_on) = std::sync::mpsc::channel::<()>();
         let gone_on = std::sync::Mutex::new(gone_on);
         let first = Arc::new(AtomicBool::new(true));
-        sections::inside::set(Some(Arc::new(move |of| {
+        let inside_hook = sections::inside::add(Arc::new(move |of| {
             if of == id && first.swap(false, Ordering::SeqCst) {
                 inside.send(()).unwrap();
                 let _ = gone_on.lock().unwrap().recv_timeout(DEADLINE);
             }
-        })));
+        }));
         let (fs, a, b) = (Arc::clone(&t.fs), t.a.clone(), t.b.clone());
         let rename = tokio::spawn(async move {
             fs.rename(&a, &checked_entry("f"), &b, &checked_entry("moved"))
@@ -734,7 +733,7 @@ async fn a_change_of_either_directory_waits_for_the_rename() {
         go_on.send(()).unwrap();
         let renamed = tokio::time::timeout(DEADLINE, rename).await;
         let created = tokio::time::timeout(DEADLINE, create).await;
-        sections::inside::set(None);
+        drop(inside_hook);
         assert!(waited, "{changed}: the CREATE did not wait for the rename");
         assert!(renamed.unwrap().unwrap().is_ok(), "{changed}");
         assert!(created.unwrap().unwrap().is_ok(), "{changed}");
@@ -754,20 +753,20 @@ async fn a_link_reads_its_directory_in_the_section_and_its_file_after() {
     let (a, file) = (t.path("a"), t.handle("b/f").await);
     let seen = Arc::new(std::sync::Mutex::new(None));
     let (noted, inside) = (Arc::clone(&seen), a.clone());
-    sections::inside::set(Some(in_section_of(identity(&a), move || {
+    let inside_hook = sections::inside::add(in_section_of(identity(&a), move || {
         chmod(&inside, 0o775);
         *noted.lock().unwrap() = Some(ctime_of(&inside));
-    })));
+    }));
     let leaving = a.clone();
-    sections::leaving::set(Some(in_section_of(identity(&a), move || {
+    let leaving_hook = sections::leaving::add(in_section_of(identity(&a), move || {
         chmod(&leaving, 0o770);
-    })));
+    }));
     let name = checked_entry("second");
     let linked =
         t.fs.link_checked(&file, files(), &t.a, daemons(), &name)
             .await;
-    sections::inside::set(None);
-    sections::leaving::set(None);
+    drop(inside_hook);
+    drop(leaving_hook);
     let linked = linked.unwrap();
     linked.done.unwrap();
     let before = linked.dir.before.expect("before, from the section");
@@ -798,14 +797,13 @@ async fn a_link_reads_its_directory_in_the_section_and_its_file_after() {
     let owner = std::fs::metadata(&a).unwrap().uid();
     let stranger = owner.wrapping_add(1).max(1);
     let shut = a.clone();
-    sections::inside::set(Some(in_section_of(identity(&a), move || {
-        chmod(&shut, 0o755)
-    })));
+    let inside_hook =
+        sections::inside::add(in_section_of(identity(&a), move || chmod(&shut, 0o755)));
     let third = checked_entry("third");
     let answer =
         t.fs.link_checked(&file, files(), &t.a, of(stranger), &third)
             .await;
-    sections::inside::set(None);
+    drop(inside_hook);
     match answer {
         Err(StoppedAt {
             at: Which::First,
