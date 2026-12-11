@@ -98,19 +98,19 @@ fn before_is_read_once_the_stripe_is_had_and_after_before_it_goes() {
     let dir = Pinned::open_for_test(&path, Requires::Directory).unwrap();
     let id = dir.id();
     let (inside, leaving) = (path.clone(), path.clone());
-    sections::inside::set(Some(Arc::new(move |of| {
+    let inside_hook = sections::inside::add(Arc::new(move |of| {
         if of == id {
             chmod(&inside, 0o700);
         }
-    })));
-    sections::leaving::set(Some(Arc::new(move |of| {
+    }));
+    let leaving_hook = sections::leaving::add(Arc::new(move |of| {
         if of == id {
             chmod(&leaving, 0o750);
         }
-    })));
+    }));
     let ends = Section::of(&dir).map(Section::ended);
-    sections::inside::set(None);
-    sections::leaving::set(None);
+    drop(inside_hook);
+    drop(leaving_hook);
     let ends = ends.unwrap();
     assert_eq!(
         ends.before().mode() & 0o7777,
@@ -156,13 +156,13 @@ async fn a_directory_changed_before_the_section_is_judged_as_it_is_then() {
         };
         let id = identity(&path);
         let changed = path.clone();
-        sections::inside::set(Some(Arc::new(move |of| {
+        let inside_hook = sections::inside::add(Arc::new(move |of| {
             if of == id {
                 chmod(&changed, changed_to);
             }
-        })));
+        }));
         let answer = fs.remove_checked(&dir, gate, &checked_entry("entry")).await;
-        sections::inside::set(None);
+        drop(inside_hook);
         match refused {
             None => match answer {
                 Err(Stopped::Refused {
@@ -243,12 +243,12 @@ async fn a_second_change_of_a_directory_waits_for_the_first_to_leave() {
     let (go_on, gone_on) = std::sync::mpsc::channel::<()>();
     let gone_on = std::sync::Mutex::new(gone_on);
     let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    sections::inside::set(Some(Arc::new(move |of| {
+    let inside_hook = sections::inside::add(Arc::new(move |of| {
         if of == id && first.swap(false, Ordering::SeqCst) {
             inside.send(()).unwrap();
             let _ = gone_on.lock().unwrap().recv_timeout(DEADLINE);
         }
-    })));
+    }));
 
     let (removing, made) = (Arc::clone(&fs), dir.clone());
     let remove =
@@ -267,7 +267,7 @@ async fn a_second_change_of_a_directory_waits_for_the_first_to_leave() {
     go_on.send(()).unwrap();
     let removed = tokio::time::timeout(DEADLINE, remove).await;
     let created = tokio::time::timeout(DEADLINE, create).await;
-    sections::inside::set(None);
+    drop(inside_hook);
     assert!(waited, "the second change did not wait for the first");
     assert!(removed.unwrap().unwrap().is_ok());
     assert!(created.unwrap().unwrap().is_ok());
@@ -638,21 +638,21 @@ async fn a_making_reads_its_directory_once_had_and_before_it_goes() {
         let (inside, leaving) = (path.clone(), path.clone());
         let seen = Arc::new(std::sync::Mutex::new(None));
         let noted = Arc::clone(&seen);
-        sections::inside::set(Some(Arc::new(move |of| {
+        let inside_hook = sections::inside::add(Arc::new(move |of| {
             if of == id {
                 chmod(&inside, 0o775);
                 let meta = std::fs::metadata(&inside).unwrap();
                 *noted.lock().unwrap() = Some((meta.ctime(), meta.ctime_nsec()));
             }
-        })));
-        sections::leaving::set(Some(Arc::new(move |of| {
+        }));
+        let leaving_hook = sections::leaving::add(Arc::new(move |of| {
             if of == id {
                 chmod(&leaving, 0o770);
             }
-        })));
+        }));
         let answer = make(&fs, &dir, making(), "new", maker, SetAttributes::default()).await;
-        sections::inside::set(None);
-        sections::leaving::set(None);
+        drop(inside_hook);
+        drop(leaving_hook);
         let around = answer.unwrap().around;
         let before = around.before.expect("before, from the section");
         let after = around.after.expect("after, from the section");
@@ -684,11 +684,11 @@ async fn a_making_is_judged_again_in_the_directorys_section() {
         let gate = strangers(&path);
         let id = identity(&path);
         let changed = path.clone();
-        sections::inside::set(Some(Arc::new(move |of| {
+        let inside_hook = sections::inside::add(Arc::new(move |of| {
             if of == id {
                 chmod(&changed, 0o755);
             }
-        })));
+        }));
         let answer = make(
             &fs,
             &dir,
@@ -698,7 +698,7 @@ async fn a_making_is_judged_again_in_the_directorys_section() {
             SetAttributes::default(),
         )
         .await;
-        sections::inside::set(None);
+        drop(inside_hook);
         match answer {
             Err(Stopped::Refused {
                 refused: Refused::Denied,
@@ -711,13 +711,13 @@ async fn a_making_is_judged_again_in_the_directorys_section() {
         // Refused on what the open read: no section of the directory.
         let entered = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&entered);
-        sections::inside::set(Some(Arc::new(move |of| {
+        let inside_hook = sections::inside::add(Arc::new(move |of| {
             if of == id {
                 counted.fetch_add(1, Ordering::SeqCst);
             }
-        })));
+        }));
         let answer = make(&fs, &dir, gate, "new", maker, SetAttributes::default()).await;
-        sections::inside::set(None);
+        drop(inside_hook);
         assert!(
             matches!(answer, Err(Stopped::Refused { .. })),
             "{maker:?}: {answer:?}"
@@ -787,15 +787,15 @@ async fn the_gate_in_the_section_comes_before_the_making() {
         }
         let id = identity(&path);
         let changed = path.clone();
-        sections::inside::set(Some(Arc::new(move |of| {
+        let inside_hook = sections::inside::add(Arc::new(move |of| {
             if of == id {
                 // The group's bits are the ACL's mask: the user entry
                 // keeps rwx, the others lose write.
                 chmod(&changed, 0o775);
             }
-        })));
+        }));
         let answer = make(&fs, &dir, gate, "new", maker, SetAttributes::default()).await;
-        sections::inside::set(None);
+        drop(inside_hook);
         assert!(
             matches!(
                 answer,
@@ -826,12 +826,12 @@ async fn a_taken_name_is_acted_on_as_the_section_held_it() {
     std::fs::write(path.join("taken"), b"held").unwrap();
     let id = identity(&path);
     let swapped = path.clone();
-    sections::leaving::set(Some(Arc::new(move |of| {
+    let leaving_hook = sections::leaving::add(Arc::new(move |of| {
         if of == id {
             std::fs::rename(swapped.join("taken"), swapped.join("kept")).unwrap();
             std::fs::write(swapped.join("taken"), b"put there").unwrap();
         }
-    })));
+    }));
     let sized = SetAttributes {
         size: Some(1),
         ..SetAttributes::default()
@@ -840,7 +840,7 @@ async fn a_taken_name_is_acted_on_as_the_section_held_it() {
     let answer = fs
         .create_checked(&dir, making(), &name, Unchecked(sized))
         .await;
-    sections::leaving::set(None);
+    drop(leaving_hook);
     let made = answer.unwrap().done.unwrap().into_inner();
     assert_eq!(std::fs::read(path.join("kept")).unwrap(), b"h");
     assert_eq!(std::fs::read(path.join("taken")).unwrap(), b"put there");
@@ -854,16 +854,16 @@ async fn a_taken_name_is_acted_on_as_the_section_held_it() {
         .await;
     first.unwrap().done.unwrap();
     let swapped = path.clone();
-    sections::leaving::set(Some(Arc::new(move |of| {
+    let leaving_hook = sections::leaving::add(Arc::new(move |of| {
         if of == id {
             std::fs::rename(swapped.join("excl"), swapped.join("excl-kept")).unwrap();
             std::fs::write(swapped.join("excl"), b"").unwrap();
         }
-    })));
+    }));
     let again = fs
         .create_checked(&dir, making(), &excl, Exclusive([5; 8]))
         .await;
-    sections::leaving::set(None);
+    drop(leaving_hook);
     let found = again.unwrap().done.unwrap().into_inner();
     assert_eq!(
         found.attrs.unwrap().fileid,
@@ -983,11 +983,11 @@ async fn the_rest_is_judged_on_the_object_as_its_own_section_reads_it() {
         let (tree, fs, dir) = with_a_directory(0o777).await;
         let path = tree.path().join("d");
         let gate = strangers(&path);
-        sections::inside::set(Some(on_the_section_of(path.join("new"), |new| {
+        let inside_hook = sections::inside::add(on_the_section_of(path.join("new"), |new| {
             std::os::unix::fs::lchown(new, Some(5555), None).unwrap();
-        })));
+        }));
         let made = make(&fs, &dir, gate, "new", maker, client_times()).await;
-        sections::inside::set(None);
+        drop(inside_hook);
         let made = made.unwrap().done.unwrap().into_inner();
         let refused = made.not_set.expect("refused");
         assert_eq!(
@@ -1020,17 +1020,17 @@ async fn a_new_mode_is_judged_on_the_directory_as_its_section_reads_it() {
         let gate = strangers(&path);
         let id = identity(&path);
         let changed = path.clone();
-        sections::inside::set(Some(Arc::new(move |of| {
+        let inside_hook = sections::inside::add(Arc::new(move |of| {
             if of == id {
                 chmod(&changed, 0o777);
             }
-        })));
+        }));
         let sent = SetAttributes {
             mode: Some(0o2755),
             ..SetAttributes::default()
         };
         let made = make(&fs, &dir, gate, "new", maker, sent).await;
-        sections::inside::set(None);
+        drop(inside_hook);
         made.unwrap().done.unwrap();
         assert_eq!(mode_of(&path.join("new")), 0o2755, "{maker:?}");
     }
@@ -1052,9 +1052,9 @@ async fn a_taken_files_gate_is_judged_again_in_its_section() {
     std::fs::write(&file, b"held").unwrap();
     std::os::unix::fs::chown(&file, Some(gate.who.uid), None).unwrap();
     chmod(&file, 0o644);
-    sections::inside::set(Some(on_the_section_of(file.clone(), |file| {
+    let inside_hook = sections::inside::add(on_the_section_of(file.clone(), |file| {
         std::os::unix::fs::chown(file, Some(5555), None).unwrap();
-    })));
+    }));
     let sized = SetAttributes {
         size: Some(0),
         ..SetAttributes::default()
@@ -1063,7 +1063,7 @@ async fn a_taken_files_gate_is_judged_again_in_its_section() {
     let answer = fs
         .create_checked(&dir, gate, &checked_entry("taken"), how)
         .await;
-    sections::inside::set(None);
+    drop(inside_hook);
     let error = answer.unwrap().done.unwrap_err();
     assert_eq!(
         error.downcast_ref::<Refused>(),
@@ -1175,7 +1175,7 @@ async fn what_is_put_at_the_name_before_the_making_is_a_name_taken() {
         let path = tree.path().join("d");
         let id = identity(&path);
         let at = path.join("new");
-        crate::fsal::local::before_making::set(Some(Arc::new(move |of| {
+        let making_hook = crate::fsal::local::before_making::add(Arc::new(move |of| {
             if of == id {
                 std::fs::write(&at, put).unwrap();
                 let (mtime, atime) = crate::fsal::verifier_times(verifier);
@@ -1186,11 +1186,11 @@ async fn what_is_put_at_the_name_before_the_making_is_a_name_taken() {
                     .set_accessed(time(atime));
                 file.set_times(times).unwrap();
             }
-        })));
+        }));
         let answer = fs
             .create_checked(&dir, making(), &checked_entry("new"), how)
             .await;
-        crate::fsal::local::before_making::set(None);
+        drop(making_hook);
         let changed = answer.unwrap();
         assert!(changed.done.is_ok(), "{how:?}: {:?}", changed.done.err());
         assert!(changed.around.before.is_none(), "{how:?}: vouched for");

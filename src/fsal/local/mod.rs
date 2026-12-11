@@ -2062,28 +2062,23 @@ impl<'a> Rest<'a> {
 /// For tests: what a test does in CREATE's section once the name was
 /// found free and the gate judged again, before the file is made: where
 /// something put at the name behind the server's back (a process on the
-/// host) meets the making. Every test of the process meets the hook: one
-/// that sets it acts only on its own directory.
+/// host) meets the making. Every hook added is called
+/// (`handles::sections::hooks`): each acts only on its own directory.
 #[cfg(test)]
 pub(in crate::fsal::local) mod before_making {
-    use std::sync::{Mutex, PoisonError};
-
     use super::ObjectId;
-    use super::handles::sections::inside::Hook;
+    use super::handles::sections::hooks::{Added, Hook, Hooks};
 
-    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+    static HOOKS: Hooks = Hooks::new();
 
-    /// From now on, do `hook` there; `None`, nothing.
-    pub(in crate::fsal::local) fn set(hook: Option<Hook>) {
-        *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    /// Do `hook` there until what this gives back is dropped.
+    pub(in crate::fsal::local) fn add(hook: Hook) -> Added {
+        HOOKS.add(hook)
     }
 
     /// Called with the directory CREATE makes its file in.
     pub(super) fn now(dir: ObjectId) {
-        let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(hook) = hook {
-            hook(dir);
-        }
+        HOOKS.call(dir);
     }
 }
 

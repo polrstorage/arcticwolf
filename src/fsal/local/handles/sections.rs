@@ -503,12 +503,18 @@ pub(in crate::fsal::local) fn is_held(key: Key) -> bool {
     )
 }
 
-/// For tests: what a test does inside each exclusive section, the moment
-/// its stripes are had and before the object is read, on the thread that
-/// holds them. Every test of the process meets the hook: one that sets it
-/// acts only on its own objects.
+/// For tests: the hooks of one place of the backend ([`inside`],
+/// [`leaving`], `crate::fsal::local::before_making`), each test's its own.
+/// The tests of a process run at once, on threads of their own: so a test
+/// adds its hook and holds what it is given back ([`Added`]), which takes
+/// that hook, and only that one, out when it is dropped. No test can take
+/// another's away, as one slot that each test set and cleared did: a test
+/// that cleared its hook between another's setting of its own and that
+/// other's section took it away. Every hook is called at the place, with
+/// the first object of the section: each acts only on its own objects.
 #[cfg(test)]
-pub(in crate::fsal::local) mod inside {
+pub(in crate::fsal::local) mod hooks {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
     use super::ObjectId;
@@ -516,45 +522,106 @@ pub(in crate::fsal::local) mod inside {
     /// Called with the first object the section is of.
     pub(in crate::fsal::local) type Hook = Arc<dyn Fn(ObjectId) + Send + Sync>;
 
-    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+    /// The hooks of one place, by the number each was added under.
+    pub(in crate::fsal::local) struct Hooks {
+        added: AtomicU64,
+        each: Mutex<Vec<(u64, Hook)>>,
+    }
 
-    /// From now on, do `hook` inside each exclusive section; `None`,
-    /// nothing.
-    pub(in crate::fsal::local) fn set(hook: Option<Hook>) {
-        *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    impl Hooks {
+        pub(in crate::fsal::local) const fn new() -> Self {
+            Hooks {
+                added: AtomicU64::new(0),
+                each: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// `hook`, called from now on until what this gives back is
+        /// dropped.
+        pub(in crate::fsal::local) fn add(&'static self, hook: Hook) -> Added {
+            let number = self.added.fetch_add(1, Ordering::Relaxed);
+            self.each
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((number, hook));
+            Added { from: self, number }
+        }
+
+        /// Every hook there is, with `first`: taken out of the lock first,
+        /// since a hook may wait (for its test to let it go on).
+        pub(in crate::fsal::local) fn call(&self, first: ObjectId) {
+            let each: Vec<Hook> = self
+                .each
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .map(|(_, hook)| Arc::clone(hook))
+                .collect();
+            for hook in each {
+                hook(first);
+            }
+        }
+    }
+
+    /// A hook added ([`Hooks::add`]): taken out when this is dropped.
+    #[must_use = "the hook is taken out again when this is dropped"]
+    pub(in crate::fsal::local) struct Added {
+        from: &'static Hooks,
+        number: u64,
+    }
+
+    impl Drop for Added {
+        fn drop(&mut self) {
+            self.from
+                .each
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(number, _)| *number != self.number);
+        }
+    }
+}
+
+/// For tests: what a test does inside each exclusive section, the moment
+/// its stripes are had and before the object is read, on the thread that
+/// holds them. Every hook added is called ([`hooks`]): each acts only on
+/// its own objects.
+#[cfg(test)]
+pub(in crate::fsal::local) mod inside {
+    use super::ObjectId;
+    pub(in crate::fsal::local) use super::hooks::Hook;
+    use super::hooks::{Added, Hooks};
+
+    static HOOKS: Hooks = Hooks::new();
+
+    /// Do `hook` inside each exclusive section until what this gives back
+    /// is dropped.
+    pub(in crate::fsal::local) fn add(hook: Hook) -> Added {
+        HOOKS.add(hook)
     }
 
     pub(super) fn now(first: ObjectId) {
-        let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(hook) = hook {
-            hook(first);
-        }
+        HOOKS.call(first);
     }
 }
 
 /// For tests: what a test does as each exclusive section ends, once the
 /// object is read after and while its stripes are still held, on the
-/// thread that holds them. As [`inside`], every test meets it.
+/// thread that holds them. As [`inside`], every hook added is called.
 #[cfg(test)]
 pub(in crate::fsal::local) mod leaving {
-    use std::sync::{Mutex, PoisonError};
-
     use super::ObjectId;
-    use super::inside::Hook;
+    use super::hooks::{Added, Hook, Hooks};
 
-    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+    static HOOKS: Hooks = Hooks::new();
 
-    /// From now on, do `hook` as each exclusive section ends; `None`,
-    /// nothing.
-    pub(in crate::fsal::local) fn set(hook: Option<Hook>) {
-        *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    /// Do `hook` as each exclusive section ends until what this gives back
+    /// is dropped.
+    pub(in crate::fsal::local) fn add(hook: Hook) -> Added {
+        HOOKS.add(hook)
     }
 
     pub(super) fn now(first: ObjectId) {
-        let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(hook) = hook {
-            hook(first);
-        }
+        HOOKS.call(first);
     }
 }
 
@@ -785,5 +852,56 @@ mod tests {
             (other, exclusive_now, exclusive_after)
         });
         assert_eq!(answer, (true, false, true));
+    }
+
+    /// Each test's hook is its own: one test's hook is called at every
+    /// section of its object while other tests add and drop theirs as
+    /// fast as they can, and a hook dropped is called no more. (With one
+    /// slot that each test set and cleared, the others took it away.)
+    #[test]
+    fn a_tests_hook_is_called_whatever_other_tests_add_and_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const SECTIONS: usize = 20_000;
+        let mine = ObjectId {
+            dev: u64::MAX - 7,
+            ino: 4242,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let hook = inside::add(Arc::new(move |of| {
+            if of == mine {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let others: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut churned = 0usize;
+                    while !stop.load(Ordering::SeqCst) {
+                        drop(inside::add(Arc::new(|_| {})));
+                        drop(leaving::add(Arc::new(|_| {})));
+                        churned += 1;
+                    }
+                    churned
+                })
+            })
+            .collect();
+        for _ in 0..SECTIONS {
+            inside::now(mine);
+        }
+        stop.store(true, Ordering::SeqCst);
+        let churned: usize = others.into_iter().map(|other| other.join().unwrap()).sum();
+        assert!(churned > 0, "the other hooks were added and dropped");
+        assert_eq!(calls.load(Ordering::SeqCst), SECTIONS);
+        drop(hook);
+        inside::now(mine);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            SECTIONS,
+            "called once dropped"
+        );
     }
 }
