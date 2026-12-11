@@ -384,7 +384,7 @@ async fn every_change_is_synced_before_it_is_answered() {
                 let changes = Changes::Nothing;
                 holds_as(s, "COMMIT, checked", changes, &[("file", Fsync)], committed).await;
             }
-            Op::Setattr => {
+            Op::Setattr | Op::SetattrChecked => {
                 for (name, ftype, want) in [
                     ("file", FileType::RegularFile, ("file", Fsync)),
                     ("sub", FileType::Directory, ("sub", Fsync)),
@@ -394,12 +394,18 @@ async fn every_change_is_synced_before_it_is_answered() {
                     let object = &s.handle(name).await;
                     let attrs = every_attribute(ftype);
                     let what = format!("SETATTR of {name}");
-                    holds(s, &what, &[want], fs.setattr(object, &attrs)).await;
+                    holds(
+                        s,
+                        &what,
+                        &[want],
+                        crate::fsal::faulty::setattr_as(op, fs, object, &attrs),
+                    )
+                    .await;
                     // A SETATTR of nothing changes nothing, and syncs the
                     // object: what CREATE answers a file it found from.
                     let what = format!("SETATTR of nothing on {name}");
                     let nothing = SetAttributes::default();
-                    let unchanged = fs.setattr(object, &nothing);
+                    let unchanged = crate::fsal::faulty::setattr_as(op, fs, object, &nothing);
                     holds_as(s, &what, Changes::Nothing, &[want], unchanged).await;
                 }
             }
@@ -671,18 +677,22 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
                 let committed = fs.commit_checked(file, any_file(), 0, 0).await;
                 eio(committed.unwrap().done.unwrap_err());
             }
-            Op::Setattr => {
+            Op::Setattr | Op::SetattrChecked => {
                 let _failing = failing("file");
                 let attrs = SetAttributes {
                     mode: Some(0o604),
                     ..Default::default()
                 };
-                eio(fs.setattr(file, &attrs).await.unwrap_err());
+                eio(crate::fsal::faulty::setattr_as(op, fs, file, &attrs)
+                    .await
+                    .unwrap_err());
                 assert_eq!(mode("file"), 0o604);
                 let _failing = failing("");
                 let link = &s.handle("link").await;
                 let attrs = every_attribute(FileType::SymbolicLink);
-                eio(fs.setattr(link, &attrs).await.unwrap_err());
+                eio(crate::fsal::faulty::setattr_as(op, fs, link, &attrs)
+                    .await
+                    .unwrap_err());
             }
             Op::Create => {
                 let _failing = failing("");

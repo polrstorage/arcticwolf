@@ -4,7 +4,9 @@
 
 use tracing::debug;
 
-use crate::fsal::{FileAttributes, NfsBackend, Requires};
+use crate::fsal::{
+    Changed, Durable, FileAttributes, FileTime, NfsBackend, Requires, Stopped, Want,
+};
 use crate::protocol::v3::nfs::{NfsMessage, SETATTR3args, nfsstat3, sattrguard3};
 use crate::protocol::v3::reply::{SetattrReply, WccData};
 use crate::rpc::auth::Credentials;
@@ -15,10 +17,14 @@ use super::access_check::ReadOnly;
 ///
 /// Sets every attribute the request's `sattr3` sets (RFC 1813 3.3.2), or
 /// none of them when the caller may not set one, the object is not as the
-/// guard says, or the server cannot store a value: the whole request goes
-/// to the backend in one call ([`crate::fsal::Filesystem::setattr`]),
-/// which says in what order it applies the parts and what is left when
-/// one fails.
+/// guard says, or the server cannot store a value, in one call of the
+/// backend ([`crate::fsal::Filesystem::setattr_checked`]): the object held
+/// by its handle and judged (the kind, the export, then who may set what
+/// and the guard, in nfsd's order: `crate::fsal::access::may_set`), then,
+/// in the object's section, judged again on what the section read, the
+/// change made, and the object read before and after it there. The
+/// backend says in what order it applies the parts and what is left when
+/// one fails, and syncs the object before it answers.
 ///
 /// Every check is asked before anything changes. nfsd does not: it asks
 /// write permission and the kind first (`fh_verify`), truncates, and only
@@ -29,111 +35,139 @@ use super::access_check::ReadOnly;
 /// ("SETATTR is not guaranteed atomic. A failed SETATTR may partially
 /// change a file's attributes"): it allows a partial change and asks for
 /// none; refusing first leaves the file as the client last saw it.
-///
-/// The reply's `wcc_data` has the object before (as the permission check
-/// saw it) and after, on success and on a failure once anything could
-/// have changed, as nfsd sends it: "Some client implementations depend on
-/// receiving wcc_data, however, to sort out partial updates" (fs/nfsd/vfs.c,
-/// `nfsd_setattr`).
-///
-/// Nothing is synced before the reply: the change may not be on stable
-/// storage yet when the client is told it is made.
 pub async fn handle_setattr(
     args: &SETATTR3args,
     filesystem: &dyn NfsBackend,
     cred: &Credentials,
 ) -> SetattrReply {
-    let wanted = NfsMessage::sattr3_to_fsal(&args.new_attributes);
-    let reply = |status, before: Option<&FileAttributes>, after: Option<FileAttributes>| {
-        let obj_wcc = WccData {
-            before: before.map(NfsMessage::fsal_to_wcc_attr),
-            after: after.map(|after| NfsMessage::fsal_to_fattr3(&after)),
-        };
-        SetattrReply { status, obj_wcc }
-    };
-
     // A value the server cannot store refuses the request before the
     // handle is looked at (`NfsMessage::sattr3_to_fsal`).
-    let wanted = match wanted {
+    let wanted = match NfsMessage::sattr3_to_fsal(&args.new_attributes) {
         Ok(wanted) => wanted,
         Err(status) => {
             debug!("SETATTR refused a value: {:?}", status);
-            return reply(status, None, None);
+            return SetattrReply {
+                status,
+                obj_wcc: WccData::none(),
+            };
         }
     };
 
     // A size is set on a regular file and on nothing else; without one
     // SETATTR takes any object. That is what nfsd asks for too
-    // (`nfsd_setattr` in vfs.c), ahead of any permission.
+    // (`nfsd_setattr` in vfs.c), ahead of any permission; then a
+    // read-only export refuses the request, whatever it would set. The
+    // rest is the backend's to judge (`Want::Nothing` here).
     let kind = if wanted.size.is_some() {
         Requires::RegularFile
     } else {
         Requires::Any
     };
-
-    // Attributes before the change: the guard and the permission checks
-    // below need them, so an object we cannot stat is not touched at all.
-    // Once its kind is settled a read-only export refuses the request,
-    // whatever it would set.
-    //
-    // What each refusal carries is what nfsd's does
-    // (`svcxdr_encode_wcc_data`, fs/nfsd/nfs3xdr.c): a refusal of
-    // `fh_verify` (the kind, ISDIR or INVAL; a read-only export, ROFS;
-    // write permission, ACCES) the attributes after alone, when the handle
-    // reaches the object (a stale or malformed one, none); a refusal once
-    // nfsd holds the attributes before (the guard, NOT_SYNC; a size too
-    // large, FBIG; ownership, PERM) both. Nothing has changed by then, so
-    // both are the object as it is.
-    let before =
-        match super::access_check::attributes(filesystem, &args.object.0, kind, ReadOnly::Refuses)
-            .await
-        {
-            Ok(attrs) => attrs,
-            Err(status) => {
-                debug!("SETATTR denied: {:?}", status);
-                let after = filesystem.getattr(&args.object.0).await.ok();
-                return reply(status, None, after);
-            }
-        };
-
-    // On a symbolic link the mode is dropped, before anyone is asked for
-    // the right to set it (`SetAttributes::for_object`).
-    let wanted = wanted.for_object(before.ftype);
+    let handle = &args.object.0;
+    let gate = super::access_check::gate(
+        filesystem,
+        handle,
+        cred,
+        kind,
+        ReadOnly::Refuses,
+        Want::Nothing,
+    );
     let guard = match &args.guard {
-        sattrguard3::CHECK(ctime) => Some(ctime),
+        sattrguard3::CHECK(ctime) => Some(FileTime {
+            seconds: i64::from(ctime.seconds),
+            nseconds: ctime.nseconds,
+        }),
         sattrguard3::DONT_CHECK => None,
     };
+    let answer = filesystem
+        .setattr_checked(handle, gate, wanted, guard)
+        .await;
+    changed(answer)
+}
 
-    // Who may set what, and the guard, in nfsd's order; and the mode as
-    // the caller may set it (`perm::check_setattr`). Its refusals carry
-    // the attributes as said above.
-    let who = super::access_check::identity_for(filesystem, &args.object.0, cred);
-    let wanted = match super::perm::check_setattr(&before, &who, &wanted, guard) {
-        Ok(wanted) => wanted,
-        Err(status) => {
-            debug!("SETATTR denied: {:?}", status);
-            return match status {
-                nfsstat3::NFS3ERR_NOT_SYNC | nfsstat3::NFS3ERR_FBIG | nfsstat3::NFS3ERR_PERM => {
-                    reply(status, Some(&before), Some(before.clone()))
-                }
-                _ => reply(status, None, Some(before.clone())),
-            };
-        }
+/// The reply to what SETATTR's checked call came to:
+///
+/// - the object not to be had: its status, and no attributes;
+/// - refused, before the backend's section or in it: the status of the
+///   refusal, with the attributes the refusal judged. A refusal that nfsd
+///   makes in `fh_verify`, before it has the attributes before (the kind,
+///   NFS3ERR_ISDIR or NFS3ERR_INVAL; a read-only export, NFS3ERR_ROFS;
+///   write permission, NFS3ERR_ACCES), carries them as the attributes
+///   after alone; one nfsd makes under the inode's lock, once it has them
+///   (the guard, NFS3ERR_NOT_SYNC; a size too large, NFS3ERR_FBIG;
+///   ownership, NFS3ERR_PERM: `nfsd_setattr`, fs/nfsd/vfs.c v6.12, lines
+///   554 to 602, v7.0 568 to 636), as both sides, both from the one read
+///   judged. Nothing was changed, and one read has nothing between its
+///   two sides, so a client keeps nothing more for them than it had
+///   (`svcxdr_encode_wcc_data`, fs/nfsd/nfs3xdr.c; v6.8 sends no
+///   attributes before for any SETATTR);
+/// - anything once the change was attempted: both sides from the
+///   backend's section ([`crate::fsal::Around`]), as nfsd v6.12 and v7.0
+///   send them, with the status of what it came to
+///   ([`super::error::setattr_error_status`]): a success, a change that
+///   failed part of the way (what was set stays set, and the attributes
+///   after say so), one that failed whole, a sync that failed. Some of
+///   these nfsd refuses before its lock, with no attributes before, where
+///   here the system call refuses them in the section, with both sides
+///   (nfsd v6.8 cited; v6.12 and v7.0 have the same `nfsd_permission`
+///   checks at lines 2529 to 2534 and 2856 to 2861):
+///   - a filesystem mounted read-only: nfsd's `nfsd_permission`, in
+///     `fh_verify`, NFS3ERR_ROFS (`__mnt_is_readonly`, fs/nfsd/vfs.c line
+///     2485); here the call's EROFS, NFS3ERR_ROFS;
+///   - an immutable file: `nfsd_permission` again, NFS3ERR_PERM for any
+///     SETATTR (`IS_IMMUTABLE`, line 2487); here the call's EPERM
+///     (`may_setattr`, fs/attr.c line 332, or the reopen for writing to
+///     set a size), NFS3ERR_PERM;
+///   - an append-only file cut shorter: `nfsd_permission` with
+///     `NFSD_MAY_TRUNC`, from `nfsd_get_write_access`, NFS3ERR_PERM
+///     (`IS_APPEND`, line 2490); here the reopen for writing, EPERM
+///     (`may_open`, fs/namei.c line 3280), NFS3ERR_PERM;
+///   - a file being run, given a size: `nfsd_get_write_access`'s
+///     `get_write_access` (line 430), ETXTBSY, NFS3ERR_IO; here the
+///     reopen for writing, the same.
+///
+///   A change of the mode, the owner or the times of an append-only file
+///   nfsd refuses under its lock too (`notify_change`, EPERM), with both
+///   sides. Nothing was changed in any of these, so the two sides are
+///   equal.
+fn changed(answer: Result<Changed<Durable<()>>, Stopped>) -> SetattrReply {
+    let seen_as = |seen: Option<&FileAttributes>, both: bool| WccData {
+        before: seen.filter(|_| both).map(NfsMessage::fsal_to_wcc_attr),
+        after: seen.map(NfsMessage::fsal_to_fattr3),
     };
-
-    let done = filesystem.setattr(&args.object.0, &wanted).await;
-    let after = filesystem.getattr(&args.object.0).await.ok();
-    match done {
-        Ok(changed) => {
-            debug!("SETATTR success");
-            reply(super::durable_ok(&changed), Some(&before), after)
+    match answer {
+        Err(Stopped::Refused { refused, seen }) => {
+            let status = super::error::refused_status(refused);
+            debug!("SETATTR denied: {:?}", status);
+            let both = matches!(
+                status,
+                nfsstat3::NFS3ERR_NOT_SYNC | nfsstat3::NFS3ERR_FBIG | nfsstat3::NFS3ERR_PERM
+            );
+            SetattrReply {
+                status,
+                obj_wcc: seen_as(seen.as_ref(), both),
+            }
         }
-        Err(e) => {
-            // What was set before the failure stays set: the attributes
-            // after say what the object has now.
-            debug!("SETATTR failed: {:#}", e);
-            let status = super::error::setattr_error_status(&e);
-            reply(status, Some(&before), after)
+        Err(stopped @ Stopped::Failed(_)) => {
+            let status = super::access_check::stopped_status(&stopped);
+            debug!("SETATTR stopped: {:?}", status);
+            SetattrReply {
+                status,
+                obj_wcc: WccData::none(),
+            }
+        }
+        Ok(Changed { around, done }) => {
+            let status = match done {
+                Ok(done) => super::durable_ok(&done),
+                Err(e) => {
+                    debug!("SETATTR failed: {:#}", e);
+                    super::error::setattr_error_status(&e)
+                }
+            };
+            SetattrReply {
+                status,
+                obj_wcc: NfsMessage::wcc_of(&around),
+            }
         }
     }
 }
@@ -955,6 +989,8 @@ mod tests {
 
     /// When the backend fails, the status is its error's, and the reply
     /// says what the object is now: what was set before the failure is.
+    /// The change failing is answered by the trait's default body, which
+    /// vouches for nothing before.
     #[tokio::test]
     async fn a_failed_change_says_what_the_object_is_now() {
         use crate::fsal::faulty::{FaultyBackend, Op};
@@ -971,7 +1007,7 @@ mod tests {
             .unwrap();
         assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_NOSPC as i32);
         let (before, after) = wcc_of(&reply);
-        assert_eq!(before.map(|(size, _, _)| size), Some(4));
+        assert_eq!(before, None);
         assert_eq!(after.map(|after| after.mode), Some(0o644));
     }
 
@@ -979,7 +1015,9 @@ mod tests {
     /// answers it (fs/nfsd/vfs.c v6.8, from line 60), for the errnos the
     /// four system calls of a change (`ftruncate`, `chmod`, `fchownat`,
     /// `utimensat`) can give, through the handler, the backend's change
-    /// told to fail with each; and the reply says what the object is then.
+    /// told to fail with each (the checked call then answered by the
+    /// trait's default body, which vouches for nothing before); and the
+    /// reply says what the object is then.
     /// EOPNOTSUPP and ENOSYS are NFS3ERR_NOTSUPP (they were NFS3ERR_IO).
     #[tokio::test]
     async fn what_a_change_fails_with_is_answered_as_nfsd_answers_it() {
@@ -1032,8 +1070,53 @@ mod tests {
                 .unwrap();
             assert_eq!(status_of(&reply), wanted as i32, "errno {errno}");
             let (before, after) = wcc_of(&reply);
-            assert_eq!(before.map(|(size, _, _)| size), Some(4), "errno {errno}");
+            assert_eq!(before, None, "errno {errno}");
             assert_eq!(after.map(|after| after.mode), Some(0o644), "errno {errno}");
+        }
+    }
+
+    /// A handle that reaches nothing by the time the change is made, the
+    /// object's attributes judged before (the trait's default body: two
+    /// trips), is answered by why (`error::handle_status`), as GETATTR of
+    /// it would be: the object removed, NFS3ERR_STALE; a handle the
+    /// backend says is not its own, NFS3ERR_STALE; one it says is
+    /// malformed, NFS3ERR_BADHANDLE. A removed object's error carries
+    /// ESTALE, whose kind says STALE by itself; the other two carry no OS
+    /// error, and only `handle_status` tells them.
+    #[tokio::test]
+    async fn a_handle_gone_after_the_judgment_is_answered_by_why() {
+        use crate::fsal::Unusable;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        let mode = sattr3 {
+            mode: set_mode3::SET_MODE(0o600),
+            ..Default::default()
+        };
+
+        let (temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+        let backend = FaultyBackend::new(*fs);
+        backend.answer_by_parts(Op::SetattrChecked);
+        let path = temp_dir.path().join("file");
+        backend.after_next(Op::Getattr, move || fs::remove_file(&path).unwrap());
+        let reply = handle_setattr(1, &args(&file, mode, None), &backend, &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(status_of(&reply), nfsstat3::NFS3ERR_STALE as i32);
+        assert_eq!(wcc_of(&reply), (None, None));
+
+        for (why, wanted) in [
+            (Unusable::NotOurs, nfsstat3::NFS3ERR_STALE),
+            (Unusable::Malformed, nfsstat3::NFS3ERR_BADHANDLE),
+        ] {
+            let (_temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+            let backend = FaultyBackend::new(*fs);
+            backend.refuse(Op::Setattr, why);
+            let reply = handle_setattr(1, &args(&file, mode, None), &backend, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), wanted as i32, "{why:?}");
+            let (before, after) = wcc_of(&reply);
+            assert_eq!(before, None, "{why:?}");
+            assert_eq!(after.map(|after| after.mode), Some(0o644), "{why:?}");
         }
     }
 
@@ -1325,6 +1408,19 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(crate::fsal::applied(&error), Some(set));
+            // The checked call says the same, with both sides from its
+            // section.
+            let gate = crate::fsal::Gate {
+                kind: Requires::RegularFile,
+                read_only: false,
+                who: crate::fsal::Identity::new(0, 0, []),
+                want: Want::Nothing,
+            };
+            let changed = fs.setattr_checked(&file, gate, wanted, None).await.unwrap();
+            assert_eq!(crate::fsal::applied(&changed.done.unwrap_err()), Some(set));
+            assert_eq!(changed.around.before.map(|before| before.size), Some(3));
+            let after = changed.around.after.expect("the attributes after");
+            assert_eq!((after.size, after.mode, after.uid), (3, 0o600, 0));
         });
     }
     }

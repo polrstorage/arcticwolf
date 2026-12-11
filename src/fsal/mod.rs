@@ -412,7 +412,7 @@ pub enum SetTime {
 impl SetTime {
     /// Whether this sets a time the client chose. Only the owner, or the
     /// superuser, may do that; setting the server's time also takes write
-    /// permission (`crate::nfs::perm::check_setattr` has the rules).
+    /// permission ([`access::may_set`] has the rules).
     pub fn is_client_time(self) -> bool {
         matches!(self, SetTime::ClientTime(_))
     }
@@ -908,8 +908,11 @@ pub trait Filesystem: Send + Sync {
     /// Set every attribute `attrs` sets on the object `handle` names, and
     /// leave the rest as they are.
     ///
-    /// Nothing is checked for the caller here: who may set what is the
-    /// front end's to decide before it asks. A size is set on a regular
+    /// Nothing is checked for the caller here: a front end serving a
+    /// client calls [`setattr_checked`](Self::setattr_checked), which
+    /// judges who may set what on the object it sets it on; this is for
+    /// what has no caller to judge (a creating call by parts, the
+    /// backend's own tests). A size is set on a regular
     /// file only and a mode on anything but a symbolic link; an object of
     /// another kind is refused before anything is set, with the kind of
     /// OS error [`Requires::check`] gives. A size change marks the mtime
@@ -1298,6 +1301,31 @@ pub trait Filesystem: Send + Sync {
         to: RenameEnd<'_>,
     ) -> Result<Renamed<Durable<()>>, StoppedAt> {
         by_parts::rename(self, from, to).await
+    }
+
+    /// [`setattr`](Self::setattr) of `wanted` on the object `handle`
+    /// names, once `gate` lets it through (the kind: a regular file when a
+    /// size is set; the export; `Want::Nothing`) and the rules of a change
+    /// of attributes do ([`access::may_set`]: write permission, the guard,
+    /// a size a file can have, ownership, in nfsd's order), on the object
+    /// as it is held: what is set is what they give (the set-gid bit as
+    /// the object's group allows). `guard` is the ctime the caller expects
+    /// the object to have (NFSv3's `sattrguard3`), or `None`. On a symbolic
+    /// link the mode is dropped before anything is judged
+    /// ([`SetAttributes::for_object`]). With the object's attributes
+    /// around the change ([`Changed`], [`Around`]), on a change that failed
+    /// too, part of the way ([`applied`]) or whole.
+    ///
+    /// A refusal, by the gate or by a rule, is [`Stopped::Refused`] with the
+    /// attributes judged, and nothing was set.
+    async fn setattr_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        wanted: SetAttributes,
+        guard: Option<FileTime>,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        by_parts::setattr(self, handle, gate, wanted, guard).await
     }
 
     /// [`link`](Self::link) of the object `file` names to `name` in the

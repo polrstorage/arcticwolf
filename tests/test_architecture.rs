@@ -1015,6 +1015,7 @@ const CHANGING: &[&str] = &[
     "mknod_checked",
     "rename_checked",
     "link_checked",
+    "setattr_checked",
 ];
 
 /// What the operation of a backend method answers, as the rules below
@@ -1326,6 +1327,11 @@ fn the_checked_procedures_call_only_the_checked_operation() {
             "src/nfs/link.rs",
             ".link_checked(",
             &[".link(", ".getattr(", ".lookup("],
+        ),
+        (
+            "src/nfs/setattr.rs",
+            ".setattr_checked(",
+            &[".setattr(", ".getattr(", "check_setattr("],
         ),
     ];
     let gates = ["require(", "require_io(", "attributes(", "require_read("];

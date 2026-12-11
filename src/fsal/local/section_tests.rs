@@ -417,6 +417,15 @@ fn no_stripe_is_held_at_any_sync(_alone) {
         let size = SetAttributes { size: Some(3), ..Default::default() };
         fs.setattr(&file, &size).await.unwrap();
         at = each("SETATTR of the size", at);
+        // The checked SETATTR: of a file, and of a FIFO, synced with its
+        // filesystem.
+        let anything = || Gate { kind: Requires::Any, ..making() };
+        let set = fs.setattr_checked(&file, anything(), mode, None).await;
+        set.unwrap().done.unwrap();
+        at = each("SETATTR of a file, checked", at);
+        let set = fs.setattr_checked(&pipe, anything(), mode, None).await;
+        set.unwrap().done.unwrap();
+        at = each("SETATTR of a FIFO, checked, synced with its filesystem", at);
         fs.link(&file, &sub, &new("second")).await.unwrap();
         at = each("LINK of a file", at);
         fs.link(&pipe, &sub, &new("second-fifo")).await.unwrap();

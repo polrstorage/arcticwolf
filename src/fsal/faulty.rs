@@ -55,6 +55,7 @@ pub enum Op {
     MknodChecked,
     RenameChecked,
     LinkChecked,
+    SetattrChecked,
 }
 
 /// The removal `op` names (REMOVE or RMDIR, unchecked or checked) of
@@ -149,6 +150,33 @@ pub async fn link_as<F: Filesystem + ?Sized>(
         .map_err(anyhow::Error::from)
         .and_then(|linked| linked.done)?;
     Ok(done.map(|()| file.clone()))
+}
+
+/// SETATTR of `attrs` on what `handle` names, by `fs`, through the
+/// unchecked call (`op` is [`Op::Setattr`]) or the checked one (any
+/// other), answered as the unchecked call answers: for a test that holds
+/// the checked call to what it holds the unchecked one. The checked call
+/// is given the gate of this process ([`daemons`]: a regular file when a
+/// size is set, anything otherwise) and no guard. It drops a mode on a
+/// symbolic link where the unchecked call refuses it.
+pub async fn setattr_as<F: Filesystem + ?Sized>(
+    op: Op,
+    fs: &F,
+    handle: &FileHandle,
+    attrs: &SetAttributes,
+) -> Result<Durable<()>> {
+    if op == Op::Setattr {
+        return fs.setattr(handle, attrs).await;
+    }
+    let kind = if attrs.size.is_some() {
+        super::Requires::RegularFile
+    } else {
+        super::Requires::Any
+    };
+    let changed = fs
+        .setattr_checked(handle, daemons(kind), *attrs, None)
+        .await;
+    super::unchecked(changed.map(|changed| changed.done))
 }
 
 /// What a making makes, for [`make_as`]: a regular file of a mode (CREATE
@@ -275,7 +303,8 @@ pub fn operation_after(op: Option<Op>) -> Option<Op> {
         Some(Op::SymlinkChecked) => Some(Op::MknodChecked),
         Some(Op::MknodChecked) => Some(Op::RenameChecked),
         Some(Op::RenameChecked) => Some(Op::LinkChecked),
-        Some(Op::LinkChecked) => None,
+        Some(Op::LinkChecked) => Some(Op::SetattrChecked),
+        Some(Op::SetattrChecked) => None,
     }
 }
 
@@ -930,6 +959,24 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         }
         let answer = self.inner.rename_checked(from, to).await;
         self.done(Op::Rename);
+        answer
+    }
+
+    async fn setattr_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        wanted: SetAttributes,
+        guard: Option<super::FileTime>,
+    ) -> std::result::Result<Changed<Durable<()>>, Stopped> {
+        if self.enter_checked(Op::SetattrChecked, Op::Setattr).await? {
+            return super::by_parts::setattr(self, handle, gate, wanted, guard).await;
+        }
+        let answer = self
+            .inner
+            .setattr_checked(handle, gate, wanted, guard)
+            .await;
+        self.done(Op::Setattr);
         answer
     }
 

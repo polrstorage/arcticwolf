@@ -189,6 +189,11 @@ enum Step {
     LinkSymlink,
     LinkFifo,
     SetattrFile,
+    /// SETATTR as its checked call makes it
+    /// (`Filesystem::setattr_checked`), on objects of their own: a file,
+    /// synced by itself, and a FIFO, synced with its filesystem.
+    SetattrFileChecked,
+    SetattrFifoChecked,
     SetattrDirectory,
     SetattrSymlink,
     SetattrFifo,
@@ -232,6 +237,7 @@ fn steps_of(op: Op) -> &'static [Step] {
         Op::MknodChecked => &[Step::MknodChecked],
         Op::RenameChecked => &[Step::RenameChecked, Step::RenameWithinChecked],
         Op::LinkChecked => &[Step::LinkChecked],
+        Op::SetattrChecked => &[Step::SetattrFileChecked, Step::SetattrFifoChecked],
         Op::Rename => &[Step::Rename, Step::RenameWithin],
         Op::Link => &[Step::LinkFile, Step::LinkSymlink, Step::LinkFifo],
         Op::Setattr => &[
@@ -253,6 +259,7 @@ fn set_up(export: &Path) {
     }
     for file in [
         "f",
+        "f-checked",
         "w",
         "c",
         "w-checked",
@@ -274,6 +281,7 @@ fn set_up(export: &Path) {
     std::os::unix::fs::symlink("elsewhere", export.join("linked-sl")).unwrap();
     for (name, kind, dev) in [
         ("pipe", rustix::fs::FileType::Fifo, 0),
+        ("pipe-checked", rustix::fs::FileType::Fifo, 0),
         ("linked-pipe", rustix::fs::FileType::Fifo, 0),
         (
             "chr",
@@ -344,6 +352,8 @@ impl Step {
             Step::LinkSymlink => (&["to", "linked-sl", "to/linked-sl-2"], &[]),
             Step::LinkFifo => (&["to", "linked-pipe", "to/linked-pipe-2"], &[]),
             Step::SetattrFile => (&["f"], &[]),
+            Step::SetattrFileChecked => (&["f-checked"], &[]),
+            Step::SetattrFifoChecked => (&["pipe-checked"], &[]),
             Step::SetattrDirectory => (&["sd"], &[]),
             Step::SetattrSymlink => (&["sl"], &[]),
             Step::SetattrFifo => (&["pipe"], &[]),
@@ -534,6 +544,17 @@ impl Step {
                     _ => ("linked-pipe", "linked-pipe-2"),
                 };
                 fs.link(&handle(fs, object).await, to, &entry(name)).await?;
+            }
+            Step::SetattrFileChecked | Step::SetattrFifoChecked => {
+                let op = crate::fsal::faulty::Op::SetattrChecked;
+                let (name, attrs) = match self {
+                    Step::SetattrFileChecked => {
+                        ("f-checked", every(Some(0o604), Some(3), 8_000_000))
+                    }
+                    _ => ("pipe-checked", every(Some(0o640), None, 9_000_000)),
+                };
+                let object = handle(fs, name).await;
+                crate::fsal::faulty::setattr_as(op, fs, &object, &attrs).await?;
             }
             Step::SetattrNothingDirectory | Step::SetattrNothingRoot => {
                 let name = if self == Step::SetattrNothingRoot {
