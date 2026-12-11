@@ -148,7 +148,11 @@ pub async fn dispatch_procedure(
     let reply = match procedure {
         Procedure::Null => null::handle_null(xid).await,
         Procedure::Getattr => getattr::handle_getattr(xid, args_data, backend, cred).await,
-        Procedure::Setattr => setattr::handle_setattr(xid, args_data, backend, cred).await,
+        Procedure::Setattr => {
+            let args = NfsMessage::deserialize_setattr3args(args_data)?;
+            let reply = setattr::handle_setattr(&args, backend, cred).await;
+            to_rpc_reply(xid, &reply)
+        }
         Procedure::Lookup => lookup::handle_lookup(xid, args_data, backend, cred).await,
         Procedure::Access => access::handle_access(xid, args_data, backend, cred).await,
         Procedure::Readlink => readlink::handle_readlink(xid, args_data, backend, cred).await,
