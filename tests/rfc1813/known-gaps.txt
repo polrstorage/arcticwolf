@@ -6,9 +6,6 @@
 # from this list, and when a listed cell gets its test: delete the line in
 # the change that adds the test.
 
-SETATTR IO
-SETATTR DQUOT
-
 LOOKUP IO
 LOOKUP NOENT
 LOOKUP NOTDIR

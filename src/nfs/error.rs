@@ -70,7 +70,7 @@ pub(crate) fn backend_error_status(e: &anyhow::Error) -> nfsstat3 {
 ///   told by its number ([`crate::fsal::not_permitted`]);
 /// - `EOPNOTSUPP`: NFS3ERR_NOTSUPP, which MKNOD answers for a filesystem
 ///   that does not make such a node. Here and not in [`status_for_kind`],
-///   which REMOVE, RMDIR, LINK, SYMLINK and SETATTR also answer by, and
+///   which REMOVE, RMDIR and SYMLINK also answer by, and
 ///   answer NFS3ERR_IO for it;
 /// - any other: the status of its kind ([`status_for_kind`]).
 pub(crate) fn os_error_status(e: &anyhow::Error) -> Option<nfsstat3> {
@@ -115,19 +115,40 @@ pub(crate) fn io_error_status(e: &anyhow::Error) -> nfsstat3 {
     }
 }
 
-/// The status for a change of attributes the backend could not make
-/// (`Filesystem::setattr`): [`backend_error_status`], but `EPERM`, which
-/// Rust gives the same kind as `EACCES`, is `NFS3ERR_PERM`
-/// ([`crate::fsal::not_permitted`]), as nfsd's `nfserrno` has it
-/// (fs/nfsd/vfs.c). A daemon without `CAP_CHOWN` fails a chown that way.
+/// The status of a change of attributes the backend could not make
+/// (SETATTR's), by the type of the error and the OS error in it, never by
+/// its words, in the order RENAME and LINK ask them:
+///
+/// - a change made and not synced: the status of its sync's error
+///   ([`not_synced_status`]);
+/// - a handle that reaches no object: [`handle_status`];
+/// - any other: the status of the OS error, as nfsd answers `nfserrno` of
+///   what `notify_change` gave it (`nfsd_setattr`, and `nfserrno` in
+///   fs/nfsd/vfs.c v6.8, from line 60): of the four system calls the
+///   change is made with (`ftruncate(2)`, `chmod(2)`, `fchownat(2)`,
+///   `utimensat(2)`), EPERM NFS3ERR_PERM (a daemon without `CAP_CHOWN`, an
+///   immutable or append-only file), EACCES NFS3ERR_ACCES, EROFS
+///   NFS3ERR_ROFS, ENOSPC NFS3ERR_NOSPC, EDQUOT NFS3ERR_DQUOT (a chown that
+///   moves the blocks to an owner over quota), EFBIG NFS3ERR_FBIG, EINVAL
+///   NFS3ERR_INVAL, EOPNOTSUPP NFS3ERR_NOTSUPP, ENOMEM NFS3ERR_JUKEBOX,
+///   ETXTBSY (a file being run, reopened for writing to set its size), EIO
+///   and what has no status of its own NFS3ERR_IO ([`os_error_status`]).
+///   Three are not nfsd's, as for every procedure that answers by that
+///   mapping: ENOSYS, which Rust gives the kind of EOPNOTSUPP, is
+///   NFS3ERR_NOTSUPP where nfsd, which has no row for it, answers
+///   NFS3ERR_IO; EAGAIN is NFS3ERR_IO where nfsd answers NFS3ERR_JUKEBOX;
+///   ENOKEY is NFS3ERR_IO where nfsd answers NFS3ERR_PERM;
+/// - a failure with no OS error in it: NFS3ERR_IO.
 pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
-    if let Some(status) = not_synced_status(e) {
-        status
-    } else if crate::fsal::not_permitted(e) {
-        nfsstat3::NFS3ERR_PERM
-    } else {
-        backend_error_status(e)
-    }
+    // A sync's error first, by its kind, as every procedure answers a
+    // change made and not synced: it is the first OS error in the chain,
+    // so the mapping below finds the same one, and answers otherwise only
+    // a sync's EPERM (NFS3ERR_PERM, not NFS3ERR_ACCES) and its EOPNOTSUPP
+    // or ENOSYS (NFS3ERR_NOTSUPP, not NFS3ERR_IO).
+    not_synced_status(e)
+        .or_else(|| handle_status(e))
+        .or_else(|| os_error_status(e))
+        .unwrap_or(nfsstat3::NFS3ERR_IO)
 }
 
 /// The status of a creating procedure (CREATE, MKDIR, SYMLINK, MKNOD)

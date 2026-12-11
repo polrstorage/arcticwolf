@@ -968,6 +968,101 @@ mod tests {
         assert_eq!(after.map(|after| after.mode), Some(0o644));
     }
 
+    /// What the change fails with is answered as nfsd's `nfserrno`
+    /// answers it (fs/nfsd/vfs.c v6.8, from line 60), for the errnos the
+    /// four system calls of a change (`ftruncate`, `chmod`, `fchownat`,
+    /// `utimensat`) can give, through the handler, the backend's change
+    /// told to fail with each; and the reply says what the object is then.
+    /// EOPNOTSUPP and ENOSYS are NFS3ERR_NOTSUPP (they were NFS3ERR_IO).
+    #[tokio::test]
+    async fn what_a_change_fails_with_is_answered_as_nfsd_answers_it() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        let table = [
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
+            (libc::EROFS, nfsstat3::NFS3ERR_ROFS),
+            (libc::ENOSPC, nfsstat3::NFS3ERR_NOSPC),
+            (libc::EDQUOT, nfsstat3::NFS3ERR_DQUOT),
+            (libc::EFBIG, nfsstat3::NFS3ERR_FBIG),
+            (libc::EINVAL, nfsstat3::NFS3ERR_INVAL),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
+            (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::ETXTBSY, nfsstat3::NFS3ERR_IO),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EISDIR, nfsstat3::NFS3ERR_ISDIR),
+            (libc::ESTALE, nfsstat3::NFS3ERR_STALE),
+            // nfsd has no row for EINTR: its "non-standard errno", IO.
+            (libc::EINTR, nfsstat3::NFS3ERR_IO),
+            // Not nfsd's, and left as they are: the one mapping
+            // (`error::os_error_status`) answers every procedure that uses
+            // it so, and changing it is not this change's. nfsd answers
+            // ENOSYS NFS3ERR_IO, having no row for it; Rust gives it the
+            // kind of EOPNOTSUPP, so it is NFS3ERR_NOTSUPP here, as RENAME,
+            // LINK and MKNOD answer it: a filesystem without the call gives
+            // it. nfsd answers EAGAIN NFS3ERR_JUKEBOX; here only the
+            // `ftruncate` can give it (`notify_change` breaking a kernel
+            // nfsd's delegation without waiting, `try_break_deleg` with no
+            // inode to wait on, fs/open.c `do_truncate` v6.8), or a
+            // filesystem that answers it itself.
+            // nfsd answers ENOKEY NFS3ERR_PERM; here the reopen for writing
+            // and the `ftruncate` of an encrypted file whose key is not
+            // loaded give it (`fscrypt_file_open`,
+            // `__fscrypt_prepare_setattr`, fs/crypto/hooks.c v6.8).
+            (libc::ENOSYS, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_IO),
+            (libc::ENOKEY, nfsstat3::NFS3ERR_IO),
+        ];
+        for (errno, wanted) in table {
+            let (_temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+            let backend = FaultyBackend::new(*fs);
+            backend.fail_with(Op::Setattr, errno);
+            let mode = sattr3 {
+                mode: set_mode3::SET_MODE(0o600),
+                ..Default::default()
+            };
+            let reply = handle_setattr(1, &args(&file, mode, None), &backend, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), wanted as i32, "errno {errno}");
+            let (before, after) = wcc_of(&reply);
+            assert_eq!(before.map(|(size, _, _)| size), Some(4), "errno {errno}");
+            assert_eq!(after.map(|after| after.mode), Some(0o644), "errno {errno}");
+        }
+    }
+
+    /// A change made whose sync fails is answered by the sync's own error,
+    /// ENOSPC NFS3ERR_NOSPC as EIO NFS3ERR_IO, and the reply has the object
+    /// before and after, the change made in the attributes after.
+    #[tokio::test]
+    async fn a_change_whose_sync_fails_is_answered_by_the_syncs_error() {
+        use crate::fsal::durable::record;
+        for (errno, wanted) in [
+            (libc::ENOSPC, nfsstat3::NFS3ERR_NOSPC),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
+        ] {
+            let (temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;
+            let path = temp_dir.path().join("file");
+            let _failing = record::fail_syncs_with(record::at(&path), errno);
+            let mode = sattr3 {
+                mode: set_mode3::SET_MODE(0o600),
+                ..Default::default()
+            };
+            let reply = handle_setattr(
+                1,
+                &args(&file, mode, None),
+                fs.as_ref(),
+                &Credentials::root(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status_of(&reply), wanted as i32, "errno {errno}");
+            let (before, after) = wcc_of(&reply);
+            assert_eq!(before.map(|(size, _, _)| size), Some(4), "errno {errno}");
+            assert_eq!(after.map(|after| after.mode), Some(0o600), "errno {errno}");
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+        }
+    }
+
     /// What the server cannot store is refused before anything is set: an
     /// id of -1 and nanoseconds of a second or more with NFS3ERR_INVAL, a
     /// size `off_t` cannot hold with NFS3ERR_FBIG, as nfsd answers it.
