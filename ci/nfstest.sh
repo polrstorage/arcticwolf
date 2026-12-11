@@ -954,6 +954,92 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
     exit 1
   fi
 
+  # SETATTR answers the file's attributes before and after, and they are
+  # true for a client that alone changed it (main sends attributes before
+  # too, read in another trip, and passes; a server that answers none
+  # fails). Such a client keeps the file's access cache: finding attributes
+  # before that match what it holds, it takes the change attribute (NFSv3's
+  # ctime) of the reply as its own (`nfs_wcc_update_inode`, fs/nfs/inode.c
+  # v6.8), and `nfs_update_inode` finds no change of another's; without
+  # them it drops the access cache and the pages (NFS_INO_INVALID_ACCESS,
+  # NFS_INO_INVALID_DATA), and the next open asks ACCESS again. The pages
+  # go either way: `nfs_setattr` refreshes the inode a second time from the
+  # same reply, which, no longer newer than the inode, is recorded as one
+  # out of order (`nfs_refresh_inode_locked`, `nfs_ooo_record`: the gap
+  # from the change after back to the change before), and the next open of
+  # a file with such a gap drops its pages (`nfs_inode_attach_open_context`,
+  # `nfs_ooo_test`). A change of mode drops the access cache itself
+  # (`nfs_setattr_update_inode`). So, in one process under one sudo for the
+  # reason above: files read, their mtime set to now one by one
+  # (`touch -m`), and read again; then their mode changed one by one, and
+  # read again. `touch -m` asks `utimensat(2)` for the mtime UTIME_NOW,
+  # which the client sends as the server's time (`encode_sattr3`,
+  # fs/nfs/nfs3xdr.c); GNU's (Ubuntu 24.04's) leaves the atime alone
+  # (UTIME_OMIT), uutils' (Ubuntu 26.04's, 0.10.0) sends the atime the file
+  # has as a time of the client's. Held, on both kernels the CI runs: one
+  # SETATTR each, and no ACCESS when the files are read again after
+  # `touch -m`. The READs, and the rest after chmod, are shown.
+  log "Verify files whose times are set keep their access cache"
+  local changing=20 setattr_ops
+  sudo mkdir -p /mnt/nfs_ch
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache "${ip}:/data" /mnt/nfs_ch
+  sudo mkdir /mnt/nfs_ch/c
+  for at in $(seq "${changing}"); do
+    printf 'content %s\n' "${at}" | sudo tee "/mnt/nfs_ch/c/f${at}" >/dev/null
+  done
+  # GETATTR, SETATTR, ACCESS and READ, in the order mountstats lists them:
+  # the counts before and after each change, and after each second reading.
+  setattr_ops="$(sudo sh -c '
+    ops() {
+      awk -v at=/mnt/nfs_ch "\$1 == \"device\" { here = (\$5 == at) }
+        here && (\$1 == \"GETATTR:\" || \$1 == \"SETATTR:\" || \$1 == \"ACCESS:\" || \$1 == \"READ:\") { printf \"%s,\", \$2 }" \
+        /proc/self/mountstats
+    }
+    M=/mnt/nfs_ch/c
+    for at in $(seq "$1"); do cat "$M/f${at}" > /dev/null; done
+    for change in touch chmod; do
+      b=$(ops)
+      for at in $(seq "$1"); do
+        case "${change}" in
+          touch) touch -m "$M/f${at}" ;;
+          chmod) chmod 0600 "$M/f${at}" ;;
+        esac
+      done
+      a=$(ops)
+      echo "${change} ${b} ${a}"
+      for at in $(seq "$1"); do cat "$M/f${at}" > /dev/null; done
+      echo "read-after-${change} ${a} $(ops)"
+    done' sh "${changing}")"
+  sudo rm -rf /mnt/nfs_ch/c
+  sudo umount /mnt/nfs_ch
+  sudo rmdir /mnt/nfs_ch
+  local getattrs setattrs reads
+  failed=0
+  while read -r what before after; do
+    local g0 s0 a0 d0 g1 s1 a1 d1
+    IFS=, read -r g0 s0 a0 d0 _ <<<"${before}"
+    IFS=, read -r g1 s1 a1 d1 _ <<<"${after}"
+    getattrs=$((g1 - g0)) setattrs=$((s1 - s0)) access=$((a1 - a0)) reads=$((d1 - d0))
+    echo "${changing} files, ${what} one by one: ${getattrs} GETATTR, ${setattrs} SETATTR, ${access} ACCESS, ${reads} READ"
+    case "${what}" in
+      touch | chmod)
+        if [ "${setattrs}" -ne "${changing}" ]; then
+          echo "FAILURE: ${what}: not ${changing} SETATTR" >&2
+          failed=1
+        fi
+        ;;
+      read-after-touch)
+        if [ "${access}" -ne 0 ]; then
+          echo "FAILURE: read again after touch: ${access} ACCESS: the client did not keep the access cache of the files whose times it set" >&2
+          failed=1
+        fi
+        ;;
+    esac
+  done <<<"${setattr_ops}"
+  if [ "${failed}" -ne 0 ]; then
+    exit 1
+  fi
+
   log "Verify root squash on /scratch"
   sudo mkdir -p /mnt/nfs_scratch
   sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/scratch" /mnt/nfs_scratch
@@ -1416,6 +1502,8 @@ cmd_cleanup() {
   sudo rmdir /mnt/nfs_rm 2>/dev/null || true
   sudo umount /mnt/nfs_mk 2>/dev/null || true
   sudo rmdir /mnt/nfs_mk 2>/dev/null || true
+  sudo umount /mnt/nfs_ch 2>/dev/null || true
+  sudo rmdir /mnt/nfs_ch 2>/dev/null || true
   # Only this run's namespace goes, PVC included; anything deployed from
   # the manifest elsewhere on the cluster is not ours to touch.
   kc_cluster delete namespace "${NS}" --ignore-not-found --wait --timeout=120s || true
