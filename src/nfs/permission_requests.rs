@@ -1,5 +1,5 @@
-//! What READ, WRITE, COMMIT, LOOKUP, REMOVE, RMDIR, RENAME and LINK answer
-//! through the
+//! What READ, WRITE, COMMIT, LOOKUP, REMOVE, RMDIR, RENAME, LINK and
+//! SETATTR answer through the
 //! server's own entry (`crate::nfs::dispatch`), on objects whose modes
 //! give the owner, the group and the others different bits, and whose
 //! owner and group are different ids: on an export that takes changes and
@@ -21,7 +21,9 @@ mod tests {
     use crate::config::{BackendConfig, ExportConfig, Squash};
     use crate::fsal::name::checked_lookup;
     use crate::fsal::{ExportRegistry, FileHandle, Filesystem, MultiExportFilesystem};
-    use crate::protocol::v3::nfs::nfsstat3;
+    use crate::protocol::v3::nfs::{
+        nfsstat3, nfstime3, sattr3, set_atime, set_gid3, set_mode3, set_mtime, set_size3, set_uid3,
+    };
     use crate::rpc::auth::Credentials;
 
     /// The owner and the group of every object here: two different ids.
@@ -276,8 +278,91 @@ mod tests {
                 }
                 lines.push(format!("{export} dir {mode:04o} LINK: {cells}"));
             }
+            // SETATTR of each file by each kind of change: on the export
+            // that takes changes, every mode; on the read-only one, the
+            // first. The file is given back as it was after each request.
+            let at = if export == "rw" {
+                data.path()
+            } else {
+                ro.path()
+            };
+            let modes = if export == "rw" {
+                &FILES[..]
+            } else {
+                &FILES[..1]
+            };
+            for &mode in modes {
+                let name = format!("f{mode:04o}");
+                let file = handle(&name).await;
+                for (what, sattr) in setattr_changes() {
+                    let mut cells = String::new();
+                    for (_, cred) in &callers {
+                        let arguments = Wire::default().bytes(&file).put(sattr).put(0u32);
+                        cells.push(cell(status(&router, 2, &arguments, cred).await));
+                        std::fs::write(at.join(&name), b"content").unwrap();
+                        give(&at.join(&name), mode);
+                    }
+                    lines.push(format!("{export} file {mode:04o} {what}: {cells}"));
+                }
+            }
         }
         lines.join("\n")
+    }
+
+    /// The changes SETATTR is asked for, each alone: a mode; the owner and
+    /// the group the file has (a change of nothing, which still takes its
+    /// owner); a size; both times to the server's (`touch`); a time of the
+    /// client's.
+    fn setattr_changes() -> [(&'static str, sattr3); 6] {
+        let client = nfstime3 {
+            seconds: 5,
+            nseconds: 0,
+        };
+        [
+            (
+                "SETATTR mode",
+                sattr3 {
+                    mode: set_mode3::SET_MODE(0o600),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SETATTR owner",
+                sattr3 {
+                    uid: set_uid3::SET_UID(OWNER),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SETATTR group",
+                sattr3 {
+                    gid: set_gid3::SET_GID(GROUP),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SETATTR size",
+                sattr3 {
+                    size: set_size3::SET_SIZE(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SETATTR server times",
+                sattr3 {
+                    atime: set_atime::SET_TO_SERVER_TIME,
+                    mtime: set_mtime::SET_TO_SERVER_TIME,
+                    ..Default::default()
+                },
+            ),
+            (
+                "SETATTR client time",
+                sattr3 {
+                    mtime: set_mtime::SET_TO_CLIENT_TIME(client),
+                    ..Default::default()
+                },
+            ),
+        ]
     }
 
     /// The table, as the server answered when it was written: by the
@@ -290,9 +375,12 @@ mod tests {
     /// the same of both its directories and of the entry moved, and, of a
     /// directory moved to another parent, write permission on it (the
     /// owner's, 0755: its owner alone moves it); LINK write and search on
-    /// the directory of the new name. Written on `upstream/main` as it
-    /// was before RENAME and LINK were judged in the backend, and answered
-    /// the same after.
+    /// the directory of the new name. SETATTR asks the owner of a mode,
+    /// an owner, a group or a time of the client's (`P`, NFS3ERR_PERM),
+    /// and of a size or the server's times write permission with the
+    /// owner override. Written on `upstream/main` as it was before RENAME
+    /// and LINK, and then SETATTR, were judged in the backend, and
+    /// answered the same after.
     const WRITTEN: &str = r"
 rw file 0640 READ: ...A
 rw file 0640 WRITE: .AAA
@@ -358,6 +446,42 @@ rw dir 1770 RENAME: .PPA
 rw dir 1770 RENAME a directory out: .PPA
 rw dir 1770 RENAME own: ...A
 rw dir 1770 LINK: ...A
+rw file 0640 SETATTR mode: .PPP
+rw file 0640 SETATTR owner: .PPP
+rw file 0640 SETATTR group: .PPP
+rw file 0640 SETATTR size: .AAA
+rw file 0640 SETATTR server times: .AAA
+rw file 0640 SETATTR client time: .PPP
+rw file 0460 SETATTR mode: .PPP
+rw file 0460 SETATTR owner: .PPP
+rw file 0460 SETATTR group: .PPP
+rw file 0460 SETATTR size: ...A
+rw file 0460 SETATTR server times: ...A
+rw file 0460 SETATTR client time: .PPP
+rw file 0604 SETATTR mode: .PPP
+rw file 0604 SETATTR owner: .PPP
+rw file 0604 SETATTR group: .PPP
+rw file 0604 SETATTR size: .AAA
+rw file 0604 SETATTR server times: .AAA
+rw file 0604 SETATTR client time: .PPP
+rw file 0111 SETATTR mode: .PPP
+rw file 0111 SETATTR owner: .PPP
+rw file 0111 SETATTR group: .PPP
+rw file 0111 SETATTR size: .AAA
+rw file 0111 SETATTR server times: .AAA
+rw file 0111 SETATTR client time: .PPP
+rw file 0200 SETATTR mode: .PPP
+rw file 0200 SETATTR owner: .PPP
+rw file 0200 SETATTR group: .PPP
+rw file 0200 SETATTR size: .AAA
+rw file 0200 SETATTR server times: .AAA
+rw file 0200 SETATTR client time: .PPP
+rw file 0064 SETATTR mode: .PPP
+rw file 0064 SETATTR owner: .PPP
+rw file 0064 SETATTR group: .PPP
+rw file 0064 SETATTR size: ...A
+rw file 0064 SETATTR server times: ...A
+rw file 0064 SETATTR client time: .PPP
 ro file 0640 READ: ...A
 ro file 0640 WRITE: RRRR
 ro file 0640 COMMIT: .AAA
@@ -422,6 +546,12 @@ ro dir 1770 RENAME: RRRR
 ro dir 1770 RENAME a directory out: RRRR
 ro dir 1770 RENAME own: RRRR
 ro dir 1770 LINK: RRRR
+ro file 0640 SETATTR mode: RRRR
+ro file 0640 SETATTR owner: RRRR
+ro file 0640 SETATTR group: RRRR
+ro file 0640 SETATTR size: RRRR
+ro file 0640 SETATTR server times: RRRR
+ro file 0640 SETATTR client time: RRRR
 ";
 
     #[tokio::test]

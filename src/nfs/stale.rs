@@ -357,6 +357,20 @@ impl Filesystem for Watched<'_> {
         self.checked(answer, dir_handle, |checked| checked.done.as_ref().err())
     }
 
+    async fn setattr_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        wanted: SetAttributes,
+        guard: Option<crate::fsal::FileTime>,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        let answer = self
+            .backend
+            .setattr_checked(handle, gate, wanted, guard)
+            .await;
+        self.checked(answer, handle, |changed| changed.done.as_ref().err())
+    }
+
     async fn remove_checked(
         &self,
         dir_handle: &FileHandle,
@@ -745,7 +759,7 @@ mod tests {
             Op::Write | Op::WriteChecked => {
                 (7, w().fh(file).long(0).word(4).word(2).name("data"), "file")
             }
-            Op::Setattr => (
+            Op::Setattr | Op::SetattrChecked => (
                 2,
                 w().fh(file).sattr(Some(0o600), Some(0), Some(1)).word(0),
                 "file",
@@ -840,8 +854,8 @@ mod tests {
 
             // GETATTR is the gate itself, FSSTAT has none before its
             // operation, and the checked calls judge theirs on the object
-            // they hold: none leaves a moment to remove in. RENAME and
-            // LINK are checked calls, whichever of their operations is
+            // they hold: none leaves a moment to remove in. RENAME, LINK
+            // and SETATTR are checked calls, whichever of their operations is
             // named: a handle of theirs that reaches nothing is held by
             // the cases above for each, and through the dispatcher, with
             // what each `wcc_data` then carries, by
@@ -876,6 +890,8 @@ mod tests {
                     | Op::RenameChecked
                     | Op::Link
                     | Op::LinkChecked
+                    | Op::Setattr
+                    | Op::SetattrChecked
             ) {
                 continue;
             }
@@ -894,7 +910,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(cases, 30);
+        assert_eq!(cases, 31);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 

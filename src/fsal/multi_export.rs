@@ -1204,6 +1204,20 @@ impl Filesystem for MultiExportFilesystem {
         answer
     }
 
+    async fn setattr_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        wanted: SetAttributes,
+        guard: Option<super::FileTime>,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        let (inner, metrics) = self.inner_for_handle(handle).map_err(Stopped::Failed)?;
+        let gate = self.refusing_on_read_only(handle, gate);
+        let answer = inner.setattr_checked(handle, gate, wanted, guard).await;
+        count_changed(&metrics, &answer);
+        answer
+    }
+
     async fn remove_checked(
         &self,
         dir_handle: &FileHandle,
@@ -1681,6 +1695,56 @@ mod tests {
         assert_eq!(delta(counted()), (7, 2));
     }
 
+    /// SETATTR, checked, is one request of its export (main's handler made
+    /// three calls of the backend: the gate's GETATTR, the change, the
+    /// GETATTR after), and an error of it when the object could not be
+    /// had or the change failed (a sync that failed); neither a change
+    /// that worked nor a refusal is.
+    #[tokio::test]
+    async fn a_checked_setattr_is_counted_for_its_export() {
+        use crate::fsal::{Identity, Requires, Want};
+        let (router, data, _backup) = build_two_export_router();
+        std::fs::write(data.path().join("f"), b"content").unwrap();
+        std::fs::write(data.path().join("gone"), b"content").unwrap();
+        let root = router.root_handle_for("/data").unwrap();
+        let f = router.lookup(&root, &checked_lookup("f")).await.unwrap();
+        let gone = router.lookup(&root, &checked_lookup("gone")).await.unwrap();
+        std::fs::remove_file(data.path().join("gone")).unwrap();
+        let counted = || {
+            let of = &router.export_metrics()[0];
+            (of.requests, of.errors)
+        };
+        let as_ = |uid| Gate {
+            kind: Requires::Any,
+            read_only: false,
+            who: Identity::new(uid, uid, []),
+            want: Want::Nothing,
+        };
+        let mode = crate::fsal::SetAttributes {
+            mode: Some(0o600),
+            ..Default::default()
+        };
+        let before = counted();
+        let delta = |(r, e): (u64, u64)| (r - before.0, e - before.1);
+
+        let set = router.setattr_checked(&f, as_(0), mode, None).await;
+        assert!(set.unwrap().done.is_ok());
+        assert_eq!(delta(counted()), (1, 0));
+        let refused = router.setattr_checked(&f, as_(54321), mode, None).await;
+        assert!(matches!(refused, Err(Stopped::Refused { .. })));
+        assert_eq!(delta(counted()), (2, 0));
+        let failed = router.setattr_checked(&gone, as_(0), mode, None).await;
+        assert!(matches!(failed, Err(Stopped::Failed(_))));
+        assert_eq!(delta(counted()), (3, 1));
+        {
+            use crate::fsal::durable::record;
+            let _failing = record::fail_syncs_of(record::at(&data.path().join("f")));
+            let unsynced = router.setattr_checked(&f, as_(0), mode, None).await;
+            assert!(unsynced.unwrap().done.is_err());
+        }
+        assert_eq!(delta(counted()), (4, 2));
+    }
+
     /// The router refuses a change of a read-only export whatever the gate
     /// it is handed says: a gate that says "writable" is answered
     /// [`Refused::ReadOnly`](crate::fsal::Refused::ReadOnly) for WRITE,
@@ -1768,6 +1832,21 @@ mod tests {
         assert_eq!(refused.downcast_ref::<Refused>(), Some(&Refused::ReadOnly));
         assert_eq!(std::fs::read(backup.path().join("f")).unwrap(), b"content");
         assert!(backup.path().join("d").exists());
+        // SETATTR, through a gate that asks nothing of the export, of the
+        // file and of the directory.
+        let anything = || Gate::without_permission(Requires::Any, false);
+        let mode = crate::fsal::SetAttributes {
+            mode: Some(0o600),
+            ..none
+        };
+        for object in [&file, &root] {
+            let set = router.setattr_checked(object, anything(), mode, None).await;
+            assert!(read_only(&set.map(|_| ())));
+        }
+        use std::os::unix::fs::MetadataExt;
+        let mode_of = |name| std::fs::metadata(backup.path().join(name)).unwrap().mode() & 0o7777;
+        assert_ne!(mode_of("f"), 0o600);
+        assert_ne!(mode_of(""), 0o600);
 
         let read = router.read_checked(&file, any_file(), ReadRange::clamped(0, 4), Vec::new());
         assert!(read.await.unwrap().is_ok());

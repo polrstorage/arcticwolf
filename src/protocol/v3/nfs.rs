@@ -509,7 +509,7 @@ impl NfsMessage {
     /// as nfsd keeps `S_IALLUGO` of it (`nfsd_sanitize_attrs`). A size is
     /// taken as it is sent: one larger than a file can be is refused,
     /// NFS3ERR_FBIG, where nfsd refuses it, once the handle and the
-    /// permissions are settled (`perm::check_setattr`).
+    /// permissions are settled (`fsal::access::may_set`).
     pub fn sattr3_to_fsal(attrs: &sattr3) -> Requested {
         let sattr3 {
             mode,

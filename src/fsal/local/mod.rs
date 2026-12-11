@@ -643,44 +643,13 @@ impl Filesystem for LocalFilesystem {
     }
 
     async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>> {
-        let canary = self.canary();
-        // A mode is for anything but a link, which has no mode of its own
-        // that Linux would set; a size is for a regular file, which the
-        // size, the first thing set, makes sure of itself
-        // (`calls::set_size`). Either way an object of another kind is
-        // refused before anything is set.
-        let requires = if attrs.mode.is_some() {
-            Requires::NotSymbolicLink
-        } else {
-            Requires::Any
-        };
-        let (handle, root, attrs) = (handle.clone(), self.handles.root(), *attrs);
-
+        let (canary, root) = (self.canary(), self.handles.root());
+        let (handle, attrs) = (handle.clone(), *attrs);
         self.on_pool(move |pool| {
-            let object = pool.open(&handle, requires)?;
-            let id = object.id();
-            // What cannot be opened to be synced is synced with its
-            // filesystem, through the export root, a directory of the same
-            // filesystem: the handles of an export only ever reach its own
-            // (`calls::Sync`).
-            let filesystem = if syncs_by_itself(&object) {
-                None
-            } else {
-                Some(pool.open(&root, Requires::Directory)?)
-            };
-            // Set in the object's section, given up before the sync.
-            let synced = within(&object, |section| set_attributes(section, attrs))
+            let changed = setattr_held(pool, (&canary, &root), &handle, None, attrs);
+            changed
                 .map_err(anyhow::Error::from)
-                .and_then(|(set, _)| set)
-                .map(|()| {
-                    let dir = filesystem.as_ref().unwrap_or(&object);
-                    calls::sync(&canary, &[Sync::of(&object, dir)])
-                })
-                .with_context(|| format!("Failed to set the attributes of {id}"))?;
-
-            debug!("SETATTR: {} {:?}", id, attrs);
-
-            durable((), synced, || format!("SETATTR of {id}"))
+                .and_then(|changed| changed.done)
         })
         .await?
     }
@@ -1355,6 +1324,23 @@ impl Filesystem for LocalFilesystem {
             .unwrap_or_else(|error| Err(StoppedAt::first(Stopped::Failed(error))))
     }
 
+    async fn setattr_checked(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+        wanted: SetAttributes,
+        guard: Option<FileTime>,
+    ) -> Result<Changed<Durable<()>>, Stopped> {
+        let (canary, root) = (self.canary(), self.handles.root());
+        let handle = handle.clone();
+        let trip = self.on_pool(move |pool| {
+            let judged = Some((&gate, guard));
+            setattr_held(pool, (&canary, &root), &handle, judged, wanted)
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
+    }
+
     async fn link_checked(
         &self,
         file: &FileHandle,
@@ -1732,6 +1718,123 @@ fn link_held(
         dir: dir_around,
         done,
     })
+}
+
+/// SETATTR's work, in one trip, for [`Filesystem::setattr_checked`]
+/// (and, judged by nothing, [`Filesystem::setattr`]):
+///
+/// 1. the object `handle` names held; with a judgment, its gate (the
+///    kind, the export, `Want::Nothing`: [`Gate::judge`]) and the rules of
+///    a change of attributes, the guard among them ([`access::may_set`]),
+///    judged on what the open read, so that a caller refused takes no
+///    stripe; on a symbolic link the mode is dropped first
+///    ([`SetAttributes::for_object`]). Without one, a mode is refused on
+///    a symbolic link and a size on what is no regular file, unset;
+/// 2. the export root held, for an object that cannot be opened to be
+///    synced (`calls::Sync`), before anything is changed;
+/// 3. the object's section ([`Section`], exclusive: a WRITE of the file
+///    takes its stripe shared, a change of a directory's entries the
+///    directory's exclusive), and the gate and the rules judged again on
+///    the section's own `fstat`: what decides is this judgment, and what
+///    is set is what it gives ([`access::may_set`]: the set-gid bit as the
+///    group the object has now allows). The guard is exact only here, as
+///    nfsd compares it under the inode's lock since v6.12 (`nfsd_setattr`,
+///    fs/nfsd/vfs.c v6.12, lines 553 to 565);
+/// 4. the change ([`set_attributes`]), then the attributes after, read
+///    before the section is given up ([`Section::ended`]);
+/// 5. outside the section, the sync: the object by itself, or its
+///    filesystem through the export root; none when the change failed,
+///    part of the way or whole.
+///
+/// What it answers. A handle that opens nothing, or an export root that
+/// cannot be had, is [`Stopped::Failed`]. A refusal, before the section or
+/// in it, is [`Stopped::Refused`] with the attributes judged, and nothing
+/// before: nothing was changed. Anything once the change was attempted is
+/// answered with both sides from the section ([`around`]): a success, a
+/// change that failed part of the way (what it set is in its error,
+/// [`Applied`]), one that failed whole, a sync that failed. nfsd v6.12 and
+/// v7.0 send both then too (`fh_fill_pre_attrs` and `fh_fill_post_attrs`
+/// around `__nfsd_setattr`, whatever it came to; v6.12 lines 554 and 602,
+/// v7.0 lines 568 and 636); v6.8 sends none before.
+fn setattr_held(
+    pool: &pool::Opener,
+    (canary, root): (&Canary, &FileHandle),
+    handle: &FileHandle,
+    judged: Option<(&Gate, Option<FileTime>)>,
+    wanted: SetAttributes,
+) -> Result<Changed<Durable<()>>, Stopped> {
+    // Unjudged, a mode is for anything but a link, which has no mode of
+    // its own that Linux would set; a size is for a regular file, which
+    // the size, the first thing set, makes sure of itself
+    // (`calls::set_size`). Either way an object of another kind is
+    // refused before anything is set.
+    let requires = match judged {
+        Some(_) => Requires::Any,
+        None if wanted.mode.is_some() => Requires::NotSymbolicLink,
+        None => Requires::Any,
+    };
+    let object = pool.open(handle, requires).map_err(Stopped::Failed)?;
+    let id = object.id();
+    let fsid = pool
+        .scheme()
+        .fsids()
+        .of(&object)
+        .map_err(|error| Stopped::Failed(error.into()))?;
+    let wanted = match judged {
+        Some(_) => wanted.for_object(ftype_of(object.meta().file_type())),
+        None => wanted,
+    };
+    // The judgment on `meta`, a read of the object: what is to be set, or
+    // the refusal, with the attributes judged.
+    let judge = |meta: &fs::Metadata| -> Result<SetAttributes, Stopped> {
+        let Some((gate, guard)) = judged else {
+            return Ok(wanted);
+        };
+        let now = LocalFilesystem::metadata_to_attr(meta, fsid);
+        let refused = |refused| Stopped::Refused {
+            refused,
+            seen: Some(now.clone()),
+        };
+        // What SETATTR's gate asks (the kind, the export, no permission)
+        // cannot change between the open and the section: an inode keeps
+        // its kind, and the export's flag is the request's. It is judged
+        // again in the section all the same, as every checked call judges
+        // its gate there.
+        gate.judge(&subject_of(meta)).map_err(refused)?;
+        access::may_set(&now, &gate.who, &wanted, guard).map_err(refused)
+    };
+    // The first judgment reads the object with no stripe held, so it can
+    // see another SETATTR's change half made (`set_attributes` is up to
+    // four system calls: a new mode with the old owner, say), and refuse
+    // on that; what it lets through is judged again in the section, on
+    // what no change of the server can be halfway through. Main judged on
+    // such a read too, and only on it.
+    judge(object.meta())?;
+    // What cannot be opened to be synced is synced with its filesystem,
+    // through the export root, a directory of the same filesystem: the
+    // handles of an export only ever reach its own (`calls::Sync`).
+    let filesystem = if syncs_by_itself(&object) {
+        None
+    } else {
+        Some(
+            pool.open(root, Requires::Directory)
+                .map_err(Stopped::Failed)?,
+        )
+    };
+    let section = Section::of(&object).map_err(|error| Stopped::Failed(error.into()))?;
+    let to_set = judge(section.before())?;
+    let set = set_attributes(&section, to_set);
+    let ends = section.ended();
+    let around = around(pool, &object, &ends, true);
+    let done = set
+        .with_context(|| format!("Failed to set the attributes of {id}"))
+        .and_then(|()| {
+            let dir = filesystem.as_ref().unwrap_or(&object);
+            let synced = calls::sync(canary, &[Sync::of(&object, dir)]);
+            debug!("SETATTR: {} {:?}", id, to_set);
+            durable((), synced, || format!("SETATTR of {id}"))
+        });
+    Ok(Changed { around, done })
 }
 
 /// REMOVE's and RMDIR's work, in one trip: the directory `dir_handle`
@@ -3247,6 +3350,8 @@ mod listing_tests;
 mod rename_tests;
 #[cfg(test)]
 mod section_tests;
+#[cfg(test)]
+mod setattr_tests;
 #[cfg(test)]
 mod sync_tests;
 #[cfg(test)]
@@ -5694,6 +5799,7 @@ mod tests {
             | Op::Read
             | Op::Write
             | Op::Setattr
+            | Op::SetattrChecked
             | Op::Commit
             | Op::FsStats
             | Op::ReadChecked
@@ -5953,7 +6059,7 @@ mod tests {
                         .await
                         .map(|written| format!("{} bytes", written.count())),
                 ),
-                Op::Setattr => {
+                Op::Setattr | Op::SetattrChecked => {
                     // Someone else when that can be done, which takes root.
                     let (uid, gid) = if running_as_root() {
                         (1234, 1234)
@@ -5974,7 +6080,7 @@ mod tests {
                             nseconds: 0,
                         }),
                     };
-                    done(fs.setattr(file, &attrs).await)
+                    done(crate::fsal::faulty::setattr_as(op, fs, file, &attrs).await)
                 }
                 Op::Create | Op::CreateChecked => {
                     made(make_as(op, fs, dir, &checked_entry("new"), Making::File(0o644)).await)
@@ -6245,8 +6351,8 @@ mod tests {
             }
         }
 
-        // Thirty operations, four of them with two handles.
-        assert_eq!(cases, 34);
+        // Thirty-one operations, four of them with two handles.
+        assert_eq!(cases, 35);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -6563,7 +6669,7 @@ pub(crate) mod descriptors_per_request {
                 Op::Write => {
                     fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await?;
                 }
-                Op::Setattr => {
+                Op::Setattr | Op::SetattrChecked => {
                     let every = SetAttributes {
                         mode: Some(0o640),
                         uid: Some(nix::unistd::geteuid().as_raw()),
@@ -6572,7 +6678,7 @@ pub(crate) mod descriptors_per_request {
                         atime: SetTime::ServerTime,
                         mtime: SetTime::ServerTime,
                     };
-                    fs.setattr(file, &every).await?;
+                    crate::fsal::faulty::setattr_as(op, fs, file, &every).await?;
                 }
                 Op::Create => {
                     fs.create(dir, &entry("new"), 0o644, &crate::fsal::Caller::DAEMON)
@@ -6906,7 +7012,7 @@ pub(crate) mod descriptors_per_request {
                 }
                 done += 1;
             }
-            assert_eq!(done, 30, "every operation of the backend");
+            assert_eq!(done, 31, "every operation of the backend");
             assert!(failed.is_empty(), "\n{}\n", failed.join("\n"));
         });
     }
@@ -6964,6 +7070,7 @@ mod trips {
             // directory, and the export root a new link or FIFO is synced
             // through once the rest is set on it.
             Op::Setattr
+            | Op::SetattrChecked
             | Op::Rename
             | Op::RenameChecked
             | Op::Link
@@ -7080,7 +7187,7 @@ mod trips {
                 Op::Write => {
                     fs.write(file, WriteAt::new(0, b"DATA").unwrap()).await?;
                 }
-                Op::Setattr => {
+                Op::Setattr | Op::SetattrChecked => {
                     // A FIFO cannot be opened to be synced: it is synced
                     // with its filesystem, through the export root, which
                     // is opened by its handle in the same trip.
@@ -7088,7 +7195,7 @@ mod trips {
                         mode: Some(0o600),
                         ..Default::default()
                     };
-                    fs.setattr(&self.fifo, &mode).await?;
+                    crate::fsal::faulty::setattr_as(op, fs, &self.fifo, &mode).await?;
                 }
                 Op::Create => {
                     fs.create(dir, &entry("new"), 0o644, daemon).await?;
@@ -7228,7 +7335,7 @@ mod trips {
             .map(|&(op, _, _)| (op, TRIPS, opened(op)))
             .collect();
         assert_eq!(made, stated);
-        assert_eq!(made.len(), 30, "every operation of the backend");
+        assert_eq!(made.len(), 31, "every operation of the backend");
 
         // The forms that take another way through their call: a WRITE
         // answered unsynced, through the descriptor kept since the calls

@@ -98,6 +98,36 @@ pub async fn lookup<F: Filesystem + ?Sized>(
     Ok(Checked { attrs, done })
 }
 
+/// [`Filesystem::setattr_checked`], by parts: the object's attributes
+/// had, the mode dropped on a symbolic link
+/// ([`SetAttributes::for_object`]), the gate and the rules of a change of
+/// attributes ([`access::may_set`]) judged on them, the change made with
+/// what they give, and the attributes after. A refusal carries the
+/// attributes judged, as the local backend's does. Nothing before is
+/// vouched for: the attributes are read in a trip of their own, and
+/// another change can fall between.
+pub async fn setattr<F: Filesystem + ?Sized>(
+    fs: &F,
+    handle: &FileHandle,
+    gate: Gate,
+    wanted: SetAttributes,
+    guard: Option<super::FileTime>,
+) -> Result<Changed<Durable<()>>, Stopped> {
+    let attrs = judged(fs, handle, &gate, true).await?;
+    let wanted = wanted.for_object(attrs.ftype);
+    let to_set =
+        access::may_set(&attrs, &gate.who, &wanted, guard).map_err(|refused| Stopped::Refused {
+            refused,
+            seen: Some(attrs),
+        })?;
+    let done = fs.setattr(handle, &to_set).await;
+    let around = Around {
+        before: None,
+        after: fs.getattr(handle).await.ok(),
+    };
+    Ok(Changed { around, done })
+}
+
 /// What [`take_away`] takes away: a name of anything but a directory
 /// (REMOVE), or a directory (RMDIR).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1441,5 +1471,170 @@ mod tests {
         .await
         .unwrap();
         assert!(changed.done.is_err());
+    }
+
+    /// SETATTR by parts refuses what the local backend refuses, by each
+    /// rule (the kind, a read-only export, write permission, the guard, a
+    /// size too large, ownership), with the attributes judged, and sets
+    /// nothing; a change it makes is answered with the attributes after
+    /// alone: nothing before is vouched for, where the local backend
+    /// answers both sides.
+    #[tokio::test]
+    async fn a_setattr_by_parts_refuses_as_the_local_backend_and_vouches_for_nothing() {
+        use crate::fsal::FileTime;
+        let (root, fs) = export(0o755);
+        let at = root.path().join("entry");
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let top = fs.inner().root_file_handle();
+        let entry = fs
+            .lookup(&top, &LookupName::Entry(checked_entry("entry")))
+            .await
+            .unwrap();
+        let sub = fs
+            .lookup(&top, &LookupName::Entry(checked_entry("sub")))
+            .await
+            .unwrap();
+        let gate = |uid: u32, wanted: &SetAttributes, read_only: bool| Gate {
+            kind: if wanted.size.is_some() {
+                Requires::RegularFile
+            } else {
+                Requires::Any
+            },
+            read_only,
+            who: Identity::new(uid, uid, []),
+            want: Want::Nothing,
+        };
+        let mode = SetAttributes {
+            mode: Some(0o600),
+            ..Default::default()
+        };
+        let size = |size| SetAttributes {
+            size: Some(size),
+            ..Default::default()
+        };
+        let stale = Some(FileTime {
+            seconds: 9,
+            nseconds: 9,
+        });
+        let stranger = 54321;
+        let huge = size(crate::limits::MAX_FILE_SIZE + 1);
+        let cases = [
+            (&sub, gate(0, &size(0), false), size(0), None),
+            (&entry, gate(0, &mode, true), mode, None),
+            (&entry, gate(stranger, &size(0), false), size(0), None),
+            (&entry, gate(0, &mode, false), mode, stale),
+            (&entry, gate(0, &huge, false), huge, None),
+            (&entry, gate(stranger, &mode, false), mode, None),
+        ];
+        fs.answer_by_parts(Op::SetattrChecked);
+        for (handle, gate, wanted, guard) in cases {
+            let local = fs
+                .inner()
+                .setattr_checked(handle, gate.clone(), wanted, guard)
+                .await;
+            let parts = fs.setattr_checked(handle, gate, wanted, guard).await;
+            let refusal = |answer: std::result::Result<Changed<Durable<()>>, Stopped>| match answer
+            {
+                Err(Stopped::Refused {
+                    refused,
+                    seen: Some(_),
+                }) => refused,
+                other => panic!("{wanted:?}: {other:?}"),
+            };
+            assert_eq!(refusal(parts), refusal(local), "{wanted:?}");
+        }
+        let entry_mode = || std::fs::metadata(root.path().join("entry")).unwrap().mode() & 0o7777;
+        assert_eq!(entry_mode(), 0o644, "nothing set");
+        assert_eq!(std::fs::read(root.path().join("entry")).unwrap(), b"e");
+
+        let changed = fs
+            .setattr_checked(&entry, gate(0, &mode, false), mode, None)
+            .await
+            .unwrap();
+        changed.done.unwrap();
+        assert!(changed.around.before.is_none(), "nothing before");
+        assert_eq!(changed.around.after.map(|after| after.mode), Some(0o600));
+        assert_eq!(entry_mode(), 0o600);
+    }
+
+    /// The gate of SETATTR by the caller `uid` (`gid` its group, no
+    /// other): a regular file when a size is set, anything otherwise.
+    fn setting(uid: u32, gid: u32, wanted: &SetAttributes) -> Gate {
+        Gate {
+            kind: if wanted.size.is_some() {
+                Requires::RegularFile
+            } else {
+                Requires::Any
+            },
+            read_only: false,
+            who: Identity::new(uid, gid, []),
+            want: Want::Nothing,
+        }
+    }
+
+    /// SETATTR by parts of a symbolic link given a mode and a time: the
+    /// mode is dropped (`SetAttributes::for_object`) and the time set, on
+    /// the link and not on what it points at, as the local backend does.
+    #[tokio::test]
+    async fn a_setattr_by_parts_drops_a_links_mode_and_sets_its_time() {
+        use crate::fsal::{FileTime, SetTime};
+        let (root, fs) = export(0o755);
+        let at = root.path().join("entry");
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink("entry", root.path().join("link")).unwrap();
+        let top = fs.inner().root_file_handle();
+        let link = fs
+            .lookup(&top, &LookupName::Entry(checked_entry("link")))
+            .await
+            .unwrap();
+        let wanted = SetAttributes {
+            mode: Some(0o600),
+            mtime: SetTime::ClientTime(FileTime {
+                seconds: 77,
+                nseconds: 7,
+            }),
+            ..Default::default()
+        };
+        fs.answer_by_parts(Op::SetattrChecked);
+        let changed = fs
+            .setattr_checked(&link, setting(0, 0, &wanted), wanted, None)
+            .await
+            .unwrap();
+        changed.done.unwrap();
+        let link_meta = std::fs::symlink_metadata(root.path().join("link")).unwrap();
+        assert_eq!((link_meta.mtime(), link_meta.mtime_nsec()), (77, 7));
+        assert_eq!(std::fs::metadata(&at).unwrap().mode() & 0o7777, 0o644);
+        assert_ne!(std::fs::metadata(&at).unwrap().mtime(), 77);
+    }
+
+    /// SETATTR by parts sets what the rules give (`access::may_set`), not
+    /// what was asked: a mode with the set-gid bit, from the owner outside
+    /// the file's group, is set without the bit.
+    #[tokio::test]
+    async fn a_setattr_by_parts_sets_what_the_rules_give() {
+        if !nix::unistd::geteuid().is_root() {
+            eprintln!("skipping: needs root to give the file to another owner");
+            return;
+        }
+        let (root, fs) = export(0o755);
+        let at = root.path().join("entry");
+        std::os::unix::fs::chown(&at, Some(1000), Some(4321)).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let top = fs.inner().root_file_handle();
+        let entry = fs
+            .lookup(&top, &LookupName::Entry(checked_entry("entry")))
+            .await
+            .unwrap();
+        let wanted = SetAttributes {
+            mode: Some(0o2755),
+            ..Default::default()
+        };
+        fs.answer_by_parts(Op::SetattrChecked);
+        let changed = fs
+            .setattr_checked(&entry, setting(1000, 1000, &wanted), wanted, None)
+            .await
+            .unwrap();
+        changed.done.unwrap();
+        assert_eq!(std::fs::metadata(&at).unwrap().mode() & 0o7777, 0o755);
     }
 }

@@ -98,4 +98,6 @@ mod permission_table;
 #[cfg(test)]
 mod rename_wire;
 #[cfg(test)]
+mod setattr_wire;
+#[cfg(test)]
 mod trips;

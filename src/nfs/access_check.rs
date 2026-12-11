@@ -17,7 +17,7 @@
 //   backend call, returning `NFS3ERR_ACCES`.
 //
 // A handle argument is for one kind of object, and every gate that looks
-// at one is told which: [`require`] and [`attributes`] take
+// at one is told which: [`require`] and the backend's checked calls take
 // a [`Requires`] and answer an object of another kind with its status
 // (`NFS3ERR_NOTDIR`, `NFS3ERR_ISDIR`, `NFS3ERR_INVAL`) before any
 // permission is looked at.
@@ -177,35 +177,17 @@ async fn judged(
     Ok(attrs)
 }
 
-/// Fetch the attributes of the object `handle` names, which has to be of
-/// the kind `kind`, in an export that takes the request.
-///
-/// On its own this is the gate for an argument no permission is asked on:
-/// SETATTR's `object`, whose rules are
-/// [`super::perm::check_setattr`]. It is also how [`require`]
-/// begins, so the order is the same at every gate: a handle the backend
-/// cannot resolve maps through [`classify_handle_error`] (usually
-/// `NFS3ERR_STALE`); then an object of another kind gets the status of
-/// [`super::perm::of_kind`]; then a read-only export refuses what `read_only`
-/// says it refuses, with `NFS3ERR_ROFS`.
-pub async fn attributes(
-    backend: &dyn NfsBackend,
-    handle: &FileHandle,
-    kind: Requires,
-    read_only: ReadOnly,
-) -> Result<FileAttributes, nfsstat3> {
-    let refused = refuses(backend, handle, read_only);
-    judged(backend, handle, &Gate::without_permission(kind, refused)).await
-}
-
 /// Fetch `handle`'s attributes, require an object of the kind `kind` in
 /// an export that takes the request, and then `want` permission bits on
 /// the object.
 ///
-/// Returns the attributes so the handler can reuse them (most need the
-/// pre-op attributes for `wcc_data` anyway). What comes before the
-/// permission is [`attributes`], and is answered whoever asks; a
-/// permission miss is `NFS3ERR_ACCES`.
+/// Returns the attributes so the handler can reuse them. In one order at
+/// every gate: a handle the backend cannot resolve maps through
+/// [`classify_handle_error`] (usually `NFS3ERR_STALE`); then an object of
+/// another kind gets the status of [`super::perm::of_kind`]; then a
+/// read-only export refuses what `read_only` says it refuses, with
+/// `NFS3ERR_ROFS`, whoever asks; then a permission miss is
+/// `NFS3ERR_ACCES`.
 pub async fn require(
     backend: &dyn NfsBackend,
     handle: &FileHandle,
@@ -241,6 +223,20 @@ mod tests {
     ) -> Result<FileAttributes, nfsstat3> {
         let gate = gate(backend, handle, cred, kind, read_only, Want::Io(want));
         judged(backend, handle, &gate).await
+    }
+
+    /// The attributes of the object `handle` names, which has to be of the
+    /// kind `kind`, in an export that takes the request, no permission
+    /// asked: the gate [`require`] begins with, alone. (SETATTR's gate was
+    /// this, before its backend judged it in its own trip.)
+    async fn attributes(
+        backend: &dyn NfsBackend,
+        handle: &FileHandle,
+        kind: Requires,
+        read_only: ReadOnly,
+    ) -> Result<FileAttributes, nfsstat3> {
+        let refused = refuses(backend, handle, read_only);
+        judged(backend, handle, &Gate::without_permission(kind, refused)).await
     }
 
     /// Who an object `cred` makes in the directory `dir_handle` is made as:

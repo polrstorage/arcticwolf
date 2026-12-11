@@ -6,10 +6,11 @@
 //! [`crate::fsal::Gate`], judged there, on what a GETATTR read
 //! (`super::access_check`) or in the backend's own trip
 //! (`Filesystem::read_checked` and the rest). What stays here is NFSv3's:
-//! the status an object of another kind is answered ([`of_kind`]),
-//! and the statuses SETATTR's decision is answered with
-//! ([`check_setattr`], whose rules, the set-gid bit a caller may give
-//! among them, are the FSAL's too: `access::may_set`).
+//! the status an object of another kind is answered ([`of_kind`]).
+//! SETATTR's decision is the FSAL's (`access::may_set`, the set-gid bit a
+//! caller may give among its rules), judged by the backend in the
+//! object's section, and answered with the statuses of
+//! `super::error::refused_status`.
 //!
 //! This is check-then-act where the gate and the act are two calls: a
 //! concurrent chmod between the check and the backend call is not caught,
@@ -17,9 +18,8 @@
 //! again as the object is made, and by the procedures whose backend call
 //! judges the gate on the object it acts on, in one trip.
 
-use crate::fsal::access::Identity;
-use crate::fsal::{FileAttributes, FileTime, Requires, SetAttributes};
-use crate::protocol::v3::nfs::{nfsstat3, nfstime3};
+use crate::fsal::{FileAttributes, Requires};
+use crate::protocol::v3::nfs::nfsstat3;
 
 use super::error::status_for_kind;
 
@@ -36,34 +36,36 @@ pub fn of_kind(attrs: &FileAttributes, kind: Requires) -> Result<(), nfsstat3> {
     kind.check(attrs.ftype).map_err(status_for_kind)
 }
 
-/// Whether `who` may set `wanted` on the object described by `attrs`, and
-/// whether the object is still as the client saw it (`guard`, the ctime
-/// of NFSv3's `sattrguard3`): the whole decision of a SETATTR, and what is
-/// then to be set. The rules, and the order they are asked in, are the
-/// FSAL's ([`may_set`](crate::fsal::access::may_set)); a refusal is
-/// answered with its NFSv3 status
-/// ([`refused_status`](super::error::refused_status)): a size on what is no
-/// regular file `NFS3ERR_ISDIR` or `NFS3ERR_INVAL` ([`of_kind`]), no write
-/// permission `NFS3ERR_ACCES`, a guard that does not match
-/// `NFS3ERR_NOT_SYNC` (RFC 1813 3.3.2), a size past the largest file
-/// `NFS3ERR_FBIG`, a change only the owner may make `NFS3ERR_PERM`.
-pub fn check_setattr(
-    attrs: &FileAttributes,
-    who: &Identity,
-    wanted: &SetAttributes,
-    guard: Option<&nfstime3>,
-) -> Result<SetAttributes, nfsstat3> {
-    let guard = guard.map(|guard| FileTime {
-        seconds: i64::from(guard.seconds),
-        nseconds: guard.nseconds,
-    });
-    crate::fsal::access::may_set(attrs, who, wanted, guard).map_err(super::error::refused_status)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fsal::{FileType, SetTime};
+    use crate::fsal::access::Identity;
+    use crate::fsal::{FileTime, FileType, SetAttributes, SetTime};
+    use crate::protocol::v3::nfs::nfstime3;
+
+    /// Whether `who` may set `wanted` on the object described by `attrs`,
+    /// and whether the object is still as the client saw it (`guard`, the
+    /// ctime of NFSv3's `sattrguard3`), and what is then to be set: the
+    /// FSAL's rule (`access::may_set`), which the backend judges, answered
+    /// with its NFSv3 status (`refused_status`), which the handler
+    /// answers. A size on what is no regular file `NFS3ERR_ISDIR` or
+    /// `NFS3ERR_INVAL`, no write permission `NFS3ERR_ACCES`, a guard that
+    /// does not match `NFS3ERR_NOT_SYNC` (RFC 1813 3.3.2), a size past the
+    /// largest file `NFS3ERR_FBIG`, a change only the owner may make
+    /// `NFS3ERR_PERM`.
+    fn check_setattr(
+        attrs: &FileAttributes,
+        who: &Identity,
+        wanted: &SetAttributes,
+        guard: Option<&nfstime3>,
+    ) -> Result<SetAttributes, nfsstat3> {
+        let guard = guard.map(|guard| FileTime {
+            seconds: i64::from(guard.seconds),
+            nseconds: guard.nseconds,
+        });
+        crate::fsal::access::may_set(attrs, who, wanted, guard)
+            .map_err(super::super::error::refused_status)
+    }
 
     fn attrs(ftype: FileType, mode: u32, uid: u32, gid: u32) -> FileAttributes {
         let t = FileTime {
