@@ -2,13 +2,11 @@
 //
 // Sets file attributes (permissions, owner, size, times)
 
-use anyhow::Result;
-use bytes::BytesMut;
 use tracing::debug;
 
 use crate::fsal::{FileAttributes, NfsBackend, Requires};
-use crate::protocol::v3::nfs::{NfsMessage, nfsstat3, sattrguard3};
-use crate::protocol::v3::reply::{SetattrReply, WccData, to_rpc_reply};
+use crate::protocol::v3::nfs::{NfsMessage, SETATTR3args, nfsstat3, sattrguard3};
+use crate::protocol::v3::reply::{SetattrReply, WccData};
 use crate::rpc::auth::Credentials;
 
 use super::access_check::ReadOnly;
@@ -41,21 +39,17 @@ use super::access_check::ReadOnly;
 /// Nothing is synced before the reply: the change may not be on stable
 /// storage yet when the client is told it is made.
 pub async fn handle_setattr(
-    xid: u32,
-    args_data: &[u8],
+    args: &SETATTR3args,
     filesystem: &dyn NfsBackend,
     cred: &Credentials,
-) -> Result<BytesMut> {
-    debug!("NFS SETATTR called (xid={})", xid);
-
-    let args = NfsMessage::deserialize_setattr3args(args_data)?;
+) -> SetattrReply {
     let wanted = NfsMessage::sattr3_to_fsal(&args.new_attributes);
     let reply = |status, before: Option<&FileAttributes>, after: Option<FileAttributes>| {
         let obj_wcc = WccData {
             before: before.map(NfsMessage::fsal_to_wcc_attr),
             after: after.map(|after| NfsMessage::fsal_to_fattr3(&after)),
         };
-        to_rpc_reply(xid, &SetattrReply { status, obj_wcc })
+        SetattrReply { status, obj_wcc }
     };
 
     // A value the server cannot store refuses the request before the
@@ -148,6 +142,19 @@ pub async fn handle_setattr(
 mod tests {
     use super::*;
     use crate::fsal::name::{checked_entry, checked_lookup};
+
+    /// SETATTR with the XDR `args`, through the handler, as the dispatcher
+    /// sends it: the whole RPC reply.
+    async fn handle_setattr(
+        xid: u32,
+        args: &[u8],
+        filesystem: &dyn NfsBackend,
+        cred: &Credentials,
+    ) -> anyhow::Result<bytes::BytesMut> {
+        let args = NfsMessage::deserialize_setattr3args(args)?;
+        let reply = super::handle_setattr(&args, filesystem, cred).await;
+        crate::protocol::v3::reply::to_rpc_reply(xid, &reply)
+    }
     use crate::fsal::{BackendConfig, Filesystem};
     use std::fs;
     use tempfile::TempDir;
