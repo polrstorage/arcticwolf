@@ -26,6 +26,10 @@ common:
     # Clippy's configuration (the calls shipping code may not make)
     COPY clippy.toml ./
 
+    # Cargo's configuration: `--cfg tokio_unstable`, which every build of
+    # the crate needs (.cargo/config.toml says why)
+    COPY .cargo/config.toml .cargo/config.toml
+
     # Copy XDR protocol specifications
     COPY xdr ./xdr
 
@@ -73,6 +77,7 @@ release-source:
     FROM rust:1.91-slim-bookworm
     WORKDIR /src
     COPY --dir Cargo.toml Cargo.lock build.rs clippy.toml src xdr ./
+    COPY .cargo/config.toml .cargo/config.toml
 
 release-compile:
     FROM +release-source
@@ -117,8 +122,9 @@ lint:
     RUN cargo clippy -- -D warnings
     # The test code, which clippy above does not see (its deny set, `unwrap`
     # and the rest, is for what ships): the compiler's own warnings only,
-    # an unused import among them.
-    RUN RUSTFLAGS="-D warnings" cargo check --tests
+    # an unused import among them. A `RUSTFLAGS` replaces the flags of
+    # .cargo/config.toml, so it says `--cfg tokio_unstable` again.
+    RUN RUSTFLAGS="-D warnings --cfg tokio_unstable" cargo check --tests
 
 # earthly -P --secret-file mutants_diff=<diff> +mutants --ARGS="--in-diff /tmp/mutants.diff"
 # Mutation testing. Run it through `make mutants` (ci/mutants.sh), which

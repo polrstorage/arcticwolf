@@ -1,6 +1,17 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("Arctic Wolf NFS server only supports Linux");
 
+// The daemon's runtime hands the watch of the sockets over before a worker
+// runs a backend call (`Builder::enable_eager_driver_handoff`), an API
+// tokio has only under `--cfg tokio_unstable`. Said here, where a build
+// without it stops first, rather than as a missing method.
+#[cfg(not(tokio_unstable))]
+compile_error!(
+    "arcticwolf is built with `--cfg tokio_unstable`, which .cargo/config.toml sets \
+     ([build] rustflags). A RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in the environment, or \
+     a [target] rustflags table, replaces that list: give the flag there too."
+);
+
 // Arctic Wolf NFS Server - Library
 //
 // This library provides the core components for building an NFSv3 server

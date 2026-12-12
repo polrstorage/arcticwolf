@@ -20,7 +20,12 @@ name = "arcticwolfctl"
 path = "src/bin/arcticwolfctl.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+# Pinned to 1.52's patch releases: the daemon's runtime uses an unstable
+# API (`enable_eager_driver_handoff`, `--cfg tokio_unstable`, see
+# .cargo/config.toml) that "may be removed or changed in 1.x releases", so
+# a new minor release is taken on purpose, with the canary test
+# `a_place_free_or_not_another_connection_is_answered` run on it.
+tokio = { version = "~1.52.3", features = ["full"] }
 anyhow = "1"
 bytes = "1.5"
 thiserror = "1.0"
@@ -96,13 +101,16 @@ arcticwolf = { path = ".", features = ["test-util"] }
 # for tests only — it is NOT part of the `full` feature set used by the
 # release binary, so it lives here to keep it out of production builds. The
 # drain-timeout test runs on paused time to stay deterministic on slow CI.
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "~1.52.3", features = ["test-util"] }
 
 # A `Durable` (src/fsal/durable.rs) left unread is a change answered from
 # another change's sync, or not answered at all: an error, not a warning,
 # whatever flags a build is given. Test builds do not mark it (`cfg_attr`).
 [lints.rust]
 unused_must_use = "deny"
+# `tokio_unstable` is a cfg every build sets (.cargo/config.toml), which
+# src/lib.rs requires: known to the compiler, not an unexpected one.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 
 # Everything that ships reports errors as values: a request must not be
 # able to panic the daemon. Test code is not linted (`make lint` runs clippy
