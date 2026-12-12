@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 180
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The checker that judges the run, against its own tests.
       - name: Test the known-failures checker
@@ -38,7 +38,7 @@ jobs:
       # (nfstest-factory.yml), through the same ci/nfstest.sh; only the
       # deployment's exports differ (ci/xfstests-manifest.py).
       - name: Setup Earthly
-        uses: earthly/actions-setup@v1
+        uses: earthly/actions-setup@43211c7a0eae5344d6d79fb4aaf209c8f8866203 # v1.0.13
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -65,7 +65,7 @@ jobs:
 
       - name: Upload the results and the logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: xfstests-results-${{ github.run_id }}-${{ github.run_attempt }}
           path: /var/tmp/arcticwolf-xfstests/results
