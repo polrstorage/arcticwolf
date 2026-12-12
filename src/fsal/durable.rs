@@ -674,13 +674,6 @@ impl Drop for Left {
 /// file's turn to sync, and a section are refused ([`refused_on_a_worker`]),
 /// in every build: a worker that waits for a device keeps the requests of
 /// every connection it would have run waiting with it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the door of the read-only calls comes in the next change"
-    )
-)]
 pub(crate) fn on_a_worker<T>(work: impl FnOnce() -> T) -> T {
     let _left = Left(ON_A_WORKER.replace(true));
     work()

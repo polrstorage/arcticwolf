@@ -3,9 +3,11 @@
 //!
 //! A trip costs a request two changes of thread and a wake-up
 //! (`crate::fsal::local::pool`), which for a small request is a large part
-//! of its cost. Each backend call is one trip
-//! (`every_backend_call_makes_one_trip_to_the_pool`); this table counts the
-//! trips of a whole request, the permission gate and the reply's
+//! of its cost. Each backend call is one trip at most
+//! (`every_backend_call_makes_one_trip_to_the_pool`), and a read-only one
+//! but READDIR none while the daemon's runtime has a place for it on a
+//! worker (`on_the_daemons_runtime_a_read_only_call_makes_no_trip`); this
+//! table counts the trips of a whole request, the permission gate and the reply's
 //! attributes included, for the common successful case and for the
 //! refusals that matter (no permission, a handle whose object is gone). A
 //! change that adds a trip to a request, or takes one away, changes a
@@ -99,88 +101,110 @@ mod tests {
     }
 
     /// Every procedure, in its common successful case and the refusals
-    /// that matter: (what, the status, the trips). In the order they are
-    /// sent, which the cases that make and remove depend on.
-    const TABLE: &[(&str, nfsstat3, usize)] = {
+    /// that matter: (what, the status, the trips with no place on a
+    /// worker, the trips with one free). In the order they are sent, which
+    /// the cases that make and remove depend on.
+    ///
+    /// With no place (a runtime not the daemon's, or every place held) a
+    /// backend call is one trip; with one free, the read-only calls but
+    /// READDIR's make none (`crate::fsal::local::pool`, the door).
+    const TABLE: &[(&str, nfsstat3, usize, usize)] = {
         use nfsstat3::{
             NFS3_OK as OK, NFS3ERR_ACCES as ACCES, NFS3ERR_ISDIR as ISDIR, NFS3ERR_NOENT as NOENT,
             NFS3ERR_NOTDIR as NOTDIR, NFS3ERR_PERM as PERM, NFS3ERR_ROFS as ROFS,
             NFS3ERR_STALE as STALE, NFS3ERR_XDEV as XDEV,
         };
         &[
-            ("NULL", OK, 0),
-            ("GETATTR", OK, 1),
-            ("GETATTR, gone", STALE, 1),
-            ("SETATTR mode", OK, 1),
-            ("SETATTR mode, no permission", PERM, 1),
-            ("SETATTR mode, gone", STALE, 1),
-            ("LOOKUP", OK, 1),
-            ("LOOKUP in a directory", OK, 1),
-            ("LOOKUP of no entry", NOENT, 1),
-            ("LOOKUP ..", OK, 1),
-            ("LOOKUP, no permission", ACCES, 1),
-            ("LOOKUP, gone", STALE, 1),
-            ("LOOKUP in a file", NOTDIR, 1),
-            ("ACCESS", OK, 1),
-            ("ACCESS, a stranger", OK, 1),
-            ("ACCESS, gone", STALE, 1),
-            ("READLINK", OK, 3),
-            ("READLINK, gone", STALE, 2),
-            ("READ", OK, 1),
-            ("READ, no permission", ACCES, 1),
-            ("READ, gone", STALE, 1),
-            ("READ of a directory", ISDIR, 1),
-            ("WRITE FILE_SYNC", OK, 1),
-            ("WRITE UNSTABLE", OK, 1),
-            ("WRITE, no permission", ACCES, 1),
-            ("WRITE, gone", STALE, 1),
-            ("WRITE, read-only export", ROFS, 1),
-            ("COMMIT", OK, 1),
-            ("COMMIT, no permission", ACCES, 1),
-            ("COMMIT, gone", STALE, 1),
-            ("CREATE UNCHECKED", OK, 1),
-            ("CREATE UNCHECKED, the name taken", OK, 1),
-            ("CREATE GUARDED", OK, 1),
-            ("CREATE EXCLUSIVE", OK, 1),
-            ("CREATE, no permission", ACCES, 1),
-            ("CREATE, gone", STALE, 1),
-            ("MKDIR", OK, 1),
-            ("MKDIR, no permission", ACCES, 1),
-            ("MKDIR, gone", STALE, 1),
-            ("SYMLINK", OK, 1),
-            ("SYMLINK, no permission", ACCES, 1),
-            ("MKNOD", OK, 1),
-            ("MKNOD, no permission", ACCES, 1),
-            ("REMOVE", OK, 1),
-            ("REMOVE, no permission", ACCES, 1),
-            ("REMOVE, gone", STALE, 1),
-            ("REMOVE, sticky, another's entry", PERM, 1),
-            ("RMDIR", OK, 1),
-            ("RMDIR, no permission", ACCES, 1),
-            ("RENAME in a directory", OK, 1),
-            ("RENAME across directories", OK, 1),
-            ("RENAME, no permission", ACCES, 1),
-            ("RENAME, gone", STALE, 1),
-            ("RENAME across two exports", XDEV, 2),
-            ("LINK", OK, 1),
-            ("LINK, no permission", ACCES, 1),
-            ("LINK, gone", STALE, 1),
-            ("LINK across two exports", XDEV, 2),
-            ("READDIR", OK, 2),
-            ("READDIR, no permission", ACCES, 1),
-            ("READDIR, gone", STALE, 1),
-            ("READDIRPLUS", OK, 2),
-            ("READDIRPLUS, no permission", ACCES, 1),
-            ("READDIRPLUS, gone", STALE, 1),
-            ("FSSTAT", OK, 2),
-            ("FSSTAT, gone", STALE, 1),
-            ("FSINFO", OK, 1),
-            ("PATHCONF", OK, 2),
+            ("NULL", OK, 0, 0),
+            ("GETATTR", OK, 1, 0),
+            ("GETATTR, gone", STALE, 1, 0),
+            ("SETATTR mode", OK, 1, 1),
+            ("SETATTR mode, no permission", PERM, 1, 1),
+            ("SETATTR mode, gone", STALE, 1, 1),
+            ("LOOKUP", OK, 1, 0),
+            ("LOOKUP in a directory", OK, 1, 0),
+            ("LOOKUP of no entry", NOENT, 1, 0),
+            ("LOOKUP ..", OK, 1, 0),
+            ("LOOKUP, no permission", ACCES, 1, 0),
+            ("LOOKUP, gone", STALE, 1, 0),
+            ("LOOKUP in a file", NOTDIR, 1, 0),
+            ("ACCESS", OK, 1, 0),
+            ("ACCESS, a stranger", OK, 1, 0),
+            ("ACCESS, gone", STALE, 1, 0),
+            ("READLINK", OK, 3, 0),
+            ("READLINK, gone", STALE, 2, 0),
+            ("READ", OK, 1, 0),
+            ("READ, no permission", ACCES, 1, 0),
+            ("READ, gone", STALE, 1, 0),
+            ("READ of a directory", ISDIR, 1, 0),
+            ("WRITE FILE_SYNC", OK, 1, 1),
+            ("WRITE UNSTABLE", OK, 1, 1),
+            ("WRITE, no permission", ACCES, 1, 1),
+            ("WRITE, gone", STALE, 1, 1),
+            ("WRITE, read-only export", ROFS, 1, 1),
+            ("COMMIT", OK, 1, 1),
+            ("COMMIT, no permission", ACCES, 1, 1),
+            ("COMMIT, gone", STALE, 1, 1),
+            ("CREATE UNCHECKED", OK, 1, 1),
+            ("CREATE UNCHECKED, the name taken", OK, 1, 1),
+            ("CREATE GUARDED", OK, 1, 1),
+            ("CREATE EXCLUSIVE", OK, 1, 1),
+            ("CREATE, no permission", ACCES, 1, 1),
+            ("CREATE, gone", STALE, 1, 1),
+            ("MKDIR", OK, 1, 1),
+            ("MKDIR, no permission", ACCES, 1, 1),
+            ("MKDIR, gone", STALE, 1, 1),
+            ("SYMLINK", OK, 1, 1),
+            ("SYMLINK, no permission", ACCES, 1, 1),
+            ("MKNOD", OK, 1, 1),
+            ("MKNOD, no permission", ACCES, 1, 1),
+            ("REMOVE", OK, 1, 1),
+            ("REMOVE, no permission", ACCES, 1, 1),
+            ("REMOVE, gone", STALE, 1, 1),
+            ("REMOVE, sticky, another's entry", PERM, 1, 1),
+            ("RMDIR", OK, 1, 1),
+            ("RMDIR, no permission", ACCES, 1, 1),
+            ("RENAME in a directory", OK, 1, 1),
+            ("RENAME across directories", OK, 1, 1),
+            ("RENAME, no permission", ACCES, 1, 1),
+            ("RENAME, gone", STALE, 1, 1),
+            ("RENAME across two exports", XDEV, 2, 0),
+            ("LINK", OK, 1, 1),
+            ("LINK, no permission", ACCES, 1, 1),
+            ("LINK, gone", STALE, 1, 1),
+            ("LINK across two exports", XDEV, 2, 0),
+            ("READDIR", OK, 2, 1),
+            ("READDIR, no permission", ACCES, 1, 0),
+            ("READDIR, gone", STALE, 1, 0),
+            ("READDIRPLUS", OK, 2, 1),
+            ("READDIRPLUS, no permission", ACCES, 1, 0),
+            ("READDIRPLUS, gone", STALE, 1, 0),
+            ("FSSTAT", OK, 2, 0),
+            ("FSSTAT, gone", STALE, 1, 0),
+            ("FSINFO", OK, 1, 0),
+            ("PATHCONF", OK, 2, 0),
         ]
     };
 
+    /// With no place for a call on a worker: a runtime not the daemon's.
     #[tokio::test]
     async fn each_request_makes_the_trips_the_table_says() {
+        let wrong = made_against_the_table(false).await;
+        assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+    }
+
+    /// With a place free: a runtime made as the daemon's, each request one
+    /// at a time.
+    #[test]
+    fn with_a_place_free_each_request_makes_the_trips_the_table_says() {
+        let (runtime, _places) = crate::fsal::local::daemons_runtime_for_test(4, 3);
+        let wrong = crate::fsal::local::on_a_worker_of(&runtime, made_against_the_table(true));
+        assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+    }
+
+    /// Every request of the table, sent in turn: what it came to where it
+    /// differs from the table's column for `free`.
+    async fn made_against_the_table(free: bool) -> Vec<String> {
         let data = TempDir::new().unwrap();
         let ro = TempDir::new().unwrap();
         let other = TempDir::new().unwrap();
@@ -339,7 +363,8 @@ mod tests {
         assert_eq!(requests.len(), TABLE.len(), "a request for every row");
 
         let mut wrong = Vec::new();
-        for ((what, status, trips), (number, arguments, cred)) in TABLE.iter().zip(&requests) {
+        for ((what, status, none, one), (number, arguments, cred)) in TABLE.iter().zip(&requests) {
+            let trips = if free { one } else { none };
             let made = run(&router, *number, arguments, cred).await;
             if made != (*status, *trips) {
                 wrong.push(format!(
@@ -348,6 +373,6 @@ mod tests {
                 ));
             }
         }
-        assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+        wrong
     }
 }

@@ -153,22 +153,45 @@ fn main() -> Result<()> {
     // so it can be shared with the admin context without a deep copy.
     let config = Arc::new(Config::load()?);
 
-    // The runtime, as `#[tokio::main]` makes it but for the threads it
-    // may have for blocking calls: a thread for every request the budget
-    // can permit (`startup::blocking_threads`), in place of tokio's 512
-    // whatever the budget.
+    // The single in-memory metrics registry, made before the runtime,
+    // which counts the backend's calls on its workers in it, and shared
+    // (by `Arc` clone) with every RPC server and the admin context.
+    // Per-export counters live on each `ExportEntry` inside the filesystem
+    // router, so they are not threaded through here.
+    let metrics = Arc::new(Metrics::new());
+
+    // The runtime, made in one place (`fsal::local::daemon_runtime`): as
+    // `#[tokio::main]` makes it, with the door of the backend's read-only
+    // calls open on its workers and the watch of the sockets handed over
+    // before a worker runs one; workers and places from the CPUs this
+    // process may use; and for the threads it may have for blocking calls
+    // a thread for every request the budget can permit
+    // (`startup::blocking_threads`), in place of tokio's 512 whatever the
+    // budget.
     let threads = arcticwolf::startup::blocking_threads_at_most(configured(&config));
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .max_blocking_threads(threads)
-        .build()
+    let cpus = match std::thread::available_parallelism() {
+        Ok(cpus) => cpus.get(),
+        Err(error) => {
+            eprintln!(
+                "Warning: the CPUs this process may use could not be read ({error}); \
+                 the runtime is made as for one"
+            );
+            1
+        }
+    };
+    let worker_calls = Arc::clone(&metrics.worker_calls);
+    fsal::local::daemon_runtime(cpus, threads, worker_calls)
         .context("starting the runtime")?
-        .block_on(serve(config, process_start_instant))
+        .block_on(serve(config, process_start_instant, metrics))
 }
 
 /// Everything the daemon does once its configuration is loaded and its
 /// runtime runs: startup, serving, and the drain at shutdown.
-async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -> Result<()> {
+async fn serve(
+    config: Arc<Config>,
+    process_start_instant: std::time::Instant,
+    metrics: Arc<Metrics>,
+) -> Result<()> {
     // Every object made through NFS is made as the caller that asked for
     // it, and an owner a client sets is set with chown(2): both take root
     // (CAP_SETUID and CAP_SETGID for the first, CAP_CHOWN for the second).
@@ -346,12 +369,6 @@ async fn serve(config: Arc<Config>, process_start_instant: std::time::Instant) -
     let started = arcticwolf::startup::exports(&config)?;
     let multi_export = started.filesystem;
     let filesystem: Arc<dyn fsal::NfsBackend> = multi_export.clone();
-
-    // Phase 7: single in-memory metrics registry, constructed once and
-    // shared (by `Arc` clone) with every RPC server and the admin context.
-    // Per-export counters live on each `ExportEntry` inside the filesystem
-    // router, so they are not threaded through here.
-    let metrics = Arc::new(Metrics::new());
 
     for line in &started.said {
         println!("{line}");

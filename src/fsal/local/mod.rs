@@ -77,13 +77,17 @@ mod pool;
 use handles::calls::{self, Access, Exclusive, Sync};
 use handles::fsid::Fsids;
 use handles::kernel::KernelHandles;
-use handles::open_files::{Export, OpenFiles};
+use handles::open_files::{Export, OpenFile, OpenFiles};
 use handles::sections::{Ends, Pair, Section};
 pub use handles::wire::{HandleKey, MIN_KEY_LEN};
 use handles::{Change, HandleScheme, ObjectId, Pinned, Unopened, ftype_of};
 use pool::blocking;
 #[cfg(test)]
 pub(crate) use pool::trips_of;
+use pool::{Here, Reading};
+#[cfg(test)]
+pub(crate) use pool::{Places, daemons_runtime_for_test, on_a_worker_of};
+pub use pool::{daemon_runtime, places_for, workers_for};
 
 use super::handle::{Format, HandleError, Unusable};
 
@@ -531,7 +535,11 @@ impl LocalFilesystem {
 impl Filesystem for LocalFilesystem {
     // Every method makes one trip to the blocking pool (`pool`): what it
     // acts on is opened by its handle there, in the order the old
-    // separate pins had, and the work done in the same closure. An object
+    // separate pins had, and the work done in the same closure. The
+    // read-only ones but `readdir` go through the door instead
+    // (`LocalFilesystem::on_worker`): the same work, on the worker that
+    // asks while the daemon's runtime has a place for it, and that one
+    // trip otherwise. An object
     // that cannot be opened is that error, unchanged, before anything is
     // done; the context a method gives its own failures is given to them
     // alone ([`in_context`]).
@@ -545,10 +553,12 @@ impl Filesystem for LocalFilesystem {
         // object held. That there is no such entry is "not found", which
         // the LOOKUP handler answers NOENT by; any other failure keeps the
         // kind the OS gave it, in words the handler finds nothing in.
-        self.on_pool(move |pool| {
-            let dir = pool.open(&dir_handle, Requires::Directory)?;
-            let object = look_up_held(pool.scheme(), &dir, &name)?;
-            Ok(pool.scheme().handle(&object)?)
+        self.on_worker((dir_handle, name), |pool, (dir_handle, name), _| {
+            pool::done(|| -> Result<FileHandle> {
+                let dir = pool.open(&dir_handle, Requires::Directory)?;
+                let object = look_up_held(pool.scheme(), &dir, &name)?;
+                Ok(pool.scheme().handle(&object)?)
+            })
         })
         .await?
     }
@@ -560,9 +570,11 @@ impl Filesystem for LocalFilesystem {
         // already reports it, and a dangling link still has attributes to
         // check SETATTR against. The descriptor is closed on the pool,
         // with the rest of the trip.
-        self.on_pool(move |pool| {
-            let (object, fsid) = pool.open_with_fsid(&handle, Requires::Any)?;
-            Ok(Self::metadata_to_attr(object.meta(), fsid))
+        self.on_worker(handle, |pool, handle, _| {
+            pool::done(|| -> Result<FileAttributes> {
+                let (object, fsid) = pool.open_with_fsid(&handle, Requires::Any)?;
+                Ok(Self::metadata_to_attr(object.meta(), fsid))
+            })
         })
         .await?
     }
@@ -573,13 +585,21 @@ impl Filesystem for LocalFilesystem {
         range: ReadRange,
         into: Vec<u8>,
     ) -> Result<(Vec<u8>, FileAttributes)> {
-        let handle = handle.clone();
         let (files, export) = self.files();
-        self.on_pool(move |pool| {
-            let object = pool.open(&handle, Requires::RegularFile)?;
-            read_held(&object, &files, &export, into, range)
-        })
-        .await?
+        let call = ReadCall {
+            handle: handle.clone(),
+            gate: None,
+            files,
+            export,
+            into,
+            range,
+        };
+        match self.on_worker(call, read_through_door).await? {
+            Ok(read) => read,
+            Err(Stopped::Failed(error)) => Err(error),
+            // No gate, no refusal.
+            Err(Stopped::Refused { refused, .. }) => Err(anyhow::Error::new(refused)),
+        }
     }
 
     async fn readdir(
@@ -894,12 +914,14 @@ impl Filesystem for LocalFilesystem {
         // Anything but a symbolic link is `InvalidInput`, which is also
         // what readlink(2) says of one.
         let (id, target) = self
-            .on_pool(move |pool| {
-                let link = pool.open(&handle, Requires::SymbolicLink)?;
-                let id = link.id();
-                let target =
-                    calls::read_link(&link).context(format!("Failed to read symlink {id}"))?;
-                Ok::<_, anyhow::Error>((id, target))
+            .on_worker(handle, |pool, handle, _| {
+                pool::done(|| {
+                    let link = pool.open(&handle, Requires::SymbolicLink)?;
+                    let id = link.id();
+                    let target =
+                        calls::read_link(&link).context(format!("Failed to read symlink {id}"))?;
+                    Ok::<_, anyhow::Error>((id, target))
+                })
             })
             .await??;
 
@@ -955,11 +977,14 @@ impl Filesystem for LocalFilesystem {
         let handle = handle.clone();
 
         // Any object will do: the answer is about the filesystem it is on.
-        // statvfs/pathconf are synchronous syscalls; run them on the blocking
-        // pool so they don't stall the tokio reactor under load.
-        self.on_pool(move |pool| {
-            let object = pool.open(&handle, Requires::Any)?;
-            calls::fs_stats(&object)
+        // statvfs/pathconf are synchronous system calls: made through the
+        // door of the read-only calls, on the worker that asks while it
+        // has a place, on the blocking pool otherwise.
+        self.on_worker(handle, |pool, handle, _| {
+            pool::done(|| {
+                let object = pool.open(&handle, Requires::Any)?;
+                calls::fs_stats(&object)
+            })
         })
         .await?
     }
@@ -1032,12 +1057,16 @@ impl Filesystem for LocalFilesystem {
         range: ReadRange,
         into: Vec<u8>,
     ) -> Result<Result<(Vec<u8>, FileAttributes)>, Stopped> {
-        let handle = handle.clone();
         let (files, export) = self.files();
-        let trip = self.on_pool(move |pool| {
-            let (object, ()) = judged(pool, &handle, &gate, |_| Ok(()))?;
-            Ok(read_held(&object, &files, &export, into, range))
-        });
+        let call = ReadCall {
+            handle: handle.clone(),
+            gate: Some(gate),
+            files,
+            export,
+            into,
+            range,
+        };
+        let trip = self.on_worker(call, read_through_door);
         trip.await
             .unwrap_or_else(|error| Err(Stopped::Failed(error)))
     }
@@ -1084,25 +1113,9 @@ impl Filesystem for LocalFilesystem {
         gate: Gate,
         name: &LookupName,
     ) -> Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped> {
-        let (dir_handle, name) = (dir_handle.clone(), name.clone());
-        let trip = self.on_pool(move |pool| {
-            // The directory's attributes the gate judges, whole, as GETATTR
-            // reads them: what a look that answers with the directory
-            // itself answers with.
-            let (dir, attrs) = judged(pool, &dir_handle, &gate, |dir| attributes(pool, dir))?;
-            let fsid = attrs.fsid;
-            let handles = pool.scheme();
-            let done = look_up_held(handles, &dir, &name).and_then(|object| {
-                let handle = handles.handle(&object)?;
-                let object_fsid = handles.fsids().of(&object)?;
-                let object_attrs = Self::metadata_to_attr(object.meta(), object_fsid);
-                // The directory after the look, from the descriptor held;
-                // the same object, and so the same `fsid`.
-                let after = dir.meta_now().ok();
-                let dir_after = after.map(|meta| Self::metadata_to_attr(&meta, fsid));
-                Ok((handle, object_attrs, dir_after))
-            });
-            Ok(Checked { attrs, done })
+        let state = (dir_handle.clone(), gate, name.clone());
+        let trip = self.on_worker(state, |pool, (dir_handle, gate, name), _| {
+            pool::done(|| look_up_checked(pool, &dir_handle, &gate, &name))
         });
         trip.await
             .unwrap_or_else(|error| Err(Stopped::Failed(error)))
@@ -2566,6 +2579,35 @@ fn look_up_held(handles: &dyn HandleScheme, dir: &Pinned, name: &LookupName) -> 
     Ok(object)
 }
 
+/// LOOKUP's checked work, through the door of the read-only calls: the
+/// directory `dir_handle` names, judged by `gate` on its attributes, and
+/// `name` looked up in it; the object's handle and attributes, and the
+/// directory's after the look.
+fn look_up_checked(
+    pool: &pool::Opener,
+    dir_handle: &FileHandle,
+    gate: &Gate,
+    name: &LookupName,
+) -> Result<Checked<(FileHandle, FileAttributes, Option<FileAttributes>)>, Stopped> {
+    // The directory's attributes the gate judges, whole, as GETATTR reads
+    // them: what a look that answers with the directory itself answers
+    // with.
+    let (dir, attrs) = judged(pool, dir_handle, gate, |dir| attributes(pool, dir))?;
+    let fsid = attrs.fsid;
+    let handles = pool.scheme();
+    let done = look_up_held(handles, &dir, name).and_then(|object| {
+        let handle = handles.handle(&object)?;
+        let object_fsid = handles.fsids().of(&object)?;
+        let object_attrs = LocalFilesystem::metadata_to_attr(object.meta(), object_fsid);
+        // The directory after the look, from the descriptor held; the
+        // same object, and so the same `fsid`.
+        let after = dir.meta_now().ok();
+        let dir_after = after.map(|meta| LocalFilesystem::metadata_to_attr(&meta, fsid));
+        Ok((handle, object_attrs, dir_after))
+    });
+    Ok(Checked { attrs, done })
+}
+
 /// The object `handle` names, held, once `gate` lets the request act on
 /// it, and what `read` reads of it for the reply before the gate is asked
 /// (its attributes, whole, for a call whose reply carries them whatever
@@ -2622,14 +2664,120 @@ fn read_held(
     object: &Pinned,
     files: &OpenFiles,
     export: &Arc<Export>,
-    mut into: Vec<u8>,
+    into: Vec<u8>,
     range: ReadRange,
 ) -> Result<(Vec<u8>, FileAttributes)> {
-    let (offset, count) = (range.offset(), range.count());
     let id = object.id();
     let file = files
         .open(object, Access::Read, export)
         .context(format!("Failed to open file: {id}"))?;
+    read_from(&file, id, into, range)
+}
+
+/// What a READ through the door acts on: `read`'s and `read_checked`'s
+/// alike, `read`'s with no gate.
+struct ReadCall {
+    handle: FileHandle,
+    gate: Option<Gate>,
+    files: Arc<OpenFiles>,
+    export: Arc<Export>,
+    into: Vec<u8>,
+    range: ReadRange,
+}
+
+/// What a READ through the door answers: `read_checked`'s answer.
+type ReadAnswer = Result<Result<(Vec<u8>, FileAttributes)>, Stopped>;
+
+/// READ's work through the door (`pool`, `LocalFilesystem::on_worker`),
+/// the one for both READs: the file held (by `read`'s open, or judged by
+/// `read_checked`'s gate first), then read: on the pool as [`read_held`];
+/// on a worker as [`read_held_now`], which may send the whole call, its
+/// state as it came, to the pool.
+fn read_through_door(
+    pool: &pool::Opener,
+    call: ReadCall,
+    here: Here<'_>,
+) -> Reading<ReadAnswer, ReadCall> {
+    let object = match &call.gate {
+        Some(gate) => judged(pool, &call.handle, gate, |_| Ok(())).map(|(object, ())| object),
+        None => pool
+            .open(&call.handle, Requires::RegularFile)
+            .map_err(Stopped::Failed),
+    };
+    let object = match object {
+        Ok(object) => object,
+        Err(stopped) => return Reading::Done(Err(stopped)),
+    };
+    let ReadCall {
+        handle,
+        gate,
+        files,
+        export,
+        into,
+        range,
+    } = call;
+    let Here::Worker(place) = here else {
+        return Reading::Done(Ok(read_held(&object, &files, &export, into, range)));
+    };
+    match read_held_now(&object, &files, &export, into, range) {
+        Now::Answered(done) => Reading::Done(Ok(done)),
+        Now::Waits(into) => {
+            let call = ReadCall {
+                handle,
+                gate,
+                files,
+                export,
+                into,
+                range,
+            };
+            Reading::ToThePool(call, place.decline())
+        }
+    }
+}
+
+/// What READ's work on a runtime worker came to ([`read_held_now`]).
+enum Now {
+    /// Its answer, as the read on the pool would give it.
+    Answered(Result<(Vec<u8>, FileAttributes)>),
+    /// Not to be made here: the buffer as it came, for the whole READ to
+    /// be made again where a thread may wait.
+    Waits(Vec<u8>),
+}
+
+/// [`read_held`], on a runtime worker: through the file kept for it, or a
+/// descriptor of its own; but where taking a place in the table would
+/// first sync a kept file (`OpenFiles::open_on_worker`), nothing is done
+/// here ([`Now::Waits`]) and the READ is made on the pool, which makes
+/// that sync, as main always did.
+fn read_held_now(
+    object: &Pinned,
+    files: &OpenFiles,
+    export: &Arc<Export>,
+    into: Vec<u8>,
+    range: ReadRange,
+) -> Now {
+    let id = object.id();
+    let file = match files.open_on_worker(object, Access::Read, export) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Now::Waits(into),
+        Err(error) => {
+            let failed = anyhow::Error::from(error).context(format!("Failed to open file: {id}"));
+            return Now::Answered(Err(failed));
+        }
+    };
+    Now::Answered(read_from(&file, id, into, range))
+}
+
+/// READ's read of `file`, the descriptor kept for the object `id` or one
+/// of its own: the bytes, and the file's attributes after, as
+/// [`read_held`] answers them.
+fn read_from(
+    file: &OpenFile,
+    id: ObjectId,
+    mut into: Vec<u8>,
+    range: ReadRange,
+) -> Result<(Vec<u8>, FileAttributes)> {
+    let (offset, count) = (range.offset(), range.count());
     let bytes_read = file
         .read_into(&mut into, count as usize, offset)
         .context("Failed to read file")?;
@@ -3344,6 +3492,8 @@ impl ExportRegistry for LocalFilesystem {
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod door_tests;
 #[cfg(test)]
 mod listing_tests;
 #[cfg(test)]
@@ -7093,6 +7243,9 @@ mod trips {
         fifo: FileHandle,
         opens: Arc<AtomicUsize>,
         off_the_pool: Arc<AtomicBool>,
+        /// Of `opens`, those made by a call on a runtime worker (the door
+        /// of the read-only calls, `pool::Place`).
+        on_a_worker: Arc<AtomicUsize>,
     }
 
     impl Stage {
@@ -7117,10 +7270,14 @@ mod trips {
             let fifo = fs.lookup(&dir, &checked_lookup("p")).await.unwrap();
             let opens = Arc::new(AtomicUsize::new(0));
             let off_the_pool = Arc::new(AtomicBool::new(false));
+            let on_a_worker = Arc::new(AtomicUsize::new(0));
             let (counted, seen) = (Arc::clone(&opens), Arc::clone(&off_the_pool));
+            let worker = Arc::clone(&on_a_worker);
             fs.when_pinned(move |_| {
                 counted.fetch_add(1, Ordering::SeqCst);
-                if !crate::fsal::durable::may_wait() {
+                if crate::fsal::durable::is_on_a_worker() {
+                    worker.fetch_add(1, Ordering::SeqCst);
+                } else if !crate::fsal::durable::may_wait() {
                     seen.store(true, Ordering::SeqCst);
                 }
             });
@@ -7134,6 +7291,7 @@ mod trips {
                 fifo,
                 opens,
                 off_the_pool,
+                on_a_worker,
             }
         }
 
@@ -7353,6 +7511,53 @@ mod trips {
             !stage.off_the_pool.load(Ordering::SeqCst),
             "an object was opened by its handle off the blocking pool"
         );
+    }
+
+    /// The read-only calls but `readdir` go through the door: on the
+    /// daemon's runtime, with a place free, every object they open is
+    /// opened on the worker that asked, and they make no trip; every other
+    /// call, `readdir` and each one that changes something, makes its one
+    /// trip as everywhere, and opens nothing on a worker.
+    #[test]
+    fn on_the_daemons_runtime_a_read_only_call_makes_no_trip() {
+        let (runtime, places) = daemons_runtime_for_test(4, 3);
+        let made = on_a_worker_of(&runtime, async {
+            let stage = Stage::new().await;
+            let mut made = Vec::new();
+            let mut next = operation_after(None);
+            while let Some(op) = next {
+                next = operation_after(Some(op));
+                stage.on_a_worker.store(0, Ordering::SeqCst);
+                let (done, trips, opens) = stage.counted(stage.perform(op)).await;
+                assert!(done.is_ok(), "{op:?}: {:#}", done.err().unwrap());
+                made.push((op, trips, opens, stage.on_a_worker.load(Ordering::SeqCst)));
+            }
+            assert!(!stage.off_the_pool.load(Ordering::SeqCst));
+            made
+        });
+        let door = [
+            Op::Lookup,
+            Op::Getattr,
+            Op::Read,
+            Op::Readlink,
+            Op::FsStats,
+            Op::ReadChecked,
+            Op::LookupChecked,
+        ];
+        let stated: Vec<_> = made
+            .iter()
+            .map(|&(op, _, _, _)| {
+                let on_a_worker = door.contains(&op);
+                let trips = if on_a_worker { 0 } else { TRIPS };
+                let worker_opens = if on_a_worker { opened(op) } else { 0 };
+                (op, trips, opened(op), worker_opens)
+            })
+            .collect();
+        assert_eq!(made, stated);
+        assert_eq!(made.len(), 31, "every operation of the backend");
+        assert_eq!(places.taken(), 0);
+        let on_worker = places.counted().on_worker_total.load(Ordering::SeqCst);
+        assert!(on_worker >= door.len() as u64, "{on_worker}");
     }
 
     /// A call whose handle opens nothing is that error, as it was, from
