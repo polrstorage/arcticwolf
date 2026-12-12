@@ -107,6 +107,48 @@ pub fn not_permitted(error: &anyhow::Error) -> bool {
         .any(|io| io.raw_os_error() == Some(libc::EPERM))
 }
 
+/// An OS error that the standard library's kind does not tell from
+/// another, or gives no kind of its own, told by its number ([`of`]):
+/// for a protocol that answers each as its own (NFSv3's and NFSv4's
+/// statuses, as nfsd's `nfserrno` answers them, fs/nfsd/vfs.c), without
+/// naming the OS itself.
+///
+/// [`of`]: Unkinded::of
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unkinded {
+    /// `EPERM`, which has the kind of `EACCES`: not the owner, no
+    /// privilege, an immutable or append-only file.
+    NotPermitted,
+    /// `ENOKEY`: a file or directory encrypted with fscrypt whose key is
+    /// not loaded.
+    NoKey,
+    /// `ENOSYS`, which has the kind of `EOPNOTSUPP`: a system call the
+    /// kernel or the filesystem does not have.
+    NoSuchCall,
+    /// `ENXIO`: no such device or address.
+    NoSuchAddress,
+    /// `ENODEV`: no such device.
+    NoSuchDevice,
+    /// `ENFILE`: the system's table of open files is full.
+    FileTableFull,
+}
+
+impl Unkinded {
+    /// What `error` is, when it is one of these; `None` for any other
+    /// error, which its kind says.
+    pub fn of(error: &std::io::Error) -> Option<Self> {
+        Some(match error.raw_os_error()? {
+            libc::EPERM => Self::NotPermitted,
+            libc::ENOKEY => Self::NoKey,
+            libc::ENOSYS => Self::NoSuchCall,
+            libc::ENXIO => Self::NoSuchAddress,
+            libc::ENODEV => Self::NoSuchDevice,
+            libc::ENFILE => Self::FileTableFull,
+            _ => return None,
+        })
+    }
+}
+
 /// What a [`Filesystem::setattr`] that failed part-way had set before the
 /// failure: the context its error carries ([`applied`]). NFSv4's SETATTR
 /// reports that set in `attrsset` on failure too (RFC 8881 18.30.4),

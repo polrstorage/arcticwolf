@@ -181,7 +181,8 @@ fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
     }
     // A filesystem that does not make such a node (EOPNOTSUPP), as nfsd's
     // `nfserrno` answers it: by the error, not its words, through the one
-    // mapping from an OS error to a status.
+    // mapping from an OS error to a status, which tells ENOSYS (no such
+    // call, NFS3ERR_IO) from it by its number.
     if super::error::os_error_status(error) == Some(nfsstat3::NFS3ERR_NOTSUPP) {
         return nfsstat3::NFS3ERR_NOTSUPP;
     }

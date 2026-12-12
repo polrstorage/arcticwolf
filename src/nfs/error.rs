@@ -8,7 +8,7 @@
 
 use std::io::ErrorKind;
 
-use crate::fsal::{EntryName, HandleError, LookupName, NameRefused, Refusal, Unusable};
+use crate::fsal::{EntryName, HandleError, LookupName, NameRefused, Refusal, Unkinded, Unusable};
 use crate::protocol::v3::filename::filename3;
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -23,14 +23,17 @@ use crate::protocol::v3::nfs::nfsstat3;
 /// a missing object means the handle is stale, not that an entry is absent.
 /// The status of a change the backend made and could not sync
 /// (`fsal::NotSynced`): the status of its sync's OS error, as nfsd answers
-/// `nfserrno` of its commit's error (fs/nfsd/vfs.c): NFS3ERR_NOSPC,
-/// NFS3ERR_ROFS, NFS3ERR_DQUOT, NFS3ERR_JUKEBOX for ENOMEM
-/// ([`status_for_kind`] says what that means for a change already made),
-/// or NFS3ERR_IO for EIO and what has no status of its own. By the
-/// error's type, never its words: every handler of a modifying procedure
-/// asks this first of a backend error.
+/// `nfserrno` of its commit's error (fs/nfsd/vfs.c), through the one
+/// mapping ([`os_error_status`]; the sync's error is the first in the
+/// chain): NFS3ERR_NOSPC, NFS3ERR_ROFS, NFS3ERR_DQUOT, NFS3ERR_JUKEBOX for
+/// ENOMEM and EAGAIN ([`status_for_kind`] says what that means for a
+/// change already made), or NFS3ERR_IO for EIO and what has no status of
+/// its own. So a sync is answered alike by every procedure that asks this
+/// and by those that answer by the one mapping directly (RENAME, LINK,
+/// READ, WRITE, COMMIT). By the error's type, never its words: every
+/// handler of a modifying procedure asks this first of a backend error.
 pub(crate) fn not_synced_status(e: &anyhow::Error) -> Option<nfsstat3> {
-    crate::fsal::not_synced(e).map(status_for_kind)
+    crate::fsal::not_synced(e).and_then(|_| os_error_status(e))
 }
 
 /// The status of a REMOVE or an RMDIR whose removal, once the backend's
@@ -64,25 +67,39 @@ pub(crate) fn backend_error_status(e: &anyhow::Error) -> nfsstat3 {
 /// the procedures that answer by the error share, each saying where it
 /// calls this what it answers otherwise ([`io_error_status`],
 /// [`creating_error_status`]). `None` for a failure that carries no OS
-/// error. The statuses are nfsd's (`nfserrno`, fs/nfsd/vfs.c):
-///
-/// - `EPERM`: NFS3ERR_PERM. Rust gives it the kind of `EACCES`, so it is
-///   told by its number ([`crate::fsal::not_permitted`]);
-/// - `EOPNOTSUPP`: NFS3ERR_NOTSUPP, which MKNOD answers for a filesystem
-///   that does not make such a node. Here and not in [`status_for_kind`],
-///   which REMOVE, RMDIR and SYMLINK also answer by, and
-///   answer NFS3ERR_IO for it;
-/// - any other: the status of its kind ([`status_for_kind`]).
+/// error. The statuses are nfsd's: `nfserrno` (fs/nfsd/vfs.c, v6.8 from
+/// line 60, v7.0 from line 63), row for row; the test
+/// `every_row_of_nfsds_nfserrno_is_answered_as_nfsd_answers_it` holds the
+/// whole table, and says where and why this answers otherwise.
 pub(crate) fn os_error_status(e: &anyhow::Error) -> Option<nfsstat3> {
-    if crate::fsal::not_permitted(e) {
-        return Some(nfsstat3::NFS3ERR_PERM);
-    }
     e.chain()
         .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .map(|io_err| match io_err.kind() {
+        .map(os_status)
+}
+
+/// The status of one OS error ([`os_error_status`]). By its number where
+/// Rust's kind does not tell nfsd's rows apart ([`Unkinded`]: `EPERM` has
+/// the kind of `EACCES`, `ENOSYS` that of `EOPNOTSUPP`, and `ENOKEY`,
+/// `ENXIO`, `ENODEV` and `ENFILE` none of their own); by its kind for the
+/// rest ([`status_for_kind`], and `EOPNOTSUPP`'s, here and not there: a
+/// gate's refusal never has it). The match has no catch-all: an error
+/// told by its number that has no status here does not compile.
+fn os_status(error: &std::io::Error) -> nfsstat3 {
+    match Unkinded::of(error) {
+        // Not permitted: not the owner, no privilege, an immutable file;
+        // and a file encrypted with fscrypt whose key is not loaded.
+        Some(Unkinded::NotPermitted | Unkinded::NoKey) => nfsstat3::NFS3ERR_PERM,
+        // A system call the filesystem or kernel does not have: nfsd has
+        // no row for it, its "non-standard errno", IO.
+        Some(Unkinded::NoSuchCall) => nfsstat3::NFS3ERR_IO,
+        Some(Unkinded::NoSuchAddress) => nfsstat3::NFS3ERR_NXIO,
+        Some(Unkinded::NoSuchDevice) => nfsstat3::NFS3ERR_NODEV,
+        Some(Unkinded::FileTableFull) => nfsstat3::NFS3ERR_SERVERFAULT,
+        None => match error.kind() {
             ErrorKind::Unsupported => nfsstat3::NFS3ERR_NOTSUPP,
             kind => status_for_kind(kind),
-        })
+        },
+    }
 }
 
 /// The status of a READ, a WRITE or a COMMIT the backend failed: by the
@@ -94,10 +111,14 @@ pub(crate) fn os_error_status(e: &anyhow::Error) -> Option<nfsstat3> {
 ///   `vfs_iter_write` or `vfs_iter_read` gave it (`nfsd_vfs_write`,
 ///   fs/nfsd/vfs.c): a `pwrite` refused ENOSPC is NFS3ERR_NOSPC, EDQUOT
 ///   NFS3ERR_DQUOT, EFBIG NFS3ERR_FBIG, EROFS NFS3ERR_ROFS, EACCES
-///   NFS3ERR_ACCES, EPERM (a file made immutable) NFS3ERR_PERM, ENOMEM
-///   NFS3ERR_JUKEBOX; EIO, and what has no status of its own, NFS3ERR_IO.
-///   A change made and not synced (a WRITE asked to be stable, a COMMIT)
-///   carries its sync's error, and is answered by that.
+///   NFS3ERR_ACCES, EPERM (a file made immutable) and ENOKEY (a file
+///   encrypted whose key is not loaded) NFS3ERR_PERM, ENXIO NFS3ERR_NXIO,
+///   ENOMEM and EAGAIN NFS3ERR_JUKEBOX, ENFILE NFS3ERR_SERVERFAULT; EIO,
+///   ENOSYS, and what has no status of its own, NFS3ERR_IO. The EAGAIN of
+///   the backend's own read without waiting (`RWF_NOWAIT`) never comes
+///   here: that read is made again on the blocking pool. A change made
+///   and not synced (a WRITE asked to be stable, a COMMIT) carries its
+///   sync's error, and is answered by that.
 ///
 /// What these three answer otherwise than the one mapping: they take no
 /// name, so what is not found is what the handle names, NFS3ERR_STALE and
@@ -131,20 +152,16 @@ pub(crate) fn io_error_status(e: &anyhow::Error) -> nfsstat3 {
 ///   NFS3ERR_ROFS, ENOSPC NFS3ERR_NOSPC, EDQUOT NFS3ERR_DQUOT (a chown that
 ///   moves the blocks to an owner over quota), EFBIG NFS3ERR_FBIG, EINVAL
 ///   NFS3ERR_INVAL, EOPNOTSUPP NFS3ERR_NOTSUPP, ENOMEM NFS3ERR_JUKEBOX,
-///   ETXTBSY (a file being run, reopened for writing to set its size), EIO
-///   and what has no status of its own NFS3ERR_IO ([`os_error_status`]).
-///   Three are not nfsd's, as for every procedure that answers by that
-///   mapping: ENOSYS, which Rust gives the kind of EOPNOTSUPP, is
-///   NFS3ERR_NOTSUPP where nfsd, which has no row for it, answers
-///   NFS3ERR_IO; EAGAIN is NFS3ERR_IO where nfsd answers NFS3ERR_JUKEBOX;
-///   ENOKEY is NFS3ERR_IO where nfsd answers NFS3ERR_PERM;
+///   EAGAIN NFS3ERR_JUKEBOX (the `ftruncate` breaking a delegation without
+///   waiting), ENOKEY NFS3ERR_PERM (an encrypted file whose key is not
+///   loaded), ETXTBSY (a file being run, reopened for writing to set its
+///   size), ENOSYS, EIO and what has no status of its own NFS3ERR_IO
+///   ([`os_error_status`]);
 /// - a failure with no OS error in it: NFS3ERR_IO.
 pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
-    // A sync's error first, by its kind, as every procedure answers a
-    // change made and not synced: it is the first OS error in the chain,
-    // so the mapping below finds the same one, and answers otherwise only
-    // a sync's EPERM (NFS3ERR_PERM, not NFS3ERR_ACCES) and its EOPNOTSUPP
-    // or ENOSYS (NFS3ERR_NOTSUPP, not NFS3ERR_IO).
+    // A sync's error first, as every procedure answers a change made and
+    // not synced: through the same mapping as below, so the order does
+    // not change the status, only says where it was decided.
     not_synced_status(e)
         .or_else(|| handle_status(e))
         .or_else(|| os_error_status(e))
@@ -163,9 +180,10 @@ pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
 ///   ([`not_synced_status`]);
 /// - `ENAMETOOLONG`: NFS3ERR_NAMETOOLONG ([`too_long`]);
 /// - `EPERM`: NFS3ERR_PERM (a device node, other than the whiteout,
-///   asked by anyone but the superuser; an immutable directory). Rust gives it the kind of
-///   `EACCES`, so it is told by its number
-///   ([`crate::fsal::not_permitted`]);
+///   asked by anyone but the superuser; an immutable directory). Rust
+///   gives it the kind of `EACCES`, so it is told by its number
+///   ([`os_error_status`]); and `ENOKEY` (a directory encrypted with
+///   fscrypt whose key is not loaded);
 /// - `EACCES`: NFS3ERR_ACCES (the caller may not add an entry to the
 ///   directory: its mode, or an ACL the handler's gate does not read);
 /// - `EDQUOT`: NFS3ERR_DQUOT (the caller's quota, which the object is
@@ -177,7 +195,7 @@ pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
 ///   request with a new RPC transaction ID" (RFC 1813 2.6): the kernel had
 ///   no memory for the call, or for the caller's credentials it is made
 ///   with, which is how nfsd answers its own `nfsd_setuser` failing so
-///   (fs/nfsd/auth.c; `nfserrno`).
+///   (fs/nfsd/auth.c; `nfserrno`); and `EAGAIN`, a call that would wait.
 ///
 /// These are the errors a creating call can answer once it is made as the
 /// caller. The mapping is not complete: any other failure falls to each
@@ -253,6 +271,12 @@ pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
         // sync failed for want of memory, which the client then asks for
         // again though it is made, as it does of nfsd.
         ErrorKind::OutOfMemory => nfsstat3::NFS3ERR_JUKEBOX,
+        // The same, for a call that would have waited (EAGAIN) and one
+        // that timed out (ETIMEDOUT, a filesystem over a network), as
+        // `nfserrno` answers them.
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => nfsstat3::NFS3ERR_JUKEBOX,
+        // E2BIG, as `nfserrno` answers it.
+        ErrorKind::ArgumentListTooLong => nfsstat3::NFS3ERR_FBIG,
         _ => nfsstat3::NFS3ERR_IO,
     }
 }
@@ -499,6 +523,14 @@ mod tests {
                 anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EACCES)),
                 nfsstat3::NFS3ERR_ACCES,
             ),
+            (
+                anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+                nfsstat3::NFS3ERR_JUKEBOX,
+            ),
+            (
+                anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENXIO)),
+                nfsstat3::NFS3ERR_NXIO,
+            ),
             (os(ErrorKind::Other), nfsstat3::NFS3ERR_IO),
             (os(ErrorKind::Unsupported), nfsstat3::NFS3ERR_IO),
             (anyhow::anyhow!("no OS error at all"), nfsstat3::NFS3ERR_IO),
@@ -514,6 +546,167 @@ mod tests {
             let error = error.context(words);
             assert_eq!(io_error_status(&error), status, "{error:#}");
         }
+    }
+
+    /// How this server answers a row of nfsd's `nfserrno`.
+    enum Here {
+        /// As nfsd does.
+        Same,
+        /// Otherwise: this status, for this reason.
+        Differs(nfsstat3, &'static str),
+        /// A code of the kernel's own, which no system call returns to a
+        /// process: this server answers it, were a backend ever to give
+        /// it, as it answers what has no status of its own.
+        Internal(nfsstat3),
+    }
+
+    /// Every row of nfsd's `nfserrno` (fs/nfsd/vfs.c: v6.8 from line 60,
+    /// v7.0 from line 63), in its order, with nfsd's status and what this
+    /// server answers for an OS error of that number through the one
+    /// mapping ([`os_error_status`]), wrapped in words that name other
+    /// errors. v7.0 drops 6.8's second `EMLINK` row (the first decides in
+    /// both) and adds `EBADMSG`; the statuses are otherwise the same. An
+    /// errno that is in neither table is nfsd's "non-standard errno",
+    /// NFS3ERR_IO, as here.
+    #[test]
+    fn every_row_of_nfsds_nfserrno_is_answered_as_nfsd_answers_it() {
+        use Here::*;
+        // The kernel's own codes (include/linux/errno.h), not in libc.
+        const ERESTARTSYS: i32 = 512;
+        const EOPENSTALE: i32 = 518;
+        const ETOOSMALL: i32 = 525;
+        const ESERVERFAULT: i32 = 526;
+        const ENOGRACE: i32 = 531;
+        let table = [
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM, Same),
+            (libc::ENOENT, nfsstat3::NFS3ERR_NOENT, Same),
+            (libc::EIO, nfsstat3::NFS3ERR_IO, Same),
+            (libc::ENXIO, nfsstat3::NFS3ERR_NXIO, Same),
+            (libc::E2BIG, nfsstat3::NFS3ERR_FBIG, Same),
+            (
+                libc::EBADF,
+                nfsstat3::NFS3ERR_STALE,
+                Differs(
+                    nfsstat3::NFS3ERR_IO,
+                    "the daemon's own descriptor is wrong, which says nothing \
+                     of the handle: STALE would have the client give up a \
+                     handle that is good",
+                ),
+            ),
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES, Same),
+            (libc::EEXIST, nfsstat3::NFS3ERR_EXIST, Same),
+            (libc::EXDEV, nfsstat3::NFS3ERR_XDEV, Same),
+            (libc::EMLINK, nfsstat3::NFS3ERR_MLINK, Same),
+            (libc::ENODEV, nfsstat3::NFS3ERR_NODEV, Same),
+            (libc::ENOTDIR, nfsstat3::NFS3ERR_NOTDIR, Same),
+            (libc::EISDIR, nfsstat3::NFS3ERR_ISDIR, Same),
+            (libc::EINVAL, nfsstat3::NFS3ERR_INVAL, Same),
+            (libc::EFBIG, nfsstat3::NFS3ERR_FBIG, Same),
+            (libc::ENOSPC, nfsstat3::NFS3ERR_NOSPC, Same),
+            (libc::EROFS, nfsstat3::NFS3ERR_ROFS, Same),
+            (libc::ENAMETOOLONG, nfsstat3::NFS3ERR_NAMETOOLONG, Same),
+            (libc::ENOTEMPTY, nfsstat3::NFS3ERR_NOTEMPTY, Same),
+            (libc::EDQUOT, nfsstat3::NFS3ERR_DQUOT, Same),
+            (libc::ESTALE, nfsstat3::NFS3ERR_STALE, Same),
+            (libc::ETIMEDOUT, nfsstat3::NFS3ERR_JUKEBOX, Same),
+            (
+                ERESTARTSYS,
+                nfsstat3::NFS3ERR_JUKEBOX,
+                Internal(nfsstat3::NFS3ERR_IO),
+            ),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_JUKEBOX, Same),
+            // The same number as EAGAIN on Linux.
+            (libc::EWOULDBLOCK, nfsstat3::NFS3ERR_JUKEBOX, Same),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX, Same),
+            (libc::ETXTBSY, nfsstat3::NFS3ERR_IO, Same),
+            (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP, Same),
+            (
+                ETOOSMALL,
+                nfsstat3::NFS3ERR_TOOSMALL,
+                Internal(nfsstat3::NFS3ERR_IO),
+            ),
+            (
+                ESERVERFAULT,
+                nfsstat3::NFS3ERR_SERVERFAULT,
+                Internal(nfsstat3::NFS3ERR_IO),
+            ),
+            (libc::ENFILE, nfsstat3::NFS3ERR_SERVERFAULT, Same),
+            (libc::EREMOTEIO, nfsstat3::NFS3ERR_IO, Same),
+            (
+                EOPENSTALE,
+                nfsstat3::NFS3ERR_STALE,
+                Internal(nfsstat3::NFS3ERR_IO),
+            ),
+            (libc::EUCLEAN, nfsstat3::NFS3ERR_IO, Same),
+            (libc::ENOKEY, nfsstat3::NFS3ERR_PERM, Same),
+            // NFSv4's NFS4ERR_NO_GRACE; nfsd's own, not NFSv3's.
+            (
+                ENOGRACE,
+                nfsstat3::NFS3ERR_IO,
+                Internal(nfsstat3::NFS3ERR_IO),
+            ),
+            // v7.0 only; IO in v6.8 as well, by its default.
+            (libc::EBADMSG, nfsstat3::NFS3ERR_IO, Same),
+            // In neither table: nfsd's default, NFS3ERR_IO.
+            (libc::ENOSYS, nfsstat3::NFS3ERR_IO, Same),
+            (libc::ELOOP, nfsstat3::NFS3ERR_IO, Same),
+            (libc::EBUSY, nfsstat3::NFS3ERR_IO, Same),
+            (libc::EINTR, nfsstat3::NFS3ERR_IO, Same),
+            (libc::EMFILE, nfsstat3::NFS3ERR_IO, Same),
+        ];
+        for (errno, nfsd, here) in table {
+            let wanted = match here {
+                Same => nfsd,
+                Differs(status, why) => {
+                    assert_ne!(status, nfsd, "errno {errno}: {why}");
+                    status
+                }
+                Internal(status) => status,
+            };
+            let error = anyhow::Error::from(std::io::Error::from_raw_os_error(errno))
+                .context("Operation not permitted, Permission denied, Not supported");
+            assert_eq!(os_error_status(&error), Some(wanted), "errno {errno}");
+        }
+        assert_eq!(
+            os_error_status(&anyhow::anyhow!("Operation not permitted")),
+            None
+        );
+    }
+
+    /// A change made and not synced is answered by its sync's error
+    /// through the one mapping: alike by the procedures that ask
+    /// [`not_synced_status`] first and by those that answer by
+    /// [`os_error_status`] alone (RENAME, LINK); READ, WRITE and COMMIT
+    /// then turn NFS3ERR_NOTSUPP, which RFC 1813 does not list for them,
+    /// into NFS3ERR_IO.
+    #[test]
+    fn a_sync_is_answered_alike_by_every_procedure() {
+        use crate::fsal::NotSynced;
+        for (errno, status) in [
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ENOKEY, nfsstat3::NFS3ERR_PERM),
+            (libc::ENOSYS, nfsstat3::NFS3ERR_IO),
+            (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::ENOSPC, nfsstat3::NFS3ERR_NOSPC),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
+        ] {
+            let error = anyhow::Error::from(std::io::Error::from_raw_os_error(errno))
+                .context(NotSynced("a change".into()));
+            assert_eq!(not_synced_status(&error), Some(status), "errno {errno}");
+            assert_eq!(os_error_status(&error), Some(status), "errno {errno}");
+            assert_eq!(setattr_error_status(&error), status, "errno {errno}");
+            assert_eq!(creating_error_status(&error), Some(status), "errno {errno}");
+            let io = match status {
+                nfsstat3::NFS3ERR_NOTSUPP => nfsstat3::NFS3ERR_IO,
+                status => status,
+            };
+            assert_eq!(io_error_status(&error), io, "errno {errno}");
+        }
+        // A failure that is no change made and not synced is none of this.
+        let made = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EIO));
+        assert_eq!(not_synced_status(&made), None);
     }
 
     #[test]
@@ -535,6 +728,9 @@ mod tests {
             (ErrorKind::QuotaExceeded, nfsstat3::NFS3ERR_DQUOT),
             (ErrorKind::StaleNetworkFileHandle, nfsstat3::NFS3ERR_STALE),
             (ErrorKind::OutOfMemory, nfsstat3::NFS3ERR_JUKEBOX),
+            (ErrorKind::WouldBlock, nfsstat3::NFS3ERR_JUKEBOX),
+            (ErrorKind::TimedOut, nfsstat3::NFS3ERR_JUKEBOX),
+            (ErrorKind::ArgumentListTooLong, nfsstat3::NFS3ERR_FBIG),
             // No status of their own: a failing disk, an interrupted call.
             (ErrorKind::Other, nfsstat3::NFS3ERR_IO),
             (ErrorKind::Interrupted, nfsstat3::NFS3ERR_IO),

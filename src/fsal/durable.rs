@@ -38,10 +38,11 @@
 // When the sync fails, the change has been made and is not known to be on
 // stable storage: the backend answers the error, which says so by its type
 // ([`NotSynced`], the sync's own OS error underneath), and leaves the
-// change as it is, as nfsd does. The front end answers by the kind of that
-// OS error, as nfsd answers `nfserrno` of its commit's error: for NFSv3,
-// NFS3ERR_NOSPC, NFS3ERR_ROFS, NFS3ERR_DQUOT, or NFS3ERR_IO for EIO and
-// what has no status of its own ([`not_synced`];
+// change as it is, as nfsd does. The front end answers by that OS error
+// through its one mapping (by the number where the kind does not tell,
+// [`super::Unkinded`]), as nfsd answers `nfserrno` of its commit's error:
+// for NFSv3, NFS3ERR_NOSPC, NFS3ERR_ROFS, NFS3ERR_DQUOT, or NFS3ERR_IO
+// for EIO and what has no status of its own ([`not_synced`];
 // `crate::nfs::error::not_synced_status`, which every modifying handler
 // asks first). What a client can assume then: nothing
 // either way. The change is in place for as long as the server runs, and
@@ -600,7 +601,9 @@ impl<T> Deref for Durable<T> {
 
 /// What the error of a change made and not synced says: the change, and
 /// that its sync failed, the sync's own OS error underneath. The front end
-/// answers by that error's kind ([`not_synced`]).
+/// answers by that OS error through its one mapping (by the number where
+/// the kind does not tell, [`super::Unkinded`]); [`not_synced`] says
+/// whether there is one.
 #[derive(Debug)]
 pub struct NotSynced(pub String);
 
@@ -611,9 +614,11 @@ impl std::fmt::Display for NotSynced {
 }
 
 /// When `error` is that of a change made and not synced ([`NotSynced`]),
-/// the kind of the sync's OS error: what a front end answers, as nfsd
+/// the kind of the sync's OS error. A front end answers by that OS error
+/// itself (the first in the chain), through its one mapping, by the
+/// number where the kind does not tell ([`super::Unkinded`]), as nfsd
 /// answers `nfserrno` of its commit's error (NFSv3: NFS3ERR_NOSPC,
-/// NFS3ERR_ROFS, NFS3ERR_DQUOT, NFS3ERR_IO, as the kind says).
+/// NFS3ERR_ROFS, NFS3ERR_DQUOT, NFS3ERR_IO and the rest of that mapping).
 pub fn not_synced(error: &anyhow::Error) -> Option<io::ErrorKind> {
     error.downcast_ref::<NotSynced>()?;
     error

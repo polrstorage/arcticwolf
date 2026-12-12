@@ -1018,7 +1018,7 @@ mod tests {
     /// told to fail with each (the checked call then answered by the
     /// trait's default body, which vouches for nothing before); and the
     /// reply says what the object is then.
-    /// EOPNOTSUPP and ENOSYS are NFS3ERR_NOTSUPP (they were NFS3ERR_IO).
+    /// EOPNOTSUPP is NFS3ERR_NOTSUPP (it was NFS3ERR_IO).
     #[tokio::test]
     async fn what_a_change_fails_with_is_answered_as_nfsd_answers_it() {
         use crate::fsal::faulty::{FaultyBackend, Op};
@@ -1038,24 +1038,19 @@ mod tests {
             (libc::ESTALE, nfsstat3::NFS3ERR_STALE),
             // nfsd has no row for EINTR: its "non-standard errno", IO.
             (libc::EINTR, nfsstat3::NFS3ERR_IO),
-            // Not nfsd's, and left as they are: the one mapping
-            // (`error::os_error_status`) answers every procedure that uses
-            // it so, and changing it is not this change's. nfsd answers
-            // ENOSYS NFS3ERR_IO, having no row for it; Rust gives it the
-            // kind of EOPNOTSUPP, so it is NFS3ERR_NOTSUPP here, as RENAME,
-            // LINK and MKNOD answer it: a filesystem without the call gives
-            // it. nfsd answers EAGAIN NFS3ERR_JUKEBOX; here only the
-            // `ftruncate` can give it (`notify_change` breaking a kernel
-            // nfsd's delegation without waiting, `try_break_deleg` with no
-            // inode to wait on, fs/open.c `do_truncate` v6.8), or a
-            // filesystem that answers it itself.
-            // nfsd answers ENOKEY NFS3ERR_PERM; here the reopen for writing
-            // and the `ftruncate` of an encrypted file whose key is not
-            // loaded give it (`fscrypt_file_open`,
-            // `__fscrypt_prepare_setattr`, fs/crypto/hooks.c v6.8).
-            (libc::ENOSYS, nfsstat3::NFS3ERR_NOTSUPP),
-            (libc::EAGAIN, nfsstat3::NFS3ERR_IO),
-            (libc::ENOKEY, nfsstat3::NFS3ERR_IO),
+            // ENOSYS, which Rust gives the kind of EOPNOTSUPP: nfsd has no
+            // row for it and answers NFS3ERR_IO, as here (a filesystem
+            // without the call gives it). EAGAIN: only the `ftruncate`
+            // gives it (`notify_change` breaking a kernel nfsd's
+            // delegation without waiting, `try_break_deleg` with no inode
+            // to wait on, fs/open.c `do_truncate` v6.8), or a filesystem
+            // that answers it itself. ENOKEY: the reopen for writing and
+            // the `ftruncate` of an encrypted file whose key is not loaded
+            // give it (`fscrypt_file_open`, `__fscrypt_prepare_setattr`,
+            // fs/crypto/hooks.c v6.8).
+            (libc::ENOSYS, nfsstat3::NFS3ERR_IO),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ENOKEY, nfsstat3::NFS3ERR_PERM),
         ];
         for (errno, wanted) in table {
             let (_temp_dir, fs, file) = export_with_file(b"data", 0o644, 0).await;

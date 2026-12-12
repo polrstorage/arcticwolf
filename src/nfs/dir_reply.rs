@@ -410,9 +410,10 @@ pub(super) fn failed(
 ///   mapping there is (`super::error::os_error_status`), of which a
 ///   listing answers what RFC 1813 lists for the two procedures. What is
 ///   no directory: NFS3ERR_NOTDIR. A refusal by the operating system:
-///   NFS3ERR_ACCES, EPERM too, which the mapping tells apart
-///   (NFS3ERR_PERM) and the RFC does not list here. Anything else, and a
-///   failure with no OS error in it: NFS3ERR_IO.
+///   NFS3ERR_ACCES, EPERM and ENOKEY too, which the mapping answers
+///   NFS3ERR_PERM and the RFC does not list here. Anything else, EAGAIN
+///   (NFS3ERR_JUKEBOX in the mapping) among them, and a failure with no
+///   OS error in it: NFS3ERR_IO.
 pub(super) fn status_of(error: &anyhow::Error) -> nfsstat3 {
     if listing::cookie_refused(error) {
         return nfsstat3::NFS3ERR_BAD_COOKIE;
@@ -772,6 +773,8 @@ mod tests {
             (libc::ENOTDIR, nfsstat3::NFS3ERR_NOTDIR),
             (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
             (libc::EPERM, nfsstat3::NFS3ERR_ACCES),
+            (libc::ENOKEY, nfsstat3::NFS3ERR_ACCES),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_IO),
             (libc::EIO, nfsstat3::NFS3ERR_IO),
             (libc::ENOENT, nfsstat3::NFS3ERR_IO),
             (libc::EINVAL, nfsstat3::NFS3ERR_IO),

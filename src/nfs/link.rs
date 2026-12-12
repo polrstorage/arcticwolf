@@ -151,9 +151,10 @@ fn linked(answer: Result<Linked<Durable<()>>, StoppedAt>) -> LinkReply {
 ///   name taken, link(2)'s own), EMLINK NFS3ERR_MLINK, ENOSPC
 ///   NFS3ERR_NOSPC, EDQUOT NFS3ERR_DQUOT, EROFS NFS3ERR_ROFS, EXDEV
 ///   NFS3ERR_XDEV (and the router's two exports), ENOENT NFS3ERR_NOENT
-///   (an object with no name left), EOPNOTSUPP NFS3ERR_NOTSUPP, ENOMEM
-///   NFS3ERR_JUKEBOX, EIO and what has no status of its own NFS3ERR_IO
-///   ([`os_error_status`]);
+///   (an object with no name left), EOPNOTSUPP NFS3ERR_NOTSUPP, ENOMEM and
+///   EAGAIN NFS3ERR_JUKEBOX, ENOKEY (a directory encrypted whose key is
+///   not loaded) NFS3ERR_PERM, EIO, ENOSYS and what has no status of its
+///   own NFS3ERR_IO ([`os_error_status`]);
 /// - a failure with no OS error in it: NFS3ERR_IO.
 ///
 /// [`too_long`]: super::error::too_long
