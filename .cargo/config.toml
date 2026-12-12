@@ -1,0 +1,16 @@
+# Every build of this crate is made with tokio's unstable features on: the
+# daemon's runtime hands its watch of the sockets over before a worker runs
+# a backend call (`Builder::enable_eager_driver_handoff`, which exists only
+# under `--cfg tokio_unstable`: src/fsal/local/pool.rs, `daemon_runtime`).
+# A build without the flag does not fall back: src/lib.rs stops it, saying
+# which flag is missing.
+#
+# A `RUSTFLAGS` (or `CARGO_ENCODED_RUSTFLAGS`) in the environment replaces
+# this list instead of adding to it, so a build that sets one says the flag
+# again (the Earthfile's `+lint`). cargo-mutants (27.1.0) copies this file
+# with the tree and sets no flags of its own unless asked to cap lints.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]
+# rustdoc reads the crate too (`cargo test` collects the doctests), with
+# flags of its own.
+rustdocflags = ["--cfg", "tokio_unstable"]

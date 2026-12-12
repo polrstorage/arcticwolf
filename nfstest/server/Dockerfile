@@ -21,6 +21,8 @@ WORKDIR /src
 # Cargo manifests first so dependency fetch caches independently of source.
 COPY Cargo.toml Cargo.lock ./
 COPY build.rs ./
+# `--cfg tokio_unstable`, which every build of the crate needs.
+COPY .cargo/config.toml .cargo/config.toml
 COPY xdr ./xdr
 COPY src ./src
 
