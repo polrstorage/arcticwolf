@@ -1,0 +1,63 @@
+name: Publish ArcticWolf HEAD image
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 18 * * *' # 02:17 in Taipei
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# Serialize publishers so an older build cannot overwrite a newer head.
+concurrency:
+  group: arcticwolf-head-image
+  queue: max
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && !github.event.deleted
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'refs/heads/main' }}
+          persist-credentials: false
+
+      - uses: earthly/actions-setup@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          version: v0.8.16
+
+      - name: Build the commit image
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          revision=$(git rev-parse HEAD)
+          make image IMAGE_REPO="$repo" IMAGE_TAG="sha-$revision"
+          echo "IMAGE=$repo/arcticwolf" >> "$GITHUB_ENV"
+          echo "REVISION=$revision" >> "$GITHUB_ENV"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish the commit image and update head for current main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:sha-$REVISION"
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$REVISION" != "$main_sha" ]]; then
+            echo "main is now at $main_sha. Skipping the head tag for $REVISION."
+            exit 0
+          fi
+          docker tag "$IMAGE:sha-$REVISION" "$IMAGE:head"
+          docker push "$IMAGE:head"
