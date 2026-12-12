@@ -130,10 +130,6 @@ pub(in crate::fsal::local) struct Links {
     /// Its owner: what the sticky rule judges an entry by
     /// (`crate::fsal::access::may_unname`).
     pub(in crate::fsal::local) owner: u32,
-    /// Its kind, mode, owner and group: what RENAME's rule on a directory
-    /// moved to another parent judges it by, and tells what is at the
-    /// target's name by (`crate::fsal::access::may_reparent`).
-    pub(in crate::fsal::local) subject: crate::fsal::Subject,
 }
 
 /// What the object `reached` holds is now: asked of the descriptor it is
@@ -145,30 +141,12 @@ pub(in crate::fsal::local) struct Links {
 pub(in crate::fsal::local) fn links_of(reached: &Reached) -> io::Result<Links> {
     use rustix::fs::{FileType as Kind, StatxFlags, statx};
     let stat = statx(&reached.0, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS)?;
-    let mode = u32::from(stat.stx_mode);
-    let kind = Kind::from_raw_mode(mode);
-    let ftype = match kind {
-        Kind::Directory => FileType::Directory,
-        Kind::Symlink => FileType::SymbolicLink,
-        Kind::Fifo => FileType::NamedPipe,
-        Kind::CharacterDevice => FileType::CharDevice,
-        Kind::BlockDevice => FileType::BlockDevice,
-        Kind::Socket => FileType::Socket,
-        // A regular file; and what the kernel gives no kind it knows, as
-        // no directory, which is all a rule asks of it.
-        _ => FileType::RegularFile,
-    };
+    let kind = Kind::from_raw_mode(u32::from(stat.stx_mode));
     Ok(Links {
         object: ObjectId::of_statx(&stat),
         count: u64::from(stat.stx_nlink),
         regular: kind == Kind::RegularFile,
         owner: stat.stx_uid,
-        subject: crate::fsal::Subject {
-            ftype,
-            mode: mode & 0o7777,
-            uid: stat.stx_uid,
-            gid: stat.stx_gid,
-        },
     })
 }
 

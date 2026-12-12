@@ -6,7 +6,7 @@
 //!
 //! - RENAME, once both gates let it through (made, a source that is not
 //!   there, a target that is a directory not empty, a directory moved
-//!   under itself, a refusal by the sticky rule or by the rule on a
+//!   under itself, the kernel's refusal by the sticky rule or of a
 //!   directory moved to another parent): both sides of both directories,
 //!   as nfsd sends them from under `lock_rename` (`nfsd_rename`,
 //!   fs/nfsd/vfs.c v6.8, lines 1838, 1841, 1901, 1902). Within one
@@ -373,10 +373,10 @@ mod tests {
         assert!(stage.path("a/sub").is_dir());
     }
 
-    /// RENAME refused by a rule the backend judges on the entries (the
-    /// sticky rule: NFS3ERR_PERM; write permission on a directory moved to
-    /// another parent: NFS3ERR_ACCES): both sides of both directories,
-    /// nothing moved.
+    /// RENAME refused by the kernel on the entries, the rename being made
+    /// as the caller (the sticky rule: NFS3ERR_PERM; write permission on a
+    /// directory moved to another parent: NFS3ERR_ACCES): both sides of
+    /// both directories, nothing moved.
     #[tokio::test]
     async fn a_rename_refused_by_a_rule_answers_both_sides() {
         let stage = Stage::new().await;

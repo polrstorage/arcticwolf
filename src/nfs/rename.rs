@@ -17,8 +17,9 @@ use super::access_check::ReadOnly;
 ///
 /// Renames or moves a file/directory from one location to another, in one
 /// call of the backend (`Filesystem::rename_checked`): both directories
-/// held and judged by their gates, the rules judged on the entries as the
-/// section of both directories holds them, the rename, and each
+/// held and judged by their gates, the rename (made as the caller, which
+/// the kernel judges, in the local backend; after the rules on the
+/// entries, by parts) in the section of both directories, and each
 /// directory's attributes around it, read in that section. So the reply's
 /// two `wcc_data` carry each directory before and after (RFC 1813 2.6),
 /// and a client that sees only its own change keeps what it cached.
@@ -61,10 +62,11 @@ pub async fn handle_rename(
     // both write and search). POSIX rename(2) writes both directories, so
     // a read-only source export rejects the operation even when the target
     // export would accept the write. Each gate is the identity its own
-    // export leaves the caller; the backend judges the rules on the
-    // entries (the sticky rule on the entry moved and on the entry
-    // replaced, write permission on a directory moved to another parent)
-    // as the source's. Two exports are NFS3ERR_XDEV once both gates let
+    // export leaves the caller; the rules on the entries (the sticky
+    // rule on the entry moved and on the entry replaced, write permission
+    // on a directory moved to another parent) are the kernel's, judged on
+    // the rename made as the source's caller (by parts, the backend's
+    // rules, as that caller). Two exports are NFS3ERR_XDEV once both gates let
     // the request through (the router: `MultiExportFilesystem`).
     let gate = |dir: &crate::fsal::FileHandle| {
         super::access_check::gate(
@@ -847,22 +849,35 @@ mod tests {
         }
     }
 
-    /// Where this server's order is not nfsd's, today's answers, each with
-    /// nfsd's (`crate::fsal::access::may_reparent` says why):
+    /// The cases where the backend's rules, judged before a rename the
+    /// daemon made, answered otherwise than nfsd, now answered as nfsd
+    /// answers them: the rename is made as the caller, so the kernel's own
+    /// order decides. Each as Linux nfsd 7.0 answered it (measured: raw
+    /// NFSv3 RPCs, AUTH_SYS, ext4; 6.8 checks in the same order), and
+    /// where in fs/namei.c the answer comes from:
     ///
-    /// - onto the source's own parent: the backend's answer, as before
-    ///   the check, NFS3ERR_NOTEMPTY (nfsd's too, from its own check);
-    /// - onto a deeper ancestor of the source: NFS3ERR_ACCES (nfsd:
-    ///   NFS3ERR_NOTEMPTY);
-    /// - into the source's own subtree: NFS3ERR_ACCES (nfsd:
-    ///   NFS3ERR_INVAL);
+    /// - onto the source's own parent: NFS3ERR_NOTEMPTY (as before);
+    /// - onto a deeper ancestor of the source: NFS3ERR_NOTEMPTY, was
+    ///   NFS3ERR_ACCES (the rule on a directory moved); the lookup's trap,
+    ///   "target is an ancestor of source", before `vfs_rename` (v6.8
+    ///   `do_renameat2`, lines 5023-5024; v7.0 `__start_renaming`, lines
+    ///   3880-3885);
+    /// - into the source's own subtree: NFS3ERR_INVAL, was NFS3ERR_ACCES;
+    ///   "source is an ancestor of target" (v6.8 lines 5018-5019; v7.0
+    ///   lines 3874-3877);
     /// - an immutable source, or an append-only target directory:
-    ///   NFS3ERR_ACCES for a source the caller may not write (nfsd:
-    ///   NFS3ERR_PERM, from `may_delete`);
+    ///   NFS3ERR_PERM, was NFS3ERR_ACCES; `may_delete` of each answers
+    ///   EPERM (v6.8 lines 2989-2991; v7.0 `may_delete_dentry`, lines
+    ///   3680-3682) before `vfs_rename` asks write on a directory moved
+    ///   (v6.8 lines 4805-4807, v7.0 lines 5946-5948);
     /// - a source that is not there, onto another's entry in a sticky
-    ///   directory: NFS3ERR_PERM, main's (nfsd: NFS3ERR_NOENT, its lookup
-    ///   of the source first, `nfsd_rename` in fs/nfsd/vfs.c v6.8, line
-    ///   1850).
+    ///   directory: NFS3ERR_NOENT, was NFS3ERR_PERM (the sticky rule on
+    ///   the entry replaced); the lookup of the source fails first (v6.8
+    ///   line 4987; v7.0 `__start_renaming`, `lookup_one_qstr_excl`).
+    ///
+    /// The export's root is 0777: a `TempDir` is 0700 and root's, and the
+    /// target directory's gate would refuse ACCES before any of these
+    /// (the two rows moved onto `up` and into the root hid behind it).
     #[tokio::test]
     async fn where_the_order_is_not_nfsds() {
         if !running_as_root() {
@@ -871,6 +886,7 @@ mod tests {
         }
         let temp = tempfile::TempDir::new().unwrap();
         let top = temp.path();
+        fs::set_permissions(top, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
         // top/up (0777) / mid (2000, 0777) / theirs (2000, 0755) / sub
         made(&top.join("up"), Some(0o777), 0);
         made(&top.join("up/mid"), Some(0o777), 2000);
@@ -902,20 +918,18 @@ mod tests {
             let (fs, user) = (&fs, &user);
             async move { status_of(&handle_rename(1, &args, fs, user).await.unwrap()) }
         };
-        let acces = nfsstat3::NFS3ERR_ACCES as i32;
+        let notempty = nfsstat3::NFS3ERR_NOTEMPTY as i32;
 
-        // Onto its own parent, `mid`, from `up`: the backend's rename(2)
-        // answers ENOTEMPTY, which the handler answers NFS3ERR_NOTEMPTY:
-        // what it answered before this check; not the check's ACCES.
+        // Onto its own parent, `mid`, from `up`.
         let onto_parent = status(rename_between(&mid, "theirs", &up, "mid")).await;
-        assert_eq!(onto_parent, nfsstat3::NFS3ERR_NOTEMPTY as i32);
+        assert_eq!(onto_parent, notempty);
         assert!(top.join("up/mid/theirs").is_dir());
-        // Onto `up`, a deeper ancestor: ACCES.
+        // Onto `up`, a deeper ancestor.
         let onto_ancestor = status(rename_between(&mid, "theirs", &root, "up")).await;
-        assert_eq!(onto_ancestor, acces);
-        // Into its own subtree: ACCES.
+        assert_eq!(onto_ancestor, notempty);
+        // Into its own subtree.
         let into_subtree = status(rename_between(&mid, "theirs", &sub, "moved")).await;
-        assert_eq!(into_subtree, acces);
+        assert_eq!(into_subtree, nfsstat3::NFS3ERR_INVAL as i32);
         assert!(top.join("up/mid/theirs/sub").is_dir());
 
         // An immutable source, then an append-only target. The test
@@ -928,37 +942,35 @@ mod tests {
         );
         let immutable = status(rename_between(&mid, "theirs", &root, "elsewhere-2")).await;
         assert!(set_flags(&theirs, 0));
-        assert_eq!(immutable, acces);
+        assert_eq!(immutable, nfsstat3::NFS3ERR_PERM as i32);
         made(&top.join("elsewhere/target"), Some(0o777), 1000);
         let target = top.join("elsewhere/target");
         assert!(set_flags(&target, FS_APPEND_FL));
         let elsewhere = at("elsewhere").await;
         let append_only = status(rename_between(&mid, "theirs", &elsewhere, "target")).await;
         assert!(set_flags(&target, 0));
-        assert_eq!(append_only, acces);
+        assert_eq!(append_only, nfsstat3::NFS3ERR_PERM as i32);
         assert!(theirs.is_dir());
 
         // A source that is not there, onto another's entry in a sticky
-        // directory: NFS3ERR_PERM, the sticky rule on the entry replaced
-        // judged whatever became of the source (nfsd: NFS3ERR_NOENT, its
-        // lookup of the source comes before `vfs_rename`).
+        // directory.
         made(&top.join("st"), Some(0o1777), 0);
         made(&top.join("st/theirs"), None, 2000);
         let st = at("st").await;
         let missing = status(rename_between(&st, "none", &st, "theirs")).await;
-        assert_eq!(missing, nfsstat3::NFS3ERR_PERM as i32);
+        assert_eq!(missing, nfsstat3::NFS3ERR_NOENT as i32);
         assert!(top.join("st/theirs").is_file());
     }
 
-    /// The rules cost no look of their own, counted by the objects the
+    /// A RENAME costs no look of its own, counted by the objects the
     /// backend takes hold of by a handle for one RENAME: the two
     /// directories, and nothing else, whoever moves what where (an
     /// unsquashed root or a user, to a free name or onto an empty
-    /// directory, from a sticky parent or another). The entries the rules
-    /// judge are held in the backend's one trip by their names, never by
-    /// a handle and a LOOKUP of the handler's own.
+    /// directory, from a sticky parent or another). The entries are held
+    /// in the backend's one trip by their names, never by a handle and a
+    /// LOOKUP of the handler's own.
     #[tokio::test]
-    async fn the_rules_cost_no_look_of_their_own() {
+    async fn a_rename_costs_no_look_of_its_own() {
         if !running_as_root() {
             eprintln!("skipping: needs root to chown to another uid");
             return;
@@ -1049,21 +1061,24 @@ mod tests {
     }
 
     /// What the kernel judges, of a rename made as the caller, that the
-    /// backend's rules do not, and the other way round. uid 1000 moves
-    /// directories of uid 2000 from `a` to `b` (both 0777), and renames one
-    /// name of a file onto another:
+    /// backend's rules (dropped) did not, and the other way round, each
+    /// now answered as nfsd answers it (measured, Linux 7.0). uid 1000
+    /// moves directories of uid 2000 from `a` to `b` (both 0777), and
+    /// renames one name of a file onto another:
     ///
     /// - `granted` (0755, and an ACL that gives uid 1000 rwx: mode 0775):
-    ///   the rule `may_reparent` reads the mode bits (other: r-x) and
-    ///   refuses, NFS3ERR_ACCES; the kernel would read the ACL and move it;
+    ///   moved, NFS3_OK, was NFS3ERR_ACCES (the rule read other's r-x);
+    ///   `vfs_rename`'s write check on a directory moved goes through
+    ///   `inode_permission`, which reads the ACL (fs/namei.c v6.8 lines
+    ///   4805-4807; v7.0 lines 5946-5948);
     /// - `denied` (0777, and an ACL that gives uid 1000 r-x: mode 0777):
-    ///   the rule reads other's rwx and lets it through; the kernel, the
-    ///   rename being the caller's, refuses it EACCES, NFS3ERR_ACCES, as
-    ///   nfsd does (measured, Linux 7.0). Made as the daemon, it moved;
+    ///   NFS3ERR_ACCES, the same check refusing EACCES (it moved, made as
+    ///   the daemon with the rule reading other's rwx);
     /// - in a sticky directory of root's, `one` and `two`, two names of
-    ///   one file of uid 2000, `one` renamed onto `two`: the sticky rule
-    ///   refuses it, NFS3ERR_PERM; the kernel would answer 0 before it
-    ///   judges anything.
+    ///   one file of uid 2000, `one` renamed onto `two`: NFS3_OK, both
+    ///   names stay, was NFS3ERR_PERM (the sticky rule); `vfs_rename`
+    ///   returns 0 before it asks anything when source and target are one
+    ///   inode (v6.8 line 4778; v7.0 line 5919).
     #[tokio::test]
     async fn what_the_kernel_judges_and_the_rules_do_not() {
         if !running_as_root() {
@@ -1115,12 +1130,9 @@ mod tests {
         let granted = status(rename_between(&a, "granted", &b, "granted")).await;
         let denied = status(rename_between(&a, "denied", &b, "denied")).await;
         let twin = status(rename_between(&st, "one", &st, "two")).await;
-        let (acces, perm) = (
-            nfsstat3::NFS3ERR_ACCES as i32,
-            nfsstat3::NFS3ERR_PERM as i32,
-        );
-        assert_eq!((granted, denied, twin), (acces, acces, perm));
-        assert!(top.join("a/granted").is_dir() && top.join("a/denied").is_dir());
+        let (ok, acces) = (nfsstat3::NFS3_OK as i32, nfsstat3::NFS3ERR_ACCES as i32);
+        assert_eq!((granted, denied, twin), (ok, acces, ok));
+        assert!(top.join("b/granted").is_dir() && top.join("a/denied").is_dir());
         assert!(top.join("st/one").exists() && top.join("st/two").exists());
     }
 

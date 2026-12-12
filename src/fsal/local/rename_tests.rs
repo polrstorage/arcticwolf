@@ -2,7 +2,8 @@
 //
 // `rename_held` and `link_held` (`super`) say what each answers: the
 // gates judged on what the opens read and again on what the section read,
-// the rules judged on the entries as the section holds them, both
+// the rename made as the caller in the section, which the kernel judges on
+// the entries as they are then, both
 // directories' attributes before and after from the section, the syncs
 // outside it, and a stop that carries what nfsd's reply would. These tests
 // hold each through the backend's own calls, with the hooks of
@@ -463,16 +464,15 @@ async fn one_handle_given_twice_is_judged_by_both_gates() {
     assert!(t.path("b/f").exists() && !t.path("b/g").exists());
 }
 
-/// RENAME's rules are judged on the entries the section holds by their
-/// names, not on objects held before it: another object put at the name
-/// of the entry moved, or of the entry replaced, the moment the stripes
-/// are had (a stranger's file renamed over the caller's own, as a process
-/// on the host could) is the one the sticky rule judges, and refuses
-/// (`Refused::Sticky`), and nothing of the caller's moves. Holding the
-/// entries before the section and judging them in it would let both
-/// through.
+/// RENAME is judged on what is at the names when the rename is made, not
+/// on objects held before it: another object put at the name of the entry
+/// moved, or of the entry replaced, the moment the stripes are had (a
+/// stranger's file renamed over the caller's own, as a process on the host
+/// could) is the one the kernel's sticky rule judges, at the rename made as
+/// the caller, and refuses EPERM (`Refused::NotPermitted`, from
+/// `may_delete`, fs/namei.c), and nothing of the caller's moves.
 #[tokio::test]
-async fn the_rules_judge_what_is_at_the_names_in_the_section() {
+async fn the_kernel_judges_what_is_at_the_names_in_the_section() {
     if !is_root() {
         return;
     }
@@ -496,11 +496,7 @@ async fn the_rules_judge_what_is_at_the_names_in_the_section() {
             .await;
         drop(inside_hook);
         let error = answer.unwrap().done.unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<Refused>(),
-            Some(&Refused::Sticky),
-            "{what}"
-        );
+        assert_eq!(refusal_in(&error), Some(Refused::NotPermitted), "{what}");
         assert_eq!(
             std::fs::read(t.path(dir).join("f")).unwrap(),
             b"theirs",
@@ -510,17 +506,17 @@ async fn the_rules_judge_what_is_at_the_names_in_the_section() {
     }
 }
 
-/// RENAME's rules are judged on the entries as the section holds them: a
-/// change made the moment the stripes are had, to the entry moved or to
-/// the entry replaced, is what the rule sees. In a sticky directory, an
-/// entry of the caller's given to another uid then is refused
-/// (`Refused::Sticky`), one of another's given to the caller then moves;
-/// the same for the entry replaced; a directory of the caller's moved to
-/// another parent, its write bit taken away then, is refused
-/// (`Refused::Denied`). A refusal by a rule is the operation's error, with
-/// both sides of both directories.
+/// RENAME is judged on the entries as they are in the section: a change
+/// made the moment the stripes are had, to the entry moved or to the entry
+/// replaced, is what the kernel judges the rename made as the caller on.
+/// In a sticky directory, an entry of the caller's given to another uid
+/// then is refused EPERM (`Refused::NotPermitted`), one of another's given
+/// to the caller then moves; the same for the entry replaced; a directory
+/// of the caller's moved to another parent, its write bit taken away
+/// then, is refused EACCES (`Refused::Denied`). The kernel's refusal is
+/// the operation's error, with both sides of both directories.
 #[tokio::test]
-async fn the_rules_judge_the_entries_as_the_section_holds_them() {
+async fn the_kernel_judges_the_entries_as_the_section_holds_them() {
     if !is_root() {
         return;
     }
@@ -545,7 +541,7 @@ async fn the_rules_judge_the_entries_as_the_section_holds_them() {
             caller,
             other,
             None,
-            Some(Refused::Sticky),
+            Some(Refused::NotPermitted),
         ),
         (
             "moved, given to the caller",
@@ -563,7 +559,7 @@ async fn the_rules_judge_the_entries_as_the_section_holds_them() {
             caller,
             other,
             None,
-            Some(Refused::Sticky),
+            Some(Refused::NotPermitted),
         ),
         (
             "replaced, given to the caller",
@@ -614,7 +610,7 @@ async fn the_rules_judge_the_entries_as_the_section_holds_them() {
         match refusal {
             Some(refusal) => {
                 let error = renamed.done.unwrap_err();
-                assert_eq!(error.downcast_ref::<Refused>(), Some(&refusal), "{what}");
+                assert_eq!(refusal_in(&error), Some(refusal), "{what}");
                 assert!(renamed.from.before.is_some(), "{what}: both sides");
                 assert!(renamed.to.before.is_some(), "{what}: both sides");
                 assert!(t.path("a").join(moved).exists(), "{what}: nothing moved");
@@ -627,43 +623,59 @@ async fn the_rules_judge_the_entries_as_the_section_holds_them() {
     }
 }
 
+/// The refusal `error` carries, wherever in its chain.
+fn refusal_in(error: &anyhow::Error) -> Option<Refused> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Refused>())
+        .copied()
+}
+
 crate::test_children::alone_test! {
 crate::test_children::Setup::Plain,
-/// A rule that has to see an entry and cannot, for any reason but its not
-/// being there, fails closed: the rename is the operation's error (no
-/// refusal: the OS error it met), nothing moves, and the answer carries
-/// both sides. Here sticky directories, a stranger, and too few
-/// descriptors to hold the entry moved (one: the one directory's), then
-/// the entry replaced (two: both directories, the entry moved being let go). Only
-/// an entry that is not there passes on to the rename's own answer
-/// (NOENT). Alone in its process: it lowers the descriptor limit.
-fn a_rule_that_cannot_see_its_entry_fails_closed(_alone) {
+/// No hold, no rename: an entry that cannot be held, for any reason but
+/// its not being there, is not renamed, though the kernel would let the
+/// rename through. The rename is the operation's error (no refusal: the
+/// OS error the hold met), nothing moves, and the answer carries both
+/// sides. What is held is what the handle scheme is told of after the
+/// rename, and what is asked whether it lost its last name. Here too few
+/// descriptors to hold the entry moved: one free, the one directory's,
+/// for a rename within it, by its owner in a plain directory (where no
+/// rule ever had to see an entry) and by a stranger in a sticky one; two
+/// free, the two directories', for a rename between them. (Both entries
+/// are held in turn by one descriptor, the first let go before the
+/// second: a limit cannot leave the entry moved held and the one
+/// replaced not.) Alone in its process: it lowers the descriptor limit.
+fn an_entry_that_cannot_be_held_is_not_renamed(_alone) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
             let t = Tree::new().await;
-            chmod(&t.path("a"), 0o1777);
-            chmod(&t.path("b"), 0o1777);
             let owner = std::fs::metadata(t.path("a")).unwrap().uid();
             let stranger = owner.wrapping_add(1).max(1);
-            // The entry replaced: the source's directory not sticky, so
-            // that only the target's rule has to see its entry.
-            for (free, to, which, mode) in [(1, &t.a, "moved", 0o1777), (2, &t.b, "replaced", 0o777)]
-            {
+            let cases = [
+                ("plain, its owner", 0o777, owner, &t.a, 1),
+                ("sticky, a stranger", 0o1777, stranger, &t.a, 1),
+                ("between two", 0o777, owner, &t.b, 2),
+            ];
+            for (what, mode, who, to, free) in cases {
                 chmod(&t.path("a"), mode);
                 let was = super::descriptors_per_request::leave_free(free);
                 let answer = t
-                    .rename((&t.a, of(stranger), "f"), (to, of(stranger), "f-2"))
+                    .rename((&t.a, of(who), "f"), (to, of(who), "f-2"))
                     .await;
                 super::descriptors_per_request::restore(was);
                 let renamed = answer.unwrap();
                 let error = renamed.done.unwrap_err();
-                assert!(error.downcast_ref::<Refused>().is_none(), "{which}: {error:#}");
-                assert!(format!("{error:#}").contains(which), "{which}: {error:#}");
-                assert!(renamed.from.before.is_some(), "{which}: both sides");
-                assert!(t.path("a/f").exists(), "{which}: nothing moved");
+                assert!(refusal_in(&error).is_none(), "{what}: {error:#}");
+                assert!(
+                    format!("{error:#}").contains("Could not hold the entry moved"),
+                    "{what}: {error:#}"
+                );
+                assert!(renamed.from.before.is_some(), "{what}: both sides");
+                assert!(t.path("a/f").exists(), "{what}: nothing moved");
             }
         });
 }
@@ -845,49 +857,4 @@ async fn a_link_reads_its_directory_in_the_section_and_its_file_after() {
         other => panic!("{other:?}"),
     }
     assert!(!t.path("a/third").exists());
-}
-
-/// What the rules judge an entry held by (`calls::links_of`): its kind as
-/// its own `statx(2)` gives it, for each kind of object, its owner and
-/// its mode. The rule on a directory moved tells a directory from what
-/// is none by it (`access::Target`), and judges the write bit by its
-/// mode.
-#[test]
-fn an_entry_held_is_seen_as_what_it_is() {
-    use crate::fsal::FileType;
-    let tree = TempDir::new().unwrap();
-    let at = |name: &str| tree.path().join(name);
-    std::fs::write(at("file"), b"f").unwrap();
-    chmod(&at("file"), 0o640);
-    std::fs::create_dir(at("dir")).unwrap();
-    std::os::unix::fs::symlink("file", at("link")).unwrap();
-    let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
-    let node = |name: &str, kind, dev| {
-        let mode = rustix::fs::Mode::from_raw_mode(0o600);
-        rustix::fs::mknodat(rustix::fs::CWD, &at(name), kind, mode, dev)
-    };
-    node("fifo", rustix::fs::FileType::Fifo, 0).unwrap();
-    let mut kinds = vec![
-        ("file", FileType::RegularFile),
-        ("dir", FileType::Directory),
-        ("link", FileType::SymbolicLink),
-        ("socket", FileType::Socket),
-        ("fifo", FileType::NamedPipe),
-    ];
-    if nix::unistd::geteuid().is_root() {
-        let dev = rustix::fs::makedev(1, 3);
-        node("chr", rustix::fs::FileType::CharacterDevice, dev).unwrap();
-        node("blk", rustix::fs::FileType::BlockDevice, dev).unwrap();
-        kinds.push(("chr", FileType::CharDevice));
-        kinds.push(("blk", FileType::BlockDevice));
-    }
-    let dir = super::Pinned::open_for_test(tree.path(), Requires::Directory).unwrap();
-    for (name, kind) in kinds {
-        let held = super::handles::calls::hold(&dir, &checked_entry(name)).unwrap();
-        let seen = super::handles::calls::links_of(&held).unwrap();
-        let meta = std::fs::symlink_metadata(at(name)).unwrap();
-        assert_eq!(seen.subject.ftype, kind, "{name}");
-        assert_eq!(seen.subject.uid, meta.uid(), "{name}");
-        assert_eq!(seen.subject.mode, meta.mode() & 0o7777, "{name}");
-    }
 }

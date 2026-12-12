@@ -479,15 +479,16 @@ pub fn reparent_asks_target(moved: &Subject, parents_differ: bool, who: &Identit
 ///   ([`Target::NotDirectory`]), which it leaves to the rename's own
 ///   answer.
 ///
-/// What it is, and is not: a rule the server judges before the rename
-/// (the local backend's, made as the caller, where the kernel judges the
-/// rule again; by parts, the inner backend's). The local backend judges it
-/// in the section of both directories, on the entries as held there, so
-/// no other change the server makes can come between it and the rename; a
-/// change made behind the server, by a process on the host, still can. It
-/// reads the mode bits alone: an ACL that grants write is refused, and one
-/// that denies it is let through (by the rule; the kernel then refuses
-/// it, to a rename made as the caller).
+/// What it is, and is not: a rule the server judges before a rename the
+/// daemon then makes, for a backend that cannot make it as the caller
+/// (`crate::fsal::by_parts::rename`, judged on what a LOOKUP and a
+/// GETATTR of each entry found, so a change between them and the rename
+/// can still come). It reads the mode bits alone: an ACL that grants
+/// write is refused, and one that denies it is let through. The local
+/// backend judges none of these rules: it makes the rename as the caller
+/// (`crate::fsal::Caller`), and the kernel judges the sticky rule, write
+/// permission, ACLs and inode flags at the call, in `vfs_rename`'s order,
+/// which is nfsd's.
 pub fn may_reparent(
     moved: &Subject,
     parents_differ: bool,

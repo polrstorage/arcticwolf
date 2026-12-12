@@ -1409,71 +1409,24 @@ type End<'a> = (&'a FileHandle, Option<&'a Gate>, &'a EntryName);
 /// could not be.
 type Seen = io::Result<calls::Links>;
 
-/// `seen`, for a rule that has to see the entry: what it is, `None` for an
-/// entry that is not there (which passes on to the rename's own answer),
-/// and any other failure to see it the error (the rule fails closed: the
-/// rename runs as the daemon, which the kernel asks nothing of, so a
-/// stranger's entry no rule saw would be renamed).
-fn for_a_rule<'a>(seen: &'a Seen, which: &str) -> Result<Option<&'a calls::Links>> {
+/// `seen` of the entry `which` (moved, replaced), for the rename: held, or
+/// not there (which passes on to the rename's own answer: ENOENT for the
+/// entry moved, a free name for the one replaced); any other failure to
+/// hold it is the operation's error, and nothing is renamed. No hold, no
+/// rename: what is held is what the handle scheme is told of after the
+/// rename (the object moved, the one replaced) and what is asked whether
+/// it lost its last name ([`forget_unnamed`]), and an entry that cannot be
+/// held now (EMFILE, ENOMEM) is no entry to rename unseen.
+fn held_for_rename(seen: &Seen, which: &str) -> Result<()> {
     match seen {
-        Ok(links) => Ok(Some(links)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(anyhow::Error::from(io::Error::new(
             error.kind(),
             error.to_string(),
         )))
-        .with_context(|| format!("Could not see the entry {which}, which a rule judges")),
+        .with_context(|| format!("Could not hold the entry {which}, so it is not renamed")),
     }
-}
-
-/// RENAME's rules on its entries, judged as `who` on what the section
-/// `pair` read of the two directories and on the entries held in it:
-/// `moved` (the entry `from` names) and `replaced` (what `to` names). In
-/// `vfs_rename`'s order (fs/namei.c v6.8: `may_delete` of the source,
-/// then of the target, then the write permission of a directory moved to
-/// another parent): the sticky rule on the entry moved and on the entry
-/// replaced ([`access::may_unname`], [`Refused::Sticky`](crate::fsal::Refused::Sticky)),
-/// then [`access::may_reparent`] ([`Refused::Denied`](crate::fsal::Refused::Denied)).
-/// The directories are compared as the objects held, as `Pair::of`
-/// compares them, and as the kernel compares inodes.
-fn judge_rename(
-    pair: &Pair<'_>,
-    from_dir: &Pinned,
-    who: &Identity,
-    (moved, replaced): (&Seen, &Seen),
-) -> Result<()> {
-    let (from_now, to_now) = (subject_of(pair.before_from()), subject_of(pair.before_to()));
-    let parents_differ = !pair.is_one();
-    if access::sticky_asks_owner(&from_now, who)
-        && let Some(moved) = for_a_rule(moved, "moved")?
-    {
-        access::may_unname(&from_now, moved.owner, who)?;
-    }
-    if access::sticky_asks_owner(&to_now, who)
-        && let Some(replaced) = for_a_rule(replaced, "replaced")?
-    {
-        access::may_unname(&to_now, replaced.owner, who)?;
-    }
-    if !access::reparent_asks_moved(parents_differ, who) {
-        return Ok(());
-    }
-    let Some(moved) = for_a_rule(moved, "moved")?.map(|moved| moved.subject) else {
-        return Ok(());
-    };
-    let target = if access::reparent_asks_target(&moved, parents_differ, who) {
-        Some(match for_a_rule(replaced, "replaced")? {
-            None => access::Target::Free,
-            Some(found) if found.subject.ftype != FileType::Directory => {
-                access::Target::NotDirectory
-            }
-            Some(found) if found.object == from_dir.id() => access::Target::SourceParent,
-            Some(_) => access::Target::Directory,
-        })
-    } else {
-        None
-    };
-    access::may_reparent(&moved, parents_differ, who, target)?;
-    Ok(())
 }
 
 /// RENAME's work, in one trip, for [`Filesystem::rename_checked`] (and,
@@ -1488,12 +1441,15 @@ fn judge_rename(
 ///    chown completed since the opens is not missed, as nfsd's
 ///    `vfs_rename` asks `may_delete` and `may_create` again under
 ///    `lock_rename`;
-/// 3. in the section, the entry moved and the entry replaced held, and
-///    the rules judged on them ([`judge_rename`]);
+/// 3. in the section, the entry moved and the entry replaced held
+///    ([`held_for_rename`]: an entry that cannot be held is not renamed);
 /// 4. `renameat(2)`, made as the caller `from`'s gate carries
-///    ([`calls::rename`]), which the kernel judges as nfsd's `vfs_rename`
-///    judges its caller; then the section ended, its attributes after
-///    read while the stripes are held;
+///    ([`calls::rename`]): the kernel judges the rules on the entries as
+///    nfsd's `vfs_rename` judges its caller, in its order and with ACLs
+///    and inode flags (fs/namei.c, `vfs_rename` and `may_delete`), and its
+///    refusal is the operation's [`Refused`](crate::fsal::Refused); then
+///    the section ended, its attributes after read while the stripes are
+///    held;
 /// 5. outside the section: the replaced file's kept descriptor let go if
 ///    that was its last name ([`forget_unnamed`]), the handle scheme told,
 ///    and the syncs, of the directory the name went to and then of the one
@@ -1505,9 +1461,9 @@ fn judge_rename(
 /// What it answers. A directory not to be had, or refused by its gate
 /// before the section or in it, is [`StoppedAt`] (nothing before; the
 /// first's attributes as judged when the second stopped it). Anything
-/// once the rules are judged is answered with both sides of both
+/// once both gates let it through is answered with both sides of both
 /// directories from the section ([`around`]), as nfsd sends them: a
-/// success, a refusal by a rule, and a rename that failed, NOENT for a
+/// success, the kernel's refusal, and a rename that failed, NOENT for a
 /// source that is not there included. That one is not REMOVE's: nfsd
 /// fills the attributes before of both directories under `lock_rename`,
 /// before it looks the source up (lines 1838 and 1841, ENOENT at 1850),
@@ -1573,16 +1529,14 @@ fn rename_held(
     let moved = seen(&calls::hold(&from_dir, from_name));
     let target = calls::hold(to_dir, to_name);
     let replaced = seen(&target);
-    let judged = match from_gate {
-        Some(gate) => judge_rename(&pair, &from_dir, &gate.who, (&moved, &replaced)),
-        None => Ok(()),
-    };
+    let held =
+        held_for_rename(&moved, "moved").and_then(|()| held_for_rename(&replaced, "replaced"));
     // As the caller the source's gate carries (of one export, as every
     // call here is, both gates carry one identity); as the daemon for the
     // unchecked call. Made here, before the identity is put on, so that
     // nothing allocates as the caller.
     let made_as = from_gate.map(|gate| Caller::of(&gate.who));
-    let renamed = judged.and_then(|()| {
+    let renamed = held.and_then(|()| {
         calls::rename(&pair, from_name, to_name, made_as.as_ref())
             .with_context(|| format!("{:?} to {:?}", from_name.as_str(), to_name.as_str()))
     });
