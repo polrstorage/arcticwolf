@@ -1744,7 +1744,10 @@ fn link_held(
 ///    ([`SetAttributes::for_object`]). Without one, a mode is refused on
 ///    a symbolic link and a size on what is no regular file, unset;
 /// 2. the export root held, for an object that cannot be opened to be
-///    synced (`calls::Sync`), before anything is changed;
+///    synced (`calls::Sync`), before anything is changed; and, for a size,
+///    the file opened for writing ([`calls::open_for_size`]: an open that
+///    waits for a lease to be broken waits outside the section), what that
+///    came to carried into the section;
 /// 3. the object's section ([`Section`], exclusive: a WRITE of the file
 ///    takes its stripe shared, a change of a directory's entries the
 ///    directory's exclusive), and the gate and the rules judged again on
@@ -1826,7 +1829,7 @@ fn setattr_held(
     // on that; what it lets through is judged again in the section, on
     // what no change of the server can be halfway through. Main judged on
     // such a read too, and only on it.
-    judge(object.meta())?;
+    let first = judge(object.meta())?;
     // What cannot be opened to be synced is synced with its filesystem,
     // through the export root, a directory of the same filesystem: the
     // handles of an export only ever reach its own (`calls::Sync`).
@@ -1838,9 +1841,18 @@ fn setattr_held(
                 .map_err(Stopped::Failed)?,
         )
     };
+    // A size the first judgment let through: the file opened for writing
+    // now, with no section held, since the open can wait for a lease to be
+    // broken (`calls::open_for_size`). What it came to, a failure included
+    // (ETXTBSY of a file being run; a FIFO, refused unopened, unjudged), is
+    // answered in the section and only once its judgment has let the size
+    // through, where main answered it; a refusal there closes the file
+    // unused. Both judgments give a size exactly when `wanted` has one
+    // (`access::may_set` keeps it as it was sent, or refuses).
+    let opened = first.size.map(|_| calls::open_for_size(&object));
     let section = Section::of(&object).map_err(|error| Stopped::Failed(error.into()))?;
     let to_set = judge(section.before())?;
-    let set = set_attributes(&section, to_set);
+    let set = set_attributes(&section, to_set, opened);
     let ends = section.ended();
     let around = around(pool, &object, &ends, true);
     // Who asked, and what the section's judgment left to set, decide
@@ -2161,7 +2173,7 @@ impl<'a> Rest<'a> {
                     )
                 }
                 Ok(rest) => {
-                    let set = set_attributes(&section, rest);
+                    let set = set_attributes(&section, rest, None);
                     let ends = section.ended();
                     let meta = ends.after().ok().cloned();
                     match set {
@@ -3404,7 +3416,15 @@ impl Removal<'_> {
 /// `attrs` that set nothing are [`Set::Nothing`], with no call made: the
 /// one place that says a change came to nothing, so that a change that
 /// sets something is never taken for one that does not.
-fn set_attributes(within: &Section<'_>, attrs: SetAttributes) -> Result<Set> {
+///
+/// `opened` is the file opened for writing for the size before the
+/// section was had ([`calls::open_for_size`]), whatever that came to; with
+/// none, a size is set through a file opened here.
+fn set_attributes(
+    within: &Section<'_>,
+    attrs: SetAttributes,
+    opened: Option<io::Result<calls::RegularFile>>,
+) -> Result<Set> {
     if attrs.is_empty() {
         return Ok(Set::Nothing);
     }
@@ -3419,9 +3439,12 @@ fn set_attributes(within: &Section<'_>, attrs: SetAttributes) -> Result<Set> {
     let mut applied = SetAttributes::default();
     let stop = |error: anyhow::Error, applied: SetAttributes| error.context(Applied(applied));
     if let Some(size) = size {
-        calls::set_size(within, size)
-            .with_context(|| format!("Failed to set the size to {size}"))
-            .map_err(|error| stop(error, applied))?;
+        match opened {
+            Some(opened) => calls::set_size_through(within, opened, size),
+            None => calls::set_size(within, size),
+        }
+        .with_context(|| format!("Failed to set the size to {size}"))
+        .map_err(|error| stop(error, applied))?;
         applied.size = Some(size);
     }
     if let Some(mode) = mode {

@@ -734,13 +734,50 @@ fn timespec(time: SetTime) -> Timespec {
 /// descriptor, so no other call can be made on the object through it; and
 /// it is only ever opened on a regular file, which [`open_regular`] makes
 /// sure of before it opens anything.
-struct RegularFile(fs::File);
+pub(in crate::fsal::local) struct RegularFile(fs::File);
+
+/// The regular file `held` holds, opened for writing for a change of its
+/// size ([`set_size_through`]), before the object's section is had.
+///
+/// An open for writing can wait: for a lease that another process on the
+/// server holds on the file to be given up (`F_SETLEASE`, fcntl(2); up to
+/// /proc/sys/fs/lease-break-time, 45 seconds by default: `break_lease`
+/// in `do_dentry_open`, fs/open.c), and an NFSv4 delegation of nfsd is
+/// such a lease. Made inside the section, that wait would keep every WRITE
+/// and every change of the objects of the section's stripe out with it.
+/// So the caller opens the file first and carries what the open came to,
+/// failure included, into the section, where it is answered only once the
+/// section's own judgment has let the change through.
+///
+/// Anything but a regular file is refused unopened, as [`open_regular`]
+/// refuses it.
+pub(in crate::fsal::local) fn open_for_size(held: &Pinned) -> io::Result<RegularFile> {
+    open_regular(held, Access::Write)
+}
 
 /// Cut or extend the regular file `within` is of to `size` bytes
-/// (`ftruncate(2)`), through the file opened for writing. Anything but a
-/// regular file is refused unopened, as [`open_regular`] refuses it.
+/// (`ftruncate(2)`), through the file opened for writing here. Anything but
+/// a regular file is refused unopened, as [`open_regular`] refuses it.
 pub(in crate::fsal::local) fn set_size(within: &Section<'_>, size: u64) -> io::Result<()> {
-    let RegularFile(file) = open_regular(within.object(), Access::Write)?;
+    set_size_through(within, open_regular(within.object(), Access::Write), size)
+}
+
+/// [`set_size`], through `opened`, what [`open_for_size`] came to on the
+/// object `within` is of before its section was had: its failure is this
+/// call's.
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_variables,
+        reason = "`within` is what makes the cut be made inside the object's section; only tests read it, to note the change"
+    )
+)]
+pub(in crate::fsal::local) fn set_size_through(
+    within: &Section<'_>,
+    opened: io::Result<RegularFile>,
+    size: u64,
+) -> io::Result<()> {
+    let RegularFile(file) = opened?;
     file.set_len(size)?;
     #[cfg(test)]
     {
