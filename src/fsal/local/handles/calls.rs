@@ -213,8 +213,8 @@ fn asked(mode: u32) -> Mode {
     Mode::from_raw_mode(mode)
 }
 
-/// `name`, as the creating calls take it: a C string, made before the
-/// identity of the caller is put on (`as_caller`). A checked name holds
+/// `name`, as the creating calls and the rename take it: a C string, made
+/// before the identity of the caller is put on (`as_caller`). A checked name holds
 /// no NUL; one that did is no name (`InvalidInput`).
 fn c_name(name: &EntryName) -> io::Result<CString> {
     c_text(name.as_str())
@@ -438,14 +438,26 @@ pub(in crate::fsal::local) fn unlink(
 }
 
 /// The entry `from` of the first directory `within` is of becomes the
-/// entry `to` of the second.
+/// entry `to` of the second: `renameat(2)` as `made_as`, the caller of a
+/// checked call, whom the kernel then judges as nfsd's `vfs_rename` judges
+/// its caller ([`as_caller::rename`]); as the daemon for the unchecked
+/// call (`None`), which no request makes. Only the one call runs as the
+/// caller: its names are C strings before it, and the directories are
+/// the daemon's descriptors.
 pub(in crate::fsal::local) fn rename(
     within: &Pair<'_>,
     from: &EntryName,
     to: &EntryName,
+    made_as: Option<&Caller>,
 ) -> io::Result<()> {
     let (from_dir, to_dir) = within.directories();
-    rustix::fs::renameat(from_dir.fd(), from.as_str(), to_dir.fd(), to.as_str())?;
+    match made_as {
+        Some(who) => {
+            let (from, to) = (c_name(from)?, c_name(to)?);
+            as_caller::rename(who, from_dir.fd(), &from, to_dir.fd(), &to)?;
+        }
+        None => rustix::fs::renameat(from_dir.fd(), from.as_str(), to_dir.fd(), to.as_str())?,
+    }
     #[cfg(test)]
     {
         changed_in(from_dir);

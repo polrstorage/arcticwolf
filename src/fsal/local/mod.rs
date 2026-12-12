@@ -1489,11 +1489,11 @@ fn judge_rename(
 ///    `vfs_rename` asks `may_delete` and `may_create` again under
 ///    `lock_rename`;
 /// 3. in the section, the entry moved and the entry replaced held, and
-///    the rules judged on them ([`judge_rename`]): the rename runs as the
-///    daemon, which the kernel asks nothing of, so these are the only
-///    refusals of a stranger's rename there are;
-/// 4. `renameat(2)`, then the section ended, its attributes after read
-///    while the stripes are held;
+///    the rules judged on them ([`judge_rename`]);
+/// 4. `renameat(2)`, made as the caller `from`'s gate carries
+///    ([`calls::rename`]), which the kernel judges as nfsd's `vfs_rename`
+///    judges its caller; then the section ended, its attributes after
+///    read while the stripes are held;
 /// 5. outside the section: the replaced file's kept descriptor let go if
 ///    that was its last name ([`forget_unnamed`]), the handle scheme told,
 ///    and the syncs, of the directory the name went to and then of the one
@@ -1577,8 +1577,13 @@ fn rename_held(
         Some(gate) => judge_rename(&pair, &from_dir, &gate.who, (&moved, &replaced)),
         None => Ok(()),
     };
+    // As the caller the source's gate carries (of one export, as every
+    // call here is, both gates carry one identity); as the daemon for the
+    // unchecked call. Made here, before the identity is put on, so that
+    // nothing allocates as the caller.
+    let made_as = from_gate.map(|gate| Caller::of(&gate.who));
     let renamed = judged.and_then(|()| {
-        calls::rename(&pair, from_name, to_name)
+        calls::rename(&pair, from_name, to_name, made_as.as_ref())
             .with_context(|| format!("{:?} to {:?}", from_name.as_str(), to_name.as_str()))
     });
     let one = pair.is_one();

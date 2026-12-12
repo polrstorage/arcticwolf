@@ -669,6 +669,34 @@ fn a_rule_that_cannot_see_its_entry_fails_closed(_alone) {
 }
 }
 
+/// RENAME is made with the caller's supplementary groups on: between two
+/// directories only group 1111 may write (0770, root's), a caller whose
+/// supplementary groups hold 1111 moves its entry, as the gate let it.
+/// Made without them, the kernel would refuse it EACCES.
+#[tokio::test]
+async fn a_rename_is_made_with_the_callers_groups() {
+    if !is_root() {
+        return;
+    }
+    let t = Tree::new().await;
+    for dir in ["a", "b"] {
+        std::os::unix::fs::chown(t.path(dir), Some(0), Some(1111)).unwrap();
+        chmod(&t.path(dir), 0o770);
+    }
+    let member = || Gate {
+        kind: Requires::Directory,
+        read_only: false,
+        who: Identity::new(4000, 65000, [1111]),
+        want: Want::Bits(WRITE | EXEC),
+    };
+    let renamed = t
+        .rename((&t.a, member(), "f"), (&t.b, member(), "g"))
+        .await
+        .unwrap();
+    renamed.done.unwrap();
+    assert!(!t.path("a/f").exists() && t.path("b/g").exists());
+}
+
 /// A source that is not there is NOENT with both sides of both
 /// directories, before equal to after, as nfsd answers it: it fills the
 /// attributes before under `lock_rename`, before it looks the source up
