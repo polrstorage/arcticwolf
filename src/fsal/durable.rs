@@ -465,7 +465,9 @@ impl<T> Durable<T> {
     /// there is nothing to put on stable storage: CREATE UNCHECKED of a
     /// name that is taken by what is not a regular file, which nfsd leaves
     /// as it is and does not commit (`nfsd3_create_file`, fs/nfsd/
-    /// nfs3proc.c). Named in no other place (`tests/test_architecture.rs`).
+    /// nfs3proc.c); and a client's SETATTR whose change comes to nothing
+    /// (`Filesystem::setattr_checked`). Named in no other place
+    /// (`tests/test_architecture.rs`).
     pub fn unchanged(value: T) -> Self {
         Self(value)
     }

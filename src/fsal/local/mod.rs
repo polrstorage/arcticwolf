@@ -1757,7 +1757,11 @@ fn link_held(
 ///    before the section is given up ([`Section::ended`]);
 /// 5. outside the section, the sync: the object by itself, or its
 ///    filesystem through the export root; none when the change failed,
-///    part of the way or whole.
+///    part of the way or whole, and none for a checked change that the
+///    section's judgment left with nothing to set. The export root is
+///    opened for such a change all the same: whether anything is to be
+///    set is known for certain only in the section, and the open keeps the
+///    trips and the statuses of every SETATTR what they were.
 ///
 /// What it answers. A handle that opens nothing, or an export root that
 /// cannot be had, is [`Stopped::Failed`]. A refusal, before the section or
@@ -1839,14 +1843,29 @@ fn setattr_held(
     let set = set_attributes(&section, to_set);
     let ends = section.ended();
     let around = around(pool, &object, &ends, true);
-    let done = set
-        .with_context(|| format!("Failed to set the attributes of {id}"))
-        .and_then(|()| {
-            let dir = filesystem.as_ref().unwrap_or(&object);
-            let synced = calls::sync(canary, &[Sync::of(&object, dir)]);
-            debug!("SETATTR: {} {:?}", id, to_set);
-            durable((), synced, || format!("SETATTR of {id}"))
-        });
+    // Who asked, and what the section's judgment left to set, decide
+    // together, here and only here, whether the answer waits for a sync.
+    // The one arm that makes none is a checked call whose change came to
+    // nothing (`Set::Nothing`: `set_attributes` made no call), which only
+    // an empty change gives: no attribute asked, or a mode alone on a
+    // symbolic link (`SetAttributes::for_object`). Every other answer is
+    // synced, the unchecked call's of nothing included
+    // (`Filesystem::setattr` and `Filesystem::setattr_checked` say why
+    // the two differ).
+    let done = match (set, judged) {
+        (Ok(Set::Nothing), Some(_)) => {
+            debug!("SETATTR: {} sets nothing", id);
+            Ok(Durable::unchanged(()))
+        }
+        (set, _) => set
+            .with_context(|| format!("Failed to set the attributes of {id}"))
+            .and_then(|_| {
+                let dir = filesystem.as_ref().unwrap_or(&object);
+                let synced = calls::sync(canary, &[Sync::of(&object, dir)]);
+                debug!("SETATTR: {} {:?}", id, to_set);
+                durable((), synced, || format!("SETATTR of {id}"))
+            }),
+    };
     Ok(Changed { around, done })
 }
 
@@ -2156,7 +2175,10 @@ impl<'a> Rest<'a> {
                             }
                             (made, Some(error), meta)
                         }
-                        Ok(()) => {
+                        // `rest` is not empty here; a new object is synced
+                        // whatever was set, as nfsd commits it
+                        // (`nfsd_create_setattr`).
+                        Ok(Set::Changed | Set::Nothing) => {
                             let dir = filesystem.as_ref().unwrap_or(new);
                             let synced = calls::sync(self.canary, &[Sync::of(new, dir)]);
                             let set = durable((), synced, || format!("SETATTR of {}", new.id()))?;
@@ -3378,7 +3400,14 @@ impl Removal<'_> {
 /// whole change is made, as nfsd's `nfsd_setattr` ends with
 /// `commit_metadata`. A change that failed part-way is not synced (nor is
 /// nfsd's): the client is answered an error, not told it is made.
-fn set_attributes(within: &Section<'_>, attrs: SetAttributes) -> Result<()> {
+///
+/// `attrs` that set nothing are [`Set::Nothing`], with no call made: the
+/// one place that says a change came to nothing, so that a change that
+/// sets something is never taken for one that does not.
+fn set_attributes(within: &Section<'_>, attrs: SetAttributes) -> Result<Set> {
+    if attrs.is_empty() {
+        return Ok(Set::Nothing);
+    }
     let SetAttributes {
         mode,
         uid,
@@ -3416,7 +3445,17 @@ fn set_attributes(within: &Section<'_>, attrs: SetAttributes) -> Result<()> {
     calls::set_times(within, atime, mtime)
         .context("Failed to set the times")
         .map_err(|error| stop(error, applied))?;
-    Ok(())
+    Ok(Set::Changed)
+}
+
+/// What [`set_attributes`] came to, when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Set {
+    /// Nothing was asked: no call was made and nothing changed.
+    Nothing,
+    /// Everything asked is set: a change, to be synced before it is
+    /// answered.
+    Changed,
 }
 
 /// For a test that hands a FIFO to something that has to refuse it

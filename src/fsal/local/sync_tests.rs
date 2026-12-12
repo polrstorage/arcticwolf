@@ -401,12 +401,15 @@ async fn every_change_is_synced_before_it_is_answered() {
                         crate::fsal::faulty::setattr_as(op, fs, object, &attrs),
                     )
                     .await;
-                    // A SETATTR of nothing changes nothing, and syncs the
-                    // object: what CREATE answers a file it found from.
+                    // A SETATTR of nothing changes nothing. The unchecked
+                    // call syncs the object: what CREATE by parts answers a
+                    // file it found from. A client's, checked, owes nothing
+                    // and syncs nothing (`Filesystem::setattr_checked`).
                     let what = format!("SETATTR of nothing on {name}");
                     let nothing = SetAttributes::default();
                     let unchanged = crate::fsal::faulty::setattr_as(op, fs, object, &nothing);
-                    holds_as(s, &what, Changes::Nothing, &[want], unchanged).await;
+                    let synced: &[(&str, How)] = if op == Op::Setattr { &[want] } else { &[] };
+                    holds_as(s, &what, Changes::Nothing, synced, unchanged).await;
                 }
             }
             Op::Create => {
