@@ -34,8 +34,9 @@
 //
 // These reproduce `generic_permission()` against the mode bits: owner,
 // group and other, supplementary groups, the superuser's bypass. The
-// server makes its calls as itself but for the creating ones
-// (`crate::fsal::Caller`), so the kernel does not ask them.
+// server makes its calls as itself but for the creating ones and the
+// local backend's rename (`crate::fsal::Caller`), so the kernel does not
+// ask them.
 
 use super::{FileAttributes, FileTime, FileType, Requires, SetAttributes, SetTime};
 
@@ -466,15 +467,15 @@ pub fn reparent_asks_target(moved: &Subject, parents_differ: bool, who: &Identit
 ///   ([`Target::NotDirectory`]), which it leaves to the rename's own
 ///   answer.
 ///
-/// What it is, and is not: a rule the server judges before a rename the
-/// daemon then makes (only the creating procedures act as the caller). It
-/// is judged in the section of both directories, on the entries as held
-/// there, so no other change the server makes can come between it and
-/// the rename; a change made behind the server, by a process on the host,
-/// still can. It reads the mode bits alone: an ACL that grants write is
-/// refused, and one that denies it is let through. The structural answer
-/// is to make the rename as the caller, where the kernel judges the sticky
-/// rule, write permission and ACLs at once, in its own order.
+/// What it is, and is not: a rule the server judges before the rename
+/// (the local backend's, made as the caller, where the kernel judges the
+/// rule again; by parts, the inner backend's). The local backend judges it
+/// in the section of both directories, on the entries as held there, so
+/// no other change the server makes can come between it and the rename; a
+/// change made behind the server, by a process on the host, still can. It
+/// reads the mode bits alone: an ACL that grants write is refused, and one
+/// that denies it is let through (by the rule; the kernel then refuses
+/// it, to a rename made as the caller).
 pub fn may_reparent(
     moved: &Subject,
     parents_differ: bool,

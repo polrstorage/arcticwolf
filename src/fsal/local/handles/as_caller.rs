@@ -1,4 +1,5 @@
-// The one system call that makes an object, made as the caller
+// The one system call that makes an object, or renames one, made as the
+// caller
 //
 // A new object is the caller's from the moment it exists: the call that
 // makes it (`openat(2)` with `O_CREAT | O_EXCL`, `mkdirat(2)`,
@@ -18,10 +19,10 @@
 //
 // How. Credentials are per thread in the kernel; the C library's
 // `setuid(3)` family changes every thread of the process, so the calls
-// are made raw. Three before the creating call, three after:
+// are made raw. Three before the one call, three after:
 //
 //     setgroups(groups); setresgid(-1, gid, -1); setresuid(-1, uid, -1)
-//     <the creating call>
+//     <the one call: the creating call, or the rename>
 //     setresuid(-1, own, -1); setresgid(-1, own, -1); setgroups(own)
 //
 // The effective ids change, and with them the ids file access goes by
@@ -30,7 +31,7 @@
 // take its own back with no privilege. When the effective uid leaves 0
 // the kernel empties the effective capability set, and fills it again
 // from the permitted one when it returns (security/commoncap.c,
-// `cap_emulate_setxuid`): so the creating call has none of the
+// `cap_emulate_setxuid`): so the call has none of the
 // capabilities that override file permissions, and the order above is the
 // only one that works (groups and gid need `CAP_SETGID`, which goes with
 // the uid and comes back with it).
@@ -46,13 +47,13 @@
 //
 // What must not happen, and what keeps it from happening:
 //
-// - Anything but the creating call made as the caller. Opening by handle
+// - Anything but the one call made as the caller. Opening by handle
 //   needs `CAP_DAC_READ_SEARCH`; a reopen through `/proc/self/fd` would be
 //   judged as the caller; the syncs open the directory to read it; the
 //   canary and the witness (`crate::fsal::durable`) are refused to a
 //   caller (EACCES in a root-owned export root, EPERM on a sticky one).
 //   So nothing outside this file can put an identity on a thread: the
-//   guard ([`Acting`]) is private, and what is exported is the four
+//   guard ([`Acting`]) is private, and what is exported is the five
 //   functions below, each of which makes exactly one system call under
 //   it. Their names are C strings made before, so that not even an
 //   allocation falls inside.
@@ -88,7 +89,7 @@
 // sync, so nothing a client was told is lost with the process. That is
 // the one place a request's path may end the daemon, on purpose.
 // The alternative that needs no taking back: a thread of its own for
-// each creating call, which ends instead of taking its identity back. It
+// each call as a caller, which ends instead of taking its identity back. It
 // costs the thread: 50 to 150 microseconds to start one and wait for it
 // (measured, Linux 7.0 and 6.8), against about 6 for the six calls. It
 // would replace [`acting`] alone.
@@ -100,10 +101,14 @@
 // to the objects held, which the startup check makes sure of after a
 // change and back ([`check`], then `proc_fd::check`).
 //
+// RENAME's `renameat(2)` is the fifth: it makes no object, but it is
+// judged as the caller's in the same way, and only it, of all RENAME
+// does, runs as the caller ([`rename`]).
+//
 // NFSv4: OPEN with CREATE and CREATE make their objects through the same
-// four calls, as the same caller. The non-creating procedures can follow
-// (nfsd makes every call as the caller): each a function here that makes
-// its one call.
+// four calls, as the same caller, and RENAME renames through the fifth.
+// The other procedures can follow (nfsd makes every call as the caller):
+// each a function here that makes its one call.
 
 use std::ffi::CStr;
 use std::io;
@@ -155,7 +160,7 @@ impl<'a> Ids<'a> {
 }
 
 /// The daemon's own identity, as the thread that first asks has it. Every
-/// thread has it but while it makes one creating call, and none asks
+/// thread has it but while it makes one call as a caller, and none asks
 /// then.
 struct Own {
     uid: u32,
@@ -316,7 +321,7 @@ fn taken_back(name: &str, step: impl Fn() -> io::Result<()>) {
 fn left_as_a_caller(step: &str, error: Option<io::Error>) -> ! {
     let why = error.map_or_else(|| "no error".to_string(), |error| error.to_string());
     let said = format!(
-        "a thread that made an object as a client could not take the server's own identity \
+        "a thread that acted as a client could not take the server's own identity \
          back ({step}: {why}, tried {TRIES} times). It must not serve anything else, so the \
          server ends here. Every change a client was told is made is on stable storage."
     );
@@ -324,7 +329,8 @@ fn left_as_a_caller(step: &str, error: Option<io::Error>) -> ! {
     std::process::abort();
 }
 
-/// `call`, the one system call that makes an object, made as `who`.
+/// `call`, the one system call that makes an object or renames one, made
+/// as `who`.
 ///
 /// What a thread of its own for each call would replace: it would put the
 /// identity on, make the call and end, with nothing to take back.
@@ -343,7 +349,7 @@ fn acting<T>(who: &Caller, call: impl FnOnce() -> rustix::io::Result<T>) -> io::
 /// a caller: `O_EXCL` turns a name that is taken, by a dangling link too,
 /// into an error instead of opening what is there, so nothing that
 /// exists is ever opened under a caller's identity. Fixed here, not given
-/// by who asks: every function of this file makes an object.
+/// by who asks: every function of this file that opens makes an object.
 const NEW: OFlags = OFlags::WRONLY
     .union(OFlags::CREATE)
     .union(OFlags::EXCL)
@@ -388,6 +394,26 @@ pub(super) fn mknod(
     dev: Dev,
 ) -> io::Result<()> {
     acting(who, || rustix::fs::mknodat(dir, name, kind, mode, dev))
+}
+
+/// The entry `from` of the directory `from_dir` becomes the entry `to` of
+/// `to_dir`, as `who`: `renameat(2)`. It makes no object; the kernel
+/// judges it as it judges any process's rename, as nfsd's `vfs_rename`
+/// under `nfsd_setuser` is judged (fs/namei.c, `vfs_rename`: the source
+/// and what it replaces each by `may_delete`, which asks write and search
+/// on the parent, an append-only parent, the sticky rule, an append-only
+/// or immutable entry; a free name by `may_create`; write permission on a
+/// directory moved to another parent, whose `..` changes; ACLs
+/// throughout). The two directories are the daemon's own descriptors,
+/// opened before; nothing else runs as the caller.
+pub(super) fn rename(
+    who: &Caller,
+    from_dir: BorrowedFd<'_>,
+    from: &CStr,
+    to_dir: BorrowedFd<'_>,
+    to: &CStr,
+) -> io::Result<()> {
+    acting(who, || rustix::fs::renameat(from_dir, from, to_dir, to))
 }
 
 /// The capabilities that override what the filesystem would hold a client
@@ -611,6 +637,56 @@ pub(in crate::fsal::local) mod tests {
         let device = mknod(&who, open.as_fd(), &c("chr"), chr, mode, rustix::fs::makedev(1, 3));
         assert_eq!(device.unwrap_err().raw_os_error(), Some(libc::EPERM));
         assert_eq!(identity_of_this_thread(), before);
+    }
+    }
+
+    alone_test! {
+    Setup::Plain,
+    /// A rename made as the caller is judged by the kernel as the
+    /// caller's, and whether it is made or refused the thread is
+    /// afterwards who it was. In a directory the caller may write it
+    /// moves; in one it may not, EACCES; in a sticky directory of root's,
+    /// another's entry EPERM and its own moves; a directory of another's
+    /// moved to another parent, EACCES (its `..` is not the caller's to
+    /// write). In a directory it may write and search but not read
+    /// (0733) it moves: nothing but the rename runs as the caller. In one
+    /// only its supplementary group may write it moves: its groups are on.
+    fn a_rename_is_made_as_the_caller_and_leaves_the_thread_as_it_was(_alone) {
+        let base = tempfile::TempDir::new().unwrap();
+        let open = directory(base.path(), "open", 0o777, 0, 0);
+        let closed = directory(base.path(), "closed", 0o755, 0, 0);
+        let sticky = directory(base.path(), "sticky", 0o1777, 0, 0);
+        let blind = directory(base.path(), "blind", 0o733, 0, 0);
+        let group = directory(base.path(), "group", 0o770, 0, 1111);
+        let who = Caller::client(4321, 8765, vec![1111]);
+        let before = identity_of_this_thread();
+        let file = |at: &str, uid: u32| {
+            let path = base.path().join(at);
+            std::fs::write(&path, b"x").unwrap();
+            std::os::unix::fs::chown(&path, Some(uid), Some(uid)).unwrap();
+        };
+        file("open/a", 5000);
+        file("closed/a", 4321);
+        file("sticky/theirs", 5000);
+        file("sticky/mine", 4321);
+        file("blind/a", 5000);
+        file("group/a", 5000);
+        drop(directory(base.path(), "open/dir", 0o755, 5000, 5000));
+        let rename = |from: &std::fs::File, f: &str, to: &std::fs::File, t: &str| {
+            let made = super::rename(&who, from.as_fd(), &c(f), to.as_fd(), &c(t));
+            assert_eq!(identity_of_this_thread(), before, "{f} to {t}");
+            made.err().and_then(|error| error.raw_os_error())
+        };
+        assert_eq!(rename(&open, "a", &open, "b"), None);
+        assert_eq!(rename(&closed, "a", &closed, "b"), Some(libc::EACCES));
+        assert_eq!(rename(&sticky, "theirs", &sticky, "x"), Some(libc::EPERM));
+        assert_eq!(rename(&sticky, "mine", &sticky, "y"), None);
+        assert_eq!(rename(&open, "dir", &sticky, "dir"), Some(libc::EACCES));
+        assert_eq!(rename(&blind, "a", &blind, "b"), None);
+        assert_eq!(rename(&group, "a", &group, "b"), None);
+        let at = |path: &str| base.path().join(path).exists();
+        assert!(at("open/b") && at("sticky/y") && at("blind/b") && at("group/b"));
+        assert!(at("closed/a") && at("sticky/theirs") && at("open/dir"));
     }
     }
 

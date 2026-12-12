@@ -1015,6 +1015,110 @@ mod tests {
         assert_eq!(costs, [2; 6], "root, a user, free, onto, sticky, plain");
     }
 
+    /// Give `path` the access ACL `entries` ((tag, perm, id), in the
+    /// kernel's order: `USER_OBJ` 1, `USER` 2, `GROUP_OBJ` 4, `GROUP` 8,
+    /// `MASK` 0x10, `OTHER` 0x20), as `setfacl` does: the
+    /// `system.posix_acl_access` attribute, version 2. The kernel then sets
+    /// the mode's group bits to the mask. Whether the filesystem took it.
+    fn set_acl(path: &std::path::Path, entries: &[(u16, u16, u32)]) -> bool {
+        let mut value = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries {
+            value.extend(tag.to_le_bytes());
+            value.extend(perm.to_le_bytes());
+            value.extend(id.to_le_bytes());
+        }
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let name = c"system.posix_acl_access";
+        // SAFETY: the path and the name are C strings, the value a buffer
+        // of its length, all alive for the call.
+        let rc = unsafe {
+            libc::setxattr(
+                c.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        rc == 0
+    }
+
+    /// What the kernel judges, of a rename made as the caller, that the
+    /// backend's rules do not, and the other way round. uid 1000 moves
+    /// directories of uid 2000 from `a` to `b` (both 0777), and renames one
+    /// name of a file onto another:
+    ///
+    /// - `granted` (0755, and an ACL that gives uid 1000 rwx: mode 0775):
+    ///   the rule `may_reparent` reads the mode bits (other: r-x) and
+    ///   refuses, NFS3ERR_ACCES; the kernel would read the ACL and move it;
+    /// - `denied` (0777, and an ACL that gives uid 1000 r-x: mode 0777):
+    ///   the rule reads other's rwx and lets it through; the kernel, the
+    ///   rename being the caller's, refuses it EACCES, NFS3ERR_ACCES, as
+    ///   nfsd does (measured, Linux 7.0). Made as the daemon, it moved;
+    /// - in a sticky directory of root's, `one` and `two`, two names of
+    ///   one file of uid 2000, `one` renamed onto `two`: the sticky rule
+    ///   refuses it, NFS3ERR_PERM; the kernel would answer 0 before it
+    ///   judges anything.
+    #[tokio::test]
+    async fn what_the_kernel_judges_and_the_rules_do_not() {
+        if !running_as_root() {
+            eprintln!("skipping: needs root to chown to another uid");
+            return;
+        }
+        let temp = tempfile::TempDir::new().unwrap();
+        let top = temp.path();
+        made(&top.join("a"), Some(0o777), 0);
+        made(&top.join("b"), Some(0o777), 0);
+        made(&top.join("a/granted"), Some(0o755), 2000);
+        made(&top.join("a/denied"), Some(0o777), 2000);
+        let granted = [
+            (1, 7, 0),
+            (2, 7, 1000),
+            (4, 5, 0),
+            (0x10, 7, 0),
+            (0x20, 5, 0),
+        ];
+        let denied = [
+            (1, 7, 0),
+            (2, 5, 1000),
+            (4, 7, 0),
+            (0x10, 7, 0),
+            (0x20, 7, 0),
+        ];
+        assert!(set_acl(&top.join("a/granted"), &granted), "no ACL taken");
+        assert!(set_acl(&top.join("a/denied"), &denied), "no ACL taken");
+        made(&top.join("st"), Some(0o1777), 0);
+        made(&top.join("st/one"), None, 2000);
+        fs::hard_link(top.join("st/one"), top.join("st/two")).unwrap();
+        let fs = LocalFilesystem::new(top, 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let root = fs.root_file_handle();
+        let at = |name: &'static str| {
+            let (fs, root) = (&fs, &root);
+            async move {
+                let name = crate::fsal::name::checked_lookup(name);
+                crate::fsal::Filesystem::lookup(fs, root, &name)
+                    .await
+                    .unwrap()
+            }
+        };
+        let (a, b, st) = (at("a").await, at("b").await, at("st").await);
+        let user = Credentials::sys(1000, 1000);
+        let status = |args: Vec<u8>| {
+            let (fs, user) = (&fs, &user);
+            async move { status_of(&handle_rename(1, &args, fs, user).await.unwrap()) }
+        };
+        let granted = status(rename_between(&a, "granted", &b, "granted")).await;
+        let denied = status(rename_between(&a, "denied", &b, "denied")).await;
+        let twin = status(rename_between(&st, "one", &st, "two")).await;
+        let (acces, perm) = (
+            nfsstat3::NFS3ERR_ACCES as i32,
+            nfsstat3::NFS3ERR_PERM as i32,
+        );
+        assert_eq!((granted, denied, twin), (acces, acces, perm));
+        assert!(top.join("a/granted").is_dir() && top.join("a/denied").is_dir());
+        assert!(top.join("st/one").exists() && top.join("st/two").exists());
+    }
+
     const FS_IMMUTABLE_FL: libc::c_int = 0x10;
     const FS_APPEND_FL: libc::c_int = 0x20;
 
