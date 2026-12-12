@@ -122,12 +122,24 @@ pub async fn handle_symlink(
             sent,
         )
         .await;
-    // The kind of OS error decides, not what the message says: the message
-    // holds the name and the link text, which are the client's to choose.
-    // A name that is taken is NFS3ERR_EXIST whatever the link was to hold.
+    // The OS error decides, not what the message says: the message holds
+    // the name and the link text, which are the client's to choose. What
+    // a creating call answers its caller first
+    // (`error::creating_error_status`: a change made and not synced, a
+    // name too long), then the one mapping (`error::os_error_status`), as
+    // nfsd answers `nfserrno` of what `vfs_symlink` gave it
+    // (`nfsd_symlink`, fs/nfsd/vfs.c): a name that is taken NFS3ERR_EXIST
+    // whatever the link was to hold, EPERM NFS3ERR_PERM, EOPNOTSUPP (a
+    // filesystem without links) NFS3ERR_NOTSUPP; a failure with no OS
+    // error in it NFS3ERR_IO. What SYMLINK answers otherwise than the one
+    // mapping: a gate's refusal, by its status (`super::making`); a
+    // change of the rest that set something and failed, as SETATTR
+    // answers it; and the rest refused with nothing set, not at all (the
+    // link is made).
     let failed = |e: &anyhow::Error| {
         super::error::creating_error_status(e)
-            .unwrap_or_else(|| super::error::backend_error_status(e))
+            .or_else(|| super::error::os_error_status(e))
+            .unwrap_or(nfsstat3::NFS3ERR_IO)
     };
     let reply = made_reply(answer, failed, RestRefused::Succeeds, tracing::Level::WARN);
     debug!("SYMLINK of {}: {:?}", args.name, reply.status);
@@ -303,6 +315,13 @@ mod tests {
             (libc::EMLINK, nfsstat3::NFS3ERR_MLINK),
             (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
             (libc::EIO, nfsstat3::NFS3ERR_IO),
+            // By the one mapping, past what a creating call answers: a
+            // filesystem without links (it was NFS3ERR_IO); a call that
+            // would wait, a key not loaded, no such call, as nfsd.
+            (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ENOKEY, nfsstat3::NFS3ERR_PERM),
+            (libc::ENOSYS, nfsstat3::NFS3ERR_IO),
         ];
         for (errno, status) in refusals {
             fs.fail_with(Op::Symlink, errno);

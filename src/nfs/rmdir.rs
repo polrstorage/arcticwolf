@@ -17,6 +17,16 @@ use super::access_check::ReadOnly;
 /// empty, in one call of the backend (`Filesystem::rmdir_checked`), as
 /// REMOVE removes a file (`super::remove`): the parent's `wcc_data`
 /// before and after, from the backend's section.
+///
+/// A failed removal is answered by its OS error through the one mapping
+/// (`super::error::removal_status`): EPERM (an immutable directory, or an
+/// immutable or append-only parent) NFS3ERR_PERM, EOPNOTSUPP
+/// NFS3ERR_NOTSUPP, as nfsd answers them. What RMDIR answers otherwise
+/// than that mapping: a name it refuses before the handle (`.` INVAL, `..`
+/// EXIST, `super::error::entry_name`); a gate's refusal, the sticky rule's
+/// NFS3ERR_PERM among them, by its status; a name too long for the
+/// filesystem NFS3ERR_NAMETOOLONG; a failure with no OS error in it
+/// NFS3ERR_IO.
 pub async fn handle_rmdir(
     args: &RMDIR3args,
     filesystem: &dyn NfsBackend,
@@ -260,6 +270,32 @@ mod tests {
         assert!(root.path().join("empty").exists());
         // The parent did not change, and the client is shown that.
         assert!(reply.dir_wcc.after.is_some());
+    }
+
+    /// A removal the OS refuses is answered by its error's number as
+    /// nfsd's `nfserrno` answers it, whatever the words around it: EPERM
+    /// NFS3ERR_PERM (it was NFS3ERR_ACCES), EOPNOTSUPP NFS3ERR_NOTSUPP (it
+    /// was NFS3ERR_IO), EAGAIN NFS3ERR_JUKEBOX, ENOKEY NFS3ERR_PERM; EACCES
+    /// stays NFS3ERR_ACCES. The directory stays.
+    #[tokio::test]
+    async fn a_removal_the_os_refuses_is_answered_by_its_errno() {
+        for (errno, status) in [
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
+            (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ENOKEY, nfsstat3::NFS3ERR_PERM),
+        ] {
+            let (root, fs) = export();
+            fs::create_dir(root.path().join("empty")).unwrap();
+            let args = rmdir_args(fs.root_file_handle(), "empty");
+            let backend = FaultyBackend::new(fs);
+            backend.fail_with(Op::Rmdir, errno);
+            let reply = handle_rmdir(&args, &backend, &Credentials::root()).await;
+            assert_eq!(reply.status, status, "errno {errno}");
+            assert!(reply.dir_wcc.after.is_some(), "errno {errno}");
+            assert!(root.path().join("empty").exists(), "errno {errno}");
+        }
     }
 
     #[tokio::test]

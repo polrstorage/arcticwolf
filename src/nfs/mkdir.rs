@@ -97,11 +97,15 @@ pub async fn handle_mkdir(
 /// The status of a MKDIR whose making failed with `e`: what the
 /// filesystem answers the caller that makes an object, by the error
 /// ([`super::error::creating_error_status`]), and anything else by the
-/// kind of its OS error ([`super::error::backend_error_status`]: a name
-/// that is taken NFS3ERR_EXIST), as SYMLINK answers it. Never by the words
-/// of the error, which hold the name the client chose (issue #28).
+/// one mapping ([`super::error::os_error_status`]: a name that is taken
+/// NFS3ERR_EXIST, EOPNOTSUPP NFS3ERR_NOTSUPP, as nfsd answers `nfserrno`
+/// of what `vfs_mkdir` gave it), as SYMLINK answers it; a failure with no
+/// OS error in it NFS3ERR_IO. Never by the words of the error, which hold
+/// the name the client chose (issue #28).
 fn mkdir_status(e: &anyhow::Error) -> nfsstat3 {
-    super::error::creating_error_status(e).unwrap_or_else(|| super::error::backend_error_status(e))
+    super::error::creating_error_status(e)
+        .or_else(|| super::error::os_error_status(e))
+        .unwrap_or(nfsstat3::NFS3ERR_IO)
 }
 
 #[cfg(test)]
@@ -258,6 +262,11 @@ mod tests {
             (libc::EMLINK, nfsstat3::NFS3ERR_MLINK),
             (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
             (libc::EIO, nfsstat3::NFS3ERR_IO),
+            // By the one mapping, past what a creating call answers: a
+            // filesystem that makes no directory here (it was
+            // NFS3ERR_IO).
+            (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::ENXIO, nfsstat3::NFS3ERR_NXIO),
         ];
         for (errno, status) in refusals {
             fs.fail_with(Op::Mkdir, errno);
