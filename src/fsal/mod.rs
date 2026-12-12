@@ -1402,7 +1402,9 @@ pub trait Filesystem: Send + Sync {
     /// A refusal by a gate, or a directory not to be had, is
     /// [`StoppedAt`]; a refusal by a rule is the operation's error
     /// ([`Refused::Sticky`], [`Refused::Denied`]), with the attributes
-    /// around it.
+    /// around it, and so is the kernel's refusal of a backend that makes
+    /// the rename as the caller ([`Refused::Denied`] for EACCES,
+    /// [`Refused::NotPermitted`] for EPERM).
     async fn rename_checked(
         &self,
         from: RenameEnd<'_>,

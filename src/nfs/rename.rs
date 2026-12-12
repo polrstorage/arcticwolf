@@ -98,8 +98,9 @@ pub async fn handle_rename(
 ///   judged; none before. nfsd sends a fresh `post_op_attr` for a handle
 ///   it verified and nothing for one it never reached
 ///   (`svcxdr_encode_wcc_data`, fs/nfsd/nfs3xdr.c);
-/// - anything once both gates let it through, a refusal by a rule and a
-///   rename that failed included: what the backend vouches for of each
+/// - anything once both gates let it through, a refusal (by a rule, or
+///   by the kernel of a rename made as the caller) and a rename that
+///   failed included: what the backend vouches for of each
 ///   directory ([`crate::fsal::Renamed`]), both sides of both, as nfsd
 ///   sends them from under `lock_rename`. That includes a source that is
 ///   not there (NFS3ERR_NOENT): `nfsd_rename` fills both directories'
@@ -136,7 +137,7 @@ fn renamed(answer: Result<Renamed<Durable<()>>, StoppedAt>) -> RenameReply {
                 Err(e) => {
                     let status = rename_error_status(&e);
                     if refused(&e).is_some() {
-                        debug!("RENAME refused by a rule: {:?}", status);
+                        debug!("RENAME refused: {:?}: {:#}", status, e);
                     } else {
                         warn!("RENAME failed: {:#}", e);
                     }
@@ -152,8 +153,10 @@ fn renamed(answer: Result<Renamed<Durable<()>>, StoppedAt>) -> RenameReply {
     }
 }
 
-/// The refusal of a rule (`crate::fsal::Refused`) an error carries, if
-/// it is one.
+/// The refusal (`crate::fsal::Refused`) an error carries, if it is one:
+/// a rule's, or the kernel's of a rename made as the caller, which the
+/// backend gives as one. A refusal is logged at `debug`, as the gates'
+/// are; a failure at `warn`.
 fn refused(e: &anyhow::Error) -> Option<crate::fsal::Refused> {
     e.chain()
         .find_map(|cause| cause.downcast_ref::<crate::fsal::Refused>())
@@ -166,11 +169,13 @@ fn refused(e: &anyhow::Error) -> Option<crate::fsal::Refused> {
 /// NFS3ERR_NOTEMPTY for any failure, and the words a real ENOTEMPTY was
 /// wrapped in hid it: NFS3ERR_IO).
 ///
-/// - A refusal by a rule the backend judged on the entries
-///   ([`crate::fsal::Refused`] in the error): its status
-///   ([`refused_status`]): the sticky rule NFS3ERR_PERM, as `may_delete`
-///   answers EPERM; write permission on a directory moved to another
-///   parent NFS3ERR_ACCES, as `vfs_rename` answers EACCES.
+/// - A refusal by a rule the backend judged on the entries, or by the
+///   kernel of a rename made as the caller ([`crate::fsal::Refused`] in
+///   the error): its status ([`refused_status`]): the sticky rule
+///   NFS3ERR_PERM, as `may_delete` answers EPERM; write permission on a
+///   directory moved to another parent NFS3ERR_ACCES, as `vfs_rename`
+///   answers EACCES; the kernel's EPERM NFS3ERR_PERM and EACCES
+///   NFS3ERR_ACCES, as nfsd's `nfserrno` answers them.
 /// - A handle that reaches no object: [`handle_status`] (a malformed
 ///   one, which carries no OS error, NFS3ERR_BADHANDLE; another export's,
 ///   NFS3ERR_STALE).
@@ -1117,6 +1122,93 @@ mod tests {
         assert_eq!((granted, denied, twin), (acces, acces, perm));
         assert!(top.join("a/granted").is_dir() && top.join("a/denied").is_dir());
         assert!(top.join("st/one").exists() && top.join("st/two").exists());
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// The kernel's refusal of a rename made as the caller is a refusal:
+    /// logged at `debug`, not `warn`, and answered by its status. An
+    /// immutable file in a directory the caller may write is EPERM from
+    /// `may_delete` (fs/namei.c), NFS3ERR_PERM. The daemon's own EACCES (a
+    /// rename the backend made as itself and failed, here told to fail)
+    /// is a failure, logged at `warn`, whatever its number.
+    fn the_kernels_refusal_is_logged_as_a_refusal(alone) {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        if !running_as_root() {
+            eprintln!("skipping: needs root to chown to another uid");
+            return;
+        }
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Capture(buf.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        alone.install(subscriber);
+        let logged = || {
+            let lines = String::from_utf8(std::mem::take(&mut *buf.lock().unwrap())).unwrap();
+            lines
+                .lines()
+                .filter(|line| line.contains("RENAME refused") || line.contains("RENAME failed"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp = tempfile::TempDir::new().unwrap();
+            let top = temp.path();
+            made(&top.join("d"), Some(0o777), 0);
+            made(&top.join("d/fixed"), None, 1000);
+            assert!(set_flags(&top.join("d/fixed"), FS_IMMUTABLE_FL), "no inode flags");
+            let local = LocalFilesystem::new(top, 1, crate::fsal::HandleKey::for_test()).unwrap();
+            let backend = FaultyBackend::new(local);
+            let root = backend.inner().root_file_handle();
+            let name = crate::fsal::name::checked_lookup("d");
+            let d = crate::fsal::Filesystem::lookup(&backend, &root, &name)
+                .await
+                .unwrap();
+            let user = Credentials::sys(1000, 1000);
+            let args = rename_between(&d, "fixed", &d, "moved");
+            let refused = status_of(&handle_rename(1, &args, &backend, &user).await.unwrap());
+            let refused_said = logged();
+            backend.fail_with(Op::Rename, libc::EACCES);
+            let args = rename_between(&d, "fixed", &d, "moved");
+            let failed = status_of(&handle_rename(1, &args, &backend, &user).await.unwrap());
+            let failed_said = logged();
+            assert!(set_flags(&top.join("d/fixed"), 0));
+            assert_eq!(refused, nfsstat3::NFS3ERR_PERM as i32);
+            assert_eq!(refused_said.len(), 1, "{refused_said:?}");
+            assert!(refused_said[0].contains("DEBUG"), "{refused_said:?}");
+            assert!(refused_said[0].contains("RENAME refused"), "{refused_said:?}");
+            assert_eq!(failed, nfsstat3::NFS3ERR_ACCES as i32);
+            assert_eq!(failed_said.len(), 1, "{failed_said:?}");
+            assert!(failed_said[0].contains("WARN"), "{failed_said:?}");
+            assert!(failed_said[0].contains("RENAME failed"), "{failed_said:?}");
+            assert!(top.join("d/fixed").exists() && !top.join("d/moved").exists());
+        });
+    }
     }
 
     const FS_IMMUTABLE_FL: libc::c_int = 0x10;
