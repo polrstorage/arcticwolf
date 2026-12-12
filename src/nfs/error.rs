@@ -1,10 +1,11 @@
-//! Shared NFS error mapping helpers.
-//!
-//! Phase 5 of #26 introduced multiple per-handle stat/info lookups that all
-//! need to map FSAL-level anyhow errors into the appropriate nfsstat3 code.
-//! This module exists so the few new call sites share a single mapping
-//! function. The wider refactor — making FSAL return a typed error so
-//! handlers stop string-matching — is tracked separately.
+//! The statuses of NFSv3 for what the backend answered: the one mapping
+//! from an OS error to a status ([`os_error_status`], nfsd's `nfserrno`),
+//! what each kind of procedure answers otherwise around it, and the
+//! statuses of a refused name or of a handle that reaches nothing. By the
+//! type of the error and the OS error in it, never by its words, which
+//! carry names the client chose; CREATE's and MKNOD's last fall-backs
+//! still read the words, and making the FSAL return a typed error is
+//! issue #28.
 
 use std::io::ErrorKind;
 
@@ -12,15 +13,6 @@ use crate::fsal::{EntryName, HandleError, LookupName, NameRefused, Refusal, Unki
 use crate::protocol::v3::filename::filename3;
 use crate::protocol::v3::nfs::nfsstat3;
 
-/// The status for an operation the backend could not carry out.
-///
-/// Decided by the kind of the OS error underneath, never by the message:
-/// messages carry names the client chose, so matching on their text lets a
-/// file name pick the status. A failure with no OS error in it is
-/// `NFS3ERR_IO`.
-///
-/// For a handle that does not resolve use [`classify_handle_error`]: there
-/// a missing object means the handle is stale, not that an entry is absent.
 /// The status of a change the backend made and could not sync
 /// (`fsal::NotSynced`): the status of its sync's OS error, as nfsd answers
 /// `nfserrno` of its commit's error (fs/nfsd/vfs.c), through the one
@@ -40,8 +32,13 @@ pub(crate) fn not_synced_status(e: &anyhow::Error) -> Option<nfsstat3> {
 /// checked call let it through its gate, came to `e`: a refusal by the
 /// sticky rule judged on the entry held ([`refused_status`]: NFS3ERR_PERM),
 /// a name too long for the filesystem ([`too_long`]), and otherwise the
-/// kind of the OS error, the removal's or its sync's
-/// ([`backend_error_status`]). A directory given to REMOVE is
+/// status of the OS error, the removal's or its sync's, through the one
+/// mapping ([`os_error_status`]), as nfsd answers `nfserrno` of what
+/// `vfs_unlink` or `vfs_rmdir` gave it (`nfsd_unlink`, fs/nfsd/vfs.c):
+/// EPERM (an immutable or append-only entry or directory) NFS3ERR_PERM,
+/// EACCES NFS3ERR_ACCES, EOPNOTSUPP NFS3ERR_NOTSUPP, EAGAIN
+/// NFS3ERR_JUKEBOX, and the rest as that mapping says; a failure with no
+/// OS error in it NFS3ERR_IO. A directory given to REMOVE is
 /// NFS3ERR_ISDIR, the answer of `unlink(2)`, which RFC 1813 does not list
 /// among REMOVE's errors.
 pub(crate) fn removal_status(e: &anyhow::Error) -> nfsstat3 {
@@ -51,22 +48,16 @@ pub(crate) fn removal_status(e: &anyhow::Error) -> nfsstat3 {
     {
         return refused_status(*refused);
     }
-    too_long(e).unwrap_or_else(|| backend_error_status(e))
-}
-
-pub(crate) fn backend_error_status(e: &anyhow::Error) -> nfsstat3 {
-    e.chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .map_or(nfsstat3::NFS3ERR_IO, |io_err| {
-            status_for_kind(io_err.kind())
-        })
+    too_long(e)
+        .or_else(|| os_error_status(e))
+        .unwrap_or(nfsstat3::NFS3ERR_IO)
 }
 
 /// The status of the OS error a backend call failed with, the first in
 /// the error's chain: the one mapping from an OS error to a status, which
 /// the procedures that answer by the error share, each saying where it
 /// calls this what it answers otherwise ([`io_error_status`],
-/// [`creating_error_status`]). `None` for a failure that carries no OS
+/// [`creating_error_status`], [`removal_status`]). `None` for a failure that carries no OS
 /// error. The statuses are nfsd's: `nfserrno` (fs/nfsd/vfs.c, v6.8 from
 /// line 60, v7.0 from line 63), row for row; the test
 /// `every_row_of_nfsds_nfserrno_is_answered_as_nfsd_answers_it` holds the
@@ -299,7 +290,7 @@ pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
 /// by their names would say. These fetches ask for no kind of object,
 /// so "not a directory" cannot be about the object itself here. Where an
 /// operation does ask for a kind, its refusal is not classified here: it
-/// goes through [`backend_error_status`] and is `NFS3ERR_NOTDIR`, which
+/// goes through [`os_error_status`] and is `NFS3ERR_NOTDIR`, which
 /// is defined for "a non-directory in a directory operation".
 ///
 /// `NFS3ERR_IO` for every other failure, which says nothing about the
@@ -742,24 +733,24 @@ mod tests {
     }
 
     #[test]
-    fn backend_error_status_reads_the_kind_through_context() {
+    fn a_removal_is_answered_by_the_kind_through_context() {
         let os_error = std::io::Error::from(ErrorKind::DirectoryNotEmpty);
         let wrapped = anyhow::Error::from(os_error).context("Failed to remove directory");
-        assert_eq!(backend_error_status(&wrapped), nfsstat3::NFS3ERR_NOTEMPTY);
+        assert_eq!(removal_status(&wrapped), nfsstat3::NFS3ERR_NOTEMPTY);
     }
 
     #[test]
-    fn backend_error_status_ignores_what_the_message_says() {
+    fn a_removal_is_answered_whatever_the_message_says() {
         let os_error = std::io::Error::from(ErrorKind::NotFound);
         let wrapped = anyhow::Error::from(os_error)
             .context("Failed to remove directory: \"/export/not empty, Permission denied\"");
-        assert_eq!(backend_error_status(&wrapped), nfsstat3::NFS3ERR_NOENT);
+        assert_eq!(removal_status(&wrapped), nfsstat3::NFS3ERR_NOENT);
     }
 
     #[test]
-    fn backend_error_without_an_os_error_is_io() {
-        let error = anyhow::anyhow!("Invalid directory name: not found");
-        assert_eq!(backend_error_status(&error), nfsstat3::NFS3ERR_IO);
+    fn a_removal_without_an_os_error_is_io() {
+        let error = anyhow::anyhow!("Invalid directory name: not found, Operation not supported");
+        assert_eq!(removal_status(&error), nfsstat3::NFS3ERR_IO);
     }
 
     #[test]
@@ -815,8 +806,8 @@ mod tests {
             );
         }
         assert_eq!(
-            backend_error_status(&through_context(ErrorKind::NotADirectory)),
-            nfsstat3::NFS3ERR_NOTDIR
+            os_error_status(&through_context(ErrorKind::NotADirectory)),
+            Some(nfsstat3::NFS3ERR_NOTDIR)
         );
     }
 

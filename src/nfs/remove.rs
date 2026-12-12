@@ -20,6 +20,19 @@ use super::access_check::ReadOnly;
 /// change of the directory the server makes takes. So the reply's
 /// `wcc_data` carries the directory before and after (RFC 1813 2.6), and
 /// the client that sees only its own change keeps what it cached.
+///
+/// A failed removal is answered by its OS error through the one mapping
+/// (`super::error::removal_status`), as nfsd answers `nfserrno` of what
+/// `vfs_unlink` gave it: EPERM (an immutable or append-only file or
+/// parent) NFS3ERR_PERM, EOPNOTSUPP NFS3ERR_NOTSUPP, a directory
+/// NFS3ERR_ISDIR (`unlink(2)`'s EISDIR, which RFC 1813 does not list for
+/// REMOVE). What REMOVE answers otherwise than that mapping: a name it
+/// refuses before the handle (`.` and `..` ACCES,
+/// `super::error::entry_name`); a gate's refusal, the sticky rule's
+/// NFS3ERR_PERM among them, by its status; a name too long for the
+/// filesystem NFS3ERR_NAMETOOLONG; a removal made and not synced by its
+/// sync's error, through the same mapping; a failure with no OS error in
+/// it NFS3ERR_IO.
 pub async fn handle_remove(
     args: &REMOVE3args,
     filesystem: &dyn NfsBackend,
@@ -477,6 +490,81 @@ mod tests {
         // The parent did not change, and the client is shown that.
         assert_eq!(reply.dir_wcc.after, Some(parent));
         assert_eq!(entries(&root), ["file"]);
+    }
+
+    /// A removal the OS refuses is answered by its error's number as
+    /// nfsd's `nfserrno` answers it, whatever the words around it: EPERM
+    /// NFS3ERR_PERM (it was NFS3ERR_ACCES, the kind it shares with
+    /// EACCES), EOPNOTSUPP NFS3ERR_NOTSUPP (it was NFS3ERR_IO), EAGAIN
+    /// NFS3ERR_JUKEBOX, ENOKEY NFS3ERR_PERM; EACCES stays NFS3ERR_ACCES.
+    #[tokio::test]
+    async fn a_removal_the_os_refuses_is_answered_by_its_errno() {
+        for (errno, status) in [
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
+            (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ENOKEY, nfsstat3::NFS3ERR_PERM),
+        ] {
+            let (root, fs) = export();
+            fs::write(root.path().join("file"), "data").unwrap();
+            let parent = root_attributes(&fs).await;
+            let args = remove_args(fs.root_file_handle(), "file");
+            let backend = FaultyBackend::new(fs);
+            backend.fail_with(Op::Remove, errno);
+            let reply = handle_remove(&args, &backend, &Credentials::root()).await;
+            assert_eq!(reply.status, status, "errno {errno}");
+            assert_eq!(reply.dir_wcc.after, Some(parent), "errno {errno}");
+            assert_eq!(entries(&root), ["file"], "errno {errno}");
+        }
+    }
+
+    /// A real refusal, by the filesystem under the local backend: REMOVE
+    /// of an immutable file, and RMDIR of an immutable directory, are
+    /// refused by `unlinkat(2)` with EPERM, NFS3ERR_PERM, what `rm` on a
+    /// local filesystem and through nfsd says ("Operation not
+    /// permitted"); the entries stay. The superuser asks, so no gate
+    /// refuses first. The test binary's TMPDIR is a tmpfs, which keeps
+    /// such flags since Linux 6.0.
+    #[tokio::test]
+    async fn an_immutable_entry_is_not_permitted_to_go() {
+        use std::os::fd::AsRawFd;
+        const FS_IMMUTABLE_FL: libc::c_int = 0x10;
+        let set_flags = |path: &std::path::Path, flags: libc::c_int| {
+            let file = fs::File::open(path).unwrap();
+            // SAFETY: the descriptor is open for the call, and the
+            // argument points at an int, as FS_IOC_SETFLAGS reads.
+            unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) == 0 }
+        };
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipping: needs root to make a file immutable");
+            return;
+        }
+        let (root, fs) = export();
+        let (file, dir) = (root.path().join("file"), root.path().join("dir"));
+        fs::write(&file, "data").unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(
+            set_flags(&file, FS_IMMUTABLE_FL) && set_flags(&dir, FS_IMMUTABLE_FL),
+            "the test directory's filesystem keeps no inode flags"
+        );
+        let removed = handle_remove(
+            &remove_args(fs.root_file_handle(), "file"),
+            &fs,
+            &Credentials::root(),
+        )
+        .await;
+        let args = crate::protocol::v3::nfs::RMDIR3args {
+            dir: fhandle3(fs.root_file_handle()),
+            name: filename3::new("dir"),
+        };
+        let rmdir = super::super::rmdir::handle_rmdir(&args, &fs, &Credentials::root()).await;
+        assert!(set_flags(&file, 0) && set_flags(&dir, 0));
+        assert_eq!(removed.status, nfsstat3::NFS3ERR_PERM);
+        assert_eq!(rmdir.status, nfsstat3::NFS3ERR_PERM);
+        assert!(removed.dir_wcc.after.is_some());
+        assert_eq!(entries(&root), ["dir", "file"]);
     }
 
     #[tokio::test]
