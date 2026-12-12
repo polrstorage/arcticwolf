@@ -651,6 +651,61 @@ pub(super) fn may_wait() -> bool {
     MAY_WAIT.get()
 }
 
+thread_local! {
+    /// Whether this thread is a runtime worker making a backend call
+    /// ([`on_a_worker`]).
+    static ON_A_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts back what [`ON_A_WORKER`] was, however the work ends (a panic
+/// unwinds through it too).
+struct Left(bool);
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        ON_A_WORKER.set(self.0);
+    }
+}
+
+/// `work`, done on this thread as a runtime worker that makes a backend
+/// call itself (`local::pool`, the door of the read-only calls): a thread
+/// that must not wait for a sync, nor hold what others wait for across
+/// one. Inside it, a sync, the confirmation of one, the wait for a kept
+/// file's turn to sync, and a section are refused ([`refused_on_a_worker`]),
+/// in every build: a worker that waits for a device keeps the requests of
+/// every connection it would have run waiting with it.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the door of the read-only calls comes in the next change"
+    )
+)]
+pub(crate) fn on_a_worker<T>(work: impl FnOnce() -> T) -> T {
+    let _left = Left(ON_A_WORKER.replace(true));
+    work()
+}
+
+/// Whether this thread is inside [`on_a_worker`].
+pub(crate) fn is_on_a_worker() -> bool {
+    ON_A_WORKER.get()
+}
+
+/// Refused: `what` (a sync, its confirmation, a wait for one, a section)
+/// on a runtime worker that makes a backend call ([`on_a_worker`]). No
+/// read-only call asks for one; a call that came to is a fault of the
+/// server, said at the error level, and answered as an error, not waited
+/// for.
+pub(crate) fn refused_on_a_worker(what: &str) -> io::Result<()> {
+    if !ON_A_WORKER.get() {
+        return Ok(());
+    }
+    tracing::error!("{what} was asked for on a runtime worker: refused");
+    Err(io::Error::other(format!(
+        "{what} on a runtime worker, which must not wait for a disk"
+    )))
+}
+
 /// For tests: fail the test when a sync is made, or waited for, on a
 /// thread that runs a runtime's tasks. Such a thread is in a runtime and
 /// not inside [`waiting`]; a thread that is in no runtime (a test's own,
@@ -894,7 +949,12 @@ impl Canary {
     /// which may leave out what a metadata change changed (on ext4, the
     /// transaction of a mode, an owner or a time: `i_datasync_tid` in
     /// fs/ext4/fsync.c). One that fails changes the write verifier.
+    ///
+    /// Refused on a runtime worker that makes a backend call
+    /// ([`refused_on_a_worker`]) before anything is asked of the kernel:
+    /// nothing was synced, nor lost, so the write verifier stays as it is.
     pub(super) fn fsync(&self, file: &fs::File) -> io::Result<Answered> {
+        refused_on_a_worker("a sync")?;
         self.seen(fsync(file))
     }
 
@@ -902,7 +962,9 @@ impl Canary {
     /// stable storage. For an object that cannot be opened to be synced by
     /// itself; see the local backend (`local::handles::calls::sync`). One
     /// that fails changes the write verifier.
+    /// Refused on a runtime worker as [`fsync`](Self::fsync) is.
     pub(super) fn syncfs(&self, file: &fs::File) -> io::Result<Answered> {
+        refused_on_a_worker("a sync")?;
         self.seen(syncfs(file))
     }
 
@@ -972,6 +1034,7 @@ impl Canary {
     /// after it.
     pub(super) fn confirm(&self, answered: Answered) -> io::Result<Synced> {
         let Answered(()) = answered;
+        refused_on_a_worker("the confirmation of a sync")?;
         outside_sections()?;
         let mut held = self.held();
         let changed = match held.as_ref() {
@@ -1385,6 +1448,40 @@ mod tests {
         let synced = std::thread::spawn(move || (super::may_wait(), canary.fsync(&root).is_ok()));
         assert_eq!(synced.join().unwrap(), (false, true));
         assert!(!super::may_wait());
+    }
+
+    /// On a runtime worker that makes a backend call (`on_a_worker`) a
+    /// sync and the confirmation of one are refused, with an error and
+    /// nothing done, in every build; outside it the same calls work, and
+    /// the thread is a worker's again for nothing once the work is done,
+    /// a panic in it included.
+    #[test]
+    fn a_sync_and_its_confirmation_are_refused_on_a_worker() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::File::open(dir.path()).unwrap();
+        let canary = Canary::in_dir(held(root.as_fd()), verifier());
+        let before = canary.verifier_now();
+        let refused = super::on_a_worker(|| {
+            assert!(super::is_on_a_worker());
+            (canary.fsync(&root).err(), canary.syncfs(&root).err())
+        });
+        for refused in [refused.0, refused.1] {
+            let refused = refused.expect("refused");
+            assert!(refused.to_string().contains("runtime worker"), "{refused}");
+        }
+        // Nothing was synced, nor lost: the verifier is what it was.
+        assert_eq!(canary.verifier_now(), before);
+        let answered = canary.fsync(&root).unwrap();
+        let unconfirmed = super::on_a_worker(|| canary.confirm(answered));
+        assert!(unconfirmed.is_err());
+        assert_eq!(canary.verifier_now(), before);
+        let answered = canary.syncfs(&root).unwrap();
+        assert!(canary.confirm(answered).is_ok());
+        assert!(!super::is_on_a_worker());
+        let unwound = std::panic::catch_unwind(|| super::on_a_worker(|| panic!("in the work")));
+        assert!(unwound.is_err());
+        assert!(!super::is_on_a_worker());
+        assert!(super::refused_on_a_worker("a sync").is_ok());
     }
 
     /// A filesystem has one verifier, whoever asks, and two filesystems
