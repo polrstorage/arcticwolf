@@ -284,11 +284,18 @@ impl LocalFilesystem {
         key: HandleKey,
         shared: &Shared,
     ) -> Result<Self> {
-        Self::build(root_path, shared, |root| {
+        let built = Self::build(root_path, shared, |root| {
             let scheme: Arc<dyn HandleScheme> =
                 Arc::new(KernelHandles::new(export_uid, root, key)?);
             Ok(scheme)
-        })
+        })?;
+        // The handles are the kernel's (the one kind there is; the
+        // schemes of the tests wrap it): a hard link of a file held by
+        // its handle alone is refused under a container runtime's default
+        // AppArmor profile once the host's cache is cold. Said once per
+        // process, never refused (`handles::apparmor`).
+        handles::apparmor::check_once();
+        Ok(built)
     }
 
     /// For tests: an export by itself, with the handle scheme `scheme`
@@ -1687,7 +1694,14 @@ fn link_held(
     // refuses a positive dentry before anything else is asked of either
     // object (fs/namei.c v6.8, lines 3901 and 3902; `do_linkat` from line
     // 4632). So every failure of the link is an OS error.
-    let linked = calls::link(&file, &section, name)
+    let linked = calls::link(&file, &section, name);
+    // Refused by a container's AppArmor profile, for a file held by its
+    // handle alone while the host's cache is cold (issue #73)? Said once,
+    // with the fix; read only on a failure. The status stays the error's.
+    if let Err(error) = &linked {
+        handles::apparmor::explain_refused_link(error, &file);
+    }
+    let linked = linked
         .with_context(|| format!("{:?}", name.as_str()))
         .context(format!(
             "Failed to create hard link in {} to {}",

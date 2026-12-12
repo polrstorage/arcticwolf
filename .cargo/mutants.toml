@@ -60,4 +60,11 @@ exclude_re = [
     # `DEADLINE`) (the review's runs, 2026-12-09).
     'src/fsal/durable\.rs:\d+:\d+: replace == with != in outside_sections$',
     'src/fsal/local/handles/sections\.rs:\d+:\d+: replace - with /$',
+    # The two that write the log lines about AppArmor (issue #73): each
+    # does nothing but log what the tested functions of the module decide
+    # (`confinement_of`, `said_at_startup`, `label`, `explanation`), and
+    # has no condition of its own. Nothing a client or a test sees changes:
+    # the lines are shown by a run under the runtime's default profile.
+    'src/fsal/local/handles/apparmor\.rs:\d+:\d+: replace check_once with \(\)$',
+    'src/fsal/local/handles/apparmor\.rs:\d+:\d+: replace explain_refused_link with \(\)$',
 ]

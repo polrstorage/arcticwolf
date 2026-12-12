@@ -21,6 +21,7 @@
 // of `calls`, and never have a descriptor to make a call of their own
 // with.
 
+pub(super) mod apparmor;
 pub(super) mod as_caller;
 pub(super) mod calls;
 pub(super) mod fh;
