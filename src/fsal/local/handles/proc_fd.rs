@@ -19,7 +19,9 @@
 //   Linux 5.8 on (fs/utimes.c, `do_utimes_path`).
 //
 // For those, and for nothing else, the object is reached by the path
-// `/proc/self/fd/N` of its descriptor. The kernel does not walk that path
+// `/proc/self/fd/N` of its descriptor. One more reads that entry itself
+// (`name`): what the kernel calls the object, asked only to explain a
+// link refused (`apparmor`). The kernel does not walk that path
 // like another: it goes straight to the object the descriptor holds, and
 // stops there even when that is a symbolic link. Those paths mean
 // something only while the descriptor is open, so each is used inside the
@@ -102,6 +104,12 @@ pub(super) fn set_mode(held: &Pinned, mode: u32) -> io::Result<()> {
 pub(super) fn set_times(held: &Pinned, times: &rustix::fs::Timestamps) -> io::Result<()> {
     rustix::fs::utimensat(CWD, path_of(held).as_path(), times, AtFlags::empty())?;
     Ok(())
+}
+
+/// What the kernel says is the path of the object `held` holds: "/" for a
+/// file opened by its handle that has no path to the root (`apparmor`).
+pub(super) fn name(held: &Pinned) -> io::Result<PathBuf> {
+    fs::read_link(path_of(held))
 }
 
 /// Give the object `held` holds the second name `name` in the directory

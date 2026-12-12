@@ -124,7 +124,10 @@ It needs AppArmor 3.0 or later (Ubuntu 22.04, Debian 12 and later).
   the profile loaded on the host.
 
 Without it, the server serves everything as before, and the hard links
-above fail with EACCES.
+above fail with EACCES. At startup the server warns, in one line, when
+it runs under a runtime's default profile in enforce mode (it never
+refuses to start for it), and says at INFO which other profile confines
+it; when such a link is refused it says so at WARN, once, with this fix.
 
 Under SELinux the question does not arise: SELinux decides a link by
 the labels of the directory and the file (`selinux_inode_link`), not by
