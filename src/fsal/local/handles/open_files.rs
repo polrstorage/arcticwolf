@@ -241,6 +241,15 @@ pub(in crate::fsal::local) struct Export {
     /// Set once the export is removed ([`OpenFiles::retire`]): no file of
     /// it is kept from then on.
     retired: AtomicBool,
+    /// Set once its filesystem refused a read without waiting
+    /// ([`OpenFile::read_into_now`]: `EOPNOTSUPP`, a filesystem that does
+    /// not set `FMODE_NOWAIT`): no read of it tries one again. One export
+    /// serves one filesystem (an object across a mount point has no
+    /// handle), so this is that filesystem's.
+    reads_wait: AtomicBool,
+    /// For tests: how many reads without waiting were tried.
+    #[cfg(test)]
+    tried_now: std::sync::atomic::AtomicUsize,
     /// For tests: what to do before the data of a write goes in.
     #[cfg(test)]
     before_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -263,6 +272,9 @@ impl Export {
             canary,
             fsids,
             retired: AtomicBool::new(false),
+            reads_wait: AtomicBool::new(false),
+            #[cfg(test)]
+            tried_now: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             before_write: Mutex::new(None),
             #[cfg(test)]
@@ -272,6 +284,20 @@ impl Export {
             #[cfg(test)]
             in_sync: Mutex::new(None),
         }
+    }
+
+    /// Whether its filesystem refused a read without waiting
+    /// ([`OpenFile::read_into_now`]): its READs then go to the pool at
+    /// once, with no attempt.
+    pub(in crate::fsal::local) fn reads_wait(&self) -> bool {
+        self.reads_wait.load(Ordering::Relaxed)
+    }
+
+    /// For tests: how many reads without waiting were tried on this
+    /// export's files ([`OpenFile::read_into_now`]).
+    #[cfg(test)]
+    pub(in crate::fsal::local) fn tried_now(&self) -> usize {
+        self.tried_now.load(Ordering::SeqCst)
     }
 
     /// For tests: from now on, do `hook` when a write of a file of this
@@ -412,6 +438,107 @@ impl OpenFile {
         // bytes are initialized.
         unsafe { into.set_len(held + read) };
         Ok(read)
+    }
+
+    /// [`read_into`](Self::read_into) as far as memory answers it, without
+    /// waiting for a device: for a READ made on a runtime worker
+    /// (`crate::fsal::local::pool`), which must not wait for one. One
+    /// `preadv2(2)` with `RWF_NOWAIT`; how many bytes it read, or `None`
+    /// when it read nothing it can answer with, and `into` is as it came:
+    /// the read is then made again where a thread may wait.
+    ///
+    /// What the kernel answers, which is not the same on every kernel.
+    /// `RWF_NOWAIT` sets `IOCB_NOWAIT`, and is refused with `EOPNOTSUPP` by
+    /// a file without `FMODE_NOWAIT` (ext4, XFS and btrfs set it at open,
+    /// tmpfs does not, in v6.8 and v7.0). A buffered read is
+    /// `filemap_read` (mm/filemap.c), batch by batch of `filemap_get_pages`.
+    ///
+    /// Linux v6.8: `RWF_NOWAIT` also sets `IOCB_NOIO` (include/linux/fs.h,
+    /// `kiocb_set_rw_flags`, :3338-3341), so no read of the device is
+    /// started:
+    ///
+    /// - a page not in the page cache: `EAGAIN`, no read-ahead started
+    ///   (mm/filemap.c:2496);
+    /// - a page in it but locked or not up to date: `EAGAIN` (:2370, :2405);
+    /// - the last page of a batch marked for read-ahead: `EAGAIN` for that
+    ///   page (:2471), which the batch then goes without (:2530);
+    ///
+    /// Linux v7.0: `RWF_NOWAIT` no longer sets `IOCB_NOIO` (fs.h:3421-3424).
+    /// A page not in the page cache has the kernel start read-ahead in the
+    /// calling thread, `page_cache_sync_ra` (mm/filemap.c:2689-2697, under
+    /// `memalloc_noio_save`), and a page marked for read-ahead starts
+    /// `page_cache_async_ra` (:2653-2664): "it doesn't prevent readahead"
+    /// (:2942-2944). The read still answers `EAGAIN` for a page that is not
+    /// up to date, so it does not wait for that read; but on the worker it
+    /// may start it, and wait where the filesystem has to read its own
+    /// metadata to map the blocks (under the call's place:
+    /// `crate::fsal::local::pool`, what a call on a worker may wait for).
+    ///
+    /// On both:
+    ///
+    /// - `filemap_read` answers what it copied before the first of those,
+    ///   or the error when it copied nothing (:2673): a partial answer is
+    ///   the run of pages from `offset` that were in memory, short of what
+    ///   was asked although the file goes on (`0` among them, which the
+    ///   comment of `generic_file_read_iter` allows with `IOCB_NOIO`);
+    /// - at the end of the file it stops at the file's size (:2609), as a
+    ///   read that waits does.
+    ///
+    /// So a short count is answered here as it came, and the caller tells
+    /// the end of the file from a partial answer by the size after the
+    /// read. Any error is `None`: `EAGAIN`, `EOPNOTSUPP` (and then no read
+    /// of this filesystem tries again), or any other, whose answer is the
+    /// one the read that waits gives. `offset` is at most
+    /// `limits::MAX_FILE_SIZE` (`ReadRange`), never the -1 by which
+    /// `preadv2` would read at the file's own position (fs/read_write.c,
+    /// :1107).
+    pub(in crate::fsal::local) fn read_into_now(
+        &self,
+        into: &mut Vec<u8>,
+        count: usize,
+        offset: u64,
+    ) -> Option<usize> {
+        if self.export.reads_wait() {
+            return None;
+        }
+        #[cfg(test)]
+        self.export.tried_now.fetch_add(1, Ordering::SeqCst);
+        let file = self.file().ok()?;
+        let held = into.len();
+        into.reserve(count);
+        let room = into.spare_capacity_mut();
+        let room = room.get_mut(..count).unwrap_or_default();
+        let part = libc::iovec {
+            iov_base: room.as_mut_ptr().cast::<libc::c_void>(),
+            iov_len: room.len(),
+        };
+        let offset = libc::off_t::try_from(offset).ok()?;
+        // SAFETY: one iovec over `room`, spare capacity of `into` that
+        // nothing else refers to while the call writes into it, and at
+        // most `room.len()` bytes are written; the descriptor is the
+        // file's, open for as long as `self` is.
+        let read = unsafe {
+            libc::preadv2(
+                std::os::fd::AsRawFd::as_raw_fd(file),
+                &part,
+                1,
+                offset,
+                libc::RWF_NOWAIT,
+            )
+        };
+        let Ok(read) = usize::try_from(read) else {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP) {
+                self.export.reads_wait.store(true, Ordering::Relaxed);
+            }
+            return None;
+        };
+        let read = read.min(room.len());
+        // SAFETY: `preadv2` wrote the first `read` bytes of the room after
+        // the `held` bytes the buffer has, and `read` is at most `count`,
+        // which the buffer has capacity for: its first `held + read`
+        // bytes are initialized.
+        unsafe { into.set_len(held + read) };
+        Some(read)
     }
 
     /// `data` at `offset`, as much of it as one `pwrite(2)` takes, into

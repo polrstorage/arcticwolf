@@ -401,7 +401,12 @@ pub fn places_for(workers: usize) -> usize {
 ///   room. With `relatime`, about once a day a file, or after it was
 ///   written;
 /// - the `close(2)` of a descriptor a READ opened for itself, when the
-///   table of kept files had no place for it (`handles::open_files`).
+///   table of kept files had no place for it (`handles::open_files`);
+/// - on Linux 7.0 and later, the read-ahead a READ's attempt without
+///   waiting starts on the worker for a page not in memory, and the reads
+///   of the filesystem's own metadata that mapping it may take
+///   (`RWF_NOWAIT` no longer implies `IOCB_NOIO` there:
+///   `OpenFile::read_into_now`). On 6.8 the attempt starts no read.
 ///
 /// Bounded by the places: at most [`places_for`] workers wait at once, a
 /// further call takes the pool, and the watch of the sockets is never

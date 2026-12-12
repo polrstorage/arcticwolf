@@ -2692,12 +2692,20 @@ type ReadAnswer = Result<Result<(Vec<u8>, FileAttributes)>, Stopped>;
 /// the one for both READs: the file held (by `read`'s open, or judged by
 /// `read_checked`'s gate first), then read: on the pool as [`read_held`];
 /// on a worker as [`read_held_now`], which may send the whole call, its
-/// state as it came, to the pool.
+/// state as it came, to the pool; on a worker of an export whose
+/// filesystem refused a read without waiting, to the pool at once.
 fn read_through_door(
     pool: &pool::Opener,
     call: ReadCall,
     here: Here<'_>,
 ) -> Reading<ReadAnswer, ReadCall> {
+    // A filesystem that takes no read without waiting: to the pool at
+    // once, nothing opened here.
+    if let Here::Worker(place) = &here
+        && call.export.reads_wait()
+    {
+        return Reading::ToThePool(call, place.decline());
+    }
     let object = match &call.gate {
         Some(gate) => judged(pool, &call.handle, gate, |_| Ok(())).map(|(object, ())| object),
         None => pool
@@ -2735,39 +2743,6 @@ fn read_through_door(
     }
 }
 
-/// What READ's work on a runtime worker came to ([`read_held_now`]).
-enum Now {
-    /// Its answer, as the read on the pool would give it.
-    Answered(Result<(Vec<u8>, FileAttributes)>),
-    /// Not to be made here: the buffer as it came, for the whole READ to
-    /// be made again where a thread may wait.
-    Waits(Vec<u8>),
-}
-
-/// [`read_held`], on a runtime worker: through the file kept for it, or a
-/// descriptor of its own; but where taking a place in the table would
-/// first sync a kept file (`OpenFiles::open_on_worker`), nothing is done
-/// here ([`Now::Waits`]) and the READ is made on the pool, which makes
-/// that sync, as main always did.
-fn read_held_now(
-    object: &Pinned,
-    files: &OpenFiles,
-    export: &Arc<Export>,
-    into: Vec<u8>,
-    range: ReadRange,
-) -> Now {
-    let id = object.id();
-    let file = match files.open_on_worker(object, Access::Read, export) {
-        Ok(Some(file)) => file,
-        Ok(None) => return Now::Waits(into),
-        Err(error) => {
-            let failed = anyhow::Error::from(error).context(format!("Failed to open file: {id}"));
-            return Now::Answered(Err(failed));
-        }
-    };
-    Now::Answered(read_from(&file, id, into, range))
-}
-
 /// READ's read of `file`, the descriptor kept for the object `id` or one
 /// of its own: the bytes, and the file's attributes after, as
 /// [`read_held`] answers them.
@@ -2789,6 +2764,68 @@ fn read_from(
         id, offset, count, bytes_read
     );
     Ok((into, after))
+}
+
+/// What READ's work on a runtime worker came to ([`read_held_now`]).
+enum Now {
+    /// Its answer, as the read on the pool would give it.
+    Answered(Result<(Vec<u8>, FileAttributes)>),
+    /// Not to be made here: the buffer as it came, for the whole READ to
+    /// be made again where a thread may wait.
+    Waits(Vec<u8>),
+}
+
+/// [`read_held`], on a runtime worker: the read made without waiting for a
+/// device (`OpenFile::read_into_now`, which says what the kernel answers
+/// on each kernel). Answered when memory holds every byte asked for, or
+/// every byte to the end of the file; otherwise ([`Now::Waits`]) nothing
+/// of it is kept, and the whole READ, from its own offset, is made again
+/// on the pool: when taking a place in the table of kept files would
+/// first sync a kept file (`OpenFiles::open_on_worker`), which the pool
+/// does, as main always did; when the kernel refused or failed the read;
+/// and when it read fewer bytes than asked while the file goes on past
+/// them (the size the descriptor gives after the read). A file that grew
+/// between the read and the size is read again; one that shrank is
+/// answered to its new end, as the read on the pool would have.
+fn read_held_now(
+    object: &Pinned,
+    files: &OpenFiles,
+    export: &Arc<Export>,
+    mut into: Vec<u8>,
+    range: ReadRange,
+) -> Now {
+    let (offset, count) = (range.offset(), range.count());
+    let id = object.id();
+    let file = match files.open_on_worker(object, Access::Read, export) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Now::Waits(into),
+        Err(error) => {
+            let failed = anyhow::Error::from(error).context(format!("Failed to open file: {id}"));
+            return Now::Answered(Err(failed));
+        }
+    };
+    let held = into.len();
+    let Some(bytes_read) = file.read_into_now(&mut into, count as usize, offset) else {
+        return Now::Waits(into);
+    };
+    let after = match file.attributes() {
+        Ok(after) => after,
+        Err(error) => {
+            let failed = anyhow::Error::from(error)
+                .context("Failed to read the attributes of the file read");
+            return Now::Answered(Err(failed));
+        }
+    };
+    let end = offset.saturating_add(bytes_read as u64);
+    if bytes_read < count as usize && end < after.size {
+        into.truncate(held);
+        return Now::Waits(into);
+    }
+    debug!(
+        "READ: {} offset={} count={} -> {} bytes, from memory",
+        id, offset, count, bytes_read
+    );
+    Now::Answered(Ok((into, after)))
 }
 
 /// WRITE's work on the regular file `object` holds.
@@ -7544,13 +7581,16 @@ mod trips {
             Op::ReadChecked,
             Op::LookupChecked,
         ];
+        // The export is on tmpfs, which takes no read without waiting: the
+        // first READ opens its file on the worker, is refused, and is made
+        // again on the pool; every READ after it goes to the pool at once.
         let stated: Vec<_> = made
             .iter()
-            .map(|&(op, _, _, _)| {
-                let on_a_worker = door.contains(&op);
-                let trips = if on_a_worker { 0 } else { TRIPS };
-                let worker_opens = if on_a_worker { opened(op) } else { 0 };
-                (op, trips, opened(op), worker_opens)
+            .map(|&(op, _, _, _)| match op {
+                Op::Read => (op, TRIPS, 2, 1),
+                Op::ReadChecked => (op, TRIPS, 1, 0),
+                op if door.contains(&op) => (op, 0, opened(op), opened(op)),
+                op => (op, TRIPS, opened(op), 0),
             })
             .collect();
         assert_eq!(made, stated);
