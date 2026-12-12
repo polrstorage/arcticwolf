@@ -1612,23 +1612,45 @@ fn a_sync_is_shared_out_in_one_place() {
 }
 
 /// `Durable::unchanged` (an answer that no sync made, for a request that
-/// changed nothing) is named in one place, `by_parts::left_as_found`:
-/// CREATE UNCHECKED of a name taken by what is no regular file, which
-/// nfsd does not sync either.
+/// changed nothing) is named in two places only:
+///
+/// - `src/fsal/by_parts.rs`: CREATE UNCHECKED of a name taken by what is
+///   no regular file (`left_as_found`), which nfsd does not sync either,
+///   and the checked SETATTR by parts whose change comes to nothing;
+/// - once in the local backend, in `setattr_held`, for its checked
+///   SETATTR whose change comes to nothing (`Filesystem::setattr_checked`
+///   says why nothing is owed): one occurrence, inside that function.
 #[test]
 fn an_unchanged_answer_is_made_in_one_place() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
     let mut found = Vec::new();
+    let mut in_setattr_held = Vec::new();
     for file in files {
         let shown = file.strip_prefix(root).unwrap().display().to_string();
         let code = code_of(&fs::read_to_string(&file).unwrap());
+        // The function a line is in: the last line before it that starts
+        // a function at the top of the file.
+        let mut function = "";
         for (number, line) in production_lines(&code) {
-            if line.contains("Durable::unchanged(") && shown != "src/fsal/by_parts.rs" {
+            if line.starts_with("fn ") || line.starts_with("pub fn ") {
+                function = line;
+            }
+            if !line.contains("Durable::unchanged(") || shown == "src/fsal/by_parts.rs" {
+                continue;
+            }
+            if shown == "src/fsal/local/mod.rs" && function.starts_with("fn setattr_held(") {
+                in_setattr_held.push(number);
+            } else {
                 found.push(format!("{shown}:{number}"));
             }
         }
     }
     assert!(found.is_empty(), "Durable::unchanged named in {found:?}");
+    assert_eq!(
+        in_setattr_held.len(),
+        1,
+        "Durable::unchanged in setattr_held at lines {in_setattr_held:?}"
+    );
 }

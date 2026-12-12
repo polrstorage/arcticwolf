@@ -626,6 +626,148 @@ async fn a_handle_gone_before_the_open_or_after_it() {
     assert_eq!((after.mode, after.nlink), (0o600, 0));
 }
 
+/// The syncs that worked since `mark` of the objects at `paths`.
+fn syncs_since(mark: usize, paths: &[PathBuf]) -> Vec<crate::fsal::durable::Event> {
+    use crate::fsal::durable::{Event, record};
+    let ids: Vec<_> = paths.iter().map(|path| record::at(path)).collect();
+    record::since(mark, &ids)
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| matches!(event, Event::Synced(_)))
+        .collect()
+}
+
+/// A checked SETATTR whose change comes to nothing (no attribute sent; a
+/// mode alone on a symbolic link, which is dropped) sets nothing and syncs
+/// nothing, on a regular file, a directory, a symbolic link and a FIFO:
+/// no `fsync` of the object, no `syncfs` through the export root. It is
+/// answered OK with both sides. A change of each that sets something, if
+/// only to what it is (the mode it has; the owner it has, on the link),
+/// moves the ctime and is synced as before: the object by itself, or its
+/// filesystem through the export root.
+#[tokio::test]
+async fn a_checked_change_of_nothing_syncs_nothing() {
+    use crate::fsal::durable::{Event, How};
+    let t = Tree::new().await;
+    std::os::unix::fs::symlink("file", t.path("link")).unwrap();
+    let top = t.fs.root_file_handle();
+    let link = t.fs.lookup(&top, &checked_lookup("link")).await.unwrap();
+    let root_path = t.tree.path().to_path_buf();
+    let own_uid = nix::unistd::geteuid().as_raw();
+    for (name, handle, synced) in [
+        ("file", &t.file, Event::Synced(How::Fsync)),
+        ("d", &t.dir, Event::Synced(How::Fsync)),
+        ("link", &link, Event::Synced(How::Syncfs)),
+        ("pipe", &t.pipe, Event::Synced(How::Syncfs)),
+    ] {
+        let path = t.path(name);
+        let watched = [path.clone(), root_path.clone()];
+        let mut nothing = vec![("nothing", SetAttributes::default())];
+        if name == "link" {
+            nothing.push(("a mode alone", mode(0o600)));
+        }
+        for (what, wanted) in nothing {
+            let ctime = ctime_of(&path);
+            let mark = crate::fsal::durable::record::mark();
+            let changed = t.set(handle, root(), wanted, None).await.unwrap();
+            changed.done.unwrap();
+            assert!(changed.around.before.is_some(), "{name}, {what}: before");
+            assert!(changed.around.after.is_some(), "{name}, {what}: after");
+            assert_eq!(syncs_since(mark, &watched), [], "{name}, {what}");
+            assert_eq!(ctime_of(&path), ctime, "{name}, {what}: nothing set");
+        }
+
+        let something = if name == "link" {
+            SetAttributes {
+                uid: Some(own_uid),
+                ..Default::default()
+            }
+        } else {
+            mode(mode_of(&path))
+        };
+        let ctime = ctime_of(&path);
+        std::thread::sleep(Duration::from_millis(20));
+        let mark = crate::fsal::durable::record::mark();
+        let changed = t.set(handle, root(), something, None).await.unwrap();
+        changed.done.unwrap();
+        assert_eq!(syncs_since(mark, &watched), [synced], "{name}: a change");
+        assert_ne!(ctime_of(&path), ctime, "{name}: the ctime moved");
+    }
+}
+
+/// Every attribute, each alone (`SetAttributes::each_alone`: the mode, the
+/// owner, the group, the size of a regular file, each time as a client's
+/// and as the server's), through the checked call, is synced before it is
+/// answered: a regular file and a directory by themselves, a symbolic link
+/// and a FIFO with their filesystem through the export root. None of them
+/// is taken for a change of nothing.
+#[tokio::test]
+async fn every_attribute_alone_is_synced_before_it_is_answered() {
+    use crate::fsal::FileType;
+    use crate::fsal::durable::{Event, How};
+    let t = Tree::new().await;
+    std::os::unix::fs::symlink("file", t.path("link")).unwrap();
+    let top = t.fs.root_file_handle();
+    let link = t.fs.lookup(&top, &checked_lookup("link")).await.unwrap();
+    let root_path = t.tree.path().to_path_buf();
+    let (uid, gid) = (
+        nix::unistd::geteuid().as_raw(),
+        nix::unistd::getegid().as_raw(),
+    );
+    for (name, handle, ftype, synced) in [
+        (
+            "file",
+            &t.file,
+            FileType::RegularFile,
+            Event::Synced(How::Fsync),
+        ),
+        ("d", &t.dir, FileType::Directory, Event::Synced(How::Fsync)),
+        (
+            "link",
+            &link,
+            FileType::SymbolicLink,
+            Event::Synced(How::Syncfs),
+        ),
+        (
+            "pipe",
+            &t.pipe,
+            FileType::NamedPipe,
+            Event::Synced(How::Syncfs),
+        ),
+    ] {
+        let watched = [t.path(name), root_path.clone()];
+        for (what, wanted) in SetAttributes::each_alone(ftype, uid, gid) {
+            let mark = crate::fsal::durable::record::mark();
+            let changed = t.set(handle, root(), wanted, None).await.unwrap();
+            changed.done.unwrap();
+            assert_eq!(syncs_since(mark, &watched), [synced], "{name}: {what}");
+        }
+    }
+}
+
+/// Data written UNSTABLE is left as it is by a checked SETATTR of nothing:
+/// the file is not synced, and the write verifier does not change, so a
+/// COMMIT after answers the verifier the WRITE answered.
+#[tokio::test]
+async fn a_checked_change_of_nothing_leaves_unstable_data_unsynced() {
+    use crate::fsal::Stability;
+    let t = Tree::new().await;
+    let path = t.path("file");
+    let at = WriteAt::new(0, b"W").unwrap().asking(Stability::Unstable);
+    let written = t.fs.write(&t.file, at).await.unwrap();
+    assert_eq!(written.committed(), Stability::Unstable);
+    let mark = crate::fsal::durable::record::mark();
+    let changed = t
+        .set(&t.file, root(), SetAttributes::default(), None)
+        .await
+        .unwrap();
+    changed.done.unwrap();
+    let watched = [path.clone(), t.tree.path().to_path_buf()];
+    assert_eq!(syncs_since(mark, &watched), [], "the file not synced");
+    let committed = t.fs.commit(&t.file, 0, 0).await.unwrap().into_inner();
+    assert_eq!(committed, written.verifier(), "the verifier unchanged");
+}
+
 /// A runtime for a test that runs alone in its process.
 fn alone_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()

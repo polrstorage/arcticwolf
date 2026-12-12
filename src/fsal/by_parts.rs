@@ -102,7 +102,8 @@ pub async fn lookup<F: Filesystem + ?Sized>(
 /// had, the mode dropped on a symbolic link
 /// ([`SetAttributes::for_object`]), the gate and the rules of a change of
 /// attributes ([`access::may_set`]) judged on them, the change made with
-/// what they give, and the attributes after. A refusal carries the
+/// what they give (none, and no sync, when they give nothing to set), and
+/// the attributes after. A refusal carries the
 /// attributes judged, as the local backend's does. Nothing before is
 /// vouched for: the attributes are read in a trip of their own, and
 /// another change can fall between.
@@ -120,7 +121,14 @@ pub async fn setattr<F: Filesystem + ?Sized>(
             refused,
             seen: Some(attrs),
         })?;
-    let done = fs.setattr(handle, &to_set).await;
+    // A change that comes to nothing sets nothing and syncs nothing
+    // (`Filesystem::setattr_checked` says why), where the unchecked call
+    // of nothing would sync.
+    let done = if to_set.is_empty() {
+        Ok(Durable::unchanged(()))
+    } else {
+        fs.setattr(handle, &to_set).await
+    };
     let around = Around {
         before: None,
         after: fs.getattr(handle).await.ok(),
@@ -351,8 +359,8 @@ pub async fn create<F: Filesystem + ?Sized>(
 /// regular file, its attributes `attrs`: the object as it is, which nfsd
 /// leaves alone and does not commit (`nfsd3_create_file`, fs/nfsd/
 /// nfs3proc.c: `if (!d_is_reg(child)) break;`), so an answer that no sync
-/// made ([`Durable::unchanged`], made here and nowhere else:
-/// `tests/test_architecture.rs`).
+/// made ([`Durable::unchanged`], made in this file and in the local
+/// backend's checked SETATTR of nothing only: `tests/test_architecture.rs`).
 pub(in crate::fsal) fn left_as_found(
     handle: FileHandle,
     attrs: Option<FileAttributes>,
@@ -1605,6 +1613,155 @@ mod tests {
         assert_eq!((link_meta.mtime(), link_meta.mtime_nsec()), (77, 7));
         assert_eq!(std::fs::metadata(&at).unwrap().mode() & 0o7777, 0o644);
         assert_ne!(std::fs::metadata(&at).unwrap().mtime(), 77);
+    }
+
+    /// SETATTR by parts whose change comes to nothing (no attribute sent;
+    /// a mode alone on a symbolic link) calls no `setattr` of the backend
+    /// and syncs nothing, as the local backend's checked call does: of the
+    /// file, its directory (the export root) and the link, no sync.
+    #[tokio::test]
+    async fn a_setattr_by_parts_of_nothing_syncs_nothing() {
+        use crate::fsal::durable::{Event, record};
+        let (root, fs) = export(0o755);
+        std::os::unix::fs::symlink("entry", root.path().join("link")).unwrap();
+        let top = fs.inner().root_file_handle();
+        let lookup = async |name: &str| {
+            fs.lookup(&top, &LookupName::Entry(checked_entry(name)))
+                .await
+                .unwrap()
+        };
+        let (entry, link) = (lookup("entry").await, lookup("link").await);
+        let ids = ["entry", "link", ""].map(|name| record::at(&root.path().join(name)));
+        let mode = SetAttributes {
+            mode: Some(0o600),
+            ..Default::default()
+        };
+        fs.answer_by_parts(Op::SetattrChecked);
+        for (what, handle, wanted) in [
+            ("nothing on a file", &entry, SetAttributes::default()),
+            ("nothing on a link", &link, SetAttributes::default()),
+            ("a mode alone on a link", &link, mode),
+        ] {
+            let mark = record::mark();
+            let changed = fs
+                .setattr_checked(handle, setting(0, 0, &wanted), wanted, None)
+                .await
+                .unwrap();
+            changed.done.unwrap();
+            assert!(changed.around.after.is_some(), "{what}: after");
+            let synced: Vec<_> = record::since(mark, &ids)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, Event::Synced(_)))
+                .collect();
+            assert_eq!(synced, [], "{what}");
+        }
+    }
+
+    /// SETATTR by parts of every attribute, each alone
+    /// (`SetAttributes::each_alone`), on a regular file and a symbolic
+    /// link, calls the backend's `setattr`, the call that syncs: made to
+    /// fail here, so that a change answered without it would be answered
+    /// OK.
+    #[tokio::test]
+    async fn a_setattr_by_parts_of_any_attribute_calls_the_backend() {
+        use crate::fsal::FileType;
+        let (root, fs) = export(0o755);
+        std::os::unix::fs::symlink("entry", root.path().join("link")).unwrap();
+        let top = fs.inner().root_file_handle();
+        let lookup = async |name: &str| {
+            fs.lookup(&top, &LookupName::Entry(checked_entry(name)))
+                .await
+                .unwrap()
+        };
+        let (entry, link) = (lookup("entry").await, lookup("link").await);
+        let (uid, gid) = (
+            nix::unistd::geteuid().as_raw(),
+            nix::unistd::getegid().as_raw(),
+        );
+        fs.answer_by_parts(Op::SetattrChecked);
+        fs.fail(Op::Setattr, ErrorKind::Other);
+        for (name, handle, ftype) in [
+            ("entry", &entry, FileType::RegularFile),
+            ("link", &link, FileType::SymbolicLink),
+        ] {
+            for (what, wanted) in SetAttributes::each_alone(ftype, uid, gid) {
+                let changed = fs
+                    .setattr_checked(handle, setting(0, 0, &wanted), wanted, None)
+                    .await
+                    .unwrap();
+                assert!(
+                    changed.done.is_err(),
+                    "{name}: {what}: the backend's setattr"
+                );
+            }
+        }
+    }
+
+    /// CREATE by parts that finds its name taken by a regular file
+    /// answers it once the file and then its directory are synced, through
+    /// the unchecked `setattr` of nothing ([`taken_by`]), which still syncs
+    /// where a client's checked one does not: UNCHECKED sent no size, and
+    /// EXCLUSIVE's retransmission (here in a read-only export, where the
+    /// name is looked up and its verifier asked, as nfsd does), the first
+    /// request's sync having perhaps failed.
+    #[tokio::test]
+    async fn a_create_by_parts_of_a_taken_name_syncs_the_file_then_its_directory() {
+        use crate::fsal::durable::{Event, How, record};
+        let (root, fs) = export(0o755);
+        let top = fs.inner().root_file_handle();
+        let gate = |read_only| Gate {
+            kind: Requires::Directory,
+            read_only,
+            who: Identity::new(
+                nix::unistd::geteuid().as_raw(),
+                nix::unistd::getegid().as_raw(),
+                [],
+            ),
+            want: Want::Bits(WRITE | EXEC),
+        };
+        let verifier = [1, 2, 3, 4, 5, 6, 7, 8];
+        let made = fs
+            .create_checked(
+                &top,
+                gate(false),
+                &checked_entry("new"),
+                CreateHow::Exclusive(verifier),
+            )
+            .await
+            .unwrap();
+        made.done.unwrap();
+        fs.answer_by_parts(Op::CreateChecked);
+        for (what, name, read_only, how) in [
+            (
+                "UNCHECKED",
+                "entry",
+                false,
+                CreateHow::Unchecked(SetAttributes::default()),
+            ),
+            (
+                "EXCLUSIVE, again",
+                "new",
+                true,
+                CreateHow::Exclusive(verifier),
+            ),
+        ] {
+            let ids = [name, ""].map(|name| record::at(&root.path().join(name)));
+            let mark = record::mark();
+            let changed = fs
+                .create_checked(&top, gate(read_only), &checked_entry(name), how)
+                .await
+                .unwrap();
+            changed.done.unwrap();
+            let synced: Vec<_> = record::since(mark, &ids)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, Event::Synced(_)))
+                .collect();
+            let file_then_dir = [
+                (ids[0], Event::Synced(How::Fsync)),
+                (ids[1], Event::Synced(How::Fsync)),
+            ];
+            assert_eq!(synced, file_then_dir, "{what}");
+        }
     }
 
     /// SETATTR by parts sets what the rules give (`access::may_set`), not

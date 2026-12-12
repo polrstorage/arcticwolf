@@ -465,6 +465,70 @@ impl SetAttributes {
     }
 }
 
+#[cfg(test)]
+impl SetAttributes {
+    /// For tests: every attribute, each alone, that applies to an object
+    /// of `ftype` (a size to a regular file only; no mode to a symbolic
+    /// link, where it is dropped), a time both as a client's and as the
+    /// server's; an owner `uid` and a group `gid`. Made from a
+    /// destructuring that names every field, so that a field added to
+    /// `SetAttributes` does not compile here until it has a case.
+    pub(crate) fn each_alone(ftype: FileType, uid: u32, gid: u32) -> Vec<(&'static str, Self)> {
+        let client = SetTime::ClientTime(FileTime {
+            seconds: 1_000_000,
+            nseconds: 7,
+        });
+        let SetAttributes {
+            mode,
+            uid: owner,
+            gid: group,
+            size,
+            atime,
+            mtime,
+        } = SetAttributes {
+            mode: Some(0o640),
+            uid: Some(uid),
+            gid: Some(gid),
+            size: Some(3),
+            atime: client,
+            mtime: client,
+        };
+        let none = SetAttributes::default();
+        let mut cases = vec![
+            ("the mode", SetAttributes { mode, ..none }),
+            ("the owner", SetAttributes { uid: owner, ..none }),
+            ("the group", SetAttributes { gid: group, ..none }),
+            (
+                "the access time, a client's",
+                SetAttributes { atime, ..none },
+            ),
+            (
+                "the access time, the server's",
+                SetAttributes {
+                    atime: SetTime::ServerTime,
+                    ..none
+                },
+            ),
+            (
+                "the modification time, a client's",
+                SetAttributes { mtime, ..none },
+            ),
+            (
+                "the modification time, the server's",
+                SetAttributes {
+                    mtime: SetTime::ServerTime,
+                    ..none
+                },
+            ),
+        ];
+        if ftype == FileType::RegularFile {
+            cases.push(("the size", SetAttributes { size, ..none }));
+        }
+        cases.retain(|(_, wanted)| !wanted.for_object(ftype).is_empty());
+        cases
+    }
+}
+
 /// Why a checked call ([`Filesystem::read_checked`] and the others) did
 /// not start its operation: the object it was to act on could not be had,
 /// or the [`Gate`] it was handed refused it. Nothing was done.
@@ -929,7 +993,9 @@ pub trait Filesystem: Send + Sync {
     /// nothing included: a SETATTR of nothing changes nothing and puts the
     /// object on stable storage, which is how a front end answers an object
     /// it did not change but which an earlier request, whose sync may have
-    /// failed, made (CREATE UNCHECKED on a name that is taken).
+    /// failed, made (CREATE UNCHECKED on a name that is taken). A client's
+    /// SETATTR of nothing, through [`setattr_checked`](Self::setattr_checked),
+    /// syncs nothing: it owes nothing, where this call is asked for the sync.
     async fn setattr(&self, handle: &FileHandle, attrs: &SetAttributes) -> Result<Durable<()>>;
 
     /// Create a file
@@ -1318,6 +1384,31 @@ pub trait Filesystem: Send + Sync {
     ///
     /// A refusal, by the gate or by a rule, is [`Stopped::Refused`] with the
     /// attributes judged, and nothing was set.
+    ///
+    /// A change that comes to nothing to set, once the mode is dropped on a
+    /// link and the rules have judged it (no attribute sent; a mode alone
+    /// on a symbolic link), sets nothing and syncs nothing: answered with
+    /// the attributes around it, as [`Durable::unchanged`]. Nothing is
+    /// owed. Every change this server answered before was on stable
+    /// storage before its answer; data written UNSTABLE is the client's to
+    /// COMMIT (RFC 1813 3.3.7, 3.3.21), and a change made behind the server
+    /// was never answered by it. A SETATTR asks no permission of a change
+    /// that sets nothing, so a sync there would let anyone with a handle
+    /// flush the export as often as they like (a `syncfs(2)` for a link or
+    /// a FIFO). nfsd sets nothing either (`__nfsd_setattr`: `if
+    /// (!iap->ia_valid) return 0;`, fs/nfsd/vfs.c v6.8 line 467, v6.12
+    /// line 468) and still calls `commit_metadata` (v6.8 line 590, v6.12
+    /// line 609), which commits only the inode's own last metadata
+    /// transaction where it is not yet on disk: ext4's
+    /// `ext4_nfs_commit_metadata` commits `i_sync_tid` (fs/ext4/super.c,
+    /// `ext4_write_inode`), XFS's `xfs_log_force_inode` does nothing for an
+    /// unpinned inode, and `sync_inode_metadata` nothing for a clean one
+    /// (`writeback_single_inode`, fs/fs-writeback.c); never the file's
+    /// data and never a whole filesystem. The unchecked
+    /// [`setattr`](Self::setattr) of nothing does sync: a creating call by
+    /// parts asks it for that sync of an object an earlier request made,
+    /// as nfsd's `nfsd_create_setattr` commits whether or not anything
+    /// changed.
     async fn setattr_checked(
         &self,
         handle: &FileHandle,
