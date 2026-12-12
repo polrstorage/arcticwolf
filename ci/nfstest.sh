@@ -81,6 +81,13 @@ server_metric() {
     python3 -c 'import json, sys; print(json.load(sys.stdin)["server"][sys.argv[1]])' "$1"
 }
 
+# The server's count of NFSv3 procedure `$1` served (`nfs_ops`).
+server_ops() {
+  kc exec deploy/arcticwolf -- ./target/release/arcticwolfctl \
+      --socket "${ADMIN_SOCKET}" --json metrics |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["nfs_ops"][sys.argv[1]])' "$1"
+}
+
 cmd_setup() {
   if ! command -v k3s >/dev/null 2>&1; then
     log "Install k3s"
@@ -1183,15 +1190,46 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   # worker that asks (src/fsal/local/pool.rs, the door): after the checks
   # above, some must have been made there. A build whose door stayed
   # closed would answer every request as before, only slower, and pass
-  # everything else.
-  local on_worker no_place
+  # everything else. And READ is among them where the export's filesystem
+  # takes a read without waiting (ext4, XFS, btrfs: src/fsal/local/
+  # handles/open_files.rs, `read_into_now`): a file just written, read back
+  # twice with O_DIRECT (every read(2) a READ on the wire, its pages in the
+  # server's page cache), has READs answered on a worker, those not handed
+  # to the pool. (tmpfs takes none: every READ falls back there.)
+  log "Verify read-only calls are made on the runtime's workers"
+  local export_fs reads_before fell_before
+  export_fs="$(kc exec deploy/arcticwolf -- stat -f -c %T /tmp/nfs_data)"
+  reads_before="$(server_ops read)"
+  fell_before="$(server_metric reads_fell_back_total)"
+  sudo mkdir -p /mnt/nfs_door
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock,nosharecache "${ip}:/data" /mnt/nfs_door
+  sudo dd if=/dev/urandom of=/mnt/nfs_door/door bs=64k count=16 conv=fsync status=none
+  sudo dd if=/mnt/nfs_door/door of=/dev/null bs=64k iflag=direct status=none
+  sudo dd if=/mnt/nfs_door/door of=/dev/null bs=64k iflag=direct status=none
+  sudo rm -f /mnt/nfs_door/door
+  sudo umount /mnt/nfs_door
+  local on_worker no_place fell reads read_on_worker
   on_worker="$(server_metric backend_calls_on_worker_total)"
   no_place="$(server_metric backend_calls_no_place_total)"
-  echo "backend calls on a worker: ${on_worker}; with no place, on the pool: ${no_place}"
+  fell="$(server_metric reads_fell_back_total)"
+  reads="$(( $(server_ops read) - reads_before ))"
+  read_on_worker="$(( reads - (fell - fell_before) ))"
+  echo "export filesystem: ${export_fs}"
+  echo "backend calls on a worker: ${on_worker}; with no place, on the pool: ${no_place}; READs handed to the pool: ${fell}"
+  echo "READs of the file read back: ${reads}, answered on a worker: ${read_on_worker}"
   if ! [ "${on_worker}" -gt 0 ] 2>/dev/null; then
     echo "FAILURE: no backend call was made on a runtime worker: the door of the read-only calls is closed in the shipped binary" >&2
     exit 1
   fi
+  case "${export_fs}" in
+    ext2/ext3|ext4|xfs|btrfs)
+      if ! [ "${read_on_worker}" -gt 0 ] 2>/dev/null; then
+        echo "FAILURE: on ${export_fs}, no READ of a file just read was answered on a runtime worker" >&2
+        exit 1
+      fi
+      ;;
+    *) echo "the export is on ${export_fs}: READ on a worker is not checked" ;;
+  esac
 }
 
 # The client image is built here instead of pulled: its recipe is in this

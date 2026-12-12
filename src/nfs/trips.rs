@@ -107,7 +107,12 @@ mod tests {
     ///
     /// With no place (a runtime not the daemon's, or every place held) a
     /// backend call is one trip; with one free, the read-only calls but
-    /// READDIR's make none (`crate::fsal::local::pool`, the door).
+    /// READDIR's make none (`crate::fsal::local::pool`, the door), but
+    /// READ here: these exports are on tmpfs, which takes no read without
+    /// waiting (`RWF_NOWAIT`), so the first READ is refused on the worker
+    /// and every READ goes to the pool. On ext4, XFS and btrfs a READ of
+    /// what is in memory makes none
+    /// (`crate::fsal::local::door_tests`).
     const TABLE: &[(&str, nfsstat3, usize, usize)] = {
         use nfsstat3::{
             NFS3_OK as OK, NFS3ERR_ACCES as ACCES, NFS3ERR_ISDIR as ISDIR, NFS3ERR_NOENT as NOENT,
@@ -133,10 +138,10 @@ mod tests {
             ("ACCESS, gone", STALE, 1, 0),
             ("READLINK", OK, 3, 0),
             ("READLINK, gone", STALE, 2, 0),
-            ("READ", OK, 1, 0),
-            ("READ, no permission", ACCES, 1, 0),
-            ("READ, gone", STALE, 1, 0),
-            ("READ of a directory", ISDIR, 1, 0),
+            ("READ", OK, 1, 1),
+            ("READ, no permission", ACCES, 1, 1),
+            ("READ, gone", STALE, 1, 1),
+            ("READ of a directory", ISDIR, 1, 1),
             ("WRITE FILE_SYNC", OK, 1, 1),
             ("WRITE UNSTABLE", OK, 1, 1),
             ("WRITE, no permission", ACCES, 1, 1),
