@@ -187,18 +187,17 @@ fn refused(e: &anyhow::Error) -> Option<crate::fsal::Refused> {
 ///   project-quota trees), EMLINK NFS3ERR_MLINK, ENOSPC
 ///   NFS3ERR_NOSPC, EDQUOT NFS3ERR_DQUOT, EROFS NFS3ERR_ROFS, EACCES
 ///   NFS3ERR_ACCES, EPERM NFS3ERR_PERM, ENAMETOOLONG NFS3ERR_NAMETOOLONG,
-///   ENOMEM NFS3ERR_JUKEBOX; EIO, EBUSY (a mount point), and what has no
-///   status of its own, NFS3ERR_IO, as `nfserrno` gives them.
+///   ENOMEM and EAGAIN NFS3ERR_JUKEBOX, ENOKEY (a directory encrypted
+///   whose key is not loaded) NFS3ERR_PERM; EIO, EBUSY (a mount point),
+///   ENOSYS, and what has no status of its own, NFS3ERR_IO, as `nfserrno`
+///   gives them.
 /// - A failure with no OS error in it: NFS3ERR_IO.
 ///
 ///
 /// A rename made and not synced is not asked of [`not_synced_status`]
 /// first, as other handlers do: its error carries the sync's OS error,
-/// the first in the chain, which [`os_error_status`] maps by the same
-/// kind (`status_for_kind`), so the two agree on everything `fsync(2)`
-/// fails with (EIO, ENOSPC, EDQUOT, EROFS, EINVAL), and where they part
-/// `os_error_status` is nfsd's (`nfserrno` of the commit's error):
-/// EPERM NFS3ERR_PERM, not NFS3ERR_ACCES.
+/// the first in the chain, which [`not_synced_status`] answers through
+/// [`os_error_status`] too, so the order changes nothing.
 ///
 /// [`handle_status`]: super::error::handle_status
 /// [`not_synced_status`]: super::error::not_synced_status
