@@ -829,7 +829,19 @@ impl Drop for Unsynced {
 /// blocking pool: none can be started once the runtime shuts down. If no
 /// thread can be started they are synced here after all, which is the
 /// lesser harm: a descriptor is never closed unsynced.
+///
+/// Never reached from a read-only call made on a runtime worker
+/// (`durable::on_a_worker`): a READ there holds a file only through a
+/// [`Lease`], and the file it leases has nothing unsynced through it or
+/// stays the table's (a file leaves the table with nothing unsynced, or
+/// discarded, which is not synced: [`OpenFile`]'s `Drop`). The tests hold
+/// that: every READ they make on a worker would fail one here.
 fn settle(leaving: Vec<Unsynced>) {
+    #[cfg(test)]
+    assert!(
+        leaving.is_empty() || !durable::is_on_a_worker(),
+        "a descriptor with unsynced data let go by a call on a runtime worker"
+    );
     if leaving.is_empty() || durable::may_wait() {
         return drop(leaving);
     }
@@ -1086,19 +1098,10 @@ impl OpenFiles {
         access: Access,
         export: &Arc<Export>,
     ) -> io::Result<Lease> {
-        Requires::RegularFile.check(ftype_of(held.meta().file_type()))?;
-        let id = held.id();
-        if held.meta().nlink() == 0 {
-            // Its last name went outside the server, or between two
-            // requests of it: let go of what is kept.
-            self.discard(id);
-            let unkept = OpenFile::opened(held, access, export)?;
-            return Ok(Lease::of(Arc::new(unkept), false));
-        }
-        if let Some(kept) = self.kept(id, access) {
-            return Ok(Lease::of(kept, true));
-        }
-        let mut opened = Arc::new(OpenFile::opened(held, access, export)?);
+        let mut opened = match self.kept_or_opened(held, access, export)? {
+            Ok(lease) => return Ok(lease),
+            Err(opened) => opened,
+        };
         // A file whose place is wanted is synced first only where this
         // thread may wait for it: never by a read-only call made on a
         // runtime worker (`durable::on_a_worker`), whose newcomer then
@@ -1139,6 +1142,60 @@ impl OpenFiles {
                 }
             }
         }
+    }
+
+    /// [`open`](Self::open), for a READ made on a runtime worker: `None`,
+    /// with nothing kept changed and nothing synced, where `open` would
+    /// first sync a kept file to take its place (the table full of files
+    /// with unsynced data, none to spare). That READ is then made on the
+    /// blocking pool, where `open` makes the sync and keeps the file, as it
+    /// always did; on the worker it would have had a descriptor of its own
+    /// each time, and the file would never be kept.
+    pub(in crate::fsal::local) fn open_on_worker(
+        &self,
+        held: &Pinned,
+        access: Access,
+        export: &Arc<Export>,
+    ) -> io::Result<Option<Lease>> {
+        let opened = match self.kept_or_opened(held, access, export)? {
+            Ok(lease) => return Ok(Some(lease)),
+            Err(opened) => opened,
+        };
+        match self.keep(opened, access, true) {
+            Kept::Settled(file, kept, closing) => {
+                drop(closing);
+                Ok(Some(Lease::of(file, kept)))
+            }
+            // The descriptor just opened, for reading, has nothing
+            // unsynced: closed here; the file kept stays the table's.
+            Kept::SyncFirst(..) => Ok(None),
+        }
+    }
+
+    /// What [`open`](Self::open) and [`open_on_worker`](Self::open_on_worker)
+    /// begin with: the kind refused but a regular file's; a file with no
+    /// name left on a descriptor of its own, not kept; the file kept, if it
+    /// serves `access`. Otherwise (`Err`) a descriptor opened now, for the
+    /// table to keep.
+    fn kept_or_opened(
+        &self,
+        held: &Pinned,
+        access: Access,
+        export: &Arc<Export>,
+    ) -> io::Result<Result<Lease, Arc<OpenFile>>> {
+        Requires::RegularFile.check(ftype_of(held.meta().file_type()))?;
+        let id = held.id();
+        if held.meta().nlink() == 0 {
+            // Its last name went outside the server, or between two
+            // requests of it: let go of what is kept.
+            self.discard(id);
+            let unkept = OpenFile::opened(held, access, export)?;
+            return Ok(Ok(Lease::of(Arc::new(unkept), false)));
+        }
+        if let Some(kept) = self.kept(id, access) {
+            return Ok(Ok(Lease::of(kept, true)));
+        }
+        Ok(Err(Arc::new(OpenFile::opened(held, access, export)?)))
     }
 
     /// The file kept for `id`, if it serves `access`.

@@ -442,8 +442,10 @@ fn identity_named_in_sees_calls_and_not_longer_names() {
 ///
 /// - `spawn_blocking` (or `block_in_place`) only in pool.rs, test code
 ///   included: anywhere else it is a trip nothing counts;
-/// - in the backend's shipping code, one `.on_pool(` for each method of
-///   the `Filesystem` trait: a second in a method is a second trip;
+/// - in the backend's shipping code, one `.on_pool(` or `.on_worker(` (the
+///   door of the read-only calls, which makes the same one trip when it
+///   has no place on a worker) for each method of the `Filesystem` trait:
+///   a second in a method is a second trip;
 /// - `blocking(`, the trip that opens nothing, only for the sweep of the
 ///   files kept open and their sync at shutdown: two calls, in
 ///   src/fsal/local/mod.rs;
@@ -484,6 +486,7 @@ fn the_local_backend_reaches_the_blocking_pool_in_one_place() {
     let mut elsewhere = Vec::new();
     let mut there = 0;
     let (mut on_pool, mut blocking, mut block_on) = (0, Vec::new(), Vec::new());
+    let mut on_worker = 0;
     for file in files {
         let source = fs::read_to_string(&file).unwrap();
         let shown = file.strip_prefix(root).unwrap().display().to_string();
@@ -504,6 +507,7 @@ fn the_local_backend_reaches_the_blocking_pool_in_one_place() {
         }
         for (number, line) in production_lines(&code) {
             on_pool += line.matches(".on_pool(").count();
+            on_worker += line.matches(".on_worker(").count();
             for _ in 0..calls(line, "blocking(") {
                 blocking.push(format!("{shown}:{number}"));
             }
@@ -515,9 +519,10 @@ fn the_local_backend_reaches_the_blocking_pool_in_one_place() {
     let trait_source = fs::read_to_string(root.join("src/fsal/mod.rs")).unwrap();
     let methods = methods_of(&trait_source, "Filesystem").len();
     assert_eq!(
-        on_pool, methods,
-        "the local backend has {on_pool} `.on_pool(` for the {methods} methods of \
-         `Filesystem`: one each, every call one trip"
+        on_pool + on_worker,
+        methods,
+        "the local backend has {on_pool} `.on_pool(` and {on_worker} `.on_worker(` for the \
+         {methods} methods of `Filesystem`: one each, every call one trip at most"
     );
     let in_mod = |at: &String| at.starts_with("src/fsal/local/mod.rs:");
     assert!(
@@ -540,6 +545,167 @@ fn the_local_backend_reaches_the_blocking_pool_in_one_place() {
     assert_eq!(
         there, 1,
         "{only} names the pool {there} times: has it moved?"
+    );
+}
+
+/// The door of the read-only calls (`LocalFilesystem::on_worker`, in
+/// src/fsal/local/pool.rs) runs a call on the runtime worker that asks, where
+/// it must not wait for a sync nor hold a section. So it is held to them:
+///
+/// - in `impl Filesystem for LocalFilesystem`, the methods that go through
+///   it are those of READING, and all of them, but `readdir` (a listing has
+///   no bound); every other method, each of CHANGING among them, makes its
+///   trip with `.on_pool(`, and each method takes one way or the other once;
+/// - `.on_worker(` is called nowhere else in shipping code;
+/// - the door is opened, and a call marked as made on a worker
+///   (`durable::on_a_worker`), in src/fsal/local/pool.rs alone, where the
+///   runtime that hands the watch of the sockets over is made
+///   (`enable_eager_driver_handoff`, named nowhere else in the crate).
+#[test]
+fn the_door_of_the_read_only_calls_is_theirs_alone() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let backend = code_of(&fs::read_to_string(root.join("src/fsal/local/mod.rs")).unwrap());
+    let start = backend
+        .find("impl Filesystem for LocalFilesystem {")
+        .expect("the backend's impl of Filesystem");
+    let block = &backend[start..];
+    let block = &block[..block.find("\n}\n").expect("the end of the impl")];
+    let mut through_door = Vec::new();
+    let mut wrong = Vec::new();
+    for method in block.split("\n    async fn ").skip(1) {
+        let name: String = method
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let (door, pool) = (
+            method.matches(".on_worker(").count(),
+            method.matches(".on_pool(").count(),
+        );
+        if door + pool != 1 {
+            wrong.push(format!(
+                "{name}: {door} `.on_worker(` and {pool} `.on_pool(`"
+            ));
+        }
+        if door > 0 {
+            through_door.push(name);
+        }
+    }
+    through_door.sort();
+    let mut reading: Vec<String> = READING
+        .iter()
+        .filter(|name| **name != "readdir")
+        .map(|name| name.to_string())
+        .collect();
+    reading.sort();
+    assert!(wrong.is_empty(), "{wrong:?}");
+    assert_eq!(
+        through_door, reading,
+        "the methods of `Filesystem` that go through the door of the read-only calls: \
+         those of READING but `readdir`, and nothing else"
+    );
+
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let calls = |line: &str, word: &str| {
+        line.match_indices(word)
+            .filter(|(at, _)| !line[..*at].chars().next_back().is_some_and(is_ident))
+            .count()
+    };
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let (mut door_calls, mut elsewhere) = (0, Vec::new());
+    for file in files {
+        let source = fs::read_to_string(&file).unwrap();
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        let code = code_of(&source);
+        for (index, line) in code.lines().enumerate() {
+            if line.contains("enable_eager_driver_handoff") && shown != "src/fsal/local/pool.rs" {
+                elsewhere.push(format!("{shown}:{}: the runtime's hand-off", index + 1));
+            }
+        }
+        for (number, line) in production_lines(&code) {
+            door_calls += line.matches(".on_worker(").count();
+            let marked = calls(line, "on_a_worker(") > 0 && !line.contains("fn on_a_worker(");
+            if marked && shown != "src/fsal/local/pool.rs" {
+                elsewhere.push(format!("{shown}:{number}: a call marked as on a worker"));
+            }
+        }
+    }
+    assert_eq!(
+        door_calls,
+        through_door.len(),
+        "`.on_worker(` outside the backend's methods"
+    );
+    assert!(elsewhere.is_empty(), "{elsewhere:?}");
+}
+
+/// The daemon runs on the runtime made in one place,
+/// `fsal::local::daemon_runtime` (src/fsal/local/pool.rs), the one that
+/// hands the watch of the sockets over before a worker runs a backend call
+/// and opens the door of the read-only calls on its workers. A runtime made
+/// anywhere else in what ships would serve the same requests with the door
+/// closed, only slower, which no other test sees:
+///
+/// - `new_multi_thread`, `Runtime::new` and `#[tokio::main]` appear in
+///   shipping code only in src/fsal/local/pool.rs, but for the admin
+///   client, src/bin/arcticwolfctl.rs, which serves nothing;
+/// - src/main.rs builds its runtime with `daemon_runtime(`.
+#[test]
+fn the_daemon_runs_on_the_runtime_made_in_one_place() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let (only, client) = ("src/fsal/local/pool.rs", "src/bin/arcticwolfctl.rs");
+    // The files of the modules declared for tests alone (`#[cfg(test)]`
+    // and then `mod name;`): none of them ships.
+    let mut test_files = Vec::new();
+    for file in &files {
+        let source = fs::read_to_string(file).unwrap();
+        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        let dir = match file.file_name().and_then(|name| name.to_str()) {
+            Some("mod.rs" | "lib.rs" | "main.rs") => file.parent().unwrap().to_path_buf(),
+            _ => file.with_extension(""),
+        };
+        for pair in lines.windows(2) {
+            if pair[0] != "#[cfg(test)]" {
+                continue;
+            }
+            let declared = pair[1]
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub ");
+            if let Some(name) = declared
+                .strip_prefix("mod ")
+                .and_then(|rest| rest.strip_suffix(';'))
+            {
+                test_files.push(dir.join(format!("{name}.rs")));
+                test_files.push(dir.join(name).join("mod.rs"));
+            }
+        }
+    }
+    let mut elsewhere = Vec::new();
+    for file in files.iter().filter(|file| !test_files.contains(file)) {
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        let code = code_of(&fs::read_to_string(file).unwrap());
+        for (number, line) in production_lines(&code) {
+            let makes = ["new_multi_thread", "Runtime::new(", "tokio::main"]
+                .iter()
+                .any(|word| line.contains(word));
+            if makes && shown != only && shown != client {
+                elsewhere.push(format!("{shown}:{number}: {}", line.trim()));
+            }
+        }
+    }
+    assert!(
+        elsewhere.is_empty(),
+        "a runtime made outside `daemon_runtime`: {elsewhere:?}"
+    );
+    let main = code_of(&fs::read_to_string(root.join("src/main.rs")).unwrap());
+    let builds = production_lines(&main)
+        .iter()
+        .filter(|(_, line)| line.contains("daemon_runtime("))
+        .count();
+    assert_eq!(
+        builds, 1,
+        "src/main.rs builds its runtime with `daemon_runtime(`"
     );
 }
 

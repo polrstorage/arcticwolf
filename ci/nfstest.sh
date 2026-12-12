@@ -1178,6 +1178,20 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
     exit 1
   fi
   echo "a lock without nolock fails at once with ENOLCK and leaves nothing behind, as README.md says"
+
+  # The shipped binary runs its read-only backend calls on the runtime
+  # worker that asks (src/fsal/local/pool.rs, the door): after the checks
+  # above, some must have been made there. A build whose door stayed
+  # closed would answer every request as before, only slower, and pass
+  # everything else.
+  local on_worker no_place
+  on_worker="$(server_metric backend_calls_on_worker_total)"
+  no_place="$(server_metric backend_calls_no_place_total)"
+  echo "backend calls on a worker: ${on_worker}; with no place, on the pool: ${no_place}"
+  if ! [ "${on_worker}" -gt 0 ] 2>/dev/null; then
+    echo "FAILURE: no backend call was made on a runtime worker: the door of the read-only calls is closed in the shipped binary" >&2
+    exit 1
+  fi
 }
 
 # The client image is built here instead of pulled: its recipe is in this

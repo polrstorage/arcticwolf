@@ -55,6 +55,33 @@ pub struct Metrics {
     pub nlm_ops: NlmOpsMetrics,
     /// Admin-command counters.
     pub admin: AdminMetrics,
+    /// The backend's read-only calls made on the runtime worker that asks
+    /// (`crate::fsal::local`'s door): shared with the daemon's runtime,
+    /// which is made before this registry is handed out.
+    pub worker_calls: Arc<WorkerCalls>,
+}
+
+/// What the local backend's read-only calls did with the runtime's
+/// workers, server-wide (`crate::fsal::local::daemon_runtime`, which is
+/// given these counters, and its door): how many began on the worker that
+/// asked, how many of those then went to the blocking pool, and how many
+/// found every place taken and went there at once. Calls answered on a
+/// worker, with no trip, are `on_worker_total - fell_back_total`.
+/// Monotonic; zero on a runtime with the door closed.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct WorkerCalls {
+    /// Calls begun on the runtime worker that asked, in a place.
+    pub on_worker_total: AtomicU64,
+    /// Calls that found no place free and went to the blocking pool at
+    /// once: not among `on_worker_total`.
+    pub no_place_total: AtomicU64,
+    /// Of `on_worker_total`, the calls that handed themselves to the
+    /// blocking pool and were made again there: READs that memory could not
+    /// answer whole without waiting for a device (`RWF_NOWAIT`), every READ
+    /// on a filesystem that takes no read without waiting (tmpfs), and a
+    /// READ that would have had a kept file synced to take its place.
+    pub fell_back_total: AtomicU64,
 }
 
 impl Metrics {
@@ -68,7 +95,7 @@ impl Metrics {
     /// Shape:
     /// ```json
     /// {
-    ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .., "requests_in_flight": .., ... },
+    ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .., "requests_in_flight": .., ..., "backend_calls_on_worker_total": .., "backend_calls_no_place_total": .., "reads_fell_back_total": .. },
     ///   "nfs_ops": { "getattr": .., "read": .., ... },
     ///   "nlm_ops": { "test": .., "lock": .., ... },
     ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .., "listing_looks_failed": .. } ],
@@ -101,6 +128,9 @@ impl Metrics {
                 "connection_errors_total": self.server.connection_errors_total.load(Ordering::Relaxed),
                 "records_too_long_total": self.server.records_too_long_total.load(Ordering::Relaxed),
                 "records_too_short_total": self.server.records_too_short_total.load(Ordering::Relaxed),
+                "backend_calls_on_worker_total": self.worker_calls.on_worker_total.load(Ordering::Relaxed),
+                "backend_calls_no_place_total": self.worker_calls.no_place_total.load(Ordering::Relaxed),
+                "reads_fell_back_total": self.worker_calls.fell_back_total.load(Ordering::Relaxed),
             },
             "nfs_ops": self.nfs_ops.to_json(),
             "nlm_ops": self.nlm_ops.to_json(),
@@ -782,6 +812,21 @@ mod tests {
         assert_eq!(snap["server"]["duplicates_dropped_answered_total"], 3);
     }
 
+    /// The counters of the calls on workers, each under its own key: three
+    /// different values, each where it belongs.
+    #[test]
+    fn the_counters_of_the_calls_on_workers_each_have_their_key() {
+        let metrics = Metrics::new();
+        let calls = &metrics.worker_calls;
+        calls.on_worker_total.store(7, Ordering::Relaxed);
+        calls.no_place_total.store(11, Ordering::Relaxed);
+        calls.fell_back_total.store(13, Ordering::Relaxed);
+        let snap = metrics.snapshot_json(0, Vec::new());
+        assert_eq!(snap["server"]["backend_calls_on_worker_total"], 7);
+        assert_eq!(snap["server"]["backend_calls_no_place_total"], 11);
+        assert_eq!(snap["server"]["reads_fell_back_total"], 13);
+    }
+
     /// Golden shape for the full snapshot of a fresh registry: every section
     /// present, all server / nfs_ops counters at 0, exports empty, and the
     /// admin `by_command` map carrying exactly the pre-populated known tags
@@ -811,6 +856,9 @@ mod tests {
                     "connection_errors_total": 0,
                     "records_too_long_total": 0,
                     "records_too_short_total": 0,
+                    "backend_calls_on_worker_total": 0,
+                    "backend_calls_no_place_total": 0,
+                    "reads_fell_back_total": 0,
                 },
                 "nfs_ops": {
                     "null": 0,
