@@ -816,6 +816,117 @@ fn a_change_that_fails_makes_no_sync(_alone) {
 }
 }
 
+/// `fcntl(2)` of `file` with `command` and `arg`, for a lease: what it
+/// answered, or the error.
+fn lease_call(file: &std::fs::File, command: i32, arg: i32) -> std::io::Result<i32> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: F_SETLEASE and F_GETLEASE on a descriptor `file` holds open;
+    // neither takes a pointer.
+    let answer = unsafe { libc::fcntl(file.as_raw_fd(), command, arg) };
+    if answer == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(answer)
+    }
+}
+
+crate::test_children::alone_test! {
+crate::test_children::Setup::Plain,
+/// A change of size waits, at its open for writing, for a lease another
+/// process holds on the file to be given up (`F_SETLEASE`, fcntl(2); up
+/// to /proc/sys/fs/lease-break-time, 45 seconds by default), and holds no
+/// section while it waits: another SETATTR of the same file is answered
+/// meanwhile. The size is set once the lease is given up. The lease is
+/// held here, its break signal (SIGIO, whose default ends the process)
+/// ignored: alone in its process. It is released at the end whatever came
+/// before, so nothing waits out the break time.
+fn a_size_change_waiting_for_a_lease_holds_no_section(_alone) {
+    alone_runtime().block_on(async {
+        let t = Tree::new().await;
+        let path = t.path("file");
+        // SAFETY: SIG_IGN for SIGIO, in a process that runs this test alone.
+        assert_ne!(unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) }, libc::SIG_ERR);
+        let leased = std::fs::File::open(&path).unwrap();
+        lease_call(&leased, libc::F_SETLEASE, libc::F_RDLCK).expect("a read lease on the file");
+
+        let (fs, file) = (Arc::clone(&t.fs), t.file.clone());
+        let sized = tokio::spawn(async move {
+            let wanted = size(3);
+            fs.setattr_checked(&file, gate(root(), &wanted), wanted, None)
+                .await
+                .map(|changed| changed.done.is_ok())
+        });
+        tokio::time::sleep(A_MOMENT).await;
+        // While a break is under way, F_GETLEASE answers what the lease is
+        // to become: nothing, for a writer.
+        let breaking = lease_call(&leased, libc::F_GETLEASE, 0).unwrap() == libc::F_UNLCK;
+        let waiting = !sized.is_finished();
+        let wanted = mode(0o600);
+        let other = tokio::time::timeout(
+            Duration::from_secs(5),
+            t.fs.setattr_checked(&t.file, gate(root(), &wanted), wanted, None),
+        )
+        .await;
+        let still_waiting = !sized.is_finished();
+        lease_call(&leased, libc::F_SETLEASE, libc::F_UNLCK).unwrap();
+        let sized = tokio::time::timeout(DEADLINE, sized).await;
+
+        assert!(breaking, "the open for writing broke the lease");
+        assert!(waiting, "the change of size waited for the lease");
+        let other = other.expect("another SETATTR answered while the size waited");
+        other.unwrap().done.unwrap();
+        assert!(still_waiting, "the size waited until the lease was given up");
+        assert!(sized.unwrap().unwrap().unwrap(), "the size set");
+        assert_eq!(std::fs::read(&path).unwrap(), b"012");
+        assert_eq!(mode_of(&path), 0o600);
+    });
+}
+}
+
+crate::test_children::alone_test! {
+crate::test_children::Setup::Plain,
+/// The file is opened for a size before the section, and what the open
+/// came to is answered where it was before it moved: only once the
+/// section's judgment has let the size through. An open that fails (no
+/// descriptor left once the file is held) of a change the section then
+/// refuses (its guard, the file changed the moment its stripe is had) is
+/// answered the refusal, with nothing set; of one it lets through, the
+/// open's error, with both sides. Alone in its process: it lowers the
+/// descriptor limit.
+fn a_failed_open_for_a_size_is_answered_after_the_sections_judgment(_alone) {
+    alone_runtime().block_on(async {
+        let t = Tree::new().await;
+        let path = t.path("file");
+        let starved = async |guard: Option<FileTime>| {
+            let was = Arc::new(Mutex::new(None));
+            let kept = Arc::clone(&was);
+            t.fs.once_held(move || *kept.lock().unwrap() = Some(no_descriptor_more()));
+            let answer = t.set(&t.file, root(), size(1), guard).await;
+            let limit = was.lock().unwrap().take().expect("the file was held");
+            super::descriptors_per_request::restore(limit);
+            answer
+        };
+
+        let inside = path.clone();
+        let inside_hook = sections::inside::add(in_section_of(identity(&path), move || {
+            std::thread::sleep(Duration::from_millis(20));
+            chmod(&inside, 0o640);
+        }));
+        let answer = starved(Some(guard_of(&path))).await;
+        drop(inside_hook);
+        let (refused, seen) = refusal(answer);
+        assert_eq!((refused, seen.mode), (Refused::ChangedSince, 0o640));
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789", "nothing set");
+
+        let changed = starved(None).await.expect("let through by the section");
+        let error = changed.done.unwrap_err();
+        assert!(format!("{error:#}").contains("os error 24"), "{error:#}");
+        assert!(changed.around.before.is_some() && changed.around.after.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789", "nothing set");
+    });
+}
+}
+
 /// No descriptor more can be opened by this process from now on: the
 /// limit lowered to the lowest number free; the limit as it was.
 fn no_descriptor_more() -> libc::rlimit {
