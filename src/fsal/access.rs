@@ -246,7 +246,10 @@ pub enum Refused {
     Kind(std::io::ErrorKind, FileType),
     /// The export refuses the request as a change.
     ReadOnly,
-    /// The caller has not the permission the request needs.
+    /// The caller has not the permission the request needs: by a gate or
+    /// a rule here, or by the kernel, of a call made as the caller
+    /// (`crate::fsal::Caller`), which answered EACCES: NFSv3's
+    /// NFS3ERR_ACCES, NFSv4's NFS4ERR_ACCESS, as nfsd answers EACCES.
     Denied,
     /// The sticky rule ([`may_unname`]): in a sticky directory, an entry
     /// that is neither the caller's nor in a directory of the caller's.
@@ -254,6 +257,14 @@ pub enum Refused {
     /// NFS3ERR_PERM, NFSv4's NFS4ERR_PERM, as nfsd answers both from
     /// `may_delete` (fs/namei.c).
     Sticky,
+    /// The kernel refused a call made as the caller (`crate::fsal::Caller`)
+    /// with EPERM: for a rename, `may_delete` of the entry moved or
+    /// replaced (fs/namei.c: the sticky rule, an append-only parent, an
+    /// append-only or immutable entry). NFSv3's NFS3ERR_PERM, NFSv4's
+    /// NFS4ERR_PERM, as nfsd answers EPERM. Told apart from a failure by
+    /// where it comes from, never by the number alone: only the one call
+    /// made as the caller can give it.
+    NotPermitted,
     /// A change of the mode, the owner, the group or a time to the
     /// client's, which only the object's owner (a group change: an owner
     /// in that group; an owner change: the superuser) may make
@@ -278,6 +289,7 @@ impl std::fmt::Display for Refused {
             Refused::Sticky => {
                 f.write_str("Refused to take away another's entry of a sticky directory")
             }
+            Refused::NotPermitted => f.write_str("Refused by the kernel: not permitted"),
             Refused::NotOwner => f.write_str("Refused a change only the object's owner may make"),
             Refused::TooLarge => f.write_str("Refused a size larger than a file can be"),
             Refused::ChangedSince => {
@@ -1024,6 +1036,7 @@ mod tests {
             Refused::ReadOnly,
             Refused::Denied,
             Refused::Sticky,
+            Refused::NotPermitted,
             Refused::NotOwner,
             Refused::TooLarge,
             Refused::ChangedSince,
@@ -1036,6 +1049,7 @@ mod tests {
                 "Refused a change of a read-only export",
                 "Refused the caller the permission it asked",
                 "Refused to take away another's entry of a sticky directory",
+                "Refused by the kernel: not permitted",
                 "Refused a change only the object's owner may make",
                 "Refused a size larger than a file can be",
                 "Refused a change of an object changed since the caller looked",

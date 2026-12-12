@@ -443,20 +443,27 @@ pub(in crate::fsal::local) fn unlink(
 /// its caller ([`as_caller::rename`]); as the daemon for the unchecked
 /// call (`None`), which no request makes. Only the one call runs as the
 /// caller: its names are C strings before it, and the directories are
-/// the daemon's descriptors.
+/// the daemon's descriptors. The kernel's refusal of the caller is the
+/// error's [`Refused`](crate::fsal::Refused) (`Denied` for EACCES,
+/// `NotPermitted` for EPERM), told where the call is made; any other
+/// error, and every error of the daemon's own rename, an OS error.
 pub(in crate::fsal::local) fn rename(
     within: &Pair<'_>,
     from: &EntryName,
     to: &EntryName,
     made_as: Option<&Caller>,
-) -> io::Result<()> {
+) -> anyhow::Result<()> {
     let (from_dir, to_dir) = within.directories();
     match made_as {
         Some(who) => {
             let (from, to) = (c_name(from)?, c_name(to)?);
-            as_caller::rename(who, from_dir.fd(), &from, to_dir.fd(), &to)?;
+            as_caller::rename(who, from_dir.fd(), &from, to_dir.fd(), &to)?
+                .map_err(anyhow::Error::new)?;
         }
-        None => rustix::fs::renameat(from_dir.fd(), from.as_str(), to_dir.fd(), to.as_str())?,
+        None => {
+            rustix::fs::renameat(from_dir.fd(), from.as_str(), to_dir.fd(), to.as_str())
+                .map_err(io::Error::from)?;
+        }
     }
     #[cfg(test)]
     {

@@ -119,7 +119,7 @@ use std::time::Duration;
 
 use rustix::fs::{Dev, FileType, Mode, OFlags};
 
-use crate::fsal::Caller;
+use crate::fsal::{Caller, Refused};
 
 /// "Leave this id as it is", to `setresuid(2)` and `setresgid(2)`: `-1`.
 const KEEP: libc::c_long = -1;
@@ -335,6 +335,20 @@ fn left_as_a_caller(step: &str, error: Option<io::Error>) -> ! {
 /// What a thread of its own for each call would replace: it would put the
 /// identity on, make the call and end, with nothing to take back.
 fn acting<T>(who: &Caller, call: impl FnOnce() -> rustix::io::Result<T>) -> io::Result<T> {
+    Ok(acting_apart(who, call)??)
+}
+
+/// `call`, made as `who`, and what it came to kept apart from what the
+/// daemon met: the outer error is the daemon's own, met before the call
+/// was made (an id that is none, an identity that could not be put on:
+/// no `CAP_SETUID`, an id outside the user namespace's map), and the inner
+/// result is the call's, made with the caller's identity on and nothing
+/// else. What the kernel refuses the caller is told by that, not by the
+/// number of the error ([`rename`]).
+fn acting_apart<T>(
+    who: &Caller,
+    call: impl FnOnce() -> rustix::io::Result<T>,
+) -> io::Result<rustix::io::Result<T>> {
     let ids = Ids::of(who)?;
     let acting = match &ids {
         Some(ids) => Some(Acting::begin(ids)?),
@@ -342,7 +356,7 @@ fn acting<T>(who: &Caller, call: impl FnOnce() -> rustix::io::Result<T>) -> io::
     };
     let made = call();
     drop(acting);
-    Ok(made?)
+    Ok(made)
 }
 
 /// How a new regular file is made, and the only way a file is opened as
@@ -406,14 +420,29 @@ pub(super) fn mknod(
 /// directory moved to another parent, whose `..` changes; ACLs
 /// throughout). The two directories are the daemon's own descriptors,
 /// opened before; nothing else runs as the caller.
+///
+/// What it answers. The kernel's refusal of the caller is a refusal, the
+/// inner `Err`: EACCES [`Refused::Denied`], EPERM
+/// [`Refused::NotPermitted`], as nfsd answers both by `nfserrno`. That is
+/// known by where the error comes from: the rename is the one call made
+/// with the caller's identity on, so its EACCES and EPERM are the
+/// caller's. Anything else is a failure, the outer `Err`: what the rename
+/// gave otherwise (ENOENT, ENOTEMPTY, EXDEV, ...), and what the daemon
+/// met before it, an EPERM from `setresuid(2)` among them.
 pub(super) fn rename(
     who: &Caller,
     from_dir: BorrowedFd<'_>,
     from: &CStr,
     to_dir: BorrowedFd<'_>,
     to: &CStr,
-) -> io::Result<()> {
-    acting(who, || rustix::fs::renameat(from_dir, from, to_dir, to))
+) -> io::Result<Result<(), Refused>> {
+    use rustix::io::Errno;
+    match acting_apart(who, || rustix::fs::renameat(from_dir, from, to_dir, to))? {
+        Ok(()) => Ok(Ok(())),
+        Err(refused) if refused == Errno::ACCESS => Ok(Err(Refused::Denied)),
+        Err(refused) if refused == Errno::PERM => Ok(Err(Refused::NotPermitted)),
+        Err(failed) => Err(failed.into()),
+    }
 }
 
 /// The capabilities that override what the filesystem would hold a client
@@ -672,21 +701,52 @@ pub(in crate::fsal::local) mod tests {
         file("blind/a", 5000);
         file("group/a", 5000);
         drop(directory(base.path(), "open/dir", 0o755, 5000, 5000));
+        // What a rename came to: done (`None`), the kernel's refusal of
+        // the caller, or a failure (by its OS error).
         let rename = |from: &std::fs::File, f: &str, to: &std::fs::File, t: &str| {
             let made = super::rename(&who, from.as_fd(), &c(f), to.as_fd(), &c(t));
             assert_eq!(identity_of_this_thread(), before, "{f} to {t}");
-            made.err().and_then(|error| error.raw_os_error())
+            made.map(Result::err).map_err(|error| error.raw_os_error())
         };
-        assert_eq!(rename(&open, "a", &open, "b"), None);
-        assert_eq!(rename(&closed, "a", &closed, "b"), Some(libc::EACCES));
-        assert_eq!(rename(&sticky, "theirs", &sticky, "x"), Some(libc::EPERM));
-        assert_eq!(rename(&sticky, "mine", &sticky, "y"), None);
-        assert_eq!(rename(&open, "dir", &sticky, "dir"), Some(libc::EACCES));
-        assert_eq!(rename(&blind, "a", &blind, "b"), None);
-        assert_eq!(rename(&group, "a", &group, "b"), None);
+        let (denied, not_permitted) = (Ok(Some(Refused::Denied)), Ok(Some(Refused::NotPermitted)));
+        assert_eq!(rename(&open, "a", &open, "b"), Ok(None));
+        assert_eq!(rename(&closed, "a", &closed, "b"), denied);
+        assert_eq!(rename(&sticky, "theirs", &sticky, "x"), not_permitted);
+        assert_eq!(rename(&sticky, "mine", &sticky, "y"), Ok(None));
+        assert_eq!(rename(&open, "dir", &sticky, "dir"), denied);
+        assert_eq!(rename(&blind, "a", &blind, "b"), Ok(None));
+        assert_eq!(rename(&group, "a", &group, "b"), Ok(None));
+        // What the rename gives otherwise is a failure, not a refusal.
+        assert_eq!(rename(&open, "none", &open, "c"), Err(Some(libc::ENOENT)));
         let at = |path: &str| base.path().join(path).exists();
         assert!(at("open/b") && at("sticky/y") && at("blind/b") && at("group/b"));
         assert!(at("closed/a") && at("sticky/theirs") && at("open/dir"));
+        // A caller that cannot be acted as: the daemon's failure, before
+        // any rename (`InvalidInput`), not a refusal.
+        let none = Caller::client(NO_ID, 100, Vec::new());
+        let refused = super::rename(&none, open.as_fd(), &c("b"), open.as_fd(), &c("d"));
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(at("open/b") && !at("open/d"));
+        assert_eq!(identity_of_this_thread(), before);
+    }
+    }
+
+    alone_test! {
+    Setup::WithoutSetuid,
+    /// The daemon's own EPERM is a failure, not the caller's refusal: a
+    /// server without `CAP_SETUID` cannot put the caller's uid on, and
+    /// `setresuid(2)` answers EPERM before any rename is made. It is the
+    /// outer error, nothing is renamed, and the thread is as it was.
+    fn the_daemons_own_eperm_is_no_refusal(_alone) {
+        let base = tempfile::TempDir::new().unwrap();
+        let open = directory(base.path(), "open", 0o777, 0, 0);
+        std::fs::write(base.path().join("open/a"), b"x").unwrap();
+        let who = Caller::client(4321, 8765, vec![1111]);
+        let before = identity_of_this_thread();
+        let made = super::rename(&who, open.as_fd(), &c("a"), open.as_fd(), &c("b"));
+        assert_eq!(made.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert!(base.path().join("open/a").exists() && !base.path().join("open/b").exists());
+        assert_eq!(identity_of_this_thread(), before);
     }
     }
 

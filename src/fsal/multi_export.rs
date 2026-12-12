@@ -1401,7 +1401,8 @@ fn crosses(op: &str) -> anyhow::Error {
 }
 
 /// Whether a changing call's operation failed, as an export's error: a
-/// refusal by a rule (`Refused` in it) is none.
+/// refusal (`Refused` in it: a rule's, or the kernel's of a call made as
+/// the caller, as the local backend gives RENAME's) is none.
 fn failed<T>(done: &Result<T>) -> bool {
     done.as_ref().is_err_and(|error| {
         !error
@@ -2033,6 +2034,83 @@ mod tests {
             .link_checked(&file, file_gate(), &open, caller(owner), &second)
             .await;
         assert_eq!(errors() - before, 4, "a link that worked");
+    }
+
+    /// RENAME, checked, that the kernel refuses the caller (the local
+    /// backend makes its rename as the caller) is a refusal, no error of
+    /// its export: an immutable file renamed by the export's owner is
+    /// EPERM from `may_delete` (fs/namei.c), carried as
+    /// `Refused::NotPermitted`, and stays; a source not there, the
+    /// rename's own failure, is an error.
+    #[tokio::test]
+    async fn a_rename_the_kernel_refuses_the_caller_is_no_error_of_its_export() {
+        use crate::fsal::access::{EXEC, Identity, WRITE, Want};
+        use crate::fsal::{RenameEnd, Requires};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::Ordering::Relaxed;
+        /// Set the inode flags of `path` (`FS_IOC_SETFLAGS`); whether the
+        /// filesystem took them.
+        fn set_flags(path: &std::path::Path, flags: libc::c_int) -> bool {
+            let file = std::fs::File::open(path).unwrap();
+            // SAFETY: the descriptor is open for the call, and the
+            // argument points at an int, as FS_IOC_SETFLAGS reads.
+            unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) == 0 }
+        }
+        const FS_IMMUTABLE_FL: libc::c_int = 0x10;
+        let (router, data, _backup) = build_two_export_router();
+        let open = data.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        std::fs::write(open.join("fixed"), b"f").unwrap();
+        assert!(
+            set_flags(&open.join("fixed"), FS_IMMUTABLE_FL),
+            "no inode flags"
+        );
+        let root = router.root_handle_for("/data").unwrap();
+        let open_handle = router.lookup(&root, &checked_lookup("open")).await.unwrap();
+        let owner = std::fs::metadata(data.path()).unwrap().uid();
+        let errors = || router.state.load().by_uid[&1].metrics.errors.load(Relaxed);
+        let rename = |f: &str, t: &str| {
+            let (dir, f, t) = (open_handle.clone(), checked_entry(f), checked_entry(t));
+            let router = &router;
+            async move {
+                let gate = || Gate {
+                    kind: Requires::Directory,
+                    read_only: false,
+                    who: Identity::new(owner, 65000, []),
+                    want: Want::Bits(WRITE | EXEC),
+                };
+                let from = RenameEnd {
+                    dir: &dir,
+                    gate: gate(),
+                    name: &f,
+                };
+                let to = RenameEnd {
+                    dir: &dir,
+                    gate: gate(),
+                    name: &t,
+                };
+                router.rename_checked(from, to).await.unwrap().done
+            }
+        };
+        let before = errors();
+        let refused = rename("fixed", "moved").await.unwrap_err();
+        let carried = refused
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::fsal::Refused>())
+            .copied();
+        assert!(set_flags(&open.join("fixed"), 0));
+        assert_eq!(
+            carried,
+            Some(crate::fsal::Refused::NotPermitted),
+            "{refused:#}"
+        );
+        assert_eq!(errors() - before, 0, "the kernel's refusal");
+        assert!(open.join("fixed").exists() && !open.join("moved").exists());
+        assert!(rename("none", "x").await.is_err());
+        assert_eq!(errors() - before, 1, "a source not there");
     }
 
     /// RENAME and LINK of two objects of two exports are counted as main
