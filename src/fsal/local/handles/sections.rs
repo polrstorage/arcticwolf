@@ -278,7 +278,9 @@ impl Held {
     /// another section.
     fn take(first: Key, second: Option<Key>, exclusive: bool) -> io::Result<Self> {
         // A section is taken on a thread that may wait (the blocking
-        // pool), never on one that runs the runtime's tasks.
+        // pool), never on one that runs the runtime's tasks: refused on
+        // a worker that makes a read-only call itself, in every build.
+        durable::refused_on_a_worker("a section")?;
         #[cfg(test)]
         durable::never_on_a_worker();
         not_inside()?;
@@ -820,6 +822,27 @@ mod tests {
         drop(first);
         assert_eq!(durable::sections_held(), 0);
         drop(Held::take(b, None, true).unwrap());
+    }
+
+    /// On a runtime worker that makes a read-only call itself
+    /// (`durable::on_a_worker`) no section is taken, exclusive or shared,
+    /// in every build: refused, nothing held. The same section where a
+    /// thread may wait is had.
+    #[test]
+    fn no_section_is_taken_on_a_worker() {
+        let (a, b) = (directory(3, 1), file(3, 2));
+        let refused = durable::on_a_worker(|| {
+            (
+                Held::take(a, None, true).map(drop),
+                Shared::of(b.id).map(drop),
+            )
+        });
+        for refused in [refused.0, refused.1] {
+            let refused = refused.unwrap_err();
+            assert!(refused.to_string().contains("runtime worker"), "{refused}");
+        }
+        assert_eq!(durable::sections_held(), 0);
+        drop(Held::take(a, None, true).unwrap());
     }
 
     /// Two objects on one stripe, or one object given twice, take the

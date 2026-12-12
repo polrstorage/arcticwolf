@@ -1463,7 +1463,7 @@ async fn before_long<T>(mut found: impl FnMut() -> Option<T>) -> T {
         if let Some(found) = found() {
             return found;
         }
-        assert!(waited.elapsed() < std::time::Duration::from_secs(60));
+        assert!(waited.elapsed() < std::time::Duration::from_secs(20));
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
 }
@@ -1537,9 +1537,22 @@ fn covered_by_a_sync_another_started(kind: &'static str, device: Device) -> Vec<
             counting.fetch_add(1, Ordering::SeqCst);
         });
         let first = write(b'1', 0);
-        before_long(|| inside.try_recv().ok()).await;
+        // Inside its sync; or, not to wait in vain, ended without one (a
+        // sync or a section refused, as a mutant of
+        // `durable::refused_on_a_worker` refuses every one: then told at
+        // once, below, not after `before_long`'s deadline, which would
+        // outlast cargo-mutants' limit).
+        before_long(|| {
+            let ended = first.is_finished().then_some(());
+            inside.try_recv().ok().or(ended)
+        })
+        .await;
         let others = [write(b'2', 1), write(b'3', 2)];
-        before_long(|| (gone_in.load(Ordering::SeqCst) == 3).then_some(())).await;
+        before_long(|| {
+            let ended = first.is_finished() && others.iter().all(|other| other.is_finished());
+            (gone_in.load(Ordering::SeqCst) == 3 || ended).then_some(())
+        })
+        .await;
         let a_moment = std::time::Instant::now();
         while fs.open_files.waiting_for_the_next_sync(object) != Some(2)
             && a_moment.elapsed() < std::time::Duration::from_secs(5)

@@ -548,6 +548,7 @@ impl OpenFile {
         // Whoever comes here may wait for a sync as long as whoever
         // makes one: never inside a section (`super::sections`), whose
         // stripes would be held as long.
+        durable::refused_on_a_worker("a wait for a file's turn to sync")?;
         #[cfg(test)]
         durable::never_on_a_worker();
         durable::outside_sections()?;
@@ -1098,7 +1099,13 @@ impl OpenFiles {
             return Ok(Lease::of(kept, true));
         }
         let mut opened = Arc::new(OpenFile::opened(held, access, export)?);
-        let mut may_sync = true;
+        // A file whose place is wanted is synced first only where this
+        // thread may wait for it: never by a read-only call made on a
+        // runtime worker (`durable::on_a_worker`), whose newcomer then
+        // has a descriptor of its own, closed with the request, and the
+        // files kept stay as they are. (Not `durable::may_wait`: a thread
+        // in no runtime, as tests run this on, may wait as it likes.)
+        let mut may_sync = !durable::is_on_a_worker();
         loop {
             match self.keep(opened, access, may_sync) {
                 Kept::Settled(file, kept, closing) => {
@@ -1785,6 +1792,95 @@ mod tests {
             assert_eq!(events(7), [("4", SYNCED), ("6", Event::Changed)]);
             drop(in_hand);
         });
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// A READ made on a runtime worker (`durable::on_a_worker`) that finds
+    /// the table full of files with unsynced data syncs none of them to
+    /// take a place, nor asks for a sync to be refused: it is answered
+    /// from a descriptor of its own, closed with it, nothing is logged at
+    /// the error level, the files kept stay as they were, and the write
+    /// verifier of their filesystem is what it was. (In a process of its
+    /// own: it watches what is logged, `crate::test_tracing`.)
+    fn a_read_on_a_worker_syncs_no_file_for_a_place(alone) {
+        use std::io::Write;
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let logged = Arc::new(Mutex::new(Vec::<u8>::new()));
+        alone.install(
+            tracing_subscriber::fmt()
+                .with_writer(Capture(Arc::clone(&logged)))
+                .with_ansi(false)
+                .with_max_level(tracing::Level::ERROR)
+                .finish(),
+        );
+        let dir = files(3);
+        let (of, canary) = export_and_canary(dir.path());
+        let table = OpenFiles::holding(2);
+        let kept = |name: &str| table.table().get(held(dir.path(), name).id()).is_some();
+        durable::waiting(|| {
+            for name in ["0", "1"] {
+                let file = open(&table, dir.path(), name, Access::Write, &of);
+                file.write_unsynced(b"u", 0).unwrap();
+            }
+        });
+        let (mark, verifier) = (record::mark(), canary.verifier_now());
+        let read = durable::on_a_worker(|| {
+            let file = open(&table, dir.path(), "2", Access::Read, &of);
+            (file.kept(), text(&file))
+        });
+        assert_eq!(read, (false, "2".to_string()));
+        assert!(kept("0") && kept("1") && !kept("2"));
+        assert_eq!(done_since(mark, dir.path(), &["0", "1", "2"]), []);
+        assert_eq!(canary.verifier_now(), verifier);
+        let said = String::from_utf8(logged.lock().unwrap().clone()).unwrap();
+        assert!(said.is_empty(), "logged: {said}");
+        // The same READ where a thread may wait takes the place, the file
+        // the clock comes to synced first.
+        let file = durable::waiting(|| open(&table, dir.path(), "2", Access::Read, &of));
+        assert!(file.kept());
+        assert_eq!(
+            done_since(mark, dir.path(), &["0", "1", "2"]),
+            [("0", SYNCED)]
+        );
+    }
+    }
+
+    /// On a runtime worker a kept file's sync, and so the wait for its
+    /// turn, is refused: an error, and nothing synced or waited for.
+    #[test]
+    fn the_wait_for_a_turn_to_sync_is_refused_on_a_worker() {
+        let dir = files(1);
+        let (of, _canary) = export_and_canary(dir.path());
+        let table = OpenFiles::holding(2);
+        let file = durable::waiting(|| {
+            let file = open(&table, dir.path(), "0", Access::Write, &of);
+            file.write_unsynced(b"u", 0).unwrap();
+            file
+        });
+        let mark = record::mark();
+        let refused = durable::on_a_worker(|| file.sync()).unwrap_err();
+        assert!(refused.to_string().contains("runtime worker"), "{refused}");
+        assert_eq!(done_since(mark, dir.path(), &["0"]), []);
+        assert!(file.unsynced());
+        assert!(durable::waiting(|| file.sync()).is_ok());
+        assert_eq!(done_since(mark, dir.path(), &["0"]), [("0", SYNCED)]);
     }
 
     /// When every file kept has unsynced data they give their places in
