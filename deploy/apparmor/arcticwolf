@@ -1,0 +1,88 @@
+# AppArmor profile "arcticwolf": the container runtime's default profile,
+# with the two network denies its template's main branch adds, and one
+# rule more (the last), which lets the server hard-link a file it holds
+# by its kernel handle (issue #73; README.md, "Running in a container").
+#
+# Follows containerd's default, `cri-containerd.apparmor.d`, as
+# contrib/apparmor/template.go generates it in containerd v2.3.4 (k3s's
+# v2.3.4-k3s1.36 and v2.3.7-k3s1 have the same template), on a host with
+# abi/3.0, tunables/global and abstractions/base, with the name
+# "arcticwolf" and the daemon's profile "unconfined" (its line,
+# `signal (receive) peer={{.DaemonProfile}}`, is then the first signal
+# rule again, and left out). Docker 29.1.3's `docker-default`
+# (moby/profiles/apparmor v0.1.0) differs from it in three lines only: no
+# abi line, its /proc deny pattern without the "/" in the classes, and
+# dockerd's profile as a signal peer; nothing about files or links.
+#
+# Plus the two lines after `network,` that the templates of containerd
+# and moby/profiles have on their main branches, after those releases
+# (`deny network alg,` and `deny network vsock,`, with their comments):
+# a profile written down here must not leave a node less confined than
+# the default its runtime is about to ship. The server opens neither
+# family: its sockets are TCP and one Unix socket (the admin socket), and
+# its HMAC is computed in the process (the hmac and sha2 crates), not
+# through the kernel's crypto API.
+#
+# Load it on every node that may run the server, before the pod starts,
+# and after each boot:
+#   sudo apparmor_parser -r deploy/apparmor/arcticwolf
+# (or copy it to /etc/apparmor.d/, which the apparmor service loads at
+# boot). Needs AppArmor 3.0 or later for the abi line (Ubuntu 22.04,
+# Debian 12 and later).
+
+abi <abi/3.0>,
+#include <tunables/global>
+
+profile arcticwolf flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  # Disallow AF_ALG (Linux kernel crypto API); see https://copy.fail/
+  deny network alg,
+  # Disallow AF_VSOCK to prevent host/guest communication.
+  deny network vsock,
+  capability,
+  file,
+  umount,
+  # Host (privileged) processes may send signals to container processes.
+  signal (receive) peer=unconfined,
+  # runc may send signals to container processes.
+  signal (receive) peer=runc,
+  # crun may send signals to container processes.
+  signal (receive) peer=crun,
+  # Container processes may send signals amongst themselves.
+  signal (send,receive) peer=arcticwolf,
+
+  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
+  # deny write to files not in /proc/<number>/** or /proc/sys/**
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny mount,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  # allow processes within the container to trace each other,
+  # provided all other LSM and yama setting allow it.
+  ptrace (trace,tracedby,read,readby) peer=arcticwolf,
+
+  # The one rule more. The server links files it holds by their kernel
+  # handles. A file opened so while the host's dentry cache does not have
+  # it has no path to the root: AppArmor names it "/"
+  # (attach_disconnected), and the link pair that "file," makes takes
+  # only a target that matches "/[^/].*", so the link is refused and the
+  # client gets EACCES. This allows a link whose existing file is "/":
+  # only such a file, since "/" itself is a directory, which the server
+  # never links.
+  link /** -> /,
+}

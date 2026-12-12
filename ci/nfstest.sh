@@ -115,10 +115,36 @@ cmd_setup() {
   sudo systemctl mask --now rpcbind.socket rpcbind.service 2>/dev/null || true
 }
 
+APPARMOR_PROFILE="${REPO_ROOT}/deploy/apparmor/arcticwolf"
+
+# The manifest runs the server under the AppArmor profile arcticwolf
+# (deploy/apparmor/arcticwolf; README.md, "Running in a container"),
+# which has to be loaded on the node before the pod starts: without it
+# the container does not start, and on a host without AppArmor the
+# kubelet does not admit the pod. Loaded (or replaced, -r) on every
+# deploy, so that a changed profile is the one the run tests. It stays
+# loaded after cleanup: it confines nothing that does not name it, and
+# another deployment of the manifest on the same host may be running
+# under it, which unloading would leave unconfined.
+load_apparmor_profile() {
+  log "Load the AppArmor profile ${APPARMOR_PROFILE}"
+  if [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" != Y ]; then
+    echo "FAILURE: AppArmor is not enabled on this host, and the manifest runs the server under the AppArmor profile arcticwolf (deploy/apparmor): the kubelet would not admit the pod. Run this on a host with AppArmor (Ubuntu, Debian)." >&2
+    return 1
+  fi
+  if ! command -v apparmor_parser >/dev/null 2>&1; then
+    echo "FAILURE: apparmor_parser is not installed (package apparmor): it loads the profile the manifest names, deploy/apparmor/arcticwolf." >&2
+    return 1
+  fi
+  sudo apparmor_parser -r "${APPARMOR_PROFILE}"
+  sudo grep '^arcticwolf ' /sys/kernel/security/apparmor/profiles
+}
+
 # [renderer]: the function that prints the manifest (default
 # render_manifest; the xfstests run deploys its own, xfstests_manifest).
 cmd_deploy() {
   local render="${1:-render_manifest}"
+  load_apparmor_profile
   log "Load image ${IMAGE} into k3s"
   docker save "${IMAGE}" | sudo k3s ctr images import -
 
@@ -1070,6 +1096,38 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   echo "root squash behaves as expected on /scratch"
 
   verify_listing "${ip}"
+
+  # LINK of a file the server reaches by its kernel handle alone, with
+  # the host's dentry cache cold (issue #73). A file opened by handle
+  # then is a dentry with no path to the root, which AppArmor names "/"
+  # (attach_disconnected); the link pair of the container runtime's
+  # default profile ("file,") takes no target that is "/", and the
+  # kernel refuses the link: the client's ln fails with EACCES. The
+  # profile the manifest names (deploy/apparmor/arcticwolf, loaded by
+  # cmd_deploy) allows it. The file is held open here, so the client
+  # keeps its dentry through the drop and sends LINK with the handle it
+  # has; a LOOKUP first would give the server a dentry with a path. No
+  # other check here drops the caches while a client holds a handle;
+  # xfstests generic/795 does, but its fsstress ignores the error.
+  log "Verify LINK of a file reached by its handle alone, caches dropped"
+  local cold=/mnt/nfs_data/cold_link held linked=0 since
+  sudo mkdir -p "${cold}"
+  sudo touch "${cold}/f"
+  exec {held}<"${cold}/f"
+  sync
+  echo 2 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+  since="$(date +%s)"
+  sudo ln "${cold}/f" "${cold}/g" || linked=$?
+  exec {held}<&-
+  if [ "${linked}" -ne 0 ]; then
+    # The kernel's audit line names the profile and the target ("/").
+    { sudo journalctl -k -o cat --since "@${since}" 2>/dev/null || sudo dmesg; } |
+      grep 'apparmor="DENIED"' | tail -n 5 >&2 || true
+    echo "FAILURE: LINK of a file the server held by its handle alone, after a cache drop (issue #73: is the pod under deploy/apparmor/arcticwolf?)" >&2
+    exit 1
+  fi
+  sudo rm -rf "${cold}"
+  echo "LINK of a file reached by its handle alone, caches dropped: works"
 
   # The server's file handles are the kernel's: what the client holds
   # names the same objects after the server restarts, and after the

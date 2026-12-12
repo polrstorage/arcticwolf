@@ -130,6 +130,27 @@ spec:
             # a deployment that drops all capabilities.
             capabilities:
               add: ["DAC_READ_SEARCH"]
+            # The AppArmor profile deploy/apparmor/arcticwolf: the
+            # runtime's default (with the two network denies of its
+            # template's main branch) and one rule more. Under the default
+            # (cri-containerd.apparmor.d, docker-default) a hard link of
+            # a file the server holds by its kernel handle is refused,
+            # and the client gets EACCES, once the node has dropped the
+            # file from its dentry cache (issue #73). Every node that may
+            # run this pod has to have it loaded first, again after each
+            # boot:
+            #   sudo apparmor_parser -r deploy/apparmor/arcticwolf
+            # A node where it is not loaded fails to start the container
+            # ("apparmor profile not found arcticwolf"); a node without
+            # AppArmor (RHEL, Fedora: SELinux) does not admit the pod
+            # ("Cannot enforce AppArmor"): drop the three lines below there.
+            # The field needs Kubernetes 1.30; before, annotate the pod
+            # template instead:
+            #   container.apparmor.security.beta.kubernetes.io/arcticwolf: localhost/arcticwolf
+            # README.md, "Running in a container", says more.
+            appArmorProfile:
+              type: Localhost
+              localhostProfile: arcticwolf
           env:
             - name: RUST_LOG
               value: "info"
