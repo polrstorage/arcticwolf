@@ -1402,7 +1402,8 @@ fn crosses(op: &str) -> anyhow::Error {
 
 /// Whether a changing call's operation failed, as an export's error: a
 /// refusal (`Refused` in it: a rule's, or the kernel's of a call made as
-/// the caller, as the local backend gives RENAME's) is none.
+/// the caller, as the local backend gives RENAME's and the four
+/// makings') is none.
 fn failed<T>(done: &Result<T>) -> bool {
     done.as_ref().is_err_and(|error| {
         !error
@@ -1498,9 +1499,10 @@ impl MultiExportFilesystem {
 
 /// A changing checked call's error, counted for its export: an object
 /// that could not be had or an operation that failed. A refusal is none,
-/// whether the gate's or the sticky rule's (which is answered as the
-/// operation's error, `Refused` in it), as the gates' refusals were none
-/// when they were GETATTRs of their own.
+/// whether the gate's, the sticky rule's or the kernel's of a making made
+/// as the caller (the last two answered as the operation's error,
+/// `Refused` in it), as the gates' refusals were none when they were
+/// GETATTRs of their own.
 fn count_changed<T>(metrics: &ExportMetrics, answer: &Result<Changed<T>, Stopped>) {
     let failed = match answer {
         Err(Stopped::Failed(_)) => true,
@@ -2046,18 +2048,8 @@ mod tests {
     async fn a_rename_the_kernel_refuses_the_caller_is_no_error_of_its_export() {
         use crate::fsal::access::{EXEC, Identity, WRITE, Want};
         use crate::fsal::{RenameEnd, Requires};
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::MetadataExt;
         use std::sync::atomic::Ordering::Relaxed;
-        /// Set the inode flags of `path` (`FS_IOC_SETFLAGS`); whether the
-        /// filesystem took them.
-        fn set_flags(path: &std::path::Path, flags: libc::c_int) -> bool {
-            let file = std::fs::File::open(path).unwrap();
-            // SAFETY: the descriptor is open for the call, and the
-            // argument points at an int, as FS_IOC_SETFLAGS reads.
-            unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) == 0 }
-        }
-        const FS_IMMUTABLE_FL: libc::c_int = 0x10;
         let (router, data, _backup) = build_two_export_router();
         let open = data.path().join("open");
         std::fs::create_dir(&open).unwrap();
@@ -2111,6 +2103,96 @@ mod tests {
         assert!(open.join("fixed").exists() && !open.join("moved").exists());
         assert!(rename("none", "x").await.is_err());
         assert_eq!(errors() - before, 1, "a source not there");
+    }
+
+    /// Set the inode flags of `path` (`FS_IOC_SETFLAGS`); whether the
+    /// filesystem took them.
+    fn set_flags(path: &std::path::Path, flags: libc::c_int) -> bool {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path).unwrap();
+        // SAFETY: the descriptor is open for the call, and the argument
+        // points at an int, as FS_IOC_SETFLAGS reads.
+        unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) == 0 }
+    }
+
+    /// `FS_IMMUTABLE_FL` (include/uapi/linux/fs.h).
+    const FS_IMMUTABLE_FL: libc::c_int = 0x10;
+
+    /// Each creating call, checked, that the kernel refuses the caller
+    /// (the local backend makes each object as the caller) is a refusal,
+    /// no error of its export: an immutable directory is EPERM from
+    /// `inode_permission` (fs/namei.c) for every making, carried as
+    /// `Refused::NotPermitted`, and nothing is made. A making that fails
+    /// is still an error of its export: a caller with an id that is none,
+    /// whom the daemon cannot act as (its own failure, before any call).
+    #[tokio::test]
+    async fn a_making_the_kernel_refuses_the_caller_is_no_error_of_its_export() {
+        use crate::fsal::access::{EXEC, Identity, WRITE, Want};
+        use crate::fsal::{CreateHow, FileType, Requires, SetAttributes};
+        let (router, data, _backup) = build_two_export_router();
+        let fixed = data.path().join("fixed");
+        std::fs::create_dir(&fixed).unwrap();
+        std::fs::set_permissions(&fixed, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        let root = router.root_handle_for("/data").unwrap();
+        let named = checked_lookup("fixed");
+        let dir = router.lookup(&root, &named).await.unwrap();
+        let errors = || router.export_metrics()[0].errors;
+        let make = |uid: u32, how: &'static str| {
+            let (dir, router) = (dir.clone(), &router);
+            async move {
+                let gate = Gate {
+                    kind: Requires::Directory,
+                    read_only: false,
+                    who: Identity::new(uid, 4321, []),
+                    want: Want::Bits(WRITE | EXEC),
+                };
+                let (name, sent) = (checked_entry(how), SetAttributes::default());
+                let answer = match how {
+                    "unchecked" => {
+                        let how = CreateHow::Unchecked(sent);
+                        router.create_checked(&dir, gate, &name, how).await
+                    }
+                    "guarded" => {
+                        let how = CreateHow::Guarded(sent);
+                        router.create_checked(&dir, gate, &name, how).await
+                    }
+                    "exclusive" => {
+                        let how = CreateHow::Exclusive([7; 8]);
+                        router.create_checked(&dir, gate, &name, how).await
+                    }
+                    "mkdir" => router.mkdir_checked(&dir, gate, &name, sent).await,
+                    "symlink" => router.symlink_checked(&dir, gate, &name, "x", sent).await,
+                    _ => {
+                        let node = (FileType::NamedPipe, (0, 0));
+                        router.mknod_checked(&dir, gate, &name, node, sent).await
+                    }
+                };
+                let error = answer.unwrap().done.err().expect("nothing is made");
+                error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<crate::fsal::Refused>())
+                    .copied()
+            }
+        };
+        let creating = ["unchecked", "guarded", "exclusive"];
+        let makings = creating.into_iter().chain(["mkdir", "symlink", "mknod"]);
+        assert!(set_flags(&fixed, FS_IMMUTABLE_FL), "no inode flags");
+        let before = errors();
+        let mut refused = Vec::new();
+        for how in makings.clone() {
+            refused.push(make(4321, how).await);
+        }
+        let counted = errors() - before;
+        assert!(set_flags(&fixed, 0));
+        assert_eq!(refused, [Some(crate::fsal::Refused::NotPermitted); 6]);
+        assert_eq!(counted, 0, "the kernel's refusals");
+        let before = errors();
+        for how in makings {
+            assert_eq!(make(u32::MAX, how).await, None, "{how}");
+        }
+        assert_eq!(errors() - before, 6, "the daemon's failures");
+        assert_eq!(std::fs::read_dir(&fixed).unwrap().count(), 0);
     }
 
     /// RENAME and LINK of two objects of two exports are counted as main

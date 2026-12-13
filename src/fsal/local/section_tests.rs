@@ -571,11 +571,13 @@ fn client_times() -> SetAttributes {
     }
 }
 
-/// Which creating procedure a test makes its entry with.
+/// Which creating procedure a test makes its entry with: CREATE GUARDED
+/// (`Create`), EXCLUSIVE or UNCHECKED, MKDIR, SYMLINK, MKNOD.
 #[derive(Clone, Copy, Debug)]
 enum Maker {
     Create,
     Exclusive,
+    Unchecked,
     Mkdir,
     Symlink,
     Mknod,
@@ -606,6 +608,10 @@ async fn make(
         }
         Maker::Exclusive => {
             let how = crate::fsal::CreateHow::Exclusive([3; 8]);
+            fs.create_checked(dir, gate, name, how).await
+        }
+        Maker::Unchecked => {
+            let how = crate::fsal::CreateHow::Unchecked(sent);
             fs.create_checked(dir, gate, name, how).await
         }
         Maker::Mkdir => fs.mkdir_checked(dir, gate, name, sent).await,
@@ -677,6 +683,54 @@ async fn a_making_reads_its_directory_once_had_and_before_it_goes() {
             "{maker:?}: after, read before it goes"
         );
         assert_eq!(mode_of(&path), 0o770, "{maker:?}");
+    }
+}
+
+/// Each making the kernel refuses the caller, made as the caller once the
+/// gate (which reads the mode, 0o777) let it through: an ACL that denies
+/// the caller, EACCES, and an immutable directory, EPERM. The answer is
+/// the making's error, and it carries the kernel's refusal as the
+/// `Refused` (`Denied`, `NotPermitted`), whatever context is around it
+/// (MKNOD's words, CREATE's directory, the entry's name); nothing is
+/// made. Each creating call, CREATE in each of its modes (EXCLUSIVE has
+/// looked for a file of its verifier at the name before it answers).
+#[tokio::test]
+async fn a_making_the_kernel_refuses_the_caller_carries_the_refusal() {
+    use super::handles::as_caller::tests::{FS_IMMUTABLE_FL, deny_by_acl, set_flags};
+    let stranger = || Gate {
+        kind: Requires::Directory,
+        read_only: false,
+        who: Identity::new(4321, 4321, []),
+        want: Want::Bits(WRITE | EXEC),
+    };
+    for maker in MAKERS.into_iter().chain([Maker::Unchecked]) {
+        for wanted in [Refused::Denied, Refused::NotPermitted] {
+            let (tree, fs, dir) = with_a_directory(0o777).await;
+            let path = tree.path().join("d");
+            let fixed = wanted == Refused::NotPermitted;
+            if fixed {
+                assert!(set_flags(&path, FS_IMMUTABLE_FL), "no inode flags here");
+            } else {
+                assert!(deny_by_acl(&path, 4321), "no POSIX ACLs here");
+            }
+            let sent = SetAttributes::default();
+            let answer = make(&fs, &dir, stranger(), "new", maker, sent).await;
+            if fixed {
+                assert!(set_flags(&path, 0));
+            }
+            let error = match answer {
+                Ok(changed) => changed.done.err(),
+                Err(stopped) => panic!("{maker:?}, {wanted:?}: stopped, {stopped:?}"),
+            };
+            let error = error.unwrap_or_else(|| panic!("{maker:?}, {wanted:?}: made"));
+            let carried = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<Refused>())
+                .copied();
+            assert_eq!(carried, Some(wanted), "{maker:?}: {error:#}");
+            let made = std::fs::symlink_metadata(path.join("new"));
+            assert!(made.is_err(), "{maker:?}, {wanted:?}: made");
+        }
     }
 }
 

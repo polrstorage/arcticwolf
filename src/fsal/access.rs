@@ -260,7 +260,10 @@ pub enum Refused {
     /// The kernel refused a call made as the caller (`crate::fsal::Caller`)
     /// with EPERM: for a rename, `may_delete` of the entry moved or
     /// replaced (fs/namei.c: the sticky rule, an append-only parent, an
-    /// append-only or immutable entry). NFSv3's NFS3ERR_PERM, NFSv4's
+    /// append-only or immutable entry); for a making (CREATE, MKDIR,
+    /// SYMLINK, MKNOD), an immutable directory (`inode_permission`), a
+    /// device without `CAP_MKNOD` (`vfs_mknod`), a filesystem without the
+    /// operation, a security module. NFSv3's NFS3ERR_PERM, NFSv4's
     /// NFS4ERR_PERM, as nfsd answers EPERM. Told apart from a failure by
     /// where it comes from, never by the number alone: only the one call
     /// made as the caller can give it.

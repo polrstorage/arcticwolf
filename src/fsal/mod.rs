@@ -1046,8 +1046,10 @@ pub trait Filesystem: Send + Sync {
     /// is an error (`std::io::ErrorKind::AlreadyExists`) and the existing
     /// file is left untouched, so a success always means a brand-new file.
     /// It is made as `made_as` ([`Caller`]): the caller's from the moment
-    /// it exists, and refused (`PermissionDenied`) where the filesystem
-    /// would refuse that caller, whatever the front end checked before.
+    /// it exists, and refused where the filesystem would refuse that
+    /// caller, whatever the front end checked before: a backend that makes
+    /// it as the caller carries the refusal as the error's [`Refused`]
+    /// (`Denied` for EACCES, `NotPermitted` for EPERM).
     ///
     /// # Arguments
     /// * `dir_handle` - Directory handle

@@ -41,18 +41,21 @@ pub(super) enum RestRefused {
 ///   `svcxdr_encode_wcc_data` in fs/nfsd/nfs3xdr.c, sends fresh ones);
 /// - anything once the section was had: the directory's attributes the
 ///   backend vouches for ([`crate::fsal::Around`]), with the status of
-///   what the making came to: a refusal it carries (CREATE UNCHECKED's
-///   size of a file it found: its gate), a change of the rest that set
-///   something and failed (`setattr_error_status`), or any other failure
-///   as `failed` answers it; or the new object's handle and attributes,
+///   what the making came to: a refusal it carries (the kernel's of the
+///   making as the caller, EACCES or EPERM, as nfsd's `nfserrno` answers
+///   it; CREATE UNCHECKED's size of a file it found: its gate), a change
+///   of the rest that set something and failed (`setattr_error_status`),
+///   or any other failure as `failed` answers it; or the new object's
+///   handle and attributes,
 ///   on stable storage, unless the rest was refused and `rest_refused`
 ///   says that fails.
 ///
-/// A failure is logged at `debug` when it is a refusal it carries or a
-/// name that is taken (a client's lock-file loop of O_EXCL creates meets
-/// EXIST at each try), and otherwise at `failed_at`, the level the
-/// procedure logged its failures at before (CREATE `debug`, the others
-/// `warn`).
+/// A failure is logged at `debug` when it is a refusal it carries (the
+/// kernel's of the caller among them: a client refused is no failure of
+/// the server) or a name that is taken (a client's lock-file loop of
+/// O_EXCL creates meets EXIST at each try), and otherwise at
+/// `failed_at`, the level the procedure logged its failures at before
+/// (CREATE `debug`, the others `warn`).
 pub(super) fn made_reply(
     answer: Result<Changed<Durable<Made>>, Stopped>,
     failed: impl FnOnce(&anyhow::Error) -> nfsstat3,

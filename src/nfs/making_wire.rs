@@ -414,6 +414,108 @@ mod tests {
         }
     }
 
+    /// Set the inode flags of `path` (`FS_IOC_SETFLAGS`); whether the
+    /// filesystem took them.
+    fn set_flags(path: &std::path::Path, flags: libc::c_int) -> bool {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path).unwrap();
+        // SAFETY: the descriptor is open for the call, and the argument
+        // points at an int, as FS_IOC_SETFLAGS reads.
+        unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) == 0 }
+    }
+
+    /// `FS_IMMUTABLE_FL` (include/uapi/linux/fs.h).
+    const FS_IMMUTABLE_FL: libc::c_int = 0x10;
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// The kernel's refusal of a making as the caller is a refusal, by
+    /// each procedure and mode: answered by its status (an ACL that
+    /// denies the caller, EACCES, NFS3ERR_ACCES; an immutable directory,
+    /// EPERM, NFS3ERR_PERM, as nfsd answers both by `nfserrno`), logged
+    /// at `debug` and not at `warn`, and no error of the export. Nothing
+    /// is made.
+    fn the_kernels_refusal_of_a_making_is_logged_and_counted_as_a_refusal(alone) {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Capture(buf.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        alone.install(subscriber);
+        // The level of each line that says a making failed.
+        let logged = || {
+            let lines = String::from_utf8(std::mem::take(&mut *buf.lock().unwrap())).unwrap();
+            let failed = lines.lines().filter(|line| line.contains("A making failed"));
+            let level = |line: &str| ["DEBUG", "WARN"].into_iter().find(|l| line.contains(l));
+            failed.map(level).collect::<Vec<_>>()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stranger = Credentials::sys(4321, 4321);
+        let mut answered = Vec::new();
+        runtime.block_on(async {
+            for (what, number, request) in MAKINGS {
+                for errno in ["EACCES", "EPERM"] {
+                    let stage = Stage::new();
+                    let path = stage.export.path();
+                    let fixed = errno == "EPERM";
+                    if fixed {
+                        assert!(set_flags(path, FS_IMMUTABLE_FL), "no inode flags here");
+                    } else {
+                        assert!(deny_by_acl(path, 4321), "no POSIX ACLs here");
+                    }
+                    let errors = || stage.backend.export_metrics()[0].errors;
+                    let before = errors();
+                    logged();
+                    let (_, answer, _) = stage
+                        .send(number, &request(&stage.root, "new"), &stranger)
+                        .await;
+                    let counted = errors() - before;
+                    let said = logged();
+                    if fixed {
+                        assert!(set_flags(path, 0));
+                    }
+                    assert!(std::fs::symlink_metadata(path.join("new")).is_err(), "{what}");
+                    answered.push((what, errno, answer.status, said, counted));
+                }
+            }
+        });
+        let wanted: Vec<_> = MAKINGS
+            .iter()
+            .flat_map(|(what, _, _)| {
+                [
+                    (*what, "EACCES", nfsstat3::NFS3ERR_ACCES, vec![Some("DEBUG")], 0),
+                    (*what, "EPERM", nfsstat3::NFS3ERR_PERM, vec![Some("DEBUG")], 0),
+                ]
+            })
+            .collect();
+        assert_eq!(answered, wanted);
+    }
+    }
+
     /// A mode sent is the mode the object is made with, the set-uid bit
     /// included where the caller may give it (the superuser, unsquashed);
     /// none sent is 0 (`dispatcher::an_object_made_with_no_mode_sent_has_mode_0`).
