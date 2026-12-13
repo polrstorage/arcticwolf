@@ -17,6 +17,12 @@
 // VFS backend around the same four calls (`fsal_set_credentials`,
 // src/FSAL/access_check.c; FSAL_VFS/handle.c).
 //
+// What the kernel refuses the caller there (EACCES, EPERM) is a refusal,
+// `Refused::Denied` or `Refused::NotPermitted`, kept apart from the
+// call's failures and the daemon's own by where it comes from ([`acting`]):
+// answered as nfsd answers it, logged as a refusal and counted as no
+// error of the export.
+//
 // How. Credentials are per thread in the kernel; the C library's
 // `setuid(3)` family changes every thread of the process, so the calls
 // are made raw. Three before the one call, three after:
@@ -106,7 +112,8 @@
 // does, runs as the caller ([`rename`]).
 //
 // NFSv4: OPEN with CREATE and CREATE make their objects through the same
-// four calls, as the same caller, and RENAME renames through the fifth.
+// four calls, as the same caller, and RENAME renames through the fifth;
+// the kernel's refusal carries over as NFS4ERR_ACCESS and NFS4ERR_PERM.
 // The other procedures can follow (nfsd makes every call as the caller):
 // each a function here that makes its one call.
 
@@ -329,26 +336,33 @@ fn left_as_a_caller(step: &str, error: Option<io::Error>) -> ! {
     std::process::abort();
 }
 
+/// What a call made as the caller answers: the outer `Err` a failure, the
+/// inner `Err` the kernel's refusal of the caller ([`acting`]).
+pub(super) type AsCaller<T> = io::Result<Result<T, Refused>>;
+
 /// `call`, the one system call that makes an object or renames one, made
-/// as `who`.
+/// as `who`; what it came to kept apart from what the daemon met, and the
+/// kernel's refusal of the caller apart from the call's failures. The one
+/// way any of the five functions below makes its call, so that none can
+/// lose the distinction.
+///
+/// - The outer `Err` is a failure: the daemon's own, met before the call
+///   was made (an id that is none, an identity that could not be put on:
+///   no `CAP_SETUID`, an EPERM from `setresuid(2)`, an id outside the user
+///   namespace's map), or what the call gave other than a refusal
+///   (EEXIST, ENOENT, ENOSPC, EDQUOT, EIO, ...).
+/// - The inner `Err` is the kernel's refusal of the caller: EACCES
+///   [`Refused::Denied`], EPERM [`Refused::NotPermitted`], as nfsd answers
+///   both by `nfserrno` (fs/nfsd/vfs.c: `nfserr_acces`, `nfserr_perm`).
+///   That is known by where the error comes from, not by its number: the
+///   call is the one thing made with the caller's identity on, so its
+///   EACCES and EPERM are what the kernel answers that caller, whatever
+///   rule of the kernel gave them (each function says which there are).
 ///
 /// What a thread of its own for each call would replace: it would put the
 /// identity on, make the call and end, with nothing to take back.
-fn acting<T>(who: &Caller, call: impl FnOnce() -> rustix::io::Result<T>) -> io::Result<T> {
-    Ok(acting_apart(who, call)??)
-}
-
-/// `call`, made as `who`, and what it came to kept apart from what the
-/// daemon met: the outer error is the daemon's own, met before the call
-/// was made (an id that is none, an identity that could not be put on:
-/// no `CAP_SETUID`, an id outside the user namespace's map), and the inner
-/// result is the call's, made with the caller's identity on and nothing
-/// else. What the kernel refuses the caller is told by that, not by the
-/// number of the error ([`rename`]).
-fn acting_apart<T>(
-    who: &Caller,
-    call: impl FnOnce() -> rustix::io::Result<T>,
-) -> io::Result<rustix::io::Result<T>> {
+fn acting<T>(who: &Caller, call: impl FnOnce() -> rustix::io::Result<T>) -> AsCaller<T> {
+    use rustix::io::Errno;
     let ids = Ids::of(who)?;
     let acting = match &ids {
         Some(ids) => Some(Acting::begin(ids)?),
@@ -356,8 +370,40 @@ fn acting_apart<T>(
     };
     let made = call();
     drop(acting);
-    Ok(made)
+    match made {
+        Ok(made) => Ok(Ok(made)),
+        Err(refused) if refused == Errno::ACCESS => Ok(Err(Refused::Denied)),
+        Err(refused) if refused == Errno::PERM => Ok(Err(Refused::NotPermitted)),
+        Err(failed) => Err(failed.into()),
+    }
 }
+
+// What the kernel refuses a caller that makes an object, read from
+// fs/namei.c (v7.0; v6.8 the same but for the name `may_create`), and
+// what nfsd answers each by (`nfserrno`, fs/nfsd/vfs.c: EACCES
+// NFS3ERR_ACCES, EPERM NFS3ERR_PERM). All four calls are made by a
+// descriptor of the directory and one name, so the walk asks one thing
+// first: search permission on the directory (`may_lookup`, MAY_EXEC),
+// EACCES. Then each asks `may_create_dentry` (`may_create` in v6.8), or
+// for `openat(2)` `may_o_create`, the same question: `inode_permission(dir,
+// MAY_WRITE | MAY_EXEC)`, after EEXIST. That gives:
+//
+// - EPERM: an immutable directory (`IS_IMMUTABLE`), whoever asks.
+// - EACCES: the mode bits or an ACL that deny the caller write or search
+//   (`generic_permission`); an inode whose owner or group the mount's
+//   idmapping cannot map (`HAS_UNMAPPED_ID`).
+// - EACCES or EPERM: a security module (`security_inode_permission`,
+//   `security_path_mknod`, `security_inode_create` and the others; AppArmor
+//   and SELinux answer EACCES), and a device cgroup (EPERM).
+//
+// And of each call by itself, none of which is about who the caller is:
+// `openat(2)` EACCES where the filesystem has no `create`
+// (`lookup_open`); `mkdirat(2)`, `symlinkat(2)`, `mknodat(2)` EPERM where
+// it has no `mkdir`, `symlink`, `mknod`; `mknodat(2)` of a character or
+// block device EPERM without `CAP_MKNOD` (`vfs_mknod`; a client never
+// has it here, nor at nfsd's but an unsquashed root's), and EPERM from
+// the device cgroup (`devcgroup_inode_mknod`). nfsd answers each the same
+// way, by its number; so does this.
 
 /// How a new regular file is made, and the only way a file is opened as
 /// a caller: `O_EXCL` turns a name that is taken, by a dangling link too,
@@ -371,34 +417,43 @@ const NEW: OFlags = OFlags::WRONLY
 
 /// A new regular file `name` in the directory `dir`, made with `mode` as
 /// `who` and opened to be written: `openat(2)` with `O_CREAT | O_EXCL`.
+/// The kernel refuses the caller as nfsd's `vfs_create` is refused
+/// (`lookup_open` asks `may_o_create`: write and search on the
+/// directory, EACCES by the mode or an ACL, EPERM of an immutable one; a
+/// new file is opened with no permission asked of it, `do_open`). What
+/// it answers: [`acting`].
 pub(super) fn create_new(
     who: &Caller,
     dir: BorrowedFd<'_>,
     name: &CStr,
     mode: Mode,
-) -> io::Result<OwnedFd> {
+) -> AsCaller<OwnedFd> {
     acting(who, || rustix::fs::openat(dir, name, NEW, mode))
 }
 
 /// A new directory `name` in the directory `dir`, made with `mode`, as
-/// `who`: `mkdirat(2)`.
-pub(super) fn mkdir(who: &Caller, dir: BorrowedFd<'_>, name: &CStr, mode: Mode) -> io::Result<()> {
+/// `who`: `mkdirat(2)`. The kernel refuses the caller as nfsd's
+/// `vfs_mkdir` is refused (`may_create_dentry`: write and search on the
+/// directory, EACCES by the mode or an ACL, EPERM of an immutable one).
+/// What it answers: [`acting`].
+pub(super) fn mkdir(who: &Caller, dir: BorrowedFd<'_>, name: &CStr, mode: Mode) -> AsCaller<()> {
     acting(who, || rustix::fs::mkdirat(dir, name, mode))
 }
 
 /// A new symbolic link `name` in the directory `dir`, holding `text`, as
-/// `who`: `symlinkat(2)`.
-pub(super) fn symlink(
-    who: &Caller,
-    text: &CStr,
-    dir: BorrowedFd<'_>,
-    name: &CStr,
-) -> io::Result<()> {
+/// `who`: `symlinkat(2)`. The kernel refuses the caller as nfsd's
+/// `vfs_symlink` is refused (`may_create_dentry`, as for [`mkdir`]).
+/// What it answers: [`acting`].
+pub(super) fn symlink(who: &Caller, text: &CStr, dir: BorrowedFd<'_>, name: &CStr) -> AsCaller<()> {
     acting(who, || rustix::fs::symlinkat(text, dir, name))
 }
 
 /// A new special file `name` in the directory `dir`, of the kind `kind`,
-/// made with `mode` for the device `dev`, as `who`: `mknodat(2)`.
+/// made with `mode` for the device `dev`, as `who`: `mknodat(2)`. The
+/// kernel refuses the caller as nfsd's `vfs_mknod` is refused
+/// (`may_create_dentry`, as for [`mkdir`]; then a character or block
+/// device but the whiteout without `CAP_MKNOD`, EPERM, which a client
+/// never has here). What it answers: [`acting`].
 pub(super) fn mknod(
     who: &Caller,
     dir: BorrowedFd<'_>,
@@ -406,7 +461,7 @@ pub(super) fn mknod(
     kind: FileType,
     mode: Mode,
     dev: Dev,
-) -> io::Result<()> {
+) -> AsCaller<()> {
     acting(who, || rustix::fs::mknodat(dir, name, kind, mode, dev))
 }
 
@@ -421,28 +476,17 @@ pub(super) fn mknod(
 /// throughout). The two directories are the daemon's own descriptors,
 /// opened before; nothing else runs as the caller.
 ///
-/// What it answers. The kernel's refusal of the caller is a refusal, the
-/// inner `Err`: EACCES [`Refused::Denied`], EPERM
-/// [`Refused::NotPermitted`], as nfsd answers both by `nfserrno`. That is
-/// known by where the error comes from: the rename is the one call made
-/// with the caller's identity on, so its EACCES and EPERM are the
-/// caller's. Anything else is a failure, the outer `Err`: what the rename
-/// gave otherwise (ENOENT, ENOTEMPTY, EXDEV, ...), and what the daemon
-/// met before it, an EPERM from `setresuid(2)` among them.
+/// What it answers: [`acting`]; a failure is what the rename gave
+/// otherwise (ENOENT, ENOTEMPTY, EXDEV, ...), or what the daemon met
+/// before it.
 pub(super) fn rename(
     who: &Caller,
     from_dir: BorrowedFd<'_>,
     from: &CStr,
     to_dir: BorrowedFd<'_>,
     to: &CStr,
-) -> io::Result<Result<(), Refused>> {
-    use rustix::io::Errno;
-    match acting_apart(who, || rustix::fs::renameat(from_dir, from, to_dir, to))? {
-        Ok(()) => Ok(Ok(())),
-        Err(refused) if refused == Errno::ACCESS => Ok(Err(Refused::Denied)),
-        Err(refused) if refused == Errno::PERM => Ok(Err(Refused::NotPermitted)),
-        Err(failed) => Err(failed.into()),
-    }
+) -> AsCaller<()> {
+    acting(who, || rustix::fs::renameat(from_dir, from, to_dir, to))
 }
 
 /// The capabilities that override what the filesystem would hold a client
@@ -613,6 +657,65 @@ pub(in crate::fsal::local) mod tests {
         std::fs::File::open(&path).unwrap()
     }
 
+    /// What a call made as the caller came to: done (`Ok(None)`), the
+    /// kernel's refusal of the caller (`Ok(Some(_))`), or a failure (by
+    /// its OS error).
+    fn came_to<T>(made: AsCaller<T>) -> CameTo {
+        made.map(Result::err).map_err(|error| error.raw_os_error())
+    }
+
+    /// What a call made as the caller can come to ([`came_to`]).
+    type CameTo = Result<Option<Refused>, Option<i32>>;
+
+    /// Each of the four creating calls of `name` in `dir` as `who`, a
+    /// name of its own each: what each came to ([`came_to`]).
+    fn each_making(who: &Caller, dir: &std::fs::File, name: &str) -> [CameTo; 4] {
+        let (dir, mode) = (dir.as_fd(), Mode::from_raw_mode(0o640));
+        let named = |what: &str| c(&format!("{name}-{what}"));
+        [
+            came_to(create_new(who, dir, &named("file"), mode)),
+            came_to(mkdir(who, dir, &named("dir"), mode)),
+            came_to(symlink(who, &c("to/somewhere"), dir, &named("link"))),
+            came_to(mknod(who, dir, &named("fifo"), FileType::Fifo, mode, 0)),
+        ]
+    }
+
+    /// Set the inode flags of `path` (`FS_IOC_SETFLAGS`); whether the
+    /// filesystem took them.
+    pub(in crate::fsal::local) fn set_flags(path: &Path, flags: libc::c_int) -> bool {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path).unwrap();
+        // SAFETY: the descriptor is open for the call, and the argument
+        // points at an int, as FS_IOC_SETFLAGS reads.
+        unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) == 0 }
+    }
+
+    /// `FS_IMMUTABLE_FL` (include/uapi/linux/fs.h).
+    pub(in crate::fsal::local) const FS_IMMUTABLE_FL: libc::c_int = 0x10;
+
+    /// Give the directory at `path` a POSIX ACL that denies the user `uid`
+    /// everything, its other entries all `rwx` (so its mode reads 0o777,
+    /// which is all a gate reads); whether the filesystem took it.
+    pub(in crate::fsal::local) fn deny_by_acl(path: &Path, uid: u32) -> bool {
+        // `system.posix_acl_access`: a version, then (tag, permission, id)
+        // for the owner, the user, the group, the mask, the others
+        // (include/uapi/linux/posix_acl_xattr.h, posix_acl.h).
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1u16, 7u16, NO_ID),
+            (2, 0, uid),
+            (4, 7, NO_ID),
+            (0x10, 7, NO_ID),
+            (0x20, 7, NO_ID),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        let flags = rustix::fs::XattrFlags::empty();
+        rustix::fs::setxattr(path, "system.posix_acl_access", &acl, flags).is_ok()
+    }
+
     /// What is at `path`: its owner, its group and its mode.
     fn made(path: &Path) -> (u32, u32, u32) {
         let meta = std::fs::symlink_metadata(path).unwrap();
@@ -631,40 +734,28 @@ pub(in crate::fsal::local) mod tests {
         let closed = directory(base.path(), "closed", 0o755, 0, 0);
         let who = Caller::client(4321, 8765, vec![1111]);
         let before = identity_of_this_thread();
-        let fifo = FileType::Fifo;
         let mode = Mode::from_raw_mode(0o640);
 
-        for (dir, takes) in [(&open, true), (&closed, false)] {
-            let dir = dir.as_fd();
-            let made = [
-                create_new(&who, dir, &c("file"), mode).map(drop),
-                mkdir(&who, dir, &c("dir"), mode),
-                symlink(&who, &c("to/somewhere"), dir, &c("link")),
-                mknod(&who, dir, &c("fifo"), fifo, mode, 0),
-            ];
-            assert_eq!(identity_of_this_thread(), before);
-            let refused: Vec<_> = made
-                .iter()
-                .map(|made| made.as_ref().err().and_then(io::Error::raw_os_error))
-                .collect();
-            if takes {
-                assert_eq!(refused, [None; 4]);
-            } else {
-                assert_eq!(refused, [Some(libc::EACCES); 4]);
-            }
-        }
+        assert_eq!(each_making(&who, &open, "new"), [Ok(None); 4]);
+        assert_eq!(identity_of_this_thread(), before);
+        // A directory the caller may not write: the kernel's refusal.
+        let closed_answers = each_making(&who, &closed, "new");
+        assert_eq!(closed_answers, [Ok(Some(Refused::Denied)); 4]);
+        assert_eq!(identity_of_this_thread(), before);
         for (name, mode) in [("file", 0o640), ("dir", 0o640), ("link", 0o777), ("fifo", 0o640)] {
-            let at = base.path().join("open").join(name);
+            let at = base.path().join("open").join(format!("new-{name}"));
             assert_eq!(made(&at), (4321, 8765, mode), "{name}");
-            assert!(std::fs::symlink_metadata(base.path().join("closed").join(name)).is_err());
+            let not = base.path().join("closed").join(format!("new-{name}"));
+            assert!(std::fs::symlink_metadata(not).is_err());
         }
-        // A name that is taken: refused as it would be to anyone.
-        let again = mkdir(&who, open.as_fd(), &c("dir"), mode).unwrap_err();
-        assert_eq!(again.raw_os_error(), Some(libc::EEXIST));
-        // A device is the superuser's to make, and a client is not it.
+        // A name that is taken: a failure, as it would be to anyone.
+        let again = mkdir(&who, open.as_fd(), &c("new-dir"), mode);
+        assert_eq!(came_to(again), Err(Some(libc::EEXIST)));
+        // A device is the superuser's to make, and a client is not it:
+        // the kernel's EPERM of the caller (`vfs_mknod`, `CAP_MKNOD`).
         let chr = FileType::CharacterDevice;
         let device = mknod(&who, open.as_fd(), &c("chr"), chr, mode, rustix::fs::makedev(1, 3));
-        assert_eq!(device.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert_eq!(came_to(device), Ok(Some(Refused::NotPermitted)));
         assert_eq!(identity_of_this_thread(), before);
     }
     }
@@ -706,7 +797,7 @@ pub(in crate::fsal::local) mod tests {
         let rename = |from: &std::fs::File, f: &str, to: &std::fs::File, t: &str| {
             let made = super::rename(&who, from.as_fd(), &c(f), to.as_fd(), &c(t));
             assert_eq!(identity_of_this_thread(), before, "{f} to {t}");
-            made.map(Result::err).map_err(|error| error.raw_os_error())
+            came_to(made)
         };
         let (denied, not_permitted) = (Ok(Some(Refused::Denied)), Ok(Some(Refused::NotPermitted)));
         assert_eq!(rename(&open, "a", &open, "b"), Ok(None));
@@ -735,8 +826,10 @@ pub(in crate::fsal::local) mod tests {
     Setup::WithoutSetuid,
     /// The daemon's own EPERM is a failure, not the caller's refusal: a
     /// server without `CAP_SETUID` cannot put the caller's uid on, and
-    /// `setresuid(2)` answers EPERM before any rename is made. It is the
-    /// outer error, nothing is renamed, and the thread is as it was.
+    /// `setresuid(2)` answers EPERM before any rename or making is made.
+    /// It is the outer error, nothing is renamed or made, and the thread
+    /// is as it was: for the rename and for each of the four creating
+    /// calls.
     fn the_daemons_own_eperm_is_no_refusal(_alone) {
         let base = tempfile::TempDir::new().unwrap();
         let open = directory(base.path(), "open", 0o777, 0, 0);
@@ -744,9 +837,51 @@ pub(in crate::fsal::local) mod tests {
         let who = Caller::client(4321, 8765, vec![1111]);
         let before = identity_of_this_thread();
         let made = super::rename(&who, open.as_fd(), &c("a"), open.as_fd(), &c("b"));
-        assert_eq!(made.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert_eq!(came_to(made), Err(Some(libc::EPERM)));
         assert!(base.path().join("open/a").exists() && !base.path().join("open/b").exists());
+        assert_eq!(each_making(&who, &open, "new"), [Err(Some(libc::EPERM)); 4]);
+        let there: Vec<_> = std::fs::read_dir(base.path().join("open")).unwrap().collect();
+        assert_eq!(there.len(), 1, "{there:?}");
         assert_eq!(identity_of_this_thread(), before);
+    }
+    }
+
+    alone_test! {
+    Setup::Plain,
+    /// The kernel's EACCES and EPERM of each creating call made as the
+    /// caller are the inner refusal, whatever rule of the kernel gave
+    /// them: an ACL that denies the caller where the mode bits let it in
+    /// (`generic_permission`), EACCES, `Refused::Denied`; an immutable
+    /// directory (`inode_permission`), EPERM, `Refused::NotPermitted`.
+    /// Nothing is made, and the thread is as it was. A caller the ACL
+    /// does not name makes its objects there.
+    fn the_kernels_refusal_of_a_making_is_a_refusal(_alone) {
+        let base = tempfile::TempDir::new().unwrap();
+        let denying = directory(base.path(), "denying", 0o777, 0, 0);
+        let fixed = directory(base.path(), "fixed", 0o777, 0, 0);
+        let acl = deny_by_acl(&base.path().join("denying"), 4321);
+        assert!(acl, "no POSIX ACLs here");
+        let flags = set_flags(&base.path().join("fixed"), FS_IMMUTABLE_FL);
+        assert!(flags, "no inode flags here");
+        let who = Caller::client(4321, 8765, vec![1111]);
+        let before = identity_of_this_thread();
+        let denied = each_making(&who, &denying, "new");
+        let not_permitted = each_making(&who, &fixed, "new");
+        let other = each_making(&Caller::client(4322, 8765, Vec::new()), &denying, "other");
+        assert!(set_flags(&base.path().join("fixed"), 0));
+        assert_eq!(identity_of_this_thread(), before);
+        assert_eq!(denied, [Ok(Some(Refused::Denied)); 4]);
+        assert_eq!(not_permitted, [Ok(Some(Refused::NotPermitted)); 4]);
+        assert_eq!(other, [Ok(None); 4]);
+        let names = |dir: &str| {
+            let names = std::fs::read_dir(base.path().join(dir)).unwrap();
+            let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let wanted = ["other-dir", "other-fifo", "other-file", "other-link"];
+        assert_eq!(names("denying"), wanted);
+        assert!(names("fixed").is_empty());
     }
     }
 
@@ -768,12 +903,12 @@ pub(in crate::fsal::local) mod tests {
         let before = identity_of_this_thread();
         let file = |dir: &std::fs::File, name: &str, mode: u32| {
             let mode = Mode::from_raw_mode(mode);
-            create_new(&who, dir.as_fd(), &c(name), mode).map(drop)
+            create_new(&who, dir.as_fd(), &c(name), mode).unwrap().map(drop)
         };
 
         file(&others, "exec", 0o2755).unwrap();
         file(&others, "plain", 0o2745).unwrap();
-        mkdir(&who, others.as_fd(), &c("dir"), Mode::from_raw_mode(0o755)).unwrap();
+        mkdir(&who, others.as_fd(), &c("dir"), Mode::from_raw_mode(0o755)).unwrap().unwrap();
         file(&ours, "exec", 0o2755).unwrap();
         file(&group, "file", 0o644).unwrap();
         file(&open, "suid", 0o4755).unwrap();
@@ -790,12 +925,12 @@ pub(in crate::fsal::local) mod tests {
         // Without the supplementary group, the group's directory is shut.
         let alone = Caller::client(4321, 8765, Vec::new());
         let mode = Mode::from_raw_mode(0o644);
-        let shut = create_new(&alone, group.as_fd(), &c("shut"), mode).unwrap_err();
-        assert_eq!(shut.raw_os_error(), Some(libc::EACCES));
+        let shut = create_new(&alone, group.as_fd(), &c("shut"), mode);
+        assert_eq!(came_to(shut), Ok(Some(Refused::Denied)));
         // The superuser, with groups of a client's: root's, in that gid.
         let root = Caller::client(0, 8765, vec![1111]);
         let closed = directory(base.path(), "closed", 0o700, 5000, 5000);
-        create_new(&root, closed.as_fd(), &c("roots"), mode).unwrap();
+        create_new(&root, closed.as_fd(), &c("roots"), mode).unwrap().unwrap();
         assert_eq!(at("closed/roots"), (0, 8765, 0o644));
         assert_eq!(identity_of_this_thread(), before);
     }
@@ -823,7 +958,7 @@ pub(in crate::fsal::local) mod tests {
         assert!(std::fs::symlink_metadata(base.path().join("open/file")).is_err());
         // One below is an id like any other.
         let last = Caller::client(NO_ID - 1, NO_ID - 1, vec![NO_ID - 1]);
-        mkdir(&last, open.as_fd(), &c("dir"), Mode::from_raw_mode(0o755)).unwrap();
+        mkdir(&last, open.as_fd(), &c("dir"), Mode::from_raw_mode(0o755)).unwrap().unwrap();
         assert_eq!(made(&base.path().join("open/dir")), (NO_ID - 1, NO_ID - 1, 0o755));
         assert_eq!(identity_of_this_thread(), before);
     }
@@ -840,7 +975,7 @@ pub(in crate::fsal::local) mod tests {
         let who = Caller::client(4321, 8765, vec![1111]);
         let before = identity_of_this_thread();
         FAILING.with(|failing| failing.set(TRIES - 1));
-        mkdir(&who, open.as_fd(), &c("dir"), Mode::from_raw_mode(0o755)).unwrap();
+        mkdir(&who, open.as_fd(), &c("dir"), Mode::from_raw_mode(0o755)).unwrap().unwrap();
         assert_eq!(FAILING.with(Cell::get), 0);
         assert_eq!(identity_of_this_thread(), before);
         assert_eq!(made(&base.path().join("open/dir")), (4321, 8765, 0o755));

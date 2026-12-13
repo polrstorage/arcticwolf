@@ -185,6 +185,17 @@ pub(in crate::fsal::local) fn links_of(reached: &Reached) -> io::Result<Links> {
 // set per request, so an NFSv4 front end has to work that out itself and
 // pass the mode it comes to.
 
+/// What a call made as the caller came to, as the error of the calls
+/// here: the kernel's refusal of the caller (`Denied` for EACCES,
+/// `NotPermitted` for EPERM, told where the call is made:
+/// `as_caller::acting`) an error that is the
+/// [`Refused`](crate::fsal::Refused), which the front ends answer and
+/// count as a refusal; a failure, the daemon's or the call's, the OS
+/// error it is.
+fn refused<T>(made: as_caller::AsCaller<T>) -> anyhow::Result<T> {
+    made?.map_err(anyhow::Error::new)
+}
+
 /// The bits of a client's mode that a creating call takes: permissions,
 /// sticky, set-uid and set-gid, never a file type.
 fn asked(mode: u32) -> Mode {
@@ -206,13 +217,14 @@ fn c_text(text: &str) -> io::Result<CString> {
 
 /// A new regular file `name` in `dir`, made with `O_EXCL` and `mode` as
 /// `made_as`: what was there is an error (`AlreadyExists`) and is left as
-/// it is.
+/// it is. The kernel's refusal of the caller is the error's
+/// [`Refused`](crate::fsal::Refused) ([`refused`]).
 pub(in crate::fsal::local) fn create(
     within: &Section<'_>,
     name: &EntryName,
     mode: u32,
     made_as: &Caller,
-) -> io::Result<Reached> {
+) -> anyhow::Result<Reached> {
     let file = create_new(within.object(), name, mode, made_as)?;
     #[cfg(test)]
     changed_file(&file);
@@ -220,9 +232,14 @@ pub(in crate::fsal::local) fn create(
 }
 
 /// The file `name` of `dir`, made with `O_EXCL` and `mode` as `made_as`.
-fn create_new(dir: &Pinned, name: &EntryName, mode: u32, made_as: &Caller) -> io::Result<fs::File> {
+fn create_new(
+    dir: &Pinned,
+    name: &EntryName,
+    mode: u32,
+    made_as: &Caller,
+) -> anyhow::Result<fs::File> {
     let name = c_name(name)?;
-    let fd = as_caller::create_new(made_as, dir.fd(), &name, asked(mode))?;
+    let fd = refused(as_caller::create_new(made_as, dir.fd(), &name, asked(mode)))?;
     #[cfg(test)]
     {
         changed_in(dir);
@@ -243,7 +260,9 @@ pub(in crate::fsal::local) enum Exclusive {
 /// `verifier` in its times (`crate::fsal::verifier_times`); or, when the name is taken
 /// by an empty regular file that carries the same verifier, that file, as
 /// an earlier request whose reply was lost left it. Anything else at the
-/// name, and any other failure, is the error it was.
+/// name, and any other failure, is the error it was: the kernel's refusal
+/// of the caller too ([`refused`]), answered once the name was looked at
+/// and found without such a file, as any failure of the making is.
 ///
 /// Mode 0: EXCLUSIVE carries no attributes, the client sets them with a
 /// SETATTR once it has the file (RFC 1813, 3.3.8); nfsd makes it with the
@@ -257,7 +276,7 @@ pub(in crate::fsal::local) fn create_exclusive(
     name: &EntryName,
     made_as: &Caller,
     verifier: [u8; 8],
-) -> io::Result<Exclusive> {
+) -> anyhow::Result<Exclusive> {
     let dir = within.object();
     let (mtime, atime) = crate::fsal::verifier_times(verifier);
     let taken = match create_new(dir, name, 0, made_as) {
@@ -326,15 +345,17 @@ fn hold_new(
 }
 
 /// A new directory `name` in the directory `within` is of, made with
-/// `mode` as `made_as`, held.
+/// `mode` as `made_as`, held. The kernel's refusal of the caller is the
+/// error's [`Refused`](crate::fsal::Refused) ([`refused`]).
 pub(in crate::fsal::local) fn make_directory(
     within: &Section<'_>,
     name: &EntryName,
     mode: u32,
     made_as: &Caller,
-) -> io::Result<Reached> {
+) -> anyhow::Result<Reached> {
     let dir = within.object();
-    as_caller::mkdir(made_as, dir.fd(), &c_name(name)?, asked(mode))?;
+    let c_named = c_name(name)?;
+    refused(as_caller::mkdir(made_as, dir.fd(), &c_named, asked(mode)))?;
     #[cfg(test)]
     {
         changed_in(dir);
@@ -347,15 +368,18 @@ pub(in crate::fsal::local) fn make_directory(
 }
 
 /// A new symbolic link `name` in the directory `within` is of, holding
-/// `text` as it is given, made as `made_as`, held.
+/// `text` as it is given, made as `made_as`, held. The kernel's refusal
+/// of the caller is the error's [`Refused`](crate::fsal::Refused)
+/// ([`refused`]).
 pub(in crate::fsal::local) fn make_symlink(
     within: &Section<'_>,
     name: &EntryName,
     text: &str,
     made_as: &Caller,
-) -> io::Result<Reached> {
+) -> anyhow::Result<Reached> {
     let dir = within.object();
-    as_caller::symlink(made_as, &c_text(text)?, dir.fd(), &c_name(name)?)?;
+    let (c_held, c_named) = (c_text(text)?, c_name(name)?);
+    refused(as_caller::symlink(made_as, &c_held, dir.fd(), &c_named))?;
     #[cfg(test)]
     {
         changed_in(dir);
@@ -368,7 +392,9 @@ pub(in crate::fsal::local) fn make_symlink(
 }
 
 /// A new special file `name` in the directory `within` is of, of the
-/// kind `kind`, made with `mode` as `made_as`.
+/// kind `kind`, made with `mode` as `made_as`. The kernel's refusal of
+/// the caller is the error's [`Refused`](crate::fsal::Refused)
+/// ([`refused`]).
 pub(in crate::fsal::local) fn make_node(
     within: &Section<'_>,
     name: &EntryName,
@@ -376,9 +402,10 @@ pub(in crate::fsal::local) fn make_node(
     mode: u32,
     dev: Dev,
     made_as: &Caller,
-) -> io::Result<()> {
+) -> anyhow::Result<()> {
     let dir = within.object();
-    as_caller::mknod(made_as, dir.fd(), &c_name(name)?, kind, asked(mode), dev)?;
+    let made = as_caller::mknod(made_as, dir.fd(), &c_name(name)?, kind, asked(mode), dev);
+    refused(made)?;
     #[cfg(test)]
     {
         changed_in(dir);
@@ -422,9 +449,8 @@ pub(in crate::fsal::local) fn unlink(
 /// call (`None`), which no request makes. Only the one call runs as the
 /// caller: its names are C strings before it, and the directories are
 /// the daemon's descriptors. The kernel's refusal of the caller is the
-/// error's [`Refused`](crate::fsal::Refused) (`Denied` for EACCES,
-/// `NotPermitted` for EPERM), told where the call is made; any other
-/// error, and every error of the daemon's own rename, an OS error.
+/// error's [`Refused`](crate::fsal::Refused) ([`refused`]); every error
+/// of the daemon's own rename, an OS error.
 pub(in crate::fsal::local) fn rename(
     within: &Pair<'_>,
     from: &EntryName,
@@ -435,8 +461,8 @@ pub(in crate::fsal::local) fn rename(
     match made_as {
         Some(who) => {
             let (from, to) = (c_name(from)?, c_name(to)?);
-            as_caller::rename(who, from_dir.fd(), &from, to_dir.fd(), &to)?
-                .map_err(anyhow::Error::new)?;
+            let renamed = as_caller::rename(who, from_dir.fd(), &from, to_dir.fd(), &to);
+            refused(renamed)?;
         }
         None => {
             rustix::fs::renameat(from_dir.fd(), from.as_str(), to_dir.fd(), to.as_str())
@@ -1164,7 +1190,8 @@ mod tests {
             )
             .err()
             .unwrap_or_else(|| panic!("{taken} was made again"));
-            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+            let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
+            assert_eq!(kind, Some(io::ErrorKind::AlreadyExists), "{taken}");
         }
         assert_eq!(std::fs::read(tree.path().join("file")).unwrap(), b"content");
         assert!(!tree.path().join("nothing").exists());

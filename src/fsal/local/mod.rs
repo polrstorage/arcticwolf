@@ -1032,7 +1032,7 @@ impl Filesystem for LocalFilesystem {
             let (node, _) = within(&dir, |section| {
                 if let Err(error) = calls::make_node(section, &name, kind, mode, dev, &made_as) {
                     let said = format!("{failed}: {error}");
-                    return Err(anyhow::Error::from(error).context(said));
+                    return Err(error.context(said));
                 }
                 Ok(calls::hold_node(&dir, &name, file_type, &made_as)?)
             })?;
@@ -1296,7 +1296,7 @@ impl Filesystem for LocalFilesystem {
                 let mode = access::mode_for_new(sent.mode.unwrap_or(0), &gate.who, now);
                 if let Err(error) = calls::make_node(section, &name, kind, mode, dev, &made_as) {
                     let said = format!("{failed}: {error}");
-                    return Err(anyhow::Error::from(error).context(said));
+                    return Err(error.context(said));
                 }
                 Ok(calls::hold_node(
                     section.object(),
@@ -2361,7 +2361,9 @@ impl Creating<'_> {
                 // on the host): what is there is held now, still in the
                 // section, and UNCHECKED answers it as a name taken.
                 if let (Err(error), CreateHow::Unchecked(_)) = (&made, how)
-                    && error.kind() == io::ErrorKind::AlreadyExists
+                    && error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::AlreadyExists)
                 {
                     let held = calls::hold(self.dir, self.name);
                     let ends = section.ended();
@@ -3132,13 +3134,15 @@ fn within<T>(object: &Pinned, change: impl FnOnce(&Section<'_>) -> T) -> io::Res
 }
 
 /// `done`, with the name of the entry it was about in its error.
-fn at<T>(done: io::Result<T>, name: &EntryName) -> Result<T> {
+fn at<T, E: Into<anyhow::Error>>(done: Result<T, E>, name: &EntryName) -> Result<T> {
     done.map_err(|error| named(error, name))
 }
 
-/// `error`, with the name of the entry it was about ([`at`]).
-fn named(error: io::Error, name: &EntryName) -> anyhow::Error {
-    anyhow::Error::from(error).context(format!("{:?}", name.as_str()))
+/// `error`, with the name of the entry it was about ([`at`]): an OS
+/// error, or an error that already holds one or a refusal, which stays
+/// in its chain.
+fn named(error: impl Into<anyhow::Error>, name: &EntryName) -> anyhow::Error {
+    error.into().context(format!("{:?}", name.as_str()))
 }
 
 /// Tell the handle scheme of `change`; if it fails to take note, say so.
@@ -3584,7 +3588,7 @@ mod tests {
     use super::*;
     use crate::fsal::listing::{self, collect};
     use crate::fsal::name::{checked_entry, checked_lookup};
-    use crate::fsal::{any_file, unchecked};
+    use crate::fsal::{Refused, any_file, unchecked};
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -4896,11 +4900,12 @@ mod tests {
 
     /// The filesystem judges the caller, whatever was checked before the
     /// backend was asked: in a directory the caller may not write, each
-    /// creating call is refused as access denied (`PermissionDenied`,
-    /// EACCES and not EPERM) and nothing is made; a device is refused to
-    /// anyone but the superuser, as not permitted (EPERM). In a directory
-    /// the caller may write and search but not read, the object is made,
-    /// and synced: the syncs open the directory as the server.
+    /// creating call is refused as access denied (the kernel's EACCES,
+    /// `Refused::Denied`, not EPERM) and nothing is made; a device is
+    /// refused to anyone but the superuser, as not permitted (EPERM,
+    /// `Refused::NotPermitted`). In a directory the caller may write and
+    /// search but not read, the object is made, and synced: the syncs
+    /// open the directory as the server.
     #[tokio::test]
     async fn the_filesystem_refuses_a_caller_what_it_would_refuse_a_process() {
         if !running_as_root() {
@@ -4930,8 +4935,7 @@ mod tests {
         ];
         for refused in refused {
             let error = refused.err().expect("made where the caller may not write");
-            assert_eq!(kind_of(&error), Some(io::ErrorKind::PermissionDenied));
-            assert!(!crate::fsal::not_permitted(&error), "{error:#}");
+            assert_eq!(refusal_of(&error), Some(Refused::Denied), "{error:#}");
         }
         let entries: Vec<_> = std::fs::read_dir(temp_dir.path()).unwrap().collect();
         assert_eq!(entries.len(), 1, "{entries:?}");
@@ -4941,7 +4945,8 @@ mod tests {
             .mknod(&blind_h, &name("chr"), device, 0o600, (1, 3), made_as)
             .await;
         let error = refused.err().expect("a device made by a client");
-        assert!(crate::fsal::not_permitted(&error), "{error:#}");
+        let refused = refusal_of(&error);
+        assert_eq!(refused, Some(Refused::NotPermitted), "{error:#}");
 
         fs.create(&blind_h, &name("f"), 0o644, made_as)
             .await
@@ -5024,6 +5029,14 @@ mod tests {
     }
 
     // ===== A handle is never taken for what a link points at =====
+
+    /// The refusal `error` carries in its chain, if any.
+    fn refusal_of(error: &anyhow::Error) -> Option<Refused> {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Refused>())
+            .copied()
+    }
 
     /// The kind of the OS error an operation failed with.
     fn kind_of(error: &anyhow::Error) -> Option<io::ErrorKind> {
