@@ -45,6 +45,28 @@ const RULES: &[Rule] = &[
                   what NFSv3 and NFSv4 both judge with): move the shared type \
                   into src/fsal/ and let the upper layer import it",
     },
+    Rule {
+        layers: &["locks"],
+        forbidden: &[
+            "crate::nfs",
+            "crate::nlm",
+            "crate::mount",
+            "crate::portmap",
+            "crate::rpc",
+            "crate::protocol",
+            "std::fs",
+            "tokio::fs",
+            "std::os",
+            "std::path",
+            "libc::",
+            "nix::",
+            "rustix::",
+        ],
+        instead: "the lock books are NLM's and NFSv4's both, and decide nothing \
+                  a backend holds: a protocol type is turned into theirs at the \
+                  front end, and what touches storage is the arbiter's \
+                  (src/fsal/locks.rs)",
+    },
 ];
 
 /// The lines of `source` that end up in a release build, with their
