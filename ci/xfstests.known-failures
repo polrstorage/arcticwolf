@@ -27,12 +27,6 @@
 
 # Known failures --------------------------------------------------------------
 
-# A WRITE or SETATTR(size) by the owner, not root, keeps the file's set-uid
-# and set-gid bits: the server writes as itself, with CAP_FSETID, and the
-# kernel does not clear them; nfsd acts as the caller (issue #55).
-generic/193
-generic/355
-
 # Not the server's: each fails against Linux nfsd too, the same way.
 #
 # fsx with EOF pollution (-e 1): it writes past EOF through a mapping and

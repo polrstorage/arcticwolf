@@ -1152,20 +1152,10 @@ impl Filesystem for MultiExportFilesystem {
         gate: Gate,
         at: WriteAt,
     ) -> Result<Result<Written>, Stopped> {
-        use std::sync::atomic::Ordering::Relaxed;
         let (inner, metrics) = self.inner_for_handle(handle).map_err(Stopped::Failed)?;
         let gate = self.refusing_on_read_only(handle, gate);
         let answer = inner.write_checked(handle, gate, at).await;
-        match &answer {
-            Ok(Ok(written)) => {
-                let count = u64::from(written.count());
-                metrics.bytes_written.fetch_add(count, Relaxed);
-            }
-            Ok(Err(_)) | Err(Stopped::Failed(_)) => {
-                metrics.errors.fetch_add(1, Relaxed);
-            }
-            Err(Stopped::Refused { .. }) => {}
-        }
+        count_written(&metrics, &answer);
         answer
     }
 
@@ -1402,8 +1392,8 @@ fn crosses(op: &str) -> anyhow::Error {
 
 /// Whether a changing call's operation failed, as an export's error: a
 /// refusal (`Refused` in it: a rule's, or the kernel's of a call made as
-/// the caller, as the local backend gives RENAME's and the four
-/// makings') is none.
+/// the caller, as the local backend gives RENAME's, the four makings'
+/// and the WRITE of a set-id file's) is none.
 fn failed<T>(done: &Result<T>) -> bool {
     done.as_ref().is_err_and(|error| {
         !error
@@ -1494,6 +1484,28 @@ impl MultiExportFilesystem {
             }
         }
         answer
+    }
+}
+
+/// A WRITE's answer, counted for its export: the bytes written, or an
+/// error, an object that could not be had or a write that failed. A
+/// refusal is none: the gate's, or the kernel's of a write made as the
+/// caller (`Refused` in the write's error: the local backend writes a
+/// set-id file as its caller).
+fn count_written(metrics: &ExportMetrics, answer: &Result<Result<Written>, Stopped>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match answer {
+        Ok(Ok(written)) => {
+            let count = u64::from(written.count());
+            metrics.bytes_written.fetch_add(count, Relaxed);
+        }
+        Ok(done) if failed(done) => {
+            metrics.errors.fetch_add(1, Relaxed);
+        }
+        Err(Stopped::Failed(_)) => {
+            metrics.errors.fetch_add(1, Relaxed);
+        }
+        Ok(Err(_)) | Err(Stopped::Refused { .. }) => {}
     }
 }
 
@@ -2117,6 +2129,34 @@ mod tests {
 
     /// `FS_IMMUTABLE_FL` (include/uapi/linux/fs.h).
     const FS_IMMUTABLE_FL: libc::c_int = 0x10;
+
+    /// A WRITE the kernel refuses its caller (`Refused` in the write's
+    /// error, as the local backend gives it for a set-id file written as
+    /// its caller) is no error of its export, EACCES and EPERM alike; a
+    /// write that failed otherwise is one, and so is an object that could
+    /// not be had.
+    #[test]
+    fn a_write_the_kernel_refuses_the_caller_is_no_error_of_its_export() {
+        use crate::fsal::Refused;
+        type Answer = std::result::Result<Result<Written>, Stopped>;
+        let metrics = ExportMetrics::default();
+        let errors = || metrics.errors.load(std::sync::atomic::Ordering::Relaxed);
+        let refused = |refused: Refused| -> Answer {
+            Ok(Err(
+                anyhow::Error::new(refused).context("Failed to write file")
+            ))
+        };
+        count_written(&metrics, &refused(Refused::Denied));
+        count_written(&metrics, &refused(Refused::NotPermitted));
+        assert_eq!(errors(), 0, "the kernel's refusals");
+        let full = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        let failed: Answer = Ok(Err(full.context("Failed to write file")));
+        count_written(&metrics, &failed);
+        assert_eq!(errors(), 1, "a write that failed");
+        let unhad: Answer = Err(Stopped::Failed(anyhow::anyhow!("no object")));
+        count_written(&metrics, &unhad);
+        assert_eq!(errors(), 2, "an object not had");
+    }
 
     /// Each creating call, checked, that the kernel refuses the caller
     /// (the local backend makes each object as the caller) is a refusal,
