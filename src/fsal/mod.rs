@@ -11,6 +11,7 @@ pub mod faulty;
 pub mod handle;
 pub mod listing;
 pub mod local;
+pub mod locks;
 pub mod multi_export;
 pub mod name;
 pub mod transfer;
