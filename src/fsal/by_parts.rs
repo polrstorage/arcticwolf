@@ -13,7 +13,7 @@
 // answer by parts where it has to (`faulty::FaultyBackend`, for a failure
 // a test injects into the operation).
 
-use super::access::{self, Subject};
+use super::access::{self, Object, Subject};
 use super::name::{EntryName, LookupName};
 use super::{
     Around, Caller, Changed, Checked, CreateHow, Durable, FileAttributes, FileHandle, FileType,
@@ -30,9 +30,33 @@ async fn judged<F: Filesystem + ?Sized>(
     gate: &Gate,
     seen: bool,
 ) -> Result<FileAttributes, Stopped> {
-    let attrs = fs.getattr(handle).await.map_err(Stopped::Failed)?;
-    match gate.judge(&Subject::from(&attrs)) {
-        Ok(()) => Ok(attrs),
+    judged_on(fs, handle, gate, seen)
+        .await
+        .map(|(attrs, _)| attrs)
+}
+
+/// The attributes of the object `handle` names, and the object as `gate`
+/// judges it: a GETATTR, and the mode alone (`access::NoAcls`).
+async fn look<F: Filesystem + ?Sized>(
+    fs: &F,
+    handle: &FileHandle,
+    gate: &Gate,
+) -> Result<(FileAttributes, Subject)> {
+    let attrs = fs.getattr(handle).await?;
+    let on = Subject::of(Object::from(&attrs), gate, &access::NoAcls)?;
+    Ok((attrs, on))
+}
+
+/// [`judged`], with the object as the gate judged it ([`look`]).
+async fn judged_on<F: Filesystem + ?Sized>(
+    fs: &F,
+    handle: &FileHandle,
+    gate: &Gate,
+    seen: bool,
+) -> Result<(FileAttributes, Subject), Stopped> {
+    let (attrs, on) = look(fs, handle, gate).await.map_err(Stopped::Failed)?;
+    match gate.judge(&on) {
+        Ok(()) => Ok((attrs, on)),
         Err(refused) => Err(Stopped::Refused {
             refused,
             seen: seen.then_some(attrs),
@@ -116,11 +140,16 @@ pub async fn setattr<F: Filesystem + ?Sized>(
 ) -> Result<Changed<Durable<()>>, Stopped> {
     let attrs = judged(fs, handle, &gate, true).await?;
     let wanted = wanted.for_object(attrs.ftype);
-    let to_set =
-        access::may_set(&attrs, &gate.who, &wanted, guard).map_err(|refused| Stopped::Refused {
+    // The object again, as its permission is judged, with its ACL where
+    // the change asks one: a second look, as by parts every rule is.
+    let setting = Gate::setting(&gate.who, &wanted);
+    let (attrs, on) = look(fs, handle, &setting).await.map_err(Stopped::Failed)?;
+    let to_set = access::may_set(&attrs, &on, &gate.who, &wanted, guard).map_err(|refused| {
+        Stopped::Refused {
             refused,
             seen: Some(attrs),
-        })?;
+        }
+    })?;
     // A change that comes to nothing sets nothing and syncs nothing
     // (`Filesystem::setattr_checked` says why), where the unchecked call
     // of nothing would sync.
@@ -171,7 +200,7 @@ pub async fn take_away<F: Filesystem + ?Sized>(
     what: Unnamed,
 ) -> Result<Changed<Durable<()>>, Stopped> {
     let attrs = judged(fs, dir, &gate, true).await?;
-    let on = Subject::from(&attrs);
+    let on = Object::from(&attrs);
     if access::sticky_asks_owner(&on, &gate.who) {
         let entry = LookupName::Entry(name.clone());
         let seen = match fs.lookup(dir, &entry).await {
@@ -247,9 +276,9 @@ async fn set_rest<F: Filesystem + ?Sized>(
     let (answer, not_set) = if rest.is_empty() {
         (made, None)
     } else {
-        match fs.getattr(&new).await {
+        match look(fs, &new, &Gate::setting(who, &rest)).await {
             Err(error) => (made, Some(error)),
-            Ok(attrs) => match access::may_set(&attrs, who, &rest, None) {
+            Ok((attrs, on)) => match access::may_set(&attrs, &on, who, &rest, None) {
                 Err(refused) => (made, Some(anyhow::Error::new(refused))),
                 Ok(rest) => match fs.setattr(&new, &rest).await {
                     Ok(set) => (made.after(set), None),
@@ -292,9 +321,11 @@ pub async fn create<F: Filesystem + ?Sized>(
     name: &EntryName,
     how: CreateHow,
 ) -> Result<Changed<Durable<Made>>, Stopped> {
-    let attrs = judged(fs, dir, &gate.searching(), true).await?;
+    // One look for both halves of the gate: the subject is made for
+    // search, which reads the ACL wherever write and search would.
+    let (attrs, on) = judged_on(fs, dir, &gate.searching(), true).await?;
     let who = &gate.who;
-    if let Err(refused) = gate.judge(&Subject::from(&attrs)) {
+    if let Err(refused) = gate.judge(&on) {
         let found = LookupName::Entry(name.clone());
         let existing = match fs.lookup(dir, &found).await {
             Ok(existing) => existing,
@@ -320,7 +351,7 @@ pub async fn create<F: Filesystem + ?Sized>(
     let made_as = Caller::of(who);
     let created = match how {
         CreateHow::Unchecked(sent) | CreateHow::Guarded(sent) => {
-            let mode = access::mode_for_new(sent.mode.unwrap_or(0), who, &Subject::from(&attrs));
+            let mode = access::mode_for_new(sent.mode.unwrap_or(0), who, &Object::from(&attrs));
             fs.create(dir, name, mode, &made_as).await
         }
         CreateHow::Exclusive(verifier) => fs.create_exclusive(dir, name, &made_as, verifier).await,
@@ -422,9 +453,9 @@ async fn taken_by<F: Filesystem + ?Sized>(
         ..SetAttributes::default()
     };
     if change.size.is_some() {
-        gate.writing()
-            .judge(&Subject::from(&attrs))
-            .map_err(anyhow::Error::new)?;
+        let writing = gate.writing();
+        let (_, on) = look(fs, &existing, &writing).await?;
+        writing.judge(&on).map_err(anyhow::Error::new)?;
     }
     let file = fs.setattr(&existing, &change).await?;
     let directory = fs.setattr(dir, &SetAttributes::default()).await?;
@@ -448,7 +479,7 @@ pub async fn mkdir<F: Filesystem + ?Sized>(
 ) -> Result<Changed<Durable<Made>>, Stopped> {
     let attrs = judged(fs, dir, &gate, true).await?;
     let who = &gate.who;
-    let mode = access::mode_for_new(sent.mode.unwrap_or(0), who, &Subject::from(&attrs));
+    let mode = access::mode_for_new(sent.mode.unwrap_or(0), who, &Object::from(&attrs));
     let done = match fs.mkdir(dir, name, mode, &Caller::of(who)).await {
         Ok(made) => set_rest(fs, made, who, &sent).await,
         Err(error) => Err(error),
@@ -491,7 +522,7 @@ pub async fn mknod<F: Filesystem + ?Sized>(
 ) -> Result<Changed<Durable<Made>>, Stopped> {
     let attrs = judged(fs, dir, &gate, true).await?;
     let who = &gate.who;
-    let mode = access::mode_for_new(sent.mode.unwrap_or(0), who, &Subject::from(&attrs));
+    let mode = access::mode_for_new(sent.mode.unwrap_or(0), who, &Object::from(&attrs));
     let done = match fs
         .mknod(dir, name, kind, mode, rdev, &Caller::of(who))
         .await
@@ -554,7 +585,7 @@ pub async fn rename<F: Filesystem + ?Sized>(
     let who = &from.gate.who;
     let parents_differ = from.dir != to.dir;
     let judged = async {
-        let (from_now, to_now) = (Subject::from(&from_attrs), Subject::from(&to_attrs));
+        let (from_now, to_now) = (Object::from(&from_attrs), Object::from(&to_attrs));
         let mut moved = None;
         if access::sticky_asks_owner(&from_now, who)
             || access::reparent_asks_moved(parents_differ, who)
@@ -565,7 +596,16 @@ pub async fn rename<F: Filesystem + ?Sized>(
             if let Some((_, seen)) = &seen {
                 access::may_unname(&from_now, seen.uid, who)?;
             }
-            moved = seen.map(|(_, seen)| Subject::from(&seen));
+            // The entry moved as write on it is judged, its ACL with it.
+            let writing = Gate {
+                kind: super::Requires::Any,
+                read_only: false,
+                who: who.clone(),
+                want: access::Want::Bits(access::WRITE),
+            };
+            if let Some((handle, _)) = seen {
+                moved = Some(look(fs, &handle, &writing).await?.1);
+            }
         }
         if access::sticky_asks_owner(&to_now, who) {
             let seen = entry(fs, to.dir, to.name)

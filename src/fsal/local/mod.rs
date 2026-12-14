@@ -54,8 +54,8 @@ use super::name::{EntryName, LookupName};
 use super::{
     Applied, Around, Before, Boundary, Caller, Changed, Checked, CreateHow, Durable,
     FileAttributes, FileTime, FileType, Filesystem, FsStats, Fsid, Gate, Identity, Linked, Made,
-    ReadRange, RenameEnd, Renamed, Requires, SetAttributes, Stability, Stopped, StoppedAt, Subject,
-    Synced, Verifier, WriteAt, Written, access,
+    Object, ReadRange, Refused, RenameEnd, Renamed, Requires, SetAttributes, Stability, Stopped,
+    StoppedAt, Subject, Synced, Verifier, WriteAt, Written, access,
     durable::{Canary, NotSynced, WriteVerifier, WriteVerifiers},
     listing::{
         CookieRefused, DirCookie, DirSink, Ended, Entry, Listing, Looked, NotLooked, Taken, Which,
@@ -1192,9 +1192,10 @@ impl Filesystem for LocalFilesystem {
                 name: &name,
                 gate: &gate,
             };
-            match gate.judge(&subject_of(dir.meta())) {
-                Err(refused) => creating.refused_unless_taken(refused, how),
-                Ok(()) => creating.in_section(how),
+            match judge_held(&gate, &dir, dir.meta()) {
+                Err(error) => Err(Stopped::Failed(error.into())),
+                Ok(Err(refused)) => creating.refused_unless_taken(refused, how),
+                Ok(Ok(())) => creating.in_section(how),
             }
         });
         trip.await
@@ -1494,14 +1495,10 @@ fn rename_held(
     let judged_from = || attributes(pool, &from_dir).ok();
     let other_dir = if to_handle == from_handle {
         if let Some(gate) = to_gate
-            && let Err(refused) = gate.judge(&subject_of(from_dir.meta()))
+            && let Err(stopped) = judged_held(gate, &from_dir, from_dir.meta())
         {
             let seen = judged_from();
-            let stopped = Stopped::Refused {
-                refused,
-                seen: seen.clone(),
-            };
-            return Err(StoppedAt::second(stopped, seen));
+            return Err(StoppedAt::second(seeing(stopped, || seen.clone()), seen));
         }
         None
     } else {
@@ -1513,17 +1510,17 @@ fn rename_held(
     let pair = Pair::of(&from_dir, to_dir)
         .map_err(|error| StoppedAt::first(Stopped::Failed(error.into())))?;
     if let Some(gate) = from_gate
-        && let Err(refused) = gate.judge(&subject_of(pair.before_from()))
+        && let Err(stopped) = judged_held(gate, &from_dir, pair.before_from())
     {
-        let seen = seen_as(pool, &from_dir, pair.before_from());
-        return Err(StoppedAt::first(Stopped::Refused { refused, seen }));
+        let seen = || seen_as(pool, &from_dir, pair.before_from());
+        return Err(StoppedAt::first(seeing(stopped, seen)));
     }
     if let Some(gate) = to_gate
-        && let Err(refused) = gate.judge(&subject_of(pair.before_to()))
+        && let Err(stopped) = judged_held(gate, to_dir, pair.before_to())
     {
-        let seen = seen_as(pool, to_dir, pair.before_to());
+        let stopped = seeing(stopped, || seen_as(pool, to_dir, pair.before_to()));
         let other = seen_as(pool, &from_dir, pair.before_from());
-        return Err(StoppedAt::second(Stopped::Refused { refused, seen }, other));
+        return Err(StoppedAt::second(stopped, other));
     }
     let seen = |held: &io::Result<handles::Reached>| -> Seen {
         held.as_ref()
@@ -1795,8 +1792,14 @@ fn setattr_held(
         // its kind, and the export's flag is the request's. It is judged
         // again in the section all the same, as every checked call judges
         // its gate there.
-        gate.judge(&subject_of(meta)).map_err(refused)?;
-        access::may_set(&now, &gate.who, &wanted, guard).map_err(refused)
+        let failed = |error: io::Error| Stopped::Failed(error.into());
+        gate.judge(&subject(gate, &object, meta).map_err(failed)?)
+            .map_err(refused)?;
+        // The write a size or a touch asks, judged on the object as the
+        // gate of that write reads it, its ACL included.
+        let setting = Gate::setting(&gate.who, &wanted);
+        let on = subject(&setting, &object, meta).map_err(failed)?;
+        access::may_set(&now, &on, &gate.who, &wanted, guard).map_err(refused)
     };
     // The first judgment reads the object with no stripe held, so it can
     // see another SETATTR's change half made (`set_attributes` is up to
@@ -1955,11 +1958,8 @@ fn opened_judged(
     let dir = pool
         .open(dir_handle, Requires::Any)
         .map_err(Stopped::Failed)?;
-    if let Err(refused) = gate.judge(&subject_of(dir.meta())) {
-        return Err(Stopped::Refused {
-            refused,
-            seen: attributes(pool, &dir).ok(),
-        });
+    if let Err(stopped) = judged_held(gate, &dir, dir.meta()) {
+        return Err(seeing(stopped, || attributes(pool, &dir).ok()));
     }
     Ok(dir)
 }
@@ -1975,16 +1975,12 @@ fn judged_again(
     section: &Section<'_>,
     gate: &Gate,
 ) -> Result<(), Stopped> {
-    gate.judge(&subject_of(section.before()))
-        .map_err(|refused| Stopped::Refused {
-            refused,
-            seen: pool
-                .scheme()
-                .fsids()
-                .of(dir)
-                .ok()
-                .map(|fsid| LocalFilesystem::metadata_to_attr(section.before(), fsid)),
+    judged_held(gate, dir, section.before()).map_err(|stopped| {
+        seeing(stopped, || {
+            let fsid = pool.scheme().fsids().of(dir).ok()?;
+            Some(LocalFilesystem::metadata_to_attr(section.before(), fsid))
         })
+    })
 }
 
 /// MKDIR's, SYMLINK's and MKNOD's work in their directory, in one trip:
@@ -2014,13 +2010,13 @@ fn make_checked<T>(
     pool: &pool::Opener,
     dir_handle: &FileHandle,
     gate: &Gate,
-    make: impl FnOnce(&Section<'_>, &Subject) -> T,
+    make: impl FnOnce(&Section<'_>, &Object) -> T,
 ) -> Result<(Pinned, T, Ends), Stopped> {
     let dir = opened_judged(pool, dir_handle, gate)?;
     let (made, ends) = {
         let section = Section::of(&dir).map_err(|error| Stopped::Failed(error.into()))?;
         judged_again(pool, &dir, &section, gate)?;
-        let now = subject_of(section.before());
+        let now = object_of(section.before());
         let made = make(&section, &now);
         (made, section.ended())
     };
@@ -2138,7 +2134,8 @@ impl<'a> Rest<'a> {
             };
             let section = Section::of(new)?;
             let now = LocalFilesystem::metadata_to_attr(section.before(), fsid);
-            match access::may_set(&now, who, &rest, None) {
+            let on = subject(&Gate::setting(who, &rest), new, section.before())?;
+            match access::may_set(&now, &on, who, &rest, None) {
                 Err(refused) => {
                     let ends = section.ended();
                     (
@@ -2352,7 +2349,7 @@ impl Creating<'_> {
         judged_again(self.pool, self.dir, &section, self.gate)?;
         #[cfg(test)]
         before_making::now(self.dir.id());
-        let now = subject_of(section.before());
+        let now = object_of(section.before());
         let who = &self.gate.who;
         let made_as = Caller::of(who);
         let (made, sent) = match how {
@@ -2521,11 +2518,11 @@ impl Creating<'_> {
             // section, so that a caller refused takes no stripe; what
             // decides is the judgment in the section, on its own `fstat`.
             writing
-                .judge(&subject_of(file.meta()))
+                .judge(&subject(&writing, &file, file.meta())?)
                 .map_err(anyhow::Error::new)?;
             let (set, ends) = within(&file, |section| {
                 writing
-                    .judge(&subject_of(section.before()))
+                    .judge(&subject(&writing, &file, section.before())?)
                     .map_err(anyhow::Error::new)?;
                 calls::set_size(section, size)
                     .with_context(|| format!("Failed to set the size to {size}"))
@@ -2639,11 +2636,7 @@ fn judged<T>(
 ) -> Result<(Pinned, T), Stopped> {
     let object = pool.open(handle, Requires::Any).map_err(Stopped::Failed)?;
     let read = read(&object).map_err(Stopped::Failed)?;
-    gate.judge(&subject_of(object.meta()))
-        .map_err(|refused| Stopped::Refused {
-            refused,
-            seen: None,
-        })?;
+    judged_held(gate, &object, object.meta())?;
     Ok((object, read))
 }
 
@@ -2654,13 +2647,51 @@ fn attributes(pool: &pool::Opener, object: &Pinned) -> Result<FileAttributes> {
     Ok(LocalFilesystem::metadata_to_attr(object.meta(), fsid))
 }
 
-/// What a permission is decided by, of the object whose `fstat` is `meta`.
-fn subject_of(meta: &fs::Metadata) -> Subject {
-    Subject {
+/// The object whose `fstat` is `meta`, as the rules read it.
+fn object_of(meta: &fs::Metadata) -> Object {
+    Object {
         ftype: ftype_of(meta.file_type()),
         mode: meta.mode() & 0o7777,
         uid: meta.uid(),
         gid: meta.gid(),
+    }
+}
+
+/// What `gate` is judged on, of the object `_held` holds as the `fstat`
+/// `meta` read it, made anew for each judgment ([`Subject::of`]). Its ACL
+/// is not read: the mode decides (`access::NoAcls`).
+fn subject(gate: &Gate, _held: &Pinned, meta: &fs::Metadata) -> io::Result<Subject> {
+    Subject::of(object_of(meta), gate, &access::NoAcls)
+}
+
+/// `gate` judged on the object `held` holds as `meta` read it
+/// ([`subject`]); the outer error is an ACL that could not be read, which
+/// fails the request and refuses nothing.
+fn judge_held(gate: &Gate, held: &Pinned, meta: &fs::Metadata) -> io::Result<Result<(), Refused>> {
+    Ok(gate.judge(&subject(gate, held, meta)?))
+}
+
+/// [`judge_held`], as a checked call stops: a refusal with no attributes
+/// ([`seeing`] gives it those it answers with), or a failure.
+fn judged_held(gate: &Gate, held: &Pinned, meta: &fs::Metadata) -> Result<(), Stopped> {
+    match judge_held(gate, held, meta) {
+        Err(error) => Err(Stopped::Failed(error.into())),
+        Ok(judged) => judged.map_err(|refused| Stopped::Refused {
+            refused,
+            seen: None,
+        }),
+    }
+}
+
+/// `stopped`, a refusal carrying the attributes `seen` gives; a failure
+/// as it is.
+fn seeing(stopped: Stopped, seen: impl FnOnce() -> Option<FileAttributes>) -> Stopped {
+    match stopped {
+        Stopped::Refused { refused, .. } => Stopped::Refused {
+            refused,
+            seen: seen(),
+        },
+        failed => failed,
     }
 }
 
@@ -3294,9 +3325,9 @@ impl Removal<'_> {
         gate: Option<&Gate>,
     ) -> io::Result<TakenAway> {
         let section = Section::of(dir)?;
-        let dir_now = subject_of(section.before());
+        let dir_now = object_of(section.before());
         if let Some(gate) = gate
-            && let Err(refused) = gate.judge(&dir_now)
+            && let Err(refused) = judge_held(gate, dir, section.before())?
         {
             return Ok(TakenAway::Refused(refused, section.before().clone()));
         }

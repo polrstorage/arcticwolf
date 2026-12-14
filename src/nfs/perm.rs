@@ -63,7 +63,8 @@ mod tests {
             seconds: i64::from(guard.seconds),
             nseconds: guard.nseconds,
         });
-        crate::fsal::access::may_set(attrs, who, wanted, guard)
+        let on = crate::fsal::Subject::mode_only(attrs.into());
+        crate::fsal::access::may_set(attrs, &on, who, wanted, guard)
             .map_err(super::super::error::refused_status)
     }
 
@@ -96,7 +97,7 @@ mod tests {
     /// The mode `who` makes an object with in the directory `dir`
     /// describes (`access::mode_for_new`).
     fn mode_for_new(mode: u32, who: &Identity, dir: &FileAttributes) -> u32 {
-        crate::fsal::access::mode_for_new(mode, who, &crate::fsal::Subject::from(dir))
+        crate::fsal::access::mode_for_new(mode, who, &dir.into())
     }
 
     /// A size up to `limits::MAX_FILE_SIZE` passes; one past it is FBIG.

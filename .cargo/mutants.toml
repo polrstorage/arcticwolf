@@ -67,4 +67,14 @@ exclude_re = [
     # the lines are shown by a run under the runtime's default profile.
     'src/fsal/local/handles/apparmor\.rs:\d+:\d+: replace check_once with \(\)$',
     'src/fsal/local/handles/apparmor\.rs:\d+:\d+: replace explain_refused_link with \(\)$',
+    # The mask of an ACL entry is looked for in the entries after it
+    # (`skip(at + 1)`); `at * 1` starts at the entry itself, `at - 1` at
+    # the one before, and neither is ever the mask (a named user's or a
+    # group's entry comes after the owner's and before the mask, in every
+    # ACL the kernel holds): the same mask is found.
+    'src/fsal/access\.rs:\d+:\d+: replace \+ with [-*] in Acl::permits$',
+    # A little-endian word of an ACL's value is put together a byte at a
+    # time, `(word << 8) | byte`: the shift leaves the low eight bits zero,
+    # so `^` gives the same word as `|`.
+    'src/fsal/access\.rs:\d+:\d+: replace \| with \^ in Acl::from_xattr$',
 ]

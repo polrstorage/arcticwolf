@@ -29,7 +29,7 @@ use serde::Serialize;
 
 use crate::config::{AnonId, DEFAULT_ANON_ID, Squash};
 
-pub use access::{Gate, Identity, Refused, Subject, Want};
+pub use access::{Gate, Identity, Object, Refused, Subject, Want};
 pub use durable::{Durable, NotSynced, Stability, Synced, Verifier, Written, not_synced};
 pub use handle::{FileHandle, FileHandleExt, Format, HandleError, Unusable};
 pub use listing::{CookieRefused, DirCookie, DirSink, Listing};

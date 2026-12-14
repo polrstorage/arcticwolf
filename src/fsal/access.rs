@@ -32,11 +32,16 @@
 // only for a file the OPEN created and for a delegation's claim): [`Want`]
 // has no variant for it yet, and gets one with OPEN.
 //
-// These reproduce `generic_permission()` against the mode bits: owner,
-// group and other, supplementary groups, the superuser's bypass. The
-// server makes its calls as itself but for the creating ones and the
-// local backend's rename (`crate::fsal::Caller`), so the kernel does not
-// ask them.
+// These reproduce `generic_permission()` (fs/namei.c, v6.8 and v7.0): the
+// owner by the owner bits, then the object's access ACL where it has one
+// ([`Acl`], read as the kernel reads it: [`Subject::of`]), then group or
+// other by the mode, supplementary groups, the superuser's bypass from
+// the mode alone. The server makes its calls as itself but for the
+// creating ones and the local backend's rename (`crate::fsal::Caller`),
+// so the kernel does not ask them; a test compares this copy of the rule
+// with the kernel's own answer (`as_caller`'s tests).
+
+use std::io;
 
 use super::{FileAttributes, FileTime, FileType, Requires, SetAttributes, SetTime};
 
@@ -148,37 +153,316 @@ impl Identity {
         self.gid == gid || self.groups.as_slice().contains(&gid)
     }
 
-    /// The permission-bit triplet that applies to this caller for `on`.
-    fn class_bits(&self, on: &Subject) -> u32 {
-        let mode = on.mode & 0o777;
-        if on.uid == self.uid {
-            (mode >> 6) & 0o7
-        } else if self.in_group(on.gid) {
-            (mode >> 3) & 0o7
-        } else {
-            mode & 0o7
+    /// Whether this caller holds every one of the bits `want` (of
+    /// [`READ`], [`WRITE`], [`EXEC`]) on `on`, before the superuser's
+    /// bypass: `acl_permission_check` (fs/namei.c), in its order.
+    ///
+    /// 1. The owner: the owner bits, and the ACL is never looked at.
+    /// 2. The ACL, only where the mode's group bits are not all zero (with
+    ///    an ACL they are its mask): [`Acl::permits`]. With the group bits
+    ///    all zero a named user or group falls through to 3.
+    /// 3. No ACL: the group bits for a member of the object's group, the
+    ///    other bits for anyone else.
+    ///
+    /// A subject whose ACL was not read where step 2 needs it (made for
+    /// another caller, or a request that asked nothing) grants nothing by
+    /// it: refused, never let in on the mode alone.
+    fn holds(&self, on: &Subject, want: u32) -> bool {
+        let (object, want) = (&on.object, want & 0o7);
+        let mode = object.mode;
+        if object.uid == self.uid {
+            return (mode >> 6) & want == want;
         }
+        if mode & 0o070 != 0 {
+            match &on.acl {
+                Seen::Read(acl) => return acl.permits(self, object, want),
+                Seen::NotRead => return false,
+                Seen::None => {}
+            }
+        }
+        let bits = if self.in_group(object.gid) {
+            mode >> 3
+        } else {
+            mode
+        };
+        bits & want == want
     }
 }
 
-/// What of an object a permission is decided by: its type, its mode, its
-/// owner and its group. A backend has them from the one `fstat` it opened
-/// the object with; a front end, from the attributes it was given.
+/// What of an object the rules read that ask no permission (the set-gid
+/// bit of a new object, the sticky rule): its type, its mode, its owner
+/// and its group. A backend has them from the one `fstat` it opened the
+/// object with; a front end, from the attributes it was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Subject {
+pub struct Object {
     pub ftype: FileType,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
 }
 
-impl From<&FileAttributes> for Subject {
+impl From<&FileAttributes> for Object {
     fn from(attrs: &FileAttributes) -> Self {
-        Subject {
+        Object {
             ftype: attrs.ftype,
             mode: attrs.mode,
             uid: attrs.uid,
             gid: attrs.gid,
+        }
+    }
+}
+
+/// The tag of an entry of an ACL (include/uapi/linux/posix_acl.h), with
+/// the id a named entry carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tag {
+    UserObj,
+    User(u32),
+    GroupObj,
+    Group(u32),
+    Mask,
+    Other,
+}
+
+/// An object's access ACL, its entries in their order: the kernel judges
+/// them in that order (`posix_acl_permission`, fs/posix_acl.c), and the
+/// value of `system.posix_acl_access` gives them in it. Each entry is a
+/// tag and its permission bits ([`READ`], [`WRITE`], [`EXEC`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acl(Vec<(Tag, u32)>);
+
+/// A value of `system.posix_acl_access` that is no ACL the kernel would
+/// hold: what [`Acl::from_xattr`] refuses, and why. Its own type, never an
+/// OS error, so that nothing can take it for "no ACL", which only the
+/// system call's ENODATA and EOPNOTSUPP mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadAcl(&'static str);
+
+impl std::fmt::Display for BadAcl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "an access ACL the kernel would not hold: {}", self.0)
+    }
+}
+
+impl std::error::Error for BadAcl {}
+
+impl Acl {
+    /// The ACL `value` holds, read as `posix_acl_from_xattr` reads it
+    /// (fs/posix_acl.c; the layout is include/uapi/linux/posix_acl_xattr.h,
+    /// little-endian): a version word, 2, then 8-byte entries (tag,
+    /// permission, id). `Ok(None)` for a version and no entry, which the
+    /// kernel takes for no ACL. Refused, as the kernel refuses it: a value
+    /// too short, of another version, not a whole number of entries, or
+    /// with a tag it does not know; and, as `posix_acl_valid` refuses
+    /// what is stored, permission bits beyond `rwx`, entries out of their
+    /// order (the owner, named users, the group, named groups, the mask,
+    /// other), one of the four required ones missing or twice, or named
+    /// entries and no mask.
+    pub fn from_xattr(value: &[u8]) -> Result<Option<Acl>, BadAcl> {
+        let word = |at: usize, size: usize| -> Result<u32, BadAcl> {
+            let bytes = value.get(at..at + size).ok_or(BadAcl("cut short"))?;
+            Ok(bytes
+                .iter()
+                .rev()
+                .fold(0u32, |word, byte| (word << 8) | u32::from(*byte)))
+        };
+        if word(0, 4)? != 2 {
+            return Err(BadAcl("not version 2"));
+        }
+        let entries = value.len() - 4;
+        if !entries.is_multiple_of(8) {
+            return Err(BadAcl("not a whole number of entries"));
+        }
+        if entries == 0 {
+            return Ok(None);
+        }
+        let mut acl = Vec::with_capacity(entries / 8);
+        for at in (4..value.len()).step_by(8) {
+            let id = word(at + 4, 4)?;
+            let tag = match word(at, 2)? {
+                0x01 => Tag::UserObj,
+                0x02 => Tag::User(id),
+                0x04 => Tag::GroupObj,
+                0x08 => Tag::Group(id),
+                0x10 => Tag::Mask,
+                0x20 => Tag::Other,
+                _ => return Err(BadAcl("a tag the kernel does not know")),
+            };
+            acl.push((tag, word(at + 2, 2)?));
+        }
+        Acl::valid(acl).map(Some)
+    }
+
+    /// `entries` as an ACL, whatever they are: for a test, and for what
+    /// the rule does with one the kernel would not hold.
+    pub fn of(entries: impl IntoIterator<Item = (Tag, u32)>) -> Acl {
+        Acl(entries.into_iter().collect())
+    }
+
+    /// `entries`, if `posix_acl_valid` (fs/posix_acl.c) holds them valid:
+    /// each step of its walk, in its order.
+    fn valid(entries: Vec<(Tag, u32)>) -> Result<Acl, BadAcl> {
+        // Where the walk is: 0 before the owner, 1 among named users, 2
+        // among named groups, 3 after the mask, 4 after other.
+        let (mut at, mut named) = (0, false);
+        for (tag, perm) in &entries {
+            if *perm & !0o7 != 0 {
+                return Err(BadAcl("permission bits beyond rwx"));
+            }
+            at = match (tag, at) {
+                (Tag::UserObj, 0) => 1,
+                (Tag::User(_), 1) | (Tag::Group(_), 2) => {
+                    named = true;
+                    at
+                }
+                (Tag::GroupObj, 1) => 2,
+                (Tag::Mask, 2) => 3,
+                (Tag::Other, 3) => 4,
+                (Tag::Other, 2) if !named => 4,
+                _ => return Err(BadAcl("entries out of their order, or missing")),
+            };
+        }
+        if at == 4 {
+            Ok(Acl(entries))
+        } else {
+            Err(BadAcl("entries out of their order, or missing"))
+        }
+    }
+
+    /// Whether `who`, not the owner of `object` (the owner is judged by
+    /// the owner bits before an ACL is looked at), holds `want` by this
+    /// ACL: `posix_acl_permission` (fs/posix_acl.c, v6.8 and v7.0 alike),
+    /// step for step, over the entries in their order.
+    ///
+    /// - The owner's entry decides for the owner, unmasked.
+    /// - A named user's entry decides for that user, through the mask.
+    /// - The owning group's entry and the named groups' are asked of each
+    ///   group the caller is in: the first whose own bits hold all of
+    ///   `want` decides, through the mask (a mask that takes a bit away
+    ///   refuses; no other group is asked then). A caller in some such
+    ///   group that none of them lets in is refused: other is not asked.
+    /// - Other's entry decides for anyone else.
+    ///
+    /// The mask is the one after the entry; an ACL with none there judges
+    /// the entry by its own bits. One with no other entry grants nothing
+    /// (the kernel's EIO), as [`Acl::from_xattr`] never gives one.
+    fn permits(&self, who: &Identity, object: &Object, want: u32) -> bool {
+        let holds = |perm: u32| perm & want == want;
+        let masked = |at: usize, perm: u32| {
+            let mask = self
+                .0
+                .iter()
+                .skip(at + 1)
+                .find_map(|(tag, mask)| (*tag == Tag::Mask).then_some(*mask));
+            holds(perm & mask.unwrap_or(0o7))
+        };
+        let mut found = false;
+        for (at, (tag, perm)) in self.0.iter().enumerate() {
+            let group = match *tag {
+                Tag::UserObj if object.uid == who.uid => return holds(*perm),
+                Tag::User(uid) if uid == who.uid => return masked(at, *perm),
+                Tag::GroupObj => object.gid,
+                Tag::Group(gid) => gid,
+                Tag::Other => return !found && holds(*perm),
+                Tag::UserObj | Tag::User(_) | Tag::Mask => continue,
+            };
+            if who.in_group(group) {
+                found = true;
+                if holds(*perm) {
+                    return masked(at, *perm);
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Where an object's access ACL is read from, when [`Subject::of`] reads
+/// it.
+pub trait AclSource {
+    /// The object's access ACL: `Ok(None)` where it has none, which only
+    /// the system call's ENODATA (none set) and EOPNOTSUPP (a filesystem
+    /// without ACLs, a symbolic link) say. Any other failure, a value
+    /// [`Acl::from_xattr`] refuses included, is an error, and the request
+    /// that asked fails with it: an ACL that cannot be read is never
+    /// judged by the mode alone.
+    fn access_acl(&self) -> io::Result<Option<Acl>>;
+}
+
+/// The source of a backend whose objects have no ACLs, saying so where it
+/// judges.
+pub struct NoAcls;
+
+impl AclSource for NoAcls {
+    fn access_acl(&self) -> io::Result<Option<Acl>> {
+        Ok(None)
+    }
+}
+
+/// An ACL in hand (or none), as a test gives it.
+impl AclSource for Option<Acl> {
+    fn access_acl(&self) -> io::Result<Option<Acl>> {
+        Ok(self.clone())
+    }
+}
+
+/// What of the object's ACL a [`Subject`] was made with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    /// Looked at, and there is none: none set, a filesystem without them,
+    /// or an object the kernel reads none of (group bits all zero, a
+    /// symbolic link). The mode decides.
+    None,
+    /// Read.
+    Read(Acl),
+    /// Not read, as the kernel would not read it for the caller and the
+    /// request it was made for: the superuser, the owner, a request that
+    /// asks no permission.
+    NotRead,
+}
+
+/// What a permission is decided by: the object, and its access ACL as
+/// far as the kernel would read it for the request the subject was made
+/// for. Made only by [`Subject::of`], from the request's [`Gate`], so that
+/// a place that judges cannot leave the ACL out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subject {
+    pub object: Object,
+    acl: Seen,
+}
+
+impl Subject {
+    /// `object` as `gate`'s caller is judged on it for what `gate` asks:
+    /// `acls` is asked for the ACL exactly when the kernel would read it
+    /// (`acl_permission_check`, fs/namei.c): a permission is asked (not
+    /// [`Want::Nothing`]), the caller is not the superuser (whose bypass
+    /// is from the mode alone, `generic_permission`; any ACL that grants
+    /// execute shows in the mode's group bits, its mask) nor the owner,
+    /// the mode's group bits are not all zero, and the object is no
+    /// symbolic link (`vfs_get_acl`: EOPNOTSUPP). The gate itself is
+    /// taken, never a caller and a want apart, so that the judgment that
+    /// follows is of what the subject was made for.
+    pub fn of(object: Object, gate: &Gate, acls: &dyn AclSource) -> io::Result<Subject> {
+        let who = &gate.who;
+        let acl = if gate.want == Want::Nothing || who.is_superuser() || object.uid == who.uid {
+            Seen::NotRead
+        } else if object.mode & 0o070 == 0 || object.ftype == FileType::SymbolicLink {
+            Seen::None
+        } else {
+            match acls.access_acl()? {
+                Some(acl) => Seen::Read(acl),
+                None => Seen::None,
+            }
+        };
+        Ok(Subject { object, acl })
+    }
+
+    /// `object` with no ACL: for a test of the rules of the mode.
+    #[cfg(test)]
+    pub fn mode_only(object: Object) -> Subject {
+        Subject {
+            object,
+            acl: Seen::None,
         }
     }
 }
@@ -190,12 +474,13 @@ impl From<&FileAttributes> for Subject {
 /// "execute" a plain data file.
 pub fn allows(on: &Subject, who: &Identity, want: u32) -> bool {
     if who.is_superuser() {
-        if want & EXEC != 0 && on.ftype != FileType::Directory && on.mode & 0o111 == 0 {
+        let object = &on.object;
+        if want & EXEC != 0 && object.ftype != FileType::Directory && object.mode & 0o111 == 0 {
             return false;
         }
         return true;
     }
-    who.class_bits(on) & want == want
+    who.holds(on, want)
 }
 
 /// [`allows`] with the owner override RFC 1813 4.4 recommends for READ,
@@ -203,7 +488,7 @@ pub fn allows(on: &Subject, who: &Identity, want: u32) -> bool {
 /// later `chmod` by the owner must not break I/O on the already-open file.
 /// nfsd's `NFSD_MAY_OWNER_OVERRIDE` (fs/nfsd/vfs.c, `nfsd_permission`).
 pub fn io_allows(on: &Subject, who: &Identity, want: u32) -> bool {
-    on.uid == who.uid || allows(on, who, want)
+    on.object.uid == who.uid || allows(on, who, want)
 }
 
 /// The permission a request needs on its object.
@@ -369,9 +654,10 @@ impl Gate {
     /// the request whatever the export allows, and whoever asks, is said
     /// first.
     pub fn judge(&self, on: &Subject) -> Result<(), Refused> {
+        let ftype = on.object.ftype;
         self.kind
-            .check(on.ftype)
-            .map_err(|kind| Refused::Kind(kind, on.ftype))?;
+            .check(ftype)
+            .map_err(|kind| Refused::Kind(kind, ftype))?;
         if self.read_only {
             return Err(Refused::ReadOnly);
         }
@@ -386,7 +672,7 @@ impl Gate {
 /// Whether the sticky rule ([`may_unname`]) has to see the entry: in a
 /// sticky directory `dir` (`S_ISVTX`), for a caller who is neither the
 /// superuser nor the directory's owner.
-pub fn sticky_asks_owner(dir: &Subject, who: &Identity) -> bool {
+pub fn sticky_asks_owner(dir: &Object, who: &Identity) -> bool {
     dir.mode & 0o1000 != 0 && !who.is_superuser() && dir.uid != who.uid
 }
 
@@ -397,7 +683,7 @@ pub fn sticky_asks_owner(dir: &Subject, who: &Identity) -> bool {
 /// by `vfs_unlink` and `vfs_rename`; RFC 1813 does not say it. The
 /// superuser is the caller as the export's squash leaves it, as the
 /// kernel's `CAP_FOWNER`.
-pub fn may_unname(dir: &Subject, entry_owner: u32, who: &Identity) -> Result<(), Refused> {
+pub fn may_unname(dir: &Object, entry_owner: u32, who: &Identity) -> Result<(), Refused> {
     if sticky_asks_owner(dir, who) && entry_owner != who.uid {
         Err(Refused::Sticky)
     } else {
@@ -434,7 +720,7 @@ pub fn reparent_asks_moved(parents_differ: bool, who: &Identity) -> bool {
 /// write it.
 pub fn reparent_asks_target(moved: &Subject, parents_differ: bool, who: &Identity) -> bool {
     reparent_asks_moved(parents_differ, who)
-        && moved.ftype == FileType::Directory
+        && moved.object.ftype == FileType::Directory
         && !allows(moved, who, WRITE)
 }
 
@@ -486,8 +772,7 @@ pub fn reparent_asks_target(moved: &Subject, parents_differ: bool, who: &Identit
 /// daemon then makes, for a backend that cannot make it as the caller
 /// (`crate::fsal::by_parts::rename`, judged on what a LOOKUP and a
 /// GETATTR of each entry found, so a change between them and the rename
-/// can still come). It reads the mode bits alone: an ACL that grants
-/// write is refused, and one that denies it is let through. The local
+/// can still come). The local
 /// backend judges none of these rules: it makes the rename as the caller
 /// (`crate::fsal::Caller`), and the kernel judges the sticky rule, write
 /// permission, ACLs and inode flags at the call, in `vfs_rename`'s order,
@@ -518,6 +803,9 @@ pub fn may_reparent(
 /// needs, then the guard, then `notify_change`, whose `setattr_prepare`
 /// is fs/attr.c), all of them before anything is set. RFC 1813 gives the
 /// statuses no precedence.
+///
+/// `on` is the object as [`Gate::setting`] of `who` and `wanted` made it,
+/// for the write permission of step 2.
 ///
 /// `guard` is the ctime the caller expects the object to have, the
 /// seconds compared as 32 bits as nfsd compares NFSv3's `sattrguard3`;
@@ -555,6 +843,7 @@ pub fn may_reparent(
 ///      `NFSD_MAY_WRITE` out then so that the answer is EPERM, not EACCES.
 pub fn may_set(
     attrs: &FileAttributes,
+    on: &Subject,
     who: &Identity,
     wanted: &SetAttributes,
     guard: Option<FileTime>,
@@ -573,9 +862,7 @@ pub fn may_set(
             .map_err(|kind| Refused::Kind(kind, attrs.ftype))?;
     }
     let client_time = atime.is_client_time() || mtime.is_client_time();
-    let server_time = atime == SetTime::ServerTime || mtime == SetTime::ServerTime;
-    let needs_write = size.is_some() || (server_time && !client_time);
-    if needs_write && !io_allows(&Subject::from(attrs), who, WRITE) {
+    if asks_write(wanted) && !io_allows(on, who, WRITE) {
         return Err(Refused::Denied);
     }
     if let Some(guard) = guard
@@ -610,6 +897,35 @@ pub fn may_set(
         return Err(Refused::NotOwner);
     }
     Ok(set)
+}
+
+/// Whether a change of `wanted` asks write permission (step 2 of
+/// [`may_set`]): a size, which `truncate(2)` needs it for, or times set
+/// to the server's when none is set to the client's.
+fn asks_write(wanted: &SetAttributes) -> bool {
+    let client_time = wanted.atime.is_client_time() || wanted.mtime.is_client_time();
+    let server_time = wanted.atime == SetTime::ServerTime || wanted.mtime == SetTime::ServerTime;
+    wanted.size.is_some() || (server_time && !client_time)
+}
+
+impl Gate {
+    /// The gate a change of `wanted` by `who` asks its permission by, as
+    /// [`may_set`] judges it: write with the owner override where it asks
+    /// write ([`asks_write`]), nothing otherwise. What the subject `may_set`
+    /// is given is made for ([`Subject::of`]); its kind and export are
+    /// `may_set`'s own to judge, and asked of nothing here.
+    pub fn setting(who: &Identity, wanted: &SetAttributes) -> Gate {
+        Gate {
+            kind: Requires::Any,
+            read_only: false,
+            who: who.clone(),
+            want: if asks_write(wanted) {
+                Want::Io(WRITE)
+            } else {
+                Want::Nothing
+            },
+        }
+    }
 }
 
 /// What of the attributes `sent` with a creating procedure (CREATE
@@ -722,7 +1038,7 @@ fn mode_to_set(attrs: &FileAttributes, who: &Identity, wanted: &SetAttributes) -
 /// group-executable and set-gid, the directory set-gid (so the object
 /// takes its group), and `who` outside that group (`mode_strip_sgid`).
 /// For a directory the kernel drops the bit itself, whatever this gives.
-pub fn mode_for_new(mode: u32, who: &Identity, dir: &Subject) -> u32 {
+pub fn mode_for_new(mode: u32, who: &Identity, dir: &Object) -> u32 {
     // `S_ISGID | S_IXGRP`.
     const SETGID_EXECUTABLE: u32 = 0o2010;
     if mode & SETGID_EXECUTABLE == SETGID_EXECUTABLE && dir.mode & SETGID != 0 {
@@ -741,7 +1057,7 @@ pub fn mode_for_new(mode: u32, who: &Identity, dir: &Subject) -> u32 {
 /// withheld entirely on a read-only export, so that a client that caches
 /// the answer does not find the export read-only later.
 pub fn granted(on: &Subject, who: &Identity, asked: u32, read_only: bool) -> u32 {
-    let is_dir = on.ftype == FileType::Directory;
+    let is_dir = on.object.ftype == FileType::Directory;
     let mut granted = 0;
     if asked & ACCESS_READ != 0 && allows(on, who, READ) {
         granted |= ACCESS_READ;
@@ -773,12 +1089,12 @@ mod tests {
     use std::io::ErrorKind::{InvalidInput, IsADirectory, NotADirectory};
 
     fn on(ftype: FileType, mode: u32, uid: u32, gid: u32) -> Subject {
-        Subject {
+        Subject::mode_only(Object {
             ftype,
             mode,
             uid,
             gid,
-        }
+        })
     }
 
     fn who(uid: u32, gid: u32, groups: &[u32]) -> Identity {
@@ -1075,14 +1391,21 @@ mod tests {
             who(0, 0, &[]),
         );
         for caller in [&dir_owner, &entry_owner, &root] {
-            assert_eq!(may_unname(&sticky, 2000, caller), Ok(()), "{caller:?}");
+            assert_eq!(
+                may_unname(&sticky.object, 2000, caller),
+                Ok(()),
+                "{caller:?}"
+            );
         }
-        assert_eq!(may_unname(&sticky, 2000, &stranger), Err(Refused::Sticky));
-        assert_eq!(may_unname(&plain, 2000, &stranger), Ok(()));
-        assert!(sticky_asks_owner(&sticky, &stranger));
-        assert!(!sticky_asks_owner(&sticky, &dir_owner));
-        assert!(!sticky_asks_owner(&sticky, &root));
-        assert!(!sticky_asks_owner(&plain, &stranger));
+        assert_eq!(
+            may_unname(&sticky.object, 2000, &stranger),
+            Err(Refused::Sticky)
+        );
+        assert_eq!(may_unname(&plain.object, 2000, &stranger), Ok(()));
+        assert!(sticky_asks_owner(&sticky.object, &stranger));
+        assert!(!sticky_asks_owner(&sticky.object, &dir_owner));
+        assert!(!sticky_asks_owner(&sticky.object, &root));
+        assert!(!sticky_asks_owner(&plain.object, &stranger));
     }
 
     /// Up to sixteen groups are held in place, more on the heap: either
@@ -1106,5 +1429,289 @@ mod tests {
         assert_ne!(Groups::of([1, 2]), Groups::of([2, 1]));
         let caller = Identity::new(1, 1, seventeen);
         assert!(caller.in_group(17) && caller.in_group(1) && !caller.in_group(18));
+    }
+
+    // The access ACL, case by case, on data alone. The kernel's own
+    // answer on random ACLs is `as_caller`'s comparing test.
+
+    use Tag::{GroupObj, Mask, Other, User, UserObj};
+
+    /// The entries `text` writes, `getfacl`'s way shortened: `u6` the
+    /// owner's, `u2000=7` a named user's, `g4`, `g200=2`, `m4`, `o0`, and
+    /// `x7` a tag the kernel does not know (0x40).
+    fn entries(text: &str) -> Vec<(u16, u32, u32)> {
+        let entry = |word: &str| {
+            let (tag, rest) = word.split_at(1);
+            let (id, perm) = match rest.split_once('=') {
+                Some((id, perm)) => (id.parse().unwrap(), perm),
+                None => (u32::MAX, rest),
+            };
+            let named = id != u32::MAX;
+            let tag = match (tag, named) {
+                ("u", false) => 0x01,
+                ("u", true) => 0x02,
+                ("g", false) => 0x04,
+                ("g", true) => 0x08,
+                ("m", _) => 0x10,
+                ("o", _) => 0x20,
+                _ => 0x40,
+            };
+            (tag, perm.parse().unwrap(), id)
+        };
+        text.split_whitespace().map(entry).collect()
+    }
+
+    /// The ACL `text` writes ([`entries`]), as it is, valid or not.
+    fn acl(text: &str) -> Acl {
+        let tag = |(tag, id): (u16, u32)| match tag {
+            0x01 => UserObj,
+            0x02 => User(id),
+            0x04 => GroupObj,
+            0x08 => Tag::Group(id),
+            0x10 => Mask,
+            _ => Other,
+        };
+        Acl::of(
+            entries(text)
+                .into_iter()
+                .map(|(t, perm, id)| (tag((t, id)), perm)),
+        )
+    }
+
+    /// The value of `system.posix_acl_access` of `version` and `text`.
+    fn xattr(version: u32, text: &str) -> Vec<u8> {
+        let mut value = version.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries(text) {
+            value.extend_from_slice(&tag.to_le_bytes());
+            value.extend_from_slice(&(perm as u16).to_le_bytes());
+            value.extend_from_slice(&id.to_le_bytes());
+        }
+        value
+    }
+
+    /// A file of `mode` owned by 1000, group 100, its ACL as `text` writes
+    /// it, read.
+    fn with_acl(mode: u32, text: &str) -> Subject {
+        let object = Object {
+            ftype: FileType::RegularFile,
+            mode,
+            uid: 1000,
+            gid: 100,
+        };
+        let acl = Seen::Read(acl(text));
+        Subject { object, acl }
+    }
+
+    /// A source that counts the reads made of it.
+    struct Counted(std::cell::Cell<usize>, Option<Acl>);
+
+    impl AclSource for Counted {
+        fn access_acl(&self) -> io::Result<Option<Acl>> {
+            self.0.set(self.0.get() + 1);
+            Ok(self.1.clone())
+        }
+    }
+
+    #[test]
+    fn an_acl_is_read_from_its_value_as_the_kernel_reads_and_holds_it() {
+        let five = "u6 u2000=4 g4 m5 o0";
+        let read = Acl::from_xattr(&xattr(2, five)).unwrap();
+        assert_eq!(read, Some(acl(five)));
+        assert_eq!(Acl::from_xattr(&xattr(2, "")[..4]), Ok(None));
+        for kept in ["u7 g5 o1", "u7 g5 m1 o1", "u7 u5=7 g7 g200=1 g300=7 m1 o1"] {
+            assert_eq!(
+                Acl::from_xattr(&xattr(2, kept)),
+                Ok(Some(acl(kept))),
+                "{kept}"
+            );
+        }
+        let mut cut = xattr(2, five);
+        cut.pop();
+        let short = Acl::from_xattr(&[2, 0, 0]).unwrap_err().to_string();
+        assert_eq!(short, "an access ACL the kernel would not hold: cut short");
+        assert!(Acl::from_xattr(&cut).is_err(), "cut");
+        assert!(Acl::from_xattr(&xattr(1, five)).is_err(), "version");
+        for refused in [
+            "u7 x7 g7 o7",      // a tag it does not know
+            "u8 g7 o7",         // beyond rwx
+            "g7 u7 o7",         // out of order
+            "u7 u5=7 g7 o7",    // named, no mask
+            "u7 g7",            // no other
+            "u7 u7 g7 o7",      // two owners
+            "u7 g7 u5=7 m7 o7", // a named user after the group
+            "u7 g7 m7 g5=7 o7", // a named group after the mask
+        ] {
+            assert!(Acl::from_xattr(&xattr(2, refused)).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_owner_is_judged_by_the_owner_bits_and_never_by_the_acl() {
+        let owner = who(1000, 100, &[]);
+        assert!(!allows(&with_acl(0o077, "u7 g7 m7 o7"), &owner, READ));
+        assert!(allows(&with_acl(0o470, "u0 g0 m7 o0"), &owner, READ));
+        // Its own entry, where the rule itself is asked for the owner.
+        let object = with_acl(0o770, "").object;
+        assert!(!acl("u0 g7 m7 o7").permits(&owner, &object, READ));
+        assert!(acl("u7 g0 m0 o0").permits(&owner, &object, READ));
+    }
+
+    #[test]
+    fn a_named_users_entry_decides_for_that_user_through_the_mask() {
+        let named = who(2000, 300, &[]);
+        let read_mask = with_acl(0o647, "u6 u2000=7 g4 m4 o7");
+        assert!(allows(&read_mask, &named, READ));
+        assert!(!allows(&read_mask, &named, WRITE), "the mask, not other");
+        let denied = with_acl(0o677, "u6 u2000=0 g7 m7 o7");
+        assert!(!allows(&denied, &named, READ), "its entry, not other");
+        assert!(allows(&denied, &who(2001, 300, &[]), READ), "other");
+        let unmasked = acl("u7 u2000=4 g0 o0");
+        assert!(unmasked.permits(&named, &read_mask.object, READ), "no mask");
+    }
+
+    #[test]
+    fn any_group_whose_entry_holds_the_want_decides_through_the_mask() {
+        let member = who(3000, 100, &[200, 300]);
+        let on = with_acl(0o770, "u7 g4 g200=2 g300=6 m7 o0");
+        assert!(
+            allows(&on, &member, READ | WRITE),
+            "the third group holds it"
+        );
+        assert!(allows(&on, &member, READ), "the owning group");
+        assert!(allows(&on, &who(3000, 7, &[200]), WRITE), "a named group");
+        assert!(!allows(&on, &who(3000, 7, &[400]), READ), "no group of its");
+        let masked = with_acl(0o747, "u7 g4 g300=6 m4 o7");
+        assert!(!allows(&masked, &member, READ | WRITE), "the mask");
+        assert!(allows(&masked, &member, READ));
+    }
+
+    #[test]
+    fn a_matching_group_that_lets_nothing_in_is_refused_and_not_judged_as_other() {
+        let on = with_acl(0o777, "u7 g0 g200=0 m7 o7");
+        assert!(!allows(&on, &who(3000, 100, &[]), READ), "the owning group");
+        assert!(!allows(&on, &who(3000, 7, &[200]), READ), "a named group");
+        assert!(allows(&on, &who(3000, 7, &[]), READ), "other");
+    }
+
+    #[test]
+    fn with_the_group_bits_all_zero_the_acl_is_not_read_and_the_mode_decides() {
+        let text = "u7 u2000=0 g7 m0 o7";
+        let named = who(2000, 300, &[]);
+        assert!(allows(&with_acl(0o704, text), &named, READ), "other's bits");
+        let member = who(2001, 100, &[]);
+        assert!(
+            !allows(&with_acl(0o704, text), &member, READ),
+            "the group's"
+        );
+        let source = Counted(Default::default(), Some(acl(text)));
+        let gate = gate(&named, Requires::Any, Want::Bits(READ));
+        let on = Subject::of(with_acl(0o704, "").object, &gate, &source).unwrap();
+        assert_eq!((source.0.get(), gate.judge(&on)), (0, Ok(())));
+    }
+
+    #[test]
+    fn the_acl_is_read_only_where_the_kernel_reads_it() {
+        let object = |ftype, mode| Object {
+            ftype,
+            mode,
+            uid: 1000,
+            gid: 100,
+        };
+        let file = object(FileType::RegularFile, 0o777);
+        let (named, root, owner) = (who(2000, 300, &[]), who(0, 0, &[]), who(1000, 1, &[]));
+        let read = |who: &Identity| gate(who, Requires::Any, Want::Bits(READ));
+        let cases = [
+            ("the superuser", file, read(&root), 0),
+            ("the owner", file, read(&owner), 0),
+            (
+                "nothing asked",
+                file,
+                gate(&named, Requires::Any, Want::Nothing),
+                0,
+            ),
+            (
+                "a link",
+                object(FileType::SymbolicLink, 0o777),
+                read(&named),
+                0,
+            ),
+            (
+                "no group bits",
+                object(FileType::RegularFile, 0o707),
+                read(&named),
+                0,
+            ),
+            ("a stranger", file, read(&named), 1),
+            (
+                "a directory",
+                object(FileType::Directory, 0o777),
+                read(&named),
+                1,
+            ),
+        ];
+        for (what, object, gate, reads) in cases {
+            let source = Counted(Default::default(), Some(acl("u7 u2000=0 g7 m7 o7")));
+            let on = Subject::of(object, &gate, &source).unwrap();
+            assert_eq!(source.0.get(), reads, "{what}");
+            assert_eq!(gate.judge(&on).is_err(), reads == 1, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_subject_whose_acl_was_not_read_never_grants_by_the_acl() {
+        let file = with_acl(0o777, "").object;
+        let stranger = gate(&who(2000, 300, &[]), Requires::Any, Want::Bits(READ));
+        for made_for in [
+            gate(&who(1000, 100, &[]), Requires::Any, Want::Bits(READ)),
+            gate(&who(2000, 300, &[]), Requires::Any, Want::Nothing),
+        ] {
+            let on = Subject::of(file, &made_for, &NoAcls).unwrap();
+            assert_eq!(stranger.judge(&on), Err(Refused::Denied), "{made_for:?}");
+        }
+    }
+
+    #[test]
+    fn an_acl_that_cannot_be_read_fails_the_subject_and_is_no_refusal() {
+        struct Failing;
+        impl AclSource for Failing {
+            fn access_acl(&self) -> io::Result<Option<Acl>> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+        let stranger = gate(&who(2000, 300, &[]), Requires::Any, Want::Bits(READ));
+        let failed = Subject::of(with_acl(0o777, "").object, &stranger, &Failing);
+        assert_eq!(failed.unwrap_err().raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn an_acl_without_an_other_entry_grants_nothing() {
+        let on = with_acl(0o777, "u7 g7 m7");
+        assert!(!allows(&on, &who(2000, 300, &[]), READ));
+    }
+
+    #[test]
+    fn the_superuser_is_judged_by_the_mode_alone() {
+        let root = who(0, 0, &[]);
+        let denying = "u0 u0=0 g0 m6 o0";
+        assert!(allows(&with_acl(0o060, denying), &root, READ | WRITE));
+        assert!(!allows(&with_acl(0o060, denying), &root, EXEC));
+        assert!(allows(&with_acl(0o070, denying), &root, EXEC));
+    }
+
+    #[test]
+    fn access_grants_what_the_acl_grants() {
+        let file = with_acl(0o750, "u7 u2000=5 g0 m5 o0");
+        let directory = Object {
+            ftype: FileType::Directory,
+            ..file.object
+        };
+        let dir = Subject {
+            object: directory,
+            ..file
+        };
+        let all = 0x3f;
+        let named = granted(&dir, &who(2000, 300, &[]), all, false);
+        assert_eq!(named, ACCESS_READ | ACCESS_LOOKUP);
+        assert_eq!(granted(&dir, &who(2001, 300, &[]), all, false), 0);
     }
 }

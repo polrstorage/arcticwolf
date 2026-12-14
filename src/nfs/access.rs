@@ -11,7 +11,7 @@ use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
 
-use crate::fsal::access::{Subject, granted};
+use crate::fsal::access::{Gate, NoAcls, Subject, granted};
 
 use super::access_check::identity_for;
 
@@ -72,7 +72,14 @@ pub async fn handle_access(
     // read-only exports instead of letting the client discover ROFS later.
     let who = identity_for(filesystem, &args.object.0, cred);
     let read_only = filesystem.is_read_only(&args.object.0);
-    let granted_access = granted(&Subject::from(&file_attrs), &who, args.access, read_only);
+    let gate = Gate {
+        kind: crate::fsal::Requires::Any,
+        read_only: false,
+        who: who.clone(),
+        want: crate::fsal::Want::Bits(crate::fsal::access::READ),
+    };
+    let on = Subject::of((&file_attrs).into(), &gate, &NoAcls)?;
+    let granted_access = granted(&on, &who, args.access, read_only);
 
     debug!(
         "ACCESS success: requested={:#06x}, granted={:#06x}",
