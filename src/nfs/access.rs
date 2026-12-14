@@ -11,7 +11,8 @@ use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
 
-use crate::fsal::access::{Gate, NoAcls, Subject, granted};
+use crate::fsal::Requires;
+use crate::fsal::access::{Gate, READ, Want, granted};
 
 use super::access_check::identity_for;
 
@@ -43,9 +44,22 @@ pub async fn handle_access(
         args.access
     );
 
-    // Get file attributes to check type and permissions
-    let file_attrs = match filesystem.getattr(&args.object.0).await {
-        Ok(attrs) => attrs,
+    // The object's attributes and the object as the caller is judged on
+    // it, in one look, its ACL read there as for any permission asked
+    // (nfsd's ACCESS asks each through `inode_permission`: `nfsd_access`,
+    // fs/nfsd/vfs.c). The client caches this answer, so write-class bits
+    // are also withheld on read-only exports instead of letting the
+    // client discover ROFS later.
+    let who = identity_for(filesystem, &args.object.0, cred);
+    let read_only = filesystem.is_read_only(&args.object.0);
+    let gate = Gate {
+        kind: Requires::Any,
+        read_only: false,
+        who: who.clone(),
+        want: Want::Bits(READ),
+    };
+    let (file_attrs, on) = match filesystem.look(&args.object.0, &gate).await {
+        Ok(looked) => looked,
         Err(e) => {
             debug!("ACCESS failed: {}", e);
             // Return appropriate NFS error
@@ -66,19 +80,6 @@ pub async fn handle_access(
             return RpcMessage::create_success_reply_with_data(xid, res_data);
         }
     };
-
-    // Evaluate the mode bits against the squashed caller identity. The
-    // client caches this answer, so write-class bits are also withheld on
-    // read-only exports instead of letting the client discover ROFS later.
-    let who = identity_for(filesystem, &args.object.0, cred);
-    let read_only = filesystem.is_read_only(&args.object.0);
-    let gate = Gate {
-        kind: crate::fsal::Requires::Any,
-        read_only: false,
-        who: who.clone(),
-        want: crate::fsal::Want::Bits(crate::fsal::access::READ),
-    };
-    let on = Subject::of((&file_attrs).into(), &gate, &NoAcls)?;
     let granted_access = granted(&on, &who, args.access, read_only);
 
     debug!(

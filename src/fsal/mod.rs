@@ -944,8 +944,8 @@ pub trait Filesystem: Send + Sync {
     /// it, its access ACL read with them. No default: every backend says
     /// where its ACLs come from (`access::NoAcls` for one that has none).
     /// What the gates of a front end that judge on attributes judge on
-    /// (NFSv3's READDIR and READDIRPLUS); GETATTR itself, which asks no
-    /// permission, reads no ACL.
+    /// (NFSv3's READDIR, READDIRPLUS and ACCESS); GETATTR itself, which
+    /// asks no permission, reads no ACL.
     async fn look(&self, handle: &FileHandle, gate: &Gate) -> Result<(FileAttributes, Subject)>;
 
     /// Read data from a file
