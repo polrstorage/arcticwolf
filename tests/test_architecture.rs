@@ -1177,6 +1177,7 @@ const READING: &[&str] = &[
     "fs_stats",
     "read_checked",
     "lookup_checked",
+    "look",
 ];
 
 /// The methods of `Filesystem` that change something.

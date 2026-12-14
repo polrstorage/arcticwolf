@@ -39,6 +39,9 @@ use crate::fsal::name::EntryName;
 use crate::fsal::{Caller, FileType, FsStats, Requires, SetTime};
 
 pub(in crate::fsal::local) use super::proc_fd::Access;
+pub(in crate::fsal::local) use super::proc_fd::access_acl;
+#[cfg(test)]
+pub(in crate::fsal::local) use super::proc_fd::reads::of as acl_reads_of;
 
 /// How a directory is opened to be listed: for reading, as the directory
 /// it has to be, the entry itself and never what a link there points at.

@@ -382,10 +382,10 @@ mod tests {
         rc == 0
     }
 
-    /// The gate lets the caller in (it reads the mode, 0o777) and the
-    /// filesystem alone refuses the making as the caller (an ACL entry
-    /// that denies that user everything): NFS3ERR_ACCES, nothing made, by
-    /// each procedure. CREATE answers the directory after alone (nfsd:
+    /// The gate lets the caller in and the filesystem alone refuses the
+    /// making as the caller (an ACL entry that denies that user
+    /// everything, set once the gate was judged in the section: the gate
+    /// reads the ACL too): NFS3ERR_ACCES, nothing made, by each procedure. CREATE answers the directory after alone (nfsd:
     /// `vfs_create` failing goes to `out` before `fh_fill_post_attrs`,
     /// nfs3proc.c v6.8 lines 314 to 317); MKDIR, SYMLINK and MKNOD both
     /// sides, as nfsd sends a making that failed.
@@ -398,14 +398,15 @@ mod tests {
         let stranger = Credentials::sys(4321, 4321);
         for (what, number, request) in MAKINGS {
             let stage = Stage::new();
-            if !deny_by_acl(stage.export.path(), 4321) {
-                eprintln!("skipping: no POSIX ACLs here");
-                return;
-            }
+            let path = stage.export.path().to_path_buf();
+            let hook = crate::fsal::local::before_making_in(&path.clone(), move || {
+                assert!(deny_by_acl(&path, 4321), "no POSIX ACLs here");
+            });
             stage.age();
             let (before, answer, after) = stage
                 .send(number, &request(&stage.root, "new"), &stranger)
                 .await;
+            drop(hook);
             assert_eq!(answer.status, nfsstat3::NFS3ERR_ACCES, "{what}");
             let wanted_before = (!what.starts_with("CREATE")).then(|| wcc(&before));
             assert_eq!(answer.before, wanted_before, "{what}: before");
@@ -482,10 +483,15 @@ mod tests {
                     let stage = Stage::new();
                     let path = stage.export.path();
                     let fixed = errno == "EPERM";
+                    let denied = path.to_path_buf();
+                    // Once the gate was judged: the gate reads the ACL too.
+                    let hook = (!fixed).then(|| {
+                        crate::fsal::local::before_making_in(path, move || {
+                            assert!(deny_by_acl(&denied, 4321), "no POSIX ACLs here");
+                        })
+                    });
                     if fixed {
                         assert!(set_flags(path, FS_IMMUTABLE_FL), "no inode flags here");
-                    } else {
-                        assert!(deny_by_acl(path, 4321), "no POSIX ACLs here");
                     }
                     let errors = || stage.backend.export_metrics()[0].errors;
                     let before = errors();
@@ -495,6 +501,7 @@ mod tests {
                         .await;
                     let counted = errors() - before;
                     let said = logged();
+                    drop(hook);
                     if fixed {
                         assert!(set_flags(path, 0));
                     }

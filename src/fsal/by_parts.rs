@@ -35,26 +35,15 @@ async fn judged<F: Filesystem + ?Sized>(
         .map(|(attrs, _)| attrs)
 }
 
-/// The attributes of the object `handle` names, and the object as `gate`
-/// judges it: a GETATTR, and the mode alone (`access::NoAcls`).
-async fn look<F: Filesystem + ?Sized>(
-    fs: &F,
-    handle: &FileHandle,
-    gate: &Gate,
-) -> Result<(FileAttributes, Subject)> {
-    let attrs = fs.getattr(handle).await?;
-    let on = Subject::of(Object::from(&attrs), gate, &access::NoAcls)?;
-    Ok((attrs, on))
-}
-
-/// [`judged`], with the object as the gate judged it ([`look`]).
+/// [`judged`], with the object as the gate judged it, ACL and all
+/// ([`Filesystem::look`]).
 async fn judged_on<F: Filesystem + ?Sized>(
     fs: &F,
     handle: &FileHandle,
     gate: &Gate,
     seen: bool,
 ) -> Result<(FileAttributes, Subject), Stopped> {
-    let (attrs, on) = look(fs, handle, gate).await.map_err(Stopped::Failed)?;
+    let (attrs, on) = fs.look(handle, gate).await.map_err(Stopped::Failed)?;
     match gate.judge(&on) {
         Ok(()) => Ok((attrs, on)),
         Err(refused) => Err(Stopped::Refused {
@@ -143,7 +132,7 @@ pub async fn setattr<F: Filesystem + ?Sized>(
     // The object again, as its permission is judged, with its ACL where
     // the change asks one: a second look, as by parts every rule is.
     let setting = Gate::setting(&gate.who, &wanted);
-    let (attrs, on) = look(fs, handle, &setting).await.map_err(Stopped::Failed)?;
+    let (attrs, on) = fs.look(handle, &setting).await.map_err(Stopped::Failed)?;
     let to_set = access::may_set(&attrs, &on, &gate.who, &wanted, guard).map_err(|refused| {
         Stopped::Refused {
             refused,
@@ -276,7 +265,7 @@ async fn set_rest<F: Filesystem + ?Sized>(
     let (answer, not_set) = if rest.is_empty() {
         (made, None)
     } else {
-        match look(fs, &new, &Gate::setting(who, &rest)).await {
+        match fs.look(&new, &Gate::setting(who, &rest)).await {
             Err(error) => (made, Some(error)),
             Ok((attrs, on)) => match access::may_set(&attrs, &on, who, &rest, None) {
                 Err(refused) => (made, Some(anyhow::Error::new(refused))),
@@ -454,7 +443,7 @@ async fn taken_by<F: Filesystem + ?Sized>(
     };
     if change.size.is_some() {
         let writing = gate.writing();
-        let (_, on) = look(fs, &existing, &writing).await?;
+        let (_, on) = fs.look(&existing, &writing).await?;
         writing.judge(&on).map_err(anyhow::Error::new)?;
     }
     let file = fs.setattr(&existing, &change).await?;
@@ -604,7 +593,7 @@ pub async fn rename<F: Filesystem + ?Sized>(
                 want: access::Want::Bits(access::WRITE),
             };
             if let Some((handle, _)) = seen {
-                moved = Some(look(fs, &handle, &writing).await?.1);
+                moved = Some(fs.look(&handle, &writing).await?.1);
             }
         }
         if access::sticky_asks_owner(&to_now, who) {

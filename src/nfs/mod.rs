@@ -78,6 +78,8 @@ fn written_ok(
 // Last, so that nothing after it is taken for test code by
 // tests/test_architecture.rs.
 #[cfg(test)]
+mod acl_wire;
+#[cfg(test)]
 mod answer_order;
 #[cfg(test)]
 mod durability;

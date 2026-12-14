@@ -32,8 +32,8 @@ use super::name::{EntryName, LookupName};
 use super::{
     Around, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
     FileAttributes, FileType, Filesystem, FsStats, Gate, Linked, Listing, Made, ReadRange,
-    RenameEnd, Renamed, SetAttributes, SquashPolicy, Stopped, StoppedAt, Verifier, WriteAt,
-    Written, by_parts,
+    RenameEnd, Renamed, SetAttributes, SquashPolicy, Stopped, StoppedAt, Subject, Verifier,
+    WriteAt, Written, by_parts,
 };
 
 /// Normalize and validate an export name.
@@ -915,6 +915,13 @@ impl Filesystem for MultiExportFilesystem {
     async fn getattr(&self, handle: &FileHandle) -> Result<FileAttributes> {
         let (inner, metrics) = self.inner_for_handle(handle)?;
         let r = inner.getattr(handle).await;
+        metrics.record_result(&r);
+        r
+    }
+
+    async fn look(&self, handle: &FileHandle, gate: &Gate) -> Result<(FileAttributes, Subject)> {
+        let (inner, metrics) = self.inner_for_handle(handle)?;
+        let r = inner.look(handle, gate).await;
         metrics.record_result(&r);
         r
     }

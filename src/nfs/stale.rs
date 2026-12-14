@@ -51,7 +51,7 @@ use crate::fsal::{
     Caller, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
     FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Linked, Listing, Made,
     NfsBackend, ReadRange, RenameEnd, Renamed, SetAttributes, SquashPolicy, Stopped, StoppedAt,
-    Verifier, Which, WriteAt, Written,
+    Subject, Verifier, Which, WriteAt, Written,
 };
 use crate::protocol::v3::nfs::nfsstat3;
 
@@ -159,6 +159,10 @@ impl Filesystem for Watched<'_> {
 
     async fn getattr(&self, handle: &FileHandle) -> Result<FileAttributes> {
         self.note(self.backend.getattr(handle).await, &[handle])
+    }
+
+    async fn look(&self, handle: &FileHandle, gate: &Gate) -> Result<(FileAttributes, Subject)> {
+        self.note(self.backend.look(handle, gate).await, &[handle])
     }
 
     async fn read(
@@ -754,6 +758,7 @@ mod tests {
         let (procedure, wire, object) = match op {
             Op::Lookup | Op::LookupChecked => (3, w().fh(dir).name("entry"), "dir"),
             Op::Getattr => (1, w().fh(file), "file"),
+            Op::Look => (16, w().fh(dir).long(0).long(0).word(4096), "dir"),
             Op::Read | Op::ReadChecked => (6, w().fh(file).long(0).word(100), "file"),
             Op::Readdir => (16, w().fh(dir).long(0).long(0).word(4096), "dir"),
             Op::Write | Op::WriteChecked => {
@@ -864,6 +869,7 @@ mod tests {
             if matches!(
                 op,
                 Op::Getattr
+                    | Op::Look
                     | Op::FsStats
                     | Op::Read
                     | Op::ReadChecked
@@ -910,7 +916,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(cases, 31);
+        assert_eq!(cases, 32);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 

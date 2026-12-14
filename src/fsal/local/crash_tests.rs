@@ -212,6 +212,7 @@ fn steps_of(op: Op) -> &'static [Step] {
     match op {
         Op::Lookup
         | Op::Getattr
+        | Op::Look
         | Op::Read
         | Op::Readdir
         | Op::Readlink

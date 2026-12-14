@@ -18,8 +18,8 @@ use super::name::{EntryName, LookupName};
 use super::{
     Caller, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
     FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Linked, Listing, Made,
-    ReadRange, RenameEnd, Renamed, SetAttributes, SquashPolicy, Stopped, StoppedAt, Verifier,
-    WriteAt, Written,
+    ReadRange, RenameEnd, Renamed, SetAttributes, SquashPolicy, Stopped, StoppedAt, Subject,
+    Verifier, WriteAt, Written,
 };
 
 /// One operation of [`Filesystem`].
@@ -56,6 +56,7 @@ pub enum Op {
     RenameChecked,
     LinkChecked,
     SetattrChecked,
+    Look,
 }
 
 /// The removal `op` names (REMOVE or RMDIR, unchecked or checked) of
@@ -304,7 +305,8 @@ pub fn operation_after(op: Option<Op>) -> Option<Op> {
         Some(Op::MknodChecked) => Some(Op::RenameChecked),
         Some(Op::RenameChecked) => Some(Op::LinkChecked),
         Some(Op::LinkChecked) => Some(Op::SetattrChecked),
-        Some(Op::SetattrChecked) => None,
+        Some(Op::SetattrChecked) => Some(Op::Look),
+        Some(Op::Look) => None,
     }
 }
 
@@ -624,6 +626,26 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
             change(attributes);
         }
         answer
+    }
+
+    /// A look, and the GETATTR it is besides: what a test holds, fails or
+    /// changes of either meets it (the gates that judged on a GETATTR
+    /// judge on it now); the attributes a test changes are judged as
+    /// changed, with no ACL.
+    async fn look(&self, handle: &FileHandle, gate: &Gate) -> Result<(FileAttributes, Subject)> {
+        self.enter(Op::Look).await?;
+        self.enter(Op::Getattr).await?;
+        let answer = self.inner.look(handle, gate).await;
+        self.done(Op::Getattr);
+        self.done(Op::Look);
+        let (mut attributes, on) = answer?;
+        if let Some(change) = self.attributes_as.lock().unwrap().as_ref() {
+            change(&mut attributes);
+            let object = super::Object::from(&attributes);
+            let on = Subject::of(object, gate, &super::access::NoAcls)?;
+            return Ok((attributes, on));
+        }
+        Ok((attributes, on))
     }
 
     async fn read(
