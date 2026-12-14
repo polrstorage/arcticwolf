@@ -1,0 +1,1108 @@
+//! The server's lock books: who holds what and who waits, for every front
+//! end (NLM now, NFSv4 later), with no protocol type and no system call
+//! (`tests/test_architecture.rs`).
+//!
+//! Whether a lock is free, and holding it, is the object's
+//! [`LockArbiter`]'s, asked on every lock and every unlock; the rest is
+//! here (`crate::fsal::locks`, points 1 to 3).
+//!
+//! How it holds together:
+//!
+//! - A call that changes the arbiter runs in a task of the books' own,
+//!   which the caller awaits: a request dropped while the arbiter is
+//!   asked (its connection closed) does not cancel the task, so the
+//!   arbiter's answer is always written in the books. A task that panics
+//!   is [`Outcome::Failed`] to its caller. Tasks in flight are bounded
+//!   ([`Bounds::in_flight`]): over it, a call is refused before one is
+//!   spawned.
+//! - Each object has a slot with an async mutex, held across one arbiter
+//!   call and the write of its answer, which is one synchronous step after
+//!   the answer: two calls on one object never interleave, a record is
+//!   never half written, and a slow arbiter stalls its own objects only.
+//!   The map of slots and the index of clients and owners are behind
+//!   synchronous mutexes, never held across an `await`, and taken after
+//!   an object's, never before; no task holds two objects at once. A slot
+//!   is dropped once it holds nothing and nobody else has it.
+//! - A blocking request in the way of a held lock or of an earlier waiter
+//!   is queued, and granted when its client asks again and nothing is in
+//!   its way (design 4.2, D3): no callback, and no task that waits. A
+//!   waiter whose client does not ask again within [`WAITER_EXPIRY`] is
+//!   dropped when its object is next looked at.
+//! - An arbiter's `Err` means nothing changed there (the trait's
+//!   contract); what the books do with a release that fails is
+//!   [`Released`]'s.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tracing::warn;
+
+use crate::fsal::locks::{
+    Acquired, ArbiterError, Holder, LockArbiter, LockKey, LockObject, Mode, OwnerToken, Range,
+    Revoked, Survival,
+};
+
+#[cfg(test)]
+mod double;
+#[cfg(test)]
+mod tests;
+
+/// How long a waiter stays queued without its client asking again: two
+/// and a half times the Linux client's poll of a blocked lock, 30 s
+/// (`NLMCLNT_POLL_TIMEOUT`, fs/lockd/clntproc.c), so that one late poll
+/// does not lose a place.
+pub const WAITER_EXPIRY: Duration = Duration::from_secs(75);
+
+/// The most steps the search for a deadlock takes, as Linux's
+/// (`MAX_DEADLK_ITERATIONS`, fs/locks.c, `posix_locks_deadlock`): a
+/// longer cycle is not found, and the request waits.
+pub const DEADLOCK_STEPS: usize = 10;
+
+/// The most bytes of a client's name, and of an owner's: NLM's strings
+/// and opaque objects (`LM_MAXSTRLEN`, `MAXNETOBJ_SZ`, RFC 1813 6.1) and
+/// NFSv4's opaque owners (`NFS4_OPAQUE_LIMIT`) are 1024 at most.
+pub const MOST_NAME_BYTES: usize = 1024;
+
+/// The front end a client is of, so that the names of two never meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Front {
+    Nlm,
+    Nfs4,
+}
+
+/// A client: who state belongs to and is released together, as its
+/// front end names it, without its epoch, so the same after the client
+/// or the server restarts. NLM: its address and `caller_name`; NFSv4: its
+/// `co_ownerid`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ClientName {
+    front: Front,
+    name: Arc<[u8]>,
+}
+
+impl ClientName {
+    /// The client `name` of `front`; `None` past [`MOST_NAME_BYTES`].
+    pub fn new(front: Front, name: &[u8]) -> Option<Self> {
+        (name.len() <= MOST_NAME_BYTES).then(|| Self {
+            front,
+            name: Arc::from(name),
+        })
+    }
+}
+
+/// A client's incarnation: NLM the NSM state number its LOCKs carry,
+/// NFSv4 its boot verifier. Release "older than" compares them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Epoch(pub u64);
+
+/// An owner: a client and the bytes its front end names it by (NLM
+/// `svid` and `oh`, NFSv4 the lock owner).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Owner {
+    client: ClientName,
+    bytes: Arc<[u8]>,
+    token: OwnerToken,
+}
+
+impl Owner {
+    /// The owner `bytes` of `client`; `None` past [`MOST_NAME_BYTES`].
+    ///
+    /// Its token is made of these alone: a version byte, the front end,
+    /// and the client's name and the owner's bytes, each after its
+    /// length (two bytes). A reclaiming client sends the same name and
+    /// owner after a restart, so the arbiter sees the same token.
+    pub fn new(client: ClientName, bytes: &[u8]) -> Option<Self> {
+        let length = |part: &[u8]| u16::try_from(part.len()).ok().map(u16::to_be_bytes);
+        let (name_length, bytes_length) = (length(&client.name)?, length(bytes)?);
+        if bytes.len() > MOST_NAME_BYTES {
+            return None;
+        }
+        let mut token = vec![1, client.front as u8];
+        token.extend_from_slice(&name_length);
+        token.extend_from_slice(&client.name);
+        token.extend_from_slice(&bytes_length);
+        token.extend_from_slice(bytes);
+        Some(Self {
+            token: OwnerToken::new(&token),
+            client,
+            bytes: Arc::from(bytes),
+        })
+    }
+
+    pub fn client(&self) -> &ClientName {
+        &self.client
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn token(&self) -> &OwnerToken {
+        &self.token
+    }
+}
+
+/// A lock asked for.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub object: LockObject,
+    pub owner: Owner,
+    pub epoch: Epoch,
+    pub range: Range,
+    pub mode: Mode,
+    /// Queue on a conflict rather than be denied.
+    pub blocking: bool,
+    /// A lock the owner held before the server restarted.
+    pub reclaim: bool,
+}
+
+/// What is in the way, as a front end answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Conflict {
+    /// One of this server's owners.
+    Ours(Owner, Range, Mode),
+    /// Somebody the books do not know.
+    Foreign(Range, Mode),
+}
+
+/// What a lock request or a TEST comes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Granted,
+    /// Not granted and not queued: a request that does not block, or TEST.
+    Denied(Conflict),
+    /// Queued behind a lock or an earlier waiter: granted at a later ask.
+    Queued,
+    Deadlock,
+    GracePeriod,
+    /// Over a bound of the books' or the arbiter's.
+    NoResources,
+    /// The arbiter failed, or the task did: nothing was changed.
+    Failed,
+}
+
+/// What an unlock or a release comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Released {
+    Done,
+    /// The arbiter failed: still held, owed, and tried again by the books.
+    Owed,
+    /// The arbiter had no room for the split it would make: still held,
+    /// not owed. NLM answers NLM4_DENIED_NOLOCKS.
+    NoResources,
+}
+
+impl Released {
+    /// Two results as one: the worse.
+    fn and(self, other: Released) -> Released {
+        match (self, other) {
+            (Released::Owed, _) | (_, Released::Owed) => Released::Owed,
+            (Released::NoResources, _) | (_, Released::NoResources) => Released::NoResources,
+            _ => Released::Done,
+        }
+    }
+}
+
+/// What a release that never reached the arbiter comes to, over the
+/// bound of tasks or in a task that panicked: the books still have it
+/// held, as for an arbiter that had no room.
+const NOT_RELEASED: (Released, Released) = (Released::NoResources, Released::NoResources);
+
+/// The books' time, which the tests set: no test sleeps.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Duration;
+}
+
+/// Whether the grace period is on (its durable form is pull request 4's).
+pub trait Grace: Send + Sync {
+    fn in_grace(&self, now: Duration) -> bool;
+}
+
+/// Where a client is recorded before its first lock is granted (the
+/// durable form, with its loading and forgetting, is pull request 4's).
+#[async_trait]
+pub trait ClientRecords: Send + Sync {
+    async fn record(&self, client: &ClientName) -> anyhow::Result<()>;
+}
+
+/// The bounds of the books: over one, the answer is "no resources".
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds {
+    pub locks: usize,
+    pub per_client: usize,
+    pub per_object: usize,
+    pub waiters: usize,
+    pub clients: usize,
+    pub owed: usize,
+    pub in_flight: usize,
+}
+
+/// What an owner costs at most, counted with each lock and waiter (each
+/// may be of an owner of its own): the client's name and the owner's
+/// bytes at their longest, its token (both, their lengths, a version and
+/// a front end: 6 bytes more), and the three `Arc`s' counts (16 bytes
+/// each).
+pub const OWNER_BYTES: usize = 2 * MOST_NAME_BYTES + (2 * MOST_NAME_BYTES + 6) + 3 * 16;
+/// What one lock costs at most, beside the arbiter's range.
+pub const LOCK_BYTES: usize = std::mem::size_of::<Lock>() + OWNER_BYTES;
+/// What one waiter costs at most.
+pub const WAITER_BYTES: usize = std::mem::size_of::<Waiter>() + OWNER_BYTES;
+/// What one client's entry costs, beside its owners.
+pub const CLIENT_BYTES: usize = std::mem::size_of::<ClientEntry>();
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self {
+            locks: 4096,
+            per_client: 512,
+            per_object: 512,
+            waiters: 1024,
+            clients: 256,
+            owed: 256,
+            in_flight: 128,
+        }
+    }
+}
+
+impl Bounds {
+    /// The most memory the books' entries take: each lock, waiter and
+    /// client at its most (an owed release is a lock still held). An
+    /// UNLOCK that splits a lock adds a record past `locks`; each such
+    /// split is one at the arbiter too, whose bound stops them, and the
+    /// two parts share their owner's bytes. So pull request 3's budget
+    /// adds `size_of::<Lock>()` for each range the arbiter may hold.
+    pub fn bytes(&self) -> usize {
+        self.locks * LOCK_BYTES + self.waiters * WAITER_BYTES + self.clients * CLIENT_BYTES
+    }
+}
+
+/// A lock granted, as the books keep it.
+#[derive(Clone, Debug)]
+struct Lock {
+    owner: Owner,
+    range: Range,
+    mode: Mode,
+    epoch: Epoch,
+    /// When it was granted, in the books' count of grants.
+    granted: u64,
+}
+
+/// A request queued: one owner, range and mode.
+#[derive(Clone, Debug)]
+struct Waiter {
+    owner: Owner,
+    range: Range,
+    mode: Mode,
+    epoch: Epoch,
+    asked: Duration,
+}
+
+/// What the books know of one object.
+#[derive(Default)]
+struct Record {
+    locks: Vec<Lock>,
+    waiters: VecDeque<Waiter>,
+    /// Ranges whose release failed at the arbiter: still in `locks`.
+    owed: Vec<(Owner, Range)>,
+}
+
+impl Record {
+    fn is_empty(&self) -> bool {
+        self.locks.is_empty() && self.waiters.is_empty() && self.owed.is_empty()
+    }
+
+    /// Take `range` out of `owner`'s locks: how many records that adds
+    /// (a split) or removes.
+    fn take_out(&mut self, owner: &OwnerToken, range: Range) -> isize {
+        let before = self.locks.len();
+        let mut kept = Vec::with_capacity(before + 1);
+        for lock in self.locks.drain(..) {
+            if lock.owner.token() != owner {
+                kept.push(lock);
+                continue;
+            }
+            let (left, right) = lock.range.minus(range);
+            for part in [left, right].into_iter().flatten() {
+                kept.push(Lock {
+                    range: part,
+                    ..lock.clone()
+                });
+            }
+        }
+        self.locks = kept;
+        self.locks.len() as isize - before as isize
+    }
+}
+
+struct Slot {
+    arbiter: Arc<dyn LockArbiter>,
+    record: tokio::sync::Mutex<Record>,
+}
+
+/// What the books know of one client, across its objects.
+#[derive(Default)]
+struct ClientEntry {
+    locks: usize,
+    /// Its owners, with the objects each holds or waits on.
+    owners: HashMap<OwnerToken, (Owner, HashSet<LockKey>)>,
+}
+
+#[derive(Default)]
+struct Index {
+    clients: HashMap<ClientName, ClientEntry>,
+    locks: usize,
+    waiters: usize,
+    owed: usize,
+    /// For each waiting owner, the owners in its way.
+    waits_for: HashMap<OwnerToken, HashSet<OwnerToken>>,
+}
+
+impl Index {
+    fn owner(&self, token: &OwnerToken) -> Option<&Owner> {
+        self.clients
+            .values()
+            .find_map(|client| client.owners.get(token).map(|(owner, _)| owner))
+    }
+
+    fn note(&mut self, owner: &Owner, key: &LockKey) {
+        let client = self.clients.entry(owner.client.clone()).or_default();
+        let entry = client
+            .owners
+            .entry(owner.token.clone())
+            .or_insert_with(|| (owner.clone(), HashSet::new()));
+        entry.1.insert(key.clone());
+    }
+
+    /// `owner` no longer of `key`'s object when it neither holds nor waits
+    /// there; no longer an owner with no object; no longer a client with
+    /// no owner.
+    fn untrack(&mut self, record: &Record, key: &LockKey, owner: &Owner) {
+        self.unblock(record, owner.token());
+        let there = record.locks.iter().any(|l| l.owner == *owner)
+            || record.waiters.iter().any(|w| w.owner == *owner);
+        let Some(client) = self.clients.get_mut(&owner.client) else {
+            return;
+        };
+        if let Some((_, keys)) = client.owners.get_mut(owner.token())
+            && !there
+        {
+            keys.remove(key);
+            if keys.is_empty() {
+                client.owners.remove(owner.token());
+            }
+        }
+        if client.owners.is_empty() {
+            self.clients.remove(&owner.client);
+        }
+    }
+
+    /// `gone` no longer in the way of `record`'s waiters: each edge is
+    /// made again at the waiter's next ask, so a cycle is found at worst a
+    /// poll late, and none is found that is no longer there (Linux takes
+    /// a waiter off its blocker when the blocker goes: fs/locks.c,
+    /// `__locks_wake_up_blocks`).
+    fn unblock(&mut self, record: &Record, gone: &OwnerToken) {
+        for waiter in &record.waiters {
+            if let Some(edges) = self.waits_for.get_mut(waiter.owner.token()) {
+                edges.remove(gone);
+            }
+        }
+    }
+
+    /// Whether `from`, waiting for one of `to`, closes a cycle within
+    /// [`DEADLOCK_STEPS`].
+    fn deadlocks(&self, from: &OwnerToken, to: &[OwnerToken]) -> bool {
+        let mut frontier: HashSet<&OwnerToken> = to.iter().collect();
+        for _ in 0..DEADLOCK_STEPS {
+            if frontier.contains(from) {
+                return true;
+            }
+            frontier = frontier
+                .iter()
+                .filter_map(|owner| self.waits_for.get(*owner))
+                .flatten()
+                .collect();
+            if frontier.is_empty() {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+/// The lock books. See the module's doc.
+pub struct Books {
+    bounds: Bounds,
+    clock: Arc<dyn Clock>,
+    grace: Arc<dyn Grace>,
+    records: Arc<dyn ClientRecords>,
+    slots: Mutex<HashMap<LockKey, Arc<Slot>>>,
+    index: Mutex<Index>,
+    in_flight: AtomicUsize,
+    granted: AtomicU64,
+    revoked: AtomicU64,
+}
+
+/// Counts, for the front end's metrics and the tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub locks: usize,
+    pub waiters: usize,
+    pub clients: usize,
+    pub owed: usize,
+    pub objects: usize,
+    pub revoked: u64,
+}
+
+fn unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A visit of one object's slot: see [`Books::visit`]. Its record's guard
+/// is taken after it, and so let go before it.
+struct Visit<'a> {
+    books: &'a Books,
+    key: LockKey,
+    slot: Arc<Slot>,
+}
+
+impl Drop for Visit<'_> {
+    fn drop(&mut self) {
+        self.books.tidy(&self.key, &self.slot);
+    }
+}
+
+/// Gives a slot in flight back when the task ends, however it ends.
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Books {
+    pub fn new(
+        bounds: Bounds,
+        clock: Arc<dyn Clock>,
+        grace: Arc<dyn Grace>,
+        records: Arc<dyn ClientRecords>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            bounds,
+            clock,
+            grace,
+            records,
+            slots: Mutex::default(),
+            index: Mutex::default(),
+            in_flight: AtomicUsize::new(0),
+            granted: AtomicU64::new(0),
+            revoked: AtomicU64::new(0),
+        })
+    }
+
+    /// Refuses an arbiter whose locks outlive a restart
+    /// ([`Survival::Kept`]): not served (see its doc).
+    pub fn admit(arbiter: &dyn LockArbiter) -> anyhow::Result<()> {
+        match arbiter.survives() {
+            Survival::Lost => Ok(()),
+            Survival::Kept => Err(anyhow::anyhow!(
+                "The lock arbiter keeps its locks across a restart of the server, which \
+                 is not served: what becomes of the locks nobody reclaims is not designed"
+            )),
+        }
+    }
+
+    /// Whether the grace period is on, for a front end that refuses more
+    /// in it than the books do (lockd refuses UNLOCK and CANCEL too).
+    pub fn in_grace(&self) -> bool {
+        self.grace.in_grace(self.clock.now())
+    }
+
+    pub fn counts(&self) -> Counts {
+        let index = unpoisoned(&self.index);
+        Counts {
+            locks: index.locks,
+            waiters: index.waiters,
+            clients: index.clients.len(),
+            owed: index.owed,
+            objects: unpoisoned(&self.slots).len(),
+            revoked: self.revoked.load(Ordering::SeqCst),
+        }
+    }
+
+    /// `work` in a task of the books' own (the module's doc); `busy` over
+    /// the bound, `failed` if it panicked.
+    async fn in_task<T, F>(
+        self: &Arc<Self>,
+        (busy, failed): (T, T),
+        work: impl FnOnce(Arc<Self>) -> F,
+    ) -> T
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let before = self.in_flight.fetch_add(1, Ordering::SeqCst);
+        if before >= self.bounds.in_flight {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return busy;
+        }
+        let books = Arc::clone(self);
+        let task = work(Arc::clone(self));
+        let done = tokio::spawn(async move {
+            let _slot = InFlight(&books.in_flight);
+            task.await
+        });
+        done.await.unwrap_or(failed)
+    }
+
+    fn slot(&self, object: &LockObject) -> Arc<Slot> {
+        let mut slots = unpoisoned(&self.slots);
+        Arc::clone(slots.entry(object.key.clone()).or_insert_with(|| {
+            Arc::new(Slot {
+                arbiter: Arc::clone(&object.arbiter),
+                record: tokio::sync::Mutex::default(),
+            })
+        }))
+    }
+
+    /// `object`'s slot, for one visit: dropped from the map when the
+    /// visit ends however it ends (an answer, an early return, a dropped
+    /// future, a panic), if it then holds nothing and nobody else has it.
+    fn visit(&self, object: &LockObject) -> Visit<'_> {
+        Visit {
+            books: self,
+            key: object.key.clone(),
+            slot: self.slot(object),
+        }
+    }
+
+    /// Drop `key`'s slot if it holds nothing and nobody but `visit` has it.
+    fn tidy(&self, key: &LockKey, visit: &Arc<Slot>) {
+        let mut slots = unpoisoned(&self.slots);
+        let idle = slots.get(key).is_some_and(|slot| {
+            Arc::ptr_eq(slot, visit)
+                && Arc::strong_count(slot) == 2
+                && slot.record.try_lock().is_ok_and(|r| r.is_empty())
+        });
+        if idle {
+            slots.remove(key);
+        }
+    }
+
+    /// What is owed on the object, tried again; and its waiters whose
+    /// clients stopped asking, dropped. The first thing each call does.
+    async fn settle(&self, key: &LockKey, slot: &Slot, record: &mut Record) {
+        let now = self.clock.now();
+        let expired: Vec<Waiter> = {
+            let (gone, kept): (Vec<Waiter>, Vec<Waiter>) = record
+                .waiters
+                .drain(..)
+                .partition(|w| now.saturating_sub(w.asked) >= WAITER_EXPIRY);
+            record.waiters = kept.into();
+            gone
+        };
+        for waiter in &expired {
+            self.unwait(key, record, waiter);
+        }
+        let owed = std::mem::take(&mut record.owed);
+        {
+            let mut index = unpoisoned(&self.index);
+            index.owed = index.owed.saturating_sub(owed.len());
+        }
+        for (owner, range) in owed {
+            match slot.arbiter.release(key, owner.token(), range).await {
+                Ok(()) => {
+                    self.written_release(key, record, &owner, range, Ok(()));
+                }
+                Err(_) => {
+                    record.owed.push((owner, range));
+                    unpoisoned(&self.index).owed += 1;
+                }
+            }
+        }
+    }
+
+    /// `waiter`, taken out of `record`, taken out of the index.
+    fn unwait(&self, key: &LockKey, record: &Record, waiter: &Waiter) {
+        let mut index = unpoisoned(&self.index);
+        index.waiters = index.waiters.saturating_sub(1);
+        index.waits_for.remove(waiter.owner.token());
+        index.untrack(record, key, &waiter.owner);
+    }
+
+    /// The arbiter's answer to a release of `range` for `owner`, written.
+    fn written_release(
+        &self,
+        key: &LockKey,
+        record: &mut Record,
+        owner: &Owner,
+        range: Range,
+        answer: Result<(), ArbiterError>,
+    ) -> Released {
+        let mut index = unpoisoned(&self.index);
+        match answer {
+            Ok(()) => {
+                let change = record.take_out(owner.token(), range);
+                index.locks = index.locks.saturating_add_signed(change);
+                if let Some(client) = index.clients.get_mut(&owner.client) {
+                    client.locks = client.locks.saturating_add_signed(change);
+                }
+                index.untrack(record, key, owner);
+                Released::Done
+            }
+            Err(ArbiterError::NoResources) => Released::NoResources,
+            Err(ArbiterError::Failed(error)) => {
+                warn!("A lock could not be released, and is owed: {error:#}");
+                record.owed.push((owner.clone(), range));
+                index.owed += 1;
+                Released::Owed
+            }
+        }
+    }
+
+    /// What the arbiter lost by itself (point 3): logged, counted, and
+    /// taken off the books. The current object's at once; another's when
+    /// the task has let the current one go.
+    fn lost(&self, key: &LockKey, record: &mut Record, events: &[Revoked]) -> Vec<Revoked> {
+        let mut later = Vec::new();
+        for event in events {
+            warn!("The lock arbiter lost locks by itself: {event:?}");
+            self.revoked.fetch_add(1, Ordering::SeqCst);
+            let (on, owner, range) = match event {
+                Revoked::Range { key, owner, range } => (Some(key), Some(owner), *range),
+                Revoked::Object { key } => (Some(key), None, Range::WHOLE),
+                Revoked::All => (None, None, Range::WHOLE),
+            };
+            if on != Some(key) {
+                later.push(event.clone());
+            }
+            if on.is_none_or(|on| on == key) {
+                self.forget(key, record, owner, range);
+            }
+        }
+        later
+    }
+
+    /// Take `range` of `owner`'s locks (every owner's, for `None`) off the
+    /// books, with nothing asked of the arbiter.
+    fn forget(&self, key: &LockKey, record: &mut Record, owner: Option<&OwnerToken>, range: Range) {
+        let owners: Vec<Owner> = record
+            .locks
+            .iter()
+            .filter(|l| owner.is_none_or(|o| l.owner.token() == o))
+            .map(|l| l.owner.clone())
+            .collect();
+        let mut index = unpoisoned(&self.index);
+        for owner in owners {
+            let change = record.take_out(owner.token(), range);
+            index.locks = index.locks.saturating_add_signed(change);
+            if let Some(client) = index.clients.get_mut(&owner.client) {
+                client.locks = client.locks.saturating_add_signed(change);
+            }
+            index.untrack(record, key, &owner);
+        }
+    }
+
+    /// Lost events of other objects than the one just let go, and of
+    /// every object for [`Revoked::All`], whose limits its doc gives.
+    async fn lost_elsewhere(&self, events: Vec<Revoked>, arbiter: &Arc<dyn LockArbiter>) {
+        for event in events {
+            let keys: Vec<(LockKey, Arc<Slot>)> = unpoisoned(&self.slots)
+                .iter()
+                .filter(|(key, slot)| match &event {
+                    Revoked::Range { key: on, .. } | Revoked::Object { key: on } => on == *key,
+                    Revoked::All => Arc::ptr_eq(&slot.arbiter, arbiter),
+                })
+                .map(|(key, slot)| (key.clone(), Arc::clone(slot)))
+                .collect();
+            for (key, slot) in keys {
+                let visit = Visit {
+                    books: self,
+                    key,
+                    slot,
+                };
+                let mut record = visit.slot.record.lock().await;
+                let (owner, range) = match &event {
+                    Revoked::Range { owner, range, .. } => (Some(owner), *range),
+                    _ => (None, Range::WHOLE),
+                };
+                self.forget(&visit.key, &mut record, owner, range);
+            }
+        }
+    }
+
+    /// What the arbiter named in the way, as the front end answers it: a
+    /// foreign holder is one of ours where the books have one of their
+    /// owners holding that range in that mode.
+    fn named(&self, record: &Record, holder: &Holder) -> Conflict {
+        match holder {
+            Holder::Ours { owner, range, mode } => match unpoisoned(&self.index).owner(owner) {
+                Some(owner) => Conflict::Ours(owner.clone(), *range, *mode),
+                None => Conflict::Foreign(*range, *mode),
+            },
+            Holder::Foreign { range, mode } => record
+                .locks
+                .iter()
+                .find(|l| l.mode == *mode && l.range.overlaps(*range))
+                .map_or(Conflict::Foreign(*range, *mode), |l| {
+                    Conflict::Ours(l.owner.clone(), *range, *mode)
+                }),
+        }
+    }
+
+    /// TEST: granted when nothing is in the way, else what is. Answered
+    /// "grace" in the grace period (lockd: `nlmsvc_testlock`,
+    /// fs/lockd/svclock.c).
+    pub async fn test(
+        &self,
+        object: &LockObject,
+        owner: &Owner,
+        range: Range,
+        mode: Mode,
+    ) -> Outcome {
+        if self.in_grace() {
+            return Outcome::GracePeriod;
+        }
+        let visit = self.visit(object);
+        let record = visit.slot.record.lock().await;
+        let answer = visit
+            .slot
+            .arbiter
+            .test(&object.key, owner.token(), range, mode)
+            .await;
+        match answer {
+            Ok(None) => Outcome::Granted,
+            Ok(Some(holder)) => Outcome::Denied(self.named(&record, &holder)),
+            Err(ArbiterError::NoResources) => Outcome::NoResources,
+            Err(ArbiterError::Failed(_)) => Outcome::Failed,
+        }
+    }
+
+    /// LOCK: what the request comes to. The arbiter is asked unless the
+    /// books refuse first: grace (only a reclaim is taken in it, and none
+    /// after it, lockd's `nlmsvc_lock`), a bound, a waiter ahead in the
+    /// way of a blocking request, or a deadlock.
+    pub async fn lock(self: &Arc<Self>, request: Request) -> Outcome {
+        if self.in_grace() != request.reclaim {
+            return Outcome::GracePeriod;
+        }
+        if Books::admit(request.object.arbiter.as_ref()).is_err() {
+            return Outcome::Failed;
+        }
+        let answers = (Outcome::NoResources, Outcome::Failed);
+        self.in_task(answers, |books| async move { books.locked(request).await })
+            .await
+    }
+
+    async fn locked(&self, request: Request) -> Outcome {
+        let Request { object, owner, .. } = &request;
+        if self.over_bounds(owner, None) {
+            return Outcome::NoResources;
+        }
+        if self.records.record(&owner.client).await.is_err() {
+            return Outcome::NoResources;
+        }
+        let visit = self.visit(object);
+        let slot = &visit.slot;
+        let mut record = slot.record.lock().await;
+        self.settle(&object.key, slot, &mut record).await;
+        let outcome = self.ask(&request, slot, &mut record).await;
+        let events = slot.arbiter.revoked();
+        let later = self.lost(&object.key, &mut record, &events);
+        drop(record);
+        self.lost_elsewhere(later, &slot.arbiter).await;
+        outcome
+    }
+
+    /// Whether a new lock of `owner` on an object holding `on_object`
+    /// locks would pass a bound.
+    fn over_bounds(&self, owner: &Owner, on_object: Option<usize>) -> bool {
+        let index = unpoisoned(&self.index);
+        let client = index.clients.get(&owner.client);
+        index.locks >= self.bounds.locks
+            || index.owed >= self.bounds.owed
+            || client.map_or(index.clients.len() >= self.bounds.clients, |c| {
+                c.locks >= self.bounds.per_client
+            })
+            || on_object.is_some_and(|n| n >= self.bounds.per_object)
+    }
+
+    async fn ask(&self, request: &Request, slot: &Slot, record: &mut Record) -> Outcome {
+        let Request {
+            object,
+            owner,
+            epoch,
+            range,
+            mode,
+            blocking,
+            reclaim,
+        } = request;
+        let now = self.clock.now();
+        let same = |w: &Waiter| w.owner == *owner && w.range == *range && w.mode == *mode;
+        let at = record.waiters.iter().position(same);
+        let ahead = at.unwrap_or(record.waiters.len());
+        let in_way: Vec<OwnerToken> = record
+            .waiters
+            .iter()
+            .take(ahead)
+            .filter(|w| w.owner != *owner && w.range.overlaps(*range) && w.mode.conflicts(*mode))
+            .map(|w| w.owner.token.clone())
+            .collect();
+        if let Some(at) = at
+            && let Some(waiter) = record.waiters.get_mut(at)
+        {
+            waiter.asked = now;
+        }
+        if *blocking && !in_way.is_empty() {
+            return self.wait(record, request, at, in_way);
+        }
+        // A release of this owner's still owed over the range would, at
+        // its next try, take the lock granted now: grant nothing over it.
+        let owing = |(o, r): &(Owner, Range)| o == owner && r.overlaps(*range);
+        if record.owed.iter().any(owing) {
+            return Outcome::Failed;
+        }
+        if self.over_bounds(owner, Some(record.locks.len())) {
+            return Outcome::NoResources;
+        }
+        let answer = slot
+            .arbiter
+            .acquire(&object.key, owner.token(), *range, *mode, *reclaim)
+            .await;
+        match answer {
+            Ok(Acquired::Granted) => {
+                let waited = at.and_then(|at| record.waiters.remove(at));
+                // Numbered with the index held, as release reads its cutoff:
+                // a number below a cutoff is in every later snapshot.
+                let mut index = unpoisoned(&self.index);
+                let granted = self.granted.fetch_add(1, Ordering::SeqCst);
+                let added = 1 + record.take_out(owner.token(), *range);
+                record.locks.push(Lock {
+                    owner: owner.clone(),
+                    range: *range,
+                    mode: *mode,
+                    epoch: *epoch,
+                    granted,
+                });
+                index.note(owner, &object.key);
+                index.locks = index.locks.saturating_add_signed(added);
+                if let Some(client) = index.clients.get_mut(&owner.client) {
+                    client.locks = client.locks.saturating_add_signed(added);
+                }
+                if waited.is_some() {
+                    index.waiters = index.waiters.saturating_sub(1);
+                    index.waits_for.remove(owner.token());
+                }
+                Outcome::Granted
+            }
+            Ok(Acquired::Conflict(holder)) if *blocking => {
+                let mut in_way = in_way;
+                if let Conflict::Ours(holder, ..) = self.named(record, &holder) {
+                    in_way.push(holder.token);
+                }
+                self.wait(record, request, at, in_way)
+            }
+            Ok(Acquired::Conflict(holder)) => Outcome::Denied(self.named(record, &holder)),
+            Err(ArbiterError::NoResources) => Outcome::NoResources,
+            Err(ArbiterError::Failed(_)) => Outcome::Failed,
+        }
+    }
+
+    /// Queue `request` (or keep it queued, at `at`) behind `in_way`,
+    /// unless that closes a cycle or passes the bound of waiters.
+    fn wait(
+        &self,
+        record: &mut Record,
+        request: &Request,
+        at: Option<usize>,
+        in_way: Vec<OwnerToken>,
+    ) -> Outcome {
+        let mut index = unpoisoned(&self.index);
+        let token = request.owner.token();
+        if index.deadlocks(token, &in_way) {
+            if let Some(at) = at {
+                record.waiters.remove(at);
+                index.waiters = index.waiters.saturating_sub(1);
+                index.waits_for.remove(token);
+                index.untrack(record, &request.object.key, &request.owner);
+            }
+            return Outcome::Deadlock;
+        }
+        if at.is_none() {
+            if index.waiters >= self.bounds.waiters {
+                return Outcome::NoResources;
+            }
+            index.waiters += 1;
+            index.note(&request.owner, &request.object.key);
+            record.waiters.push_back(Waiter {
+                owner: request.owner.clone(),
+                range: request.range,
+                mode: request.mode,
+                epoch: request.epoch,
+                asked: self.clock.now(),
+            });
+        }
+        index
+            .waits_for
+            .insert(token.clone(), in_way.into_iter().collect());
+        Outcome::Queued
+    }
+
+    /// UNLOCK of `range` for `owner`.
+    pub async fn unlock(
+        self: &Arc<Self>,
+        object: &LockObject,
+        owner: &Owner,
+        range: Range,
+    ) -> Released {
+        let (object, owner) = (object.clone(), owner.clone());
+        self.in_task(NOT_RELEASED, |books| async move {
+            let visit = books.visit(&object);
+            let slot = &visit.slot;
+            let mut record = slot.record.lock().await;
+            books.settle(&object.key, slot, &mut record).await;
+            let answer = slot
+                .arbiter
+                .release(&object.key, owner.token(), range)
+                .await;
+            books.written_release(&object.key, &mut record, &owner, range, answer)
+        })
+        .await
+    }
+
+    /// CANCEL: the waiter of exactly this owner, range and mode, if any.
+    pub async fn cancel(
+        &self,
+        object: &LockObject,
+        owner: &Owner,
+        range: Range,
+        mode: Mode,
+    ) -> bool {
+        let visit = self.visit(object);
+        let mut record = visit.slot.record.lock().await;
+        let at = record
+            .waiters
+            .iter()
+            .position(|w| w.owner == *owner && w.range == range && w.mode == mode);
+        let waiter = at.and_then(|at| record.waiters.remove(at));
+        if let Some(waiter) = &waiter {
+            self.unwait(&object.key, &record, waiter);
+        }
+        waiter.is_some()
+    }
+
+    /// Everything of `owner`: its locks and its waiters.
+    pub async fn release_owner(self: &Arc<Self>, owner: &Owner) -> Released {
+        let owner = owner.clone();
+        self.in_task(NOT_RELEASED, |books| async move {
+            books.release_of(&owner, None, None).await
+        })
+        .await
+    }
+
+    /// Everything of `client` granted before this call began, or with
+    /// `older_than` only what it took in an older epoch (SM_NOTIFY, a LOCK
+    /// with a newer NSM state, a lease that expired, the operator); and
+    /// its waiters likewise. A lock of the client granted while the
+    /// release runs (on an object it has not reached, or after) is kept:
+    /// it was asked for after the release was.
+    pub async fn release_client(
+        self: &Arc<Self>,
+        client: &ClientName,
+        older_than: Option<Epoch>,
+    ) -> Released {
+        let client = client.clone();
+        self.in_task(NOT_RELEASED, |books| async move {
+            let (cutoff, owners): (u64, Vec<Owner>) = {
+                let index = unpoisoned(&books.index);
+                let owners = index
+                    .clients
+                    .get(&client)
+                    .map(|c| c.owners.values().map(|(owner, _)| owner.clone()).collect());
+                (
+                    books.granted.load(Ordering::SeqCst),
+                    owners.unwrap_or_default(),
+                )
+            };
+            let mut released = Released::Done;
+            for owner in owners {
+                let one = books.release_of(&owner, Some(cutoff), older_than).await;
+                released = released.and(one);
+            }
+            released
+        })
+        .await
+    }
+
+    /// `owner`'s locks granted before `cutoff` (read now, with the keys,
+    /// when `None`; of an epoch older than `older_than`, when given), and
+    /// its waiters, one object at a time.
+    async fn release_of(
+        &self,
+        owner: &Owner,
+        cutoff: Option<u64>,
+        older_than: Option<Epoch>,
+    ) -> Released {
+        let (cutoff, keys): (u64, Vec<(LockKey, Arc<Slot>)>) = {
+            let index = unpoisoned(&self.index);
+            let cutoff = cutoff.unwrap_or_else(|| self.granted.load(Ordering::SeqCst));
+            let keys = index
+                .clients
+                .get(&owner.client)
+                .and_then(|c| c.owners.get(owner.token()))
+                .map(|(_, keys)| keys.clone())
+                .unwrap_or_default();
+            let slots = unpoisoned(&self.slots);
+            let keys = keys
+                .into_iter()
+                .filter_map(|key| slots.get(&key).map(|slot| (key, Arc::clone(slot))))
+                .collect();
+            (cutoff, keys)
+        };
+        let older = |epoch: Epoch| older_than.is_none_or(|than| epoch < than);
+        let mut released = Released::Done;
+        for (key, slot) in keys {
+            let visit = Visit {
+                books: self,
+                key,
+                slot,
+            };
+            let (key, slot) = (&visit.key, &visit.slot);
+            let mut record = slot.record.lock().await;
+            self.settle(key, slot, &mut record).await;
+            let gone: Vec<Waiter> = record
+                .waiters
+                .iter()
+                .filter(|w| w.owner == *owner && older(w.epoch))
+                .cloned()
+                .collect();
+            record
+                .waiters
+                .retain(|w| !(w.owner == *owner && older(w.epoch)));
+            for waiter in &gone {
+                self.unwait(key, &record, waiter);
+            }
+            let mine: Vec<&Lock> = record.locks.iter().filter(|l| l.owner == *owner).collect();
+            let all = mine.iter().all(|l| l.granted < cutoff && older(l.epoch));
+            let ranges: Vec<Range> = if all {
+                vec![Range::WHOLE]
+            } else {
+                mine.iter()
+                    .filter(|l| l.granted < cutoff && older(l.epoch))
+                    .map(|l| l.range)
+                    .collect()
+            };
+            for range in ranges {
+                let answer = slot.arbiter.release(key, owner.token(), range).await;
+                let one = self.written_release(key, &mut record, owner, range, answer);
+                released = released.and(one);
+            }
+        }
+        released
+    }
+}

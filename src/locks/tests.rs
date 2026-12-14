@@ -1,0 +1,848 @@
+//! The books' tests, each named for what it holds. Time is the books'
+//! clock, which the tests move: no test sleeps. A test that waits for a
+//! task has a deadline.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::double::{Call, Foreign};
+use super::*;
+use crate::fsal::locks::LockObject;
+use Mode::{Exclusive as X, Shared as S};
+
+#[derive(Default)]
+struct TestClock(AtomicU64);
+
+impl Clock for TestClock {
+    fn now(&self) -> Duration {
+        Duration::from_secs(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// In grace until this second.
+#[derive(Default)]
+struct GraceUntil(AtomicU64);
+
+impl Grace for GraceUntil {
+    fn in_grace(&self, now: Duration) -> bool {
+        now < Duration::from_secs(self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[derive(Default)]
+struct Recorded(Mutex<Vec<ClientName>>);
+
+#[async_trait]
+impl ClientRecords for Recorded {
+    async fn record(&self, client: &ClientName) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push(client.clone());
+        Ok(())
+    }
+}
+
+struct World {
+    books: Arc<Books>,
+    clock: Arc<TestClock>,
+    grace: Arc<GraceUntil>,
+    arbiter: Arc<Foreign>,
+}
+
+fn world(bounds: Bounds) -> World {
+    let (clock, grace) = (
+        Arc::new(TestClock::default()),
+        Arc::new(GraceUntil::default()),
+    );
+    let books = Books::new(
+        bounds,
+        clock.clone(),
+        grace.clone(),
+        Arc::new(Recorded::default()),
+    );
+    World {
+        books,
+        clock,
+        grace,
+        arbiter: Arc::new(Foreign::new()),
+    }
+}
+
+impl World {
+    fn object(&self, n: u8) -> LockObject {
+        LockObject {
+            key: LockKey::new("test", &[n]),
+            arbiter: self.arbiter.clone(),
+        }
+    }
+
+    fn at(&self, seconds: u64) {
+        self.clock.0.store(seconds, Ordering::SeqCst);
+    }
+
+    async fn lock(
+        &self,
+        object: u8,
+        who: &Owner,
+        range: (u64, u64),
+        mode: Mode,
+        blocking: bool,
+    ) -> Outcome {
+        let request = self.request(object, who, range, mode, blocking);
+        within(self.books.lock(request)).await
+    }
+
+    fn request(
+        &self,
+        object: u8,
+        who: &Owner,
+        (first, last): (u64, u64),
+        mode: Mode,
+        blocking: bool,
+    ) -> Request {
+        Request {
+            object: self.object(object),
+            owner: who.clone(),
+            epoch: Epoch(1),
+            range: Range::new(first, last).unwrap(),
+            mode,
+            blocking,
+            reclaim: false,
+        }
+    }
+
+    async fn unlock(&self, object: u8, who: &Owner, (first, last): (u64, u64)) -> Released {
+        let range = Range::new(first, last).unwrap();
+        within(self.books.unlock(&self.object(object), who, range)).await
+    }
+
+    async fn holds(&self, object: u8, who: &Owner, (first, last): (u64, u64), mode: Mode) -> bool {
+        let range = Range::new(first, last).unwrap();
+        let key = self.object(object).key;
+        within(self.arbiter.holds(&key, who.token(), range, mode)).await
+    }
+}
+
+fn client(name: &str) -> ClientName {
+    ClientName::new(Front::Nlm, name.as_bytes()).unwrap()
+}
+
+fn owner(client_name: &str, n: u8) -> Owner {
+    Owner::new(client(client_name), &[n]).unwrap()
+}
+
+const ALL: (u64, u64) = (0, u64::MAX);
+const DEADLINE: Duration = Duration::from_secs(10);
+
+/// `call`, or a failure of the test at [`DEADLINE`]: no test hangs, under
+/// `make mutants` either, where a hang is a timeout.
+async fn within<T>(call: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(DEADLINE, call)
+        .await
+        .expect("past the test's deadline")
+}
+
+/// Blocking requests are granted in the order they came, each at its
+/// client's next ask, and not ahead of a waiter before it.
+#[tokio::test]
+async fn waiters_are_granted_in_the_order_they_came() {
+    let w = world(Bounds::default());
+    let (a, b, c) = (owner("a", 1), owner("b", 1), owner("c", 1));
+    assert_eq!(w.lock(0, &a, ALL, X, false).await, Outcome::Granted);
+    assert_eq!(w.lock(0, &b, (0, 9), X, true).await, Outcome::Queued);
+    assert_eq!(w.lock(0, &c, (5, 5), X, true).await, Outcome::Queued);
+    assert_eq!(w.unlock(0, &a, ALL).await, Released::Done);
+    assert_eq!(
+        w.lock(0, &c, (5, 5), X, true).await,
+        Outcome::Queued,
+        "behind b"
+    );
+    assert_eq!(w.lock(0, &b, (0, 9), X, true).await, Outcome::Granted);
+    assert_eq!(
+        w.lock(0, &c, (5, 5), X, true).await,
+        Outcome::Queued,
+        "b holds it"
+    );
+    assert_eq!(w.unlock(0, &b, ALL).await, Released::Done);
+    assert_eq!(w.lock(0, &c, (5, 5), X, true).await, Outcome::Granted);
+    assert_eq!(w.books.counts().waiters, 0);
+}
+
+/// A waiter ahead is in the way of a blocking request only where their
+/// ranges meet.
+#[tokio::test]
+async fn a_waiter_ahead_is_in_the_way_only_where_it_meets_the_request() {
+    let w = world(Bounds::default());
+    let (a, b, c) = (owner("a", 1), owner("b", 1), owner("c", 1));
+    w.lock(0, &a, (0, 0), X, false).await;
+    assert_eq!(w.lock(0, &b, (0, 0), X, true).await, Outcome::Queued);
+    assert_eq!(w.lock(0, &c, (5, 5), X, true).await, Outcome::Granted);
+}
+
+/// A cancelled waiter is no longer in the way of the one behind it, and
+/// CANCEL names exactly one owner, range and mode.
+#[tokio::test]
+async fn a_cancelled_waiter_is_no_longer_in_the_way() {
+    let w = world(Bounds::default());
+    let (a, b, c) = (owner("a", 1), owner("b", 1), owner("c", 1));
+    w.lock(0, &a, ALL, X, false).await;
+    assert_eq!(w.lock(0, &b, (0, 9), X, true).await, Outcome::Queued);
+    assert_eq!(w.lock(0, &c, (0, 9), S, true).await, Outcome::Queued);
+    let (o, r) = (w.object(0), Range::new(0, 9).unwrap());
+    assert!(!within(w.books.cancel(&o, &b, r, S)).await, "another mode");
+    assert!(within(w.books.cancel(&o, &b, r, X)).await);
+    w.unlock(0, &a, ALL).await;
+    assert_eq!(w.lock(0, &c, (0, 9), S, true).await, Outcome::Granted);
+    assert_eq!(w.books.counts().waiters, 0);
+}
+
+/// A request dropped while the arbiter is asked leaves no waiter, and
+/// the lock the arbiter granted is in the books: a release of its owner
+/// frees it at the arbiter.
+#[tokio::test]
+async fn a_request_dropped_mid_call_leaves_the_books_and_the_arbiter_agreeing() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    w.arbiter.gated.store(true, Ordering::SeqCst);
+    let asking = w.books.lock(w.request(0, &a, ALL, X, true));
+    tokio::select! {
+        _ = asking => panic!("answered while held"),
+        () = w.arbiter.entered.notified() => {}
+        () = tokio::time::sleep(DEADLINE) => panic!("the arbiter was never asked"),
+    }
+    w.arbiter.gated.store(false, Ordering::SeqCst);
+    w.arbiter.gate.add_permits(1);
+    let settled = async {
+        while w.books.counts().locks == 0 || w.books.in_flight.load(Ordering::SeqCst) != 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(DEADLINE, settled).await.unwrap();
+    assert!(w.holds(0, &a, ALL, X).await);
+    assert_eq!(w.books.counts().waiters, 0);
+    assert_eq!(within(w.books.release_owner(&a)).await, Released::Done);
+    assert!(!w.holds(0, &a, ALL, X).await);
+    assert_eq!(w.books.counts(), Counts::default());
+}
+
+/// A waiter whose client never asks again expires, and the one behind it
+/// is granted at its own ask, by the clock and with no task waiting.
+#[tokio::test]
+async fn a_waiter_never_asked_for_again_expires_and_lets_the_next_through() {
+    let w = world(Bounds::default());
+    let (a, b, c) = (owner("a", 1), owner("b", 1), owner("c", 1));
+    w.lock(0, &a, ALL, X, false).await;
+    w.lock(0, &b, (0, 9), X, true).await;
+    w.lock(0, &c, (0, 9), X, true).await;
+    w.unlock(0, &a, ALL).await;
+    w.at(WAITER_EXPIRY.as_secs() - 1);
+    assert_eq!(w.lock(0, &c, (0, 9), X, true).await, Outcome::Queued);
+    w.at(WAITER_EXPIRY.as_secs());
+    assert_eq!(w.lock(0, &c, (0, 9), X, true).await, Outcome::Granted);
+    assert_eq!(w.books.counts().waiters, 0);
+}
+
+/// Two owners each waiting for what the other holds is a deadlock; a
+/// cycle longer than the search's steps is not found, and waits.
+#[tokio::test]
+async fn a_deadlock_is_found_within_its_bound_of_steps_and_not_past_it() {
+    let w = world(Bounds::default());
+    let (a, b) = (owner("a", 1), owner("b", 1));
+    w.lock(0, &a, ALL, X, false).await;
+    w.lock(1, &b, ALL, X, false).await;
+    assert_eq!(w.lock(1, &a, ALL, X, true).await, Outcome::Queued);
+    assert_eq!(w.lock(0, &b, ALL, X, true).await, Outcome::Deadlock);
+    assert_eq!(w.books.counts().waiters, 1);
+
+    let w = world(Bounds::default());
+    let n = DEADLOCK_STEPS as u8 + 2;
+    let owners: Vec<Owner> = (0..n).map(|i| owner("ring", i)).collect();
+    for (i, o) in owners.iter().enumerate() {
+        w.lock(i as u8, o, ALL, X, false).await;
+    }
+    for (i, o) in owners.iter().enumerate().take(n as usize - 1) {
+        assert_eq!(w.lock(i as u8 + 1, o, ALL, X, true).await, Outcome::Queued);
+    }
+    let last = owners.last().unwrap();
+    // A lock given up takes its owner out of the waiters' way: no cycle
+    // is found through it.
+    let w2 = world(Bounds::default());
+    w2.lock(0, &b, ALL, X, false).await;
+    w2.lock(1, &a, ALL, X, false).await;
+    assert_eq!(w2.lock(0, &a, ALL, X, true).await, Outcome::Queued);
+    w2.unlock(0, &b, ALL).await;
+    assert_eq!(w2.lock(1, &b, ALL, X, true).await, Outcome::Queued);
+    // So does a waiter cancelled: b no longer waits for a through it.
+    let (w3, h) = (world(Bounds::default()), owner("h", 1));
+    w3.lock(1, &b, ALL, X, false).await;
+    w3.lock(0, &h, ALL, X, false).await;
+    assert_eq!(w3.lock(0, &a, ALL, X, true).await, Outcome::Queued);
+    assert_eq!(w3.lock(0, &b, ALL, X, true).await, Outcome::Queued);
+    assert!(within(w3.books.cancel(&w3.object(0), &a, Range::WHOLE, X)).await);
+    assert_eq!(w3.lock(1, &a, ALL, X, true).await, Outcome::Queued);
+    // A waiter granted holds what those behind it wait for: still an edge.
+    let w4 = world(Bounds::default());
+    w4.lock(0, &h, ALL, X, false).await;
+    w4.lock(1, &a, ALL, X, false).await;
+    assert_eq!(w4.lock(0, &b, ALL, X, true).await, Outcome::Queued);
+    assert_eq!(w4.lock(0, &a, ALL, X, true).await, Outcome::Queued);
+    w4.unlock(0, &h, ALL).await;
+    assert_eq!(w4.lock(0, &b, ALL, X, true).await, Outcome::Granted);
+    assert_eq!(w4.lock(1, &b, ALL, X, true).await, Outcome::Deadlock);
+    assert_eq!(
+        w.lock(0, last, ALL, X, true).await,
+        Outcome::Queued,
+        "past the bound"
+    );
+}
+
+/// Each bound answers "no resources", and nothing is changed by it.
+#[tokio::test]
+async fn every_bound_answers_no_resources() {
+    let one = Bounds {
+        locks: 1,
+        per_client: 1,
+        per_object: 1,
+        waiters: 1,
+        clients: 1,
+        owed: 1,
+        in_flight: 1,
+    };
+    let (a, a2, b) = (owner("a", 1), owner("a", 2), owner("b", 1));
+    let w = world(Bounds { locks: 9, ..one });
+    w.lock(0, &a, (0, 0), X, false).await;
+    assert_eq!(
+        w.lock(1, &a2, (0, 0), X, false).await,
+        Outcome::NoResources,
+        "per client"
+    );
+    assert_eq!(
+        w.lock(1, &b, (0, 0), X, false).await,
+        Outcome::NoResources,
+        "clients"
+    );
+    let w = world(Bounds {
+        locks: 9,
+        clients: 9,
+        per_client: 9,
+        ..one
+    });
+    w.lock(0, &a, (0, 0), X, false).await;
+    assert_eq!(
+        w.lock(0, &b, (1, 1), X, false).await,
+        Outcome::NoResources,
+        "per object"
+    );
+    let w = world(Bounds {
+        locks: 9,
+        clients: 9,
+        per_client: 9,
+        per_object: 9,
+        ..one
+    });
+    w.lock(0, &a, (0, 0), X, false).await;
+    assert_eq!(w.lock(0, &b, (0, 0), X, true).await, Outcome::Queued);
+    let c = owner("c", 1);
+    assert_eq!(
+        w.lock(0, &c, (0, 0), X, true).await,
+        Outcome::NoResources,
+        "waiters"
+    );
+    let w = world(Bounds {
+        clients: 9,
+        per_client: 9,
+        per_object: 9,
+        ..one
+    });
+    w.lock(0, &a, (0, 0), X, false).await;
+    assert_eq!(
+        w.lock(1, &b, (0, 0), X, false).await,
+        Outcome::NoResources,
+        "locks"
+    );
+    let w = world(Bounds {
+        locks: 9,
+        clients: 9,
+        per_client: 9,
+        per_object: 9,
+        ..one
+    });
+    w.lock(0, &a, (0, 9), X, false).await;
+    w.arbiter.fail.lock().unwrap().push(Call::Release);
+    assert_eq!(w.unlock(0, &a, (0, 9)).await, Released::Owed);
+    assert_eq!(
+        w.lock(1, &b, (0, 0), X, false).await,
+        Outcome::NoResources,
+        "owed"
+    );
+    let w = world(Bounds {
+        in_flight: 0,
+        ..Bounds::default()
+    });
+    assert_eq!(
+        w.lock(0, &a, (0, 0), X, false).await,
+        Outcome::NoResources,
+        "in flight"
+    );
+    assert_eq!(
+        w.unlock(0, &a, (0, 0)).await,
+        Released::NoResources,
+        "in flight"
+    );
+    assert_eq!(
+        w.arbiter.calls.load(Ordering::SeqCst),
+        0,
+        "refused before asking"
+    );
+    let long = vec![0; MOST_NAME_BYTES + 1];
+    assert!(ClientName::new(Front::Nlm, &long).is_none());
+    assert!(Owner::new(client("a"), &long).is_none());
+    assert!(Owner::new(client("a"), &long[1..]).is_some());
+}
+
+/// What the bounds cost is the sum of their entries, each at its most,
+/// with an owner of the longest name and bytes for each lock and waiter.
+#[test]
+fn the_bounds_cost_what_their_entries_do() {
+    let bounds = Bounds::default();
+    let owner = 1024 + 1024 + (1024 + 1024 + 6) + 48;
+    assert_eq!(OWNER_BYTES, owner);
+    assert_eq!(LOCK_BYTES, std::mem::size_of::<Lock>() + owner);
+    assert_eq!(WAITER_BYTES, std::mem::size_of::<Waiter>() + owner);
+    assert_eq!(
+        bounds.bytes(),
+        4096 * LOCK_BYTES + 1024 * WAITER_BYTES + 256 * std::mem::size_of::<ClientEntry>()
+    );
+    let token = Owner::new(client("ab"), b"xyz").unwrap();
+    assert_eq!(token.token().as_bytes(), b"\x01\x00\x00\x02ab\x00\x03xyz");
+}
+
+/// An owner that neither holds nor waits for anything is gone from the
+/// books, and its client with it, whoever else holds or waits there.
+#[tokio::test]
+async fn a_client_holding_and_awaiting_nothing_is_gone_from_the_books() {
+    let w = world(Bounds::default());
+    let (a, b, c) = (owner("a", 1), owner("b", 1), owner("c", 1));
+    w.lock(0, &a, (0, 0), S, false).await;
+    w.lock(0, &b, (0, 0), S, false).await;
+    w.unlock(0, &a, ALL).await;
+    assert_eq!(w.books.counts().clients, 1);
+    assert_eq!(w.lock(0, &a, (0, 0), X, true).await, Outcome::Queued);
+    assert_eq!(w.lock(0, &c, (0, 0), X, true).await, Outcome::Queued);
+    let (o, r) = (w.object(0), Range::new(0, 0).unwrap());
+    assert!(within(w.books.cancel(&o, &a, r, X)).await);
+    assert_eq!(w.books.counts().clients, 2);
+}
+
+/// The results of several releases are the worst of them.
+#[test]
+fn released_results_combine_to_the_worse() {
+    use Released::{Done, NoResources, Owed};
+    for (one, other, both) in [
+        (Done, Done, Done),
+        (Done, Owed, Owed),
+        (Owed, Done, Owed),
+        (Done, NoResources, NoResources),
+        (NoResources, Done, NoResources),
+        (NoResources, Owed, Owed),
+    ] {
+        assert_eq!(one.and(other), both, "{one:?} and {other:?}");
+    }
+}
+
+/// A lock over one's own is counted once; an unlock of part of a lock
+/// keeps the rest, which a release of the owner then frees.
+#[tokio::test]
+async fn a_lock_over_ones_own_counts_once_and_its_rest_is_released() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    w.lock(0, &a, (0, 9), S, false).await;
+    w.lock(0, &a, (0, 9), X, false).await;
+    assert_eq!(w.books.counts().locks, 1);
+    w.unlock(0, &a, (0, 4)).await;
+    assert!(w.holds(0, &a, (5, 9), X).await);
+    assert_eq!(within(w.books.release_owner(&a)).await, Released::Done);
+    assert!(!w.holds(0, &a, (5, 9), X).await);
+}
+
+/// Everything of an owner on an object is released by one unlock of the
+/// whole file: never split at the arbiter (where the three are one
+/// range), so never refused for room.
+#[tokio::test]
+async fn a_release_of_all_of_an_owner_is_one_unlock_of_the_whole_file() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    let small = Arc::new(crate::fsal::locks::memory::MemoryArbiter::bounded(1));
+    let object = LockObject {
+        key: LockKey::new("test", b"small"),
+        arbiter: small.clone(),
+    };
+    for range in [(3, 5), (0, 2), (6, 9)] {
+        let mut request = w.request(0, &a, range, X, false);
+        request.object = object.clone();
+        assert_eq!(within(w.books.lock(request)).await, Outcome::Granted);
+    }
+    assert_eq!(within(w.books.release_owner(&a)).await, Released::Done);
+    assert_eq!(small.ranges(), 0);
+}
+
+/// Release of an owner that only waits takes its waiter out of the books,
+/// and its client with it; another's waiter stays.
+#[tokio::test]
+async fn release_of_a_waiting_owner_takes_it_and_only_it_off_the_books() {
+    let w = world(Bounds::default());
+    let (a, b, c) = (owner("a", 1), owner("b", 1), owner("c", 1));
+    w.lock(0, &b, (0, 0), X, false).await;
+    w.lock(0, &a, (0, 0), X, true).await;
+    w.lock(0, &c, (0, 0), X, true).await;
+    assert_eq!(within(w.books.release_owner(&a)).await, Released::Done);
+    assert_eq!((w.books.counts().clients, w.books.counts().waiters), (2, 1));
+}
+
+/// Release of a waiting owner ends its wait in the search for a deadlock
+/// too, with another waiter behind it or none: the count of waiters
+/// alone cannot tell whose wait was taken out.
+#[tokio::test]
+async fn release_of_a_waiting_owner_ends_its_wait_and_no_others() {
+    for behind in [false, true] {
+        let w = world(Bounds::default());
+        let (a, b, c) = (owner("a", 1), owner("b", 1), owner("c", 1));
+        w.lock(0, &b, ALL, X, false).await;
+        assert_eq!(w.lock(0, &a, ALL, X, true).await, Outcome::Queued);
+        if behind {
+            assert_eq!(w.lock(0, &c, ALL, X, true).await, Outcome::Queued);
+        }
+        assert_eq!(within(w.books.release_owner(&a)).await, Released::Done);
+        assert_eq!(w.books.counts().waiters, usize::from(behind));
+        // a waits for b no more: b waiting for what a holds closes no
+        // cycle.
+        assert_eq!(w.lock(1, &a, ALL, X, false).await, Outcome::Granted);
+        let waits = w.lock(1, &b, ALL, X, true).await;
+        assert_eq!(waits, Outcome::Queued, "another behind: {behind}");
+    }
+}
+
+/// Release of an owner frees its locks everywhere and its waiters; the
+/// arbiter holds none of them after.
+#[tokio::test]
+async fn release_of_an_owner_frees_every_lock_and_waiter_of_it() {
+    let w = world(Bounds::default());
+    let (a, b) = (owner("a", 1), owner("a", 2));
+    w.lock(0, &a, (0, 9), X, false).await;
+    w.lock(1, &a, (5, 5), S, false).await;
+    w.lock(2, &b, ALL, X, false).await;
+    w.lock(2, &a, ALL, X, true).await;
+    let c = owner("c", 1);
+    w.lock(2, &c, ALL, X, true).await;
+    assert_eq!(within(w.books.release_owner(&a)).await, Released::Done);
+    assert!(!w.holds(0, &a, (0, 9), X).await && !w.holds(1, &a, (5, 5), S).await);
+    assert!(w.holds(2, &b, ALL, X).await);
+    assert_eq!(w.lock(2, &c, ALL, X, true).await, Outcome::Queued);
+    assert_eq!(
+        w.books.counts().waiters,
+        1,
+        "c's waiter stays, and is found"
+    );
+    assert_eq!(w.books.counts().locks, 1);
+}
+
+/// Release of a client frees every lock of its owners at the arbiter,
+/// and the client is gone from the books; another client's stay.
+#[tokio::test]
+async fn release_of_a_client_frees_every_owner_of_it_and_no_other() {
+    let w = world(Bounds::default());
+    let (a1, a2, b) = (owner("a", 1), owner("a", 2), owner("b", 1));
+    w.lock(0, &a1, (0, 0), X, false).await;
+    w.lock(1, &a2, (0, 0), X, false).await;
+    w.lock(2, &b, (0, 0), X, false).await;
+    assert_eq!(
+        within(w.books.release_client(&client("a"), None)).await,
+        Released::Done
+    );
+    assert!(!w.holds(0, &a1, (0, 0), X).await && !w.holds(1, &a2, (0, 0), X).await);
+    assert!(w.holds(2, &b, (0, 0), X).await);
+    assert_eq!((w.books.counts().clients, w.books.counts().locks), (1, 1));
+}
+
+/// Release of a client older than an epoch frees what it took in older
+/// epochs only, its newer locks staying, at the arbiter too.
+#[tokio::test]
+async fn release_of_a_client_older_than_an_epoch_keeps_its_newer_locks() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    w.lock(0, &a, (0, 4), X, false).await;
+    let mut newer = w.request(0, &a, (10, 14), X, false);
+    newer.epoch = Epoch(2);
+    assert_eq!(within(w.books.lock(newer)).await, Outcome::Granted);
+    let a_client = client("a");
+    let release = w.books.release_client(&a_client, Some(Epoch(2)));
+    let released = within(release).await;
+    assert_eq!(released, Released::Done);
+    assert!(!w.holds(0, &a, (0, 4), X).await);
+    assert!(w.holds(0, &a, (10, 14), X).await);
+    assert_eq!(w.books.counts().locks, 1);
+}
+
+/// A lock of the client granted while its release runs is kept, on an
+/// object the release has not reached and on one it is at: the release
+/// ends with nothing of the client granted before it began.
+#[tokio::test]
+async fn a_lock_granted_while_its_clients_release_runs_is_kept() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    w.lock(0, &a, (0, 0), X, false).await;
+    w.lock(1, &a, (0, 0), X, false).await;
+    w.arbiter.gated.store(true, Ordering::SeqCst);
+    let books = w.books.clone();
+    let releasing = tokio::spawn(async move { books.release_client(&client("a"), None).await });
+    let entered = tokio::time::timeout(DEADLINE, w.arbiter.entered.notified()).await;
+    entered.expect("the release never asked the arbiter");
+    w.arbiter.gated.store(false, Ordering::SeqCst);
+    let during: Vec<_> = (0..2)
+        .map(|object| {
+            let (books, request) = (w.books.clone(), w.request(object, &a, (5, 5), X, false));
+            tokio::spawn(async move { books.lock(request).await })
+        })
+        .collect();
+    let one_granted = async {
+        while w.books.counts().locks < 3 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(DEADLINE, one_granted).await.unwrap();
+    w.arbiter.gate.add_permits(1);
+    let released = tokio::time::timeout(DEADLINE, releasing).await.unwrap();
+    assert_eq!(released.unwrap(), Released::Done);
+    for lock in during {
+        let granted = tokio::time::timeout(DEADLINE, lock).await.unwrap();
+        assert_eq!(granted.unwrap(), Outcome::Granted);
+    }
+    for object in 0..2 {
+        assert!(!w.holds(object, &a, (0, 0), X).await, "{object}");
+        assert!(w.holds(object, &a, (5, 5), X).await, "{object}");
+    }
+}
+
+/// In the grace period only a reclaim is granted, and TEST is answered
+/// grace; after it a reclaim is refused.
+#[tokio::test]
+async fn in_grace_only_a_reclaim_is_granted_and_after_it_none() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    w.grace.0.store(45, Ordering::SeqCst);
+    assert!(w.books.in_grace());
+    assert_eq!(w.lock(0, &a, (0, 0), X, false).await, Outcome::GracePeriod);
+    let range = Range::new(0, 0).unwrap();
+    assert_eq!(
+        within(w.books.test(&w.object(0), &a, range, X)).await,
+        Outcome::GracePeriod
+    );
+    let mut reclaim = w.request(0, &a, (0, 0), X, false);
+    reclaim.reclaim = true;
+    assert_eq!(
+        within(w.books.lock(reclaim.clone())).await,
+        Outcome::Granted
+    );
+    w.at(45);
+    assert!(!w.books.in_grace());
+    reclaim.object = w.object(1);
+    assert_eq!(within(w.books.lock(reclaim)).await, Outcome::GracePeriod);
+    assert_eq!(w.lock(1, &a, (0, 0), X, false).await, Outcome::Granted);
+}
+
+/// A lock the arbiter loses by itself is logged, counted and taken off
+/// the books, on the object asked and on another.
+#[tokio::test]
+async fn a_lock_the_arbiter_loses_is_counted_and_off_the_books() {
+    let w = world(Bounds::default());
+    let (a, b) = (owner("a", 1), owner("b", 1));
+    w.lock(0, &a, (0, 9), X, false).await;
+    w.lock(1, &a, (0, 9), X, false).await;
+    w.lock(1, &b, (20, 20), X, false).await;
+    let key = w.object(1).key;
+    w.arbiter
+        .lose(&key, a.token(), Range::new(0, 9).unwrap(), true)
+        .await;
+    assert_eq!(w.lock(0, &b, (20, 20), X, false).await, Outcome::Granted);
+    let counts = w.books.counts();
+    assert_eq!(
+        (counts.revoked, counts.locks),
+        (1, 3),
+        "b's lock of 1 stays"
+    );
+    // Object 0's lock of a is still in the books: named when in the way.
+    w.arbiter.anonymous.store(true, Ordering::SeqCst);
+    let r = Range::new(0, 9).unwrap();
+    let ours = Outcome::Denied(Conflict::Ours(a.clone(), r, X));
+    assert_eq!(w.lock(0, &b, (5, 5), X, false).await, ours);
+}
+
+/// A release that fails at the arbiter is still held, owed, and tried
+/// again before the object's next call; one refused for room is still
+/// held and not owed.
+#[tokio::test]
+async fn a_failed_release_is_owed_and_tried_again_and_one_refused_is_held() {
+    let w = world(Bounds::default());
+    let (a, b) = (owner("a", 1), owner("b", 1));
+    w.lock(0, &a, (0, 9), X, false).await;
+    w.arbiter.fail.lock().unwrap().push(Call::Release);
+    assert_eq!(w.unlock(0, &a, (0, 9)).await, Released::Owed);
+    assert!(w.holds(0, &a, (0, 9), X).await);
+    assert_eq!(w.books.counts().owed, 1);
+    assert_eq!(w.lock(0, &b, (0, 9), X, false).await, Outcome::Granted);
+    assert_eq!(w.books.counts().owed, 0);
+
+    let w = world(Bounds::default());
+    let small = Arc::new(crate::fsal::locks::memory::MemoryArbiter::bounded(1));
+    let object = LockObject {
+        key: LockKey::new("test", b"small"),
+        arbiter: small,
+    };
+    let mut request = w.request(0, &a, (0, 9), X, false);
+    request.object = object.clone();
+    within(w.books.lock(request)).await;
+    let middle = Range::new(4, 4).unwrap();
+    assert_eq!(
+        within(w.books.unlock(&object, &a, middle)).await,
+        Released::NoResources
+    );
+    assert_eq!((w.books.counts().owed, w.books.counts().locks), (0, 1));
+}
+
+/// An owed release stays owed until the arbiter answers it done: a retry
+/// refused for room leaves it owed, and the next one frees it.
+#[tokio::test]
+async fn an_owed_release_stays_owed_until_the_arbiter_takes_it() {
+    let w = world(Bounds::default());
+    let (a, b) = (owner("a", 1), owner("b", 1));
+    w.lock(0, &a, (0, 9), X, false).await;
+    w.arbiter.fail.lock().unwrap().push(Call::Release);
+    assert_eq!(w.unlock(0, &a, (0, 9)).await, Released::Owed);
+    w.arbiter.refuse.lock().unwrap().push(Call::Release);
+    w.lock(0, &b, (20, 20), X, false).await;
+    assert_eq!(w.books.counts().owed, 1, "refused for room: still owed");
+    w.lock(0, &b, (30, 30), X, false).await;
+    assert_eq!(w.books.counts().owed, 0);
+    assert!(!w.holds(0, &a, (0, 9), X).await);
+}
+
+/// Nothing is granted to an owner over its own release still owed there:
+/// the release's next try would take the new lock with it.
+#[tokio::test]
+async fn nothing_is_granted_over_ones_own_owed_release() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    w.lock(0, &a, (0, 9), X, false).await;
+    *w.arbiter.fail.lock().unwrap() = vec![Call::Release; 3];
+    assert_eq!(w.unlock(0, &a, (0, 9)).await, Released::Owed);
+    let b = owner("b", 1);
+    let other = w.lock(0, &b, (5, 5), X, false).await;
+    assert!(matches!(other, Outcome::Denied(_)), "another's: asked");
+    assert_eq!(w.lock(0, &a, (5, 5), X, false).await, Outcome::Failed);
+    assert_eq!(w.lock(0, &a, (5, 5), X, false).await, Outcome::Granted);
+    assert!(w.holds(0, &a, (5, 5), X).await);
+    assert!(!w.holds(0, &a, (0, 4), X).await);
+}
+
+/// A TEST dropped while the arbiter is asked leaves no slot behind.
+#[tokio::test]
+async fn a_test_dropped_mid_call_leaves_no_slot() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    w.arbiter.gated.store(true, Ordering::SeqCst);
+    let range = Range::new(0, 0).unwrap();
+    let object = w.object(0);
+    tokio::select! {
+        _ = w.books.test(&object, &a, range, X) => panic!("answered while held"),
+        () = w.arbiter.entered.notified() => {}
+        () = tokio::time::sleep(DEADLINE) => panic!("the arbiter was never asked"),
+    }
+    assert_eq!(w.books.counts().objects, 0);
+}
+
+/// An acquire that fails changes nothing, and a panic in the task is
+/// answered failed; the books are as they were.
+#[tokio::test]
+async fn a_failed_or_panicking_call_changes_nothing() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    w.arbiter.fail.lock().unwrap().push(Call::Acquire);
+    assert_eq!(w.lock(0, &a, (0, 0), X, false).await, Outcome::Failed);
+    *w.arbiter.panic_on.lock().unwrap() = Some(Call::Acquire);
+    assert_eq!(w.lock(0, &a, (0, 0), X, false).await, Outcome::Failed);
+    assert!(!w.holds(0, &a, (0, 0), X).await);
+    assert_eq!(w.books.counts().locks, 0);
+    assert_eq!(w.books.in_flight.load(Ordering::SeqCst), 0);
+}
+
+/// A holder from outside is foreign; one the arbiter does not name is
+/// named as ours where the books have that range held.
+#[tokio::test]
+async fn a_foreign_holder_is_named_ours_only_where_the_books_have_it() {
+    let w = world(Bounds::default());
+    let (a, b) = (owner("a", 1), owner("b", 1));
+    let r = Range::new(0, 9).unwrap();
+    w.arbiter
+        .outside
+        .lock()
+        .unwrap()
+        .push((w.object(0).key, r, X));
+    let denied = Outcome::Denied(Conflict::Foreign(r, X));
+    assert_eq!(w.lock(0, &a, (5, 5), S, false).await, denied);
+    w.arbiter.anonymous.store(true, Ordering::SeqCst);
+    w.lock(1, &a, (0, 9), X, false).await;
+    let ours = Outcome::Denied(Conflict::Ours(a.clone(), r, X));
+    assert_eq!(w.lock(1, &b, (3, 3), X, false).await, ours);
+    assert_eq!(within(w.books.test(&w.object(1), &b, r, S)).await, ours);
+    let far = Range::new(50, 50).unwrap();
+    w.arbiter
+        .outside
+        .lock()
+        .unwrap()
+        .push((w.object(1).key, far, X));
+    let foreign = Outcome::Denied(Conflict::Foreign(far, X));
+    assert_eq!(w.lock(1, &b, (50, 50), X, false).await, foreign);
+    w.unlock(1, &a, (0, 4)).await;
+    let left = Range::new(0, 4).unwrap();
+    w.arbiter
+        .outside
+        .lock()
+        .unwrap()
+        .push((w.object(1).key, left, X));
+    let foreign = Outcome::Denied(Conflict::Foreign(left, X));
+    assert_eq!(w.lock(1, &b, (2, 2), X, false).await, foreign);
+}
+
+/// An arbiter whose locks outlive a restart is refused, with words that
+/// say why, and its locks are never asked for.
+#[tokio::test]
+async fn an_arbiter_that_keeps_its_locks_across_a_restart_is_refused() {
+    let w = world(Bounds::default());
+    *w.arbiter.survival.lock().unwrap() = Survival::Kept;
+    let refused = Books::admit(w.arbiter.as_ref()).unwrap_err().to_string();
+    assert!(refused.contains("not served"), "{refused}");
+    assert_eq!(
+        w.lock(0, &owner("a", 1), (0, 0), X, false).await,
+        Outcome::Failed
+    );
+    assert_eq!(w.arbiter.calls.load(Ordering::SeqCst), 0);
+}
+
+/// One client and owner make one token whenever made; another front end,
+/// client or owner makes another.
+#[test]
+fn an_owners_token_is_its_names_alone() {
+    let token = |front, name: &str, bytes: &[u8]| {
+        Owner::new(ClientName::new(front, name.as_bytes()).unwrap(), bytes)
+            .unwrap()
+            .token()
+            .clone()
+    };
+    assert_eq!(token(Front::Nlm, "a", b"1"), token(Front::Nlm, "a", b"1"));
+    assert_ne!(token(Front::Nlm, "a", b"1"), token(Front::Nfs4, "a", b"1"));
+    assert_ne!(token(Front::Nlm, "a1", b""), token(Front::Nlm, "a", b"1"));
+    let owner = Owner::new(client("a"), b"7@host").unwrap();
+    assert_eq!(
+        (owner.client(), owner.bytes()),
+        (&client("a"), &b"7@host"[..])
+    );
+}
