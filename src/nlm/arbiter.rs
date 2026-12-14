@@ -7,12 +7,12 @@
 //! It is the NLM front end's seam, not the backend's: it is synchronous,
 //! cannot fail or defer, and speaks NLM's types, and the FSAL may not
 //! import `crate::nlm` (tests/test_architecture.rs), so a storage backend
-//! cannot implement it. The lock table to come sits under it, with
-//! owner, range and file types of its own that know no protocol (NFSv4
-//! is to use them too), and an arbiter of its own that a backend keeping
-//! locks itself (a distributed filesystem) can replace. The NLM arbiter
-//! then turns a call into a question to that table and its answer into
-//! an [`Answer`].
+//! cannot implement it. Under it there are now the lock books
+//! (`crate::locks`: clients, owners, waiters, grace, with types that know
+//! no protocol, for NFSv4 too) and the backend's arbiter they ask
+//! (`crate::fsal::locks::LockArbiter`, which a backend keeping locks
+//! itself can replace). Nothing here uses them yet: [`NoLocks`] is the
+//! NLM arbiter.
 //!
 //! What it can answer is an [`Answer`], which becomes an NLM status and
 //! nothing else: there is no answer that makes a handler refuse the call
