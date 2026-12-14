@@ -147,9 +147,17 @@ mod tests {
             .0
     }
 
+    /// What ACCESS granted, in a reply with the object's attributes.
+    fn granted(reply: &[u8]) -> u32 {
+        assert_eq!(status(reply), nfsstat3::NFS3_OK);
+        let at = reply.len() - 4;
+        u32::from_be_bytes(reply[at..].try_into().unwrap())
+    }
+
     /// With an ACL that denies the stranger everything where the mode bits
     /// (0o777, 0o776) let anyone in: each procedure that judges the
-    /// directory or the file is NFS3ERR_ACCES, and nothing is done.
+    /// directory or the file is NFS3ERR_ACCES, and nothing is done; ACCESS
+    /// grants nothing, as the kernel grants nothing.
     #[tokio::test]
     async fn a_caller_the_acl_denies_is_refused_and_nothing_is_done() {
         let stage = Stage::new();
@@ -220,6 +228,12 @@ mod tests {
             "nothing taken away or made"
         );
         assert_eq!(std::fs::read(&file).unwrap(), b"data", "nothing written");
+        for handle in [&d, &f] {
+            let reply = stage
+                .call(4, Wire::default().bytes(handle).put(0x3fu32), &stranger())
+                .await;
+            assert_eq!(granted(&reply), 0);
+        }
     }
 
     /// Every procedure that judges a permission serves a caller only the
@@ -281,13 +295,21 @@ mod tests {
         );
         assert!(!there("gone") && !there("e") && !there("sub"));
         assert!(stage.path("g2/sub").is_dir());
+        let reply = stage.call(4, on(&g).put(0x3fu32), &stranger()).await;
+        assert_eq!(granted(&reply), 0x1f, "the directory: all but EXECUTE");
+        let reply = stage.call(4, on(&f).put(0x3fu32), &stranger()).await;
+        assert_eq!(
+            granted(&reply),
+            0x1d,
+            "the file: all but LOOKUP and EXECUTE"
+        );
     }
 
     /// The ACL is read only where the kernel would read it, by a count the
     /// backend keeps of each object's reads: not for GETATTR, nor for the
     /// owner's calls, nor for the superuser's (unsquashed), nor for a
     /// symbolic link; once for each of a stranger's LOOKUP (the
-    /// directory) and READ (the file).
+    /// directory), READ and ACCESS (the file).
     #[tokio::test]
     async fn the_acl_is_read_only_where_the_kernel_would_read_it() {
         let stage = Stage::new();
@@ -331,7 +353,10 @@ mod tests {
             status(&stage.call(6, read(), &stranger()).await),
             nfsstat3::NFS3_OK
         );
+        stage
+            .call(4, Wire::default().bytes(&f).put(0x3fu32), &stranger())
+            .await;
         let after = (reads(&dir), reads(&file), reads(&link));
-        assert_eq!(after, (before.0 + 1, before.1 + 1, before.2));
+        assert_eq!(after, (before.0 + 1, before.1 + 2, before.2));
     }
 }
