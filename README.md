@@ -56,6 +56,10 @@ for their answer (read in Apple's sources, not measured).
 You do not need to set `rsize` or `wsize`: the client uses the transfer
 sizes the server advertises.
 
+POSIX ACLs set on the server's side of an export are honoured, as the
+server's kernel honours them, but clients cannot read or set them: the
+server does not serve NFSACL, so `getfacl` on a mount shows the mode alone.
+
 ## Looking at the server
 
 `rpcinfo -p <server>` lists the programs the server's portmapper knows:
