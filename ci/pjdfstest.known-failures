@@ -14,17 +14,6 @@
 # fewer or more fails the run, until this line changes with the reason.
 ran files=238 results=8798
 
-# A WRITE by a caller other than root keeps the file's set-uid and set-gid
-# bits: WRITE runs as the daemon, which has CAP_FSETID; nfsd writes as the
-# caller, without it, and the kernel clears them (fs/attr.c,
-# setattr_should_drop_suidgid) (issue #55).
-chmod/12.t 3
-chmod/12.t 4
-chmod/12.t 7
-chmod/12.t 8
-chmod/12.t 11
-chmod/12.t 12
-
 # The client's silly rename: a file removed while open stays as .nfsXXXX
 # until closed, so its link count is still 1. The client's, as with nfsd.
 unlink/14.t 4

@@ -59,10 +59,11 @@
 //   canary and the witness (`crate::fsal::durable`) are refused to a
 //   caller (EACCES in a root-owned export root, EPERM on a sticky one).
 //   So nothing outside this file can put an identity on a thread: the
-//   guard ([`Acting`]) is private, and what is exported is the five
+//   guard ([`Acting`]) is private, and what is exported is the six
 //   functions below, each of which makes exactly one system call under
 //   it. Their names are C strings made before, so that not even an
-//   allocation falls inside.
+//   allocation falls inside. A write's sync, which follows its `pwrite`,
+//   runs as the daemon.
 // - A thread left with a caller's identity. The guard takes the daemon's
 //   back when it is dropped: on success, on failure, on an unwind. It is
 //   made before the first id is changed, so a change that fails part of
@@ -111,11 +112,21 @@
 // judged as the caller's in the same way, and only it, of all RENAME
 // does, runs as the caller ([`rename`]).
 //
+// WRITE's `pwrite(2)` of a regular file with the set-uid or set-gid bit
+// is the sixth ([`pwrite`]): a write by a process without `CAP_FSETID`
+// takes those bits away, owner or not, and the kernel decides it by the
+// credentials of the thread that writes (fs/inode.c,
+// `file_remove_privs`; fs/attr.c, `setattr_should_drop_suidgid`), which
+// for the daemon, root, would be never. Made as the caller, it is the
+// kernel's rule that applies, as for nfsd's `vfs_iter_write` under
+// `nfsd_setuser`; nothing here copies it.
+//
 // NFSv4: OPEN with CREATE and CREATE make their objects through the same
-// four calls, as the same caller, and RENAME renames through the fifth;
-// the kernel's refusal carries over as NFS4ERR_ACCESS and NFS4ERR_PERM.
-// The other procedures can follow (nfsd makes every call as the caller):
-// each a function here that makes its one call.
+// four calls, as the same caller, RENAME renames through the fifth, and
+// WRITE writes through the sixth; the kernel's refusal carries over as
+// NFS4ERR_ACCESS and NFS4ERR_PERM. The other procedures can follow (nfsd
+// makes every call as the caller): each a function here that makes its
+// one call.
 
 use std::ffi::CStr;
 use std::io;
@@ -487,6 +498,37 @@ pub(super) fn rename(
     to: &CStr,
 ) -> AsCaller<()> {
     acting(who, || rustix::fs::renameat(from_dir, from, to_dir, to))
+}
+
+/// `data` written at `offset` of the regular file `file`, a descriptor
+/// the daemon opened, as `who`: one `pwrite(2)`. Made only for a file
+/// that has the set-uid or set-gid bit (`write_held`, in the backend):
+/// the kernel then takes away what its rule says a write by this caller
+/// takes, in the same call (fs/inode.c, `file_remove_privs`, from the
+/// filesystem's write; fs/attr.c, `setattr_should_drop_suidgid`): both
+/// bits from anyone without `CAP_FSETID`, which a caller that is not
+/// root never has here (`cap_emulate_setxuid`), the owner too; the
+/// set-gid bit of a file without group execute only from one outside the
+/// file's group; nothing from root, which keeps the capability as nfsd's
+/// uid 0 does (`nfsd_setuser`); nothing for a write of no bytes, which
+/// returns before the filesystem's write checks (measured, Linux 6.8 and
+/// 7.0, ext4). The descriptor was opened before: the write asks no
+/// permission of the caller's own (that was the gate's), only what the
+/// kernel asks of any write, of the thread that makes it: a security
+/// module's `file_permission` (EACCES or EPERM), a file made immutable
+/// after it was opened (EPERM on ext4, as to the daemon; written on tmpfs:
+/// measured, Linux 7.0), and the quota and reserved blocks of a
+/// writer without `CAP_SYS_RESOURCE` (EDQUOT, ENOSPC: failures, as nfsd's
+/// write meets them).
+///
+/// What it answers: [`acting`].
+pub(super) fn pwrite(
+    who: &Caller,
+    file: BorrowedFd<'_>,
+    data: &[u8],
+    offset: u64,
+) -> AsCaller<usize> {
+    acting(who, || rustix::io::pwrite(file, data, offset))
 }
 
 /// The capabilities that override what the filesystem would hold a client

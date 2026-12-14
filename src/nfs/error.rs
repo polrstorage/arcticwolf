@@ -97,6 +97,9 @@ fn os_status(error: &std::io::Error) -> nfsstat3 {
 /// type of its error and the OS error in it, never its words.
 ///
 /// - A handle that reaches no object: [`handle_status`].
+/// - The kernel's refusal of a WRITE made as the caller, which a backend
+///   carries as a [`Refused`](crate::fsal::Refused): its status
+///   ([`refused_status`]), EACCES NFS3ERR_ACCES, EPERM NFS3ERR_PERM.
 /// - Any other: the status of the OS error the call failed with
 ///   ([`os_error_status`]), as nfsd answers `nfserrno` of what
 ///   `vfs_iter_write` or `vfs_iter_read` gave it (`nfsd_vfs_write`,
@@ -119,6 +122,16 @@ fn os_status(error: &std::io::Error) -> nfsstat3 {
 pub(crate) fn io_error_status(e: &anyhow::Error) -> nfsstat3 {
     if let Some(status) = handle_status(e) {
         return status;
+    }
+    // The kernel's refusal of a WRITE made as the caller (a file with the
+    // set-uid or set-gid bit, `as_caller::pwrite` in the local backend):
+    // EACCES and EPERM carried as a `Refused`, answered as the OS error
+    // would be.
+    if let Some(refused) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::fsal::Refused>())
+    {
+        return refused_status(*refused);
     }
     match os_error_status(e) {
         Some(nfsstat3::NFS3ERR_NOENT) => nfsstat3::NFS3ERR_STALE,
@@ -495,6 +508,19 @@ pub(crate) fn too_long(e: &anyhow::Error) -> Option<nfsstat3> {
 mod tests {
     use super::*;
     use crate::protocol::v3::nfs::nfsstat3;
+
+    /// The kernel's refusal of a WRITE made as the caller, which the
+    /// backend carries as a `Refused` with no OS error in it, is answered
+    /// as nfsd answers the EACCES and EPERM of its own write (`nfserrno`):
+    /// NFS3ERR_ACCES and NFS3ERR_PERM, not NFS3ERR_IO.
+    #[test]
+    fn a_write_the_kernel_refuses_the_caller_is_answered_by_the_refusal() {
+        use crate::fsal::Refused;
+        let refused = |refused| anyhow::Error::new(refused).context("Failed to write file");
+        let answered =
+            [Refused::Denied, Refused::NotPermitted].map(|r| io_error_status(&refused(r)));
+        assert_eq!(answered, [nfsstat3::NFS3ERR_ACCES, nfsstat3::NFS3ERR_PERM]);
+    }
 
     /// READ, WRITE and COMMIT answer a backend's failure by what it is: a
     /// change made and not synced by its sync's error, whatever the words

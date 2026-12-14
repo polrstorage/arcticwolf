@@ -209,12 +209,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tracing::error;
 
+use super::as_caller;
 use super::fsid::Fsids;
 use super::proc_fd::{self, Access};
 use super::sections::Shared;
 use super::{ObjectId, Pinned, ftype_of};
 use crate::fsal::durable::{self, Canary, Covering, Synced, SyncsFailed, WriteSynced};
-use crate::fsal::{FileAttributes, Requires, Written};
+use crate::fsal::{Caller, FileAttributes, Requires, Written};
 
 /// How often the files kept open are swept ([`OpenFiles::sweep`]): the
 /// kernel's own interval between two rounds of writing out what is old
@@ -262,6 +263,9 @@ pub(in crate::fsal::local) struct Export {
     /// For tests: what to do inside each sync of a file.
     #[cfg(test)]
     in_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// For tests: how many writes were made as a caller ([`Writer`]).
+    #[cfg(test)]
+    as_a_caller: std::sync::atomic::AtomicUsize,
 }
 
 impl Export {
@@ -283,6 +287,8 @@ impl Export {
             before_sync: Mutex::new(None),
             #[cfg(test)]
             in_sync: Mutex::new(None),
+            #[cfg(test)]
+            as_a_caller: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -298,6 +304,14 @@ impl Export {
     #[cfg(test)]
     pub(in crate::fsal::local) fn tried_now(&self) -> usize {
         self.tried_now.load(Ordering::SeqCst)
+    }
+
+    /// For tests: how many writes of this export's files were made as a
+    /// caller ([`Writer::Caller`]): each one identity put on a thread and
+    /// taken back, six system calls (`as_caller`).
+    #[cfg(test)]
+    pub(in crate::fsal::local) fn writes_as_a_caller(&self) -> usize {
+        self.as_a_caller.load(Ordering::SeqCst)
     }
 
     /// For tests: from now on, do `hook` when a write of a file of this
@@ -336,6 +350,19 @@ impl Export {
     pub(in crate::fsal::local) fn in_each_sync(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.in_sync.lock().unwrap() = Some(Arc::new(hook));
     }
+}
+
+/// Who a write's `pwrite(2)` is made as ([`OpenFile::write_synced`],
+/// [`OpenFile::write_unsynced`]).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::fsal::local) enum Writer<'a> {
+    /// The daemon, as every write is but those below: no system call
+    /// beside the `pwrite`.
+    Daemon,
+    /// The caller, for the `pwrite` alone (`as_caller::pwrite`): the write
+    /// of a regular file with the set-uid or set-gid bit, which the
+    /// kernel takes away by its rule for that caller.
+    Caller(&'a Caller),
 }
 
 /// A regular file, open: what READ, WRITE and COMMIT do their I/O through.
@@ -542,14 +569,17 @@ impl OpenFile {
     }
 
     /// `data` at `offset`, as much of it as one `pwrite(2)` takes, into
-    /// the file's cache: unsynced from here on, until a sync.
+    /// the file's cache: unsynced from here on, until a sync. Made as
+    /// `by` says ([`Writer`]); the kernel's refusal of a caller it is made
+    /// as is the error's [`Refused`](crate::fsal::Refused).
     ///
     /// Under the file's shared section (`super::sections`), made here for
     /// this file's own identity, so that it cannot be another file's, and
     /// held around the `pwrite` alone: a SETATTR's section of the file
     /// excludes it, and other writers of the file do not wait for it. It
-    /// is given up before any sync this write is answered from.
-    fn put(&self, data: &[u8], offset: u64) -> io::Result<usize> {
+    /// is given up before any sync this write is answered from, and so is
+    /// the caller's identity, which is put on for the `pwrite` alone.
+    fn put(&self, data: &[u8], offset: u64, by: Writer<'_>) -> anyhow::Result<usize> {
         let file = self.file()?;
         let shared = Shared::of(self.id)?;
         #[cfg(test)]
@@ -564,7 +594,17 @@ impl OpenFile {
                 hook();
             }
         }
-        let written = file.write_at(data, offset);
+        let written = match by {
+            Writer::Daemon => file.write_at(data, offset).map_err(anyhow::Error::from),
+            Writer::Caller(who) => {
+                #[cfg(test)]
+                self.export.as_a_caller.fetch_add(1, Ordering::SeqCst);
+                let fd = std::os::fd::AsFd::as_fd(file);
+                as_caller::pwrite(who, fd, data, offset)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|made| made.map_err(anyhow::Error::new))
+            }
+        };
         drop(shared);
         let written = written?;
         self.written.fetch_add(1, Ordering::SeqCst);
@@ -609,9 +649,10 @@ impl OpenFile {
         &self,
         data: &[u8],
         offset: u64,
-    ) -> io::Result<(usize, io::Result<WriteSynced>)> {
+        by: Writer<'_>,
+    ) -> anyhow::Result<(usize, io::Result<WriteSynced>)> {
         let before = self.failed.before_write();
-        let written = self.put(data, offset)?;
+        let written = self.put(data, offset, by)?;
         let synced = self.covered(|covering| covering.write_synced(before));
         Ok((written, synced))
     }
@@ -623,9 +664,10 @@ impl OpenFile {
         &self,
         data: &[u8],
         offset: u64,
-    ) -> io::Result<Written> {
+        by: Writer<'_>,
+    ) -> anyhow::Result<Written> {
         let before = self.export.canary.before_write();
-        let written = self.put(data, offset)?;
+        let written = self.put(data, offset, by)?;
         Ok(Written::unsynced(
             written as u32,
             self.attributes()?,
@@ -1608,7 +1650,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Access, Export, Lease, OpenFile, OpenFiles};
+    use super::{Access, Export, Lease, OpenFile, OpenFiles, Writer};
     use crate::fsal::durable::record::{self, Identity};
     use crate::fsal::durable::{self, Canary, Event, How, WriteVerifier};
     use crate::fsal::local::handles::Pinned;
@@ -1668,7 +1710,7 @@ mod tests {
         assert_eq!(table.unsynced(id), Some(false));
 
         let mark = record::mark();
-        let written = file.write_unsynced(b"unsynced", 0).unwrap();
+        let written = file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap();
         assert_eq!(
             (written.count(), written.committed()),
             (8, Stability::Unstable)
@@ -1692,7 +1734,7 @@ mod tests {
                 assert!(canary.fsync(&root).is_err());
             }
         });
-        let written = file.write_unsynced(b"lost?", 0).unwrap();
+        let written = file.write_unsynced(b"lost?", 0, Writer::Daemon).unwrap();
         assert_eq!(
             written.verifier().bytes(),
             1u64.to_be_bytes(),
@@ -1702,7 +1744,7 @@ mod tests {
         assert_eq!(table.unsynced(id), Some(false));
 
         let mark = record::mark();
-        let (count, synced) = file.write_synced(b"stable", 0).unwrap();
+        let (count, synced) = file.write_synced(b"stable", 0, Writer::Daemon).unwrap();
         let after = file.attributes().unwrap();
         assert_eq!((after.size, written.after().size), (8, 8));
         let written = Written::synced(count as u32, after, synced.unwrap());
@@ -1735,7 +1777,9 @@ mod tests {
                 let unkept = open(&table, dir.path(), name, Access::Write, &of);
                 assert!(!unkept.kept());
                 let mark = record::mark();
-                unkept.write_unsynced(b"unsynced", 0).unwrap();
+                unkept
+                    .write_unsynced(b"unsynced", 0, Writer::Daemon)
+                    .unwrap();
                 let failing = fails.then(|| record::fail_syncs_of(identity(dir.path(), name)));
                 drop(unkept);
                 let expected: &[(&str, Event)] = if fails {
@@ -1766,7 +1810,7 @@ mod tests {
                 .unwrap();
             // Written as the blocking pool writes, where a section may be
             // taken (`super::super::sections`); let go on this thread.
-            durable::waiting(|| file.write_unsynced(b"unsynced", 0)).unwrap();
+            durable::waiting(|| file.write_unsynced(b"unsynced", 0, Writer::Daemon)).unwrap();
             assert!(file.kept());
             // Still the table's: nothing to sync yet.
             drop(file);
@@ -1802,7 +1846,7 @@ mod tests {
         let mark = record::mark();
         durable::waiting(|| {
             let file = open(&table, dir.path(), "0", Access::Write, &of);
-            file.write_unsynced(b"unsynced", 0).unwrap();
+            file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap();
             drop(file);
             drop(table);
         });
@@ -1825,7 +1869,7 @@ mod tests {
             .unwrap();
         assert!(!unkept.kept());
         // Written as the blocking pool writes; let go on this thread.
-        durable::waiting(|| unkept.write_unsynced(b"unsynced", 0)).unwrap();
+        durable::waiting(|| unkept.write_unsynced(b"unsynced", 0, Writer::Daemon)).unwrap();
         drop(unkept);
         let id = [identity(dir.path(), "0")];
         let waited = std::time::Instant::now();
@@ -1905,7 +1949,7 @@ mod tests {
         assert!(still_unused(&table.table(), &file, seen));
 
         durable::waiting(|| {
-            file.write_unsynced(b"unsynced", 0).unwrap();
+            file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap();
             assert!(!still_unused(&table.table(), &file, seen));
             assert!(file.sync().is_ok());
             assert!(still_unused(&table.table(), &file, seen));
@@ -1936,7 +1980,7 @@ mod tests {
             let unsynced = |name: &str| {
                 let file = open(&table, dir.path(), name, Access::Write, &of);
                 assert!(file.kept(), "{name}");
-                let written = file.write_unsynced(b"unsynced", 0).unwrap();
+                let written = file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap();
                 assert_eq!(written.committed(), Stability::Unstable, "{name}");
             };
             let events = |from: usize| {
@@ -2021,7 +2065,7 @@ mod tests {
         durable::waiting(|| {
             for name in ["0", "1"] {
                 let file = open(&table, dir.path(), name, Access::Write, &of);
-                file.write_unsynced(b"u", 0).unwrap();
+                file.write_unsynced(b"u", 0, Writer::Daemon).unwrap();
             }
         });
         let (mark, verifier) = (record::mark(), canary.verifier_now());
@@ -2055,7 +2099,7 @@ mod tests {
         let table = OpenFiles::holding(2);
         let file = durable::waiting(|| {
             let file = open(&table, dir.path(), "0", Access::Write, &of);
-            file.write_unsynced(b"u", 0).unwrap();
+            file.write_unsynced(b"u", 0, Writer::Daemon).unwrap();
             file
         });
         let mark = record::mark();
@@ -2083,7 +2127,7 @@ mod tests {
             let mut expected = Vec::new();
             for (at, name) in names.into_iter().enumerate() {
                 let file = open(&table, dir.path(), name, Access::Write, &of);
-                file.write_unsynced(b"u", 0).unwrap();
+                file.write_unsynced(b"u", 0, Writer::Daemon).unwrap();
                 drop(file);
                 let now: Vec<&str> = names.into_iter().filter(|name| kept(name)).collect();
                 let first = at.saturating_sub(2);
@@ -2109,11 +2153,11 @@ mod tests {
         let id = held(dir.path(), "0").id();
         durable::waiting(|| {
             let file = open(&table, dir.path(), "0", Access::Write, &of);
-            file.write_unsynced(b"before", 0).unwrap();
+            file.write_unsynced(b"before", 0, Writer::Daemon).unwrap();
             let (again, once) = (Arc::clone(&file.file), AtomicBool::new(true));
             of.in_each_sync(move || {
                 if once.swap(false, Ordering::SeqCst) {
-                    again.write_unsynced(b"during", 0).unwrap();
+                    again.write_unsynced(b"during", 0, Writer::Daemon).unwrap();
                 }
             });
             assert!(file.sync().is_ok());
@@ -2139,7 +2183,7 @@ mod tests {
         let table = Arc::new(OpenFiles::holding(1));
         let written = durable::waiting(|| {
             let file = open(&table, dir.path(), "0", Access::Write, &of);
-            file.write_unsynced(b"unsynced", 0).unwrap()
+            file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap()
         });
         let (told, was_told) = mpsc::channel::<()>();
         let (go_on, gone_on) = mpsc::channel::<()>();
@@ -2193,7 +2237,7 @@ mod tests {
         let kept = |name: &str| table.table().get(held(dir.path(), name).id()).is_some();
         durable::waiting(|| {
             let file = open(&table, dir.path(), "0", Access::Write, &of);
-            file.write_unsynced(b"unsynced", 0).unwrap();
+            file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap();
             drop(file);
             let (files, export, path) =
                 (Arc::clone(&table), Arc::clone(&of), dir.path().to_owned());
@@ -2201,7 +2245,7 @@ mod tests {
             of.in_each_sync(move || {
                 if once.swap(false, Ordering::SeqCst) {
                     let file = open(&files, &path, "0", Access::Write, &export);
-                    file.write_unsynced(b"again", 0).unwrap();
+                    file.write_unsynced(b"again", 0, Writer::Daemon).unwrap();
                 }
             });
             let mark = record::mark();
@@ -2233,7 +2277,7 @@ mod tests {
         durable::waiting(|| {
             for name in &names {
                 let file = open(&table, dir.path(), name, Access::Write, &of);
-                file.write_unsynced(b"unsynced", 0).unwrap();
+                file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap();
             }
         });
         assert!(!durable::may_wait());
@@ -2269,7 +2313,7 @@ mod tests {
         let (late, _canary) = export_and_canary(dir.path());
         durable::waiting(|| {
             let file = open(&table, dir.path(), "0", Access::Write, &late);
-            file.write_unsynced(b"unsynced", 0).unwrap();
+            file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap();
             drop(open(&table, dir.path(), "1", Access::Read, &late));
         });
         table.close_files_of(&late);
@@ -2296,12 +2340,16 @@ mod tests {
         durable::waiting(|| {
             let mark = record::mark();
             let in_hand = open(&table, dir.path(), "0", Access::Write, &removed);
-            in_hand.write_unsynced(b"unsynced", 0).unwrap();
+            in_hand
+                .write_unsynced(b"unsynced", 0, Writer::Daemon)
+                .unwrap();
             drop(open(&table, dir.path(), "1", Access::Read, &removed));
             drop(open(&table, dir.path(), "2", Access::Read, &served));
             table.retire(&removed);
             assert!(kept("0") && !kept("1") && kept("2"));
-            in_hand.write_unsynced(b"once more", 0).unwrap();
+            in_hand
+                .write_unsynced(b"once more", 0, Writer::Daemon)
+                .unwrap();
             table.sweep();
             assert!(kept("0"), "in a request's hands");
             drop(in_hand);
@@ -2332,7 +2380,7 @@ mod tests {
             let mark = record::mark();
             for name in ["0", "1"] {
                 let file = open(&table, dir.path(), name, Access::Write, &of);
-                file.write_unsynced(b"unsynced", 0).unwrap();
+                file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap();
             }
             let told = held(dir.path(), "0").id();
             std::fs::remove_file(dir.path().join("0")).unwrap();
@@ -2368,16 +2416,20 @@ mod tests {
             // read; and unsynced in a request's hands.
             let before = {
                 let file = open(&table, dir.path(), "0", Access::Write, &of);
-                file.write_unsynced(b"unsynced", 0).unwrap();
-                file.write_unsynced(b"unsynced", 0).unwrap().verifier()
+                file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap();
+                file.write_unsynced(b"unsynced", 0, Writer::Daemon)
+                    .unwrap()
+                    .verifier()
             };
             open(&table, dir.path(), "1", Access::Write, &of)
-                .write_unsynced(b"unsynced", 0)
+                .write_unsynced(b"unsynced", 0, Writer::Daemon)
                 .unwrap();
             drop(open(&table, dir.path(), "2", Access::Write, &of));
             drop(open(&table, dir.path(), "3", Access::Read, &of));
             let in_hand = open(&table, dir.path(), "4", Access::Write, &of);
-            in_hand.write_unsynced(b"unsynced", 0).unwrap();
+            in_hand
+                .write_unsynced(b"unsynced", 0, Writer::Daemon)
+                .unwrap();
 
             for _ in 1..UNUSED_SWEEPS {
                 table.sweep();
@@ -2395,7 +2447,10 @@ mod tests {
             assert!(!kept("0") && !kept("1"), "written, unused: closed");
             assert!(kept("2") && kept("3") && kept("4"));
             assert_eq!(unsynced("4"), Some(true), "in a request's hands");
-            let after = in_hand.write_unsynced(b"unsynced", 0).unwrap().verifier();
+            let after = in_hand
+                .write_unsynced(b"unsynced", 0, Writer::Daemon)
+                .unwrap()
+                .verifier();
             assert_ne!(after, before, "a sync failed: the verifier changed");
             assert_eq!(after.bytes(), 2u64.to_be_bytes(), "once: only that sync");
 
@@ -2427,7 +2482,7 @@ mod tests {
             let id = identity(dir.path(), "0");
             let mark = record::mark();
             open(&table, dir.path(), "0", Access::Write, &of)
-                .write_unsynced(b"unsynced", 0)
+                .write_unsynced(b"unsynced", 0, Writer::Daemon)
                 .unwrap();
             drop(open(&table, dir.path(), "1", Access::Read, &of));
             std::fs::remove_file(dir.path().join("0")).unwrap();
@@ -2454,7 +2509,7 @@ mod tests {
             for (name, export) in [("0", &of), ("1", &of), ("2", &leaving), ("3", &of)] {
                 let file = open(&table, dir.path(), name, Access::Write, export);
                 if name != "3" {
-                    file.write_unsynced(b"unsynced", 0).unwrap();
+                    file.write_unsynced(b"unsynced", 0, Writer::Daemon).unwrap();
                 }
             }
             table.retire(&leaving);
@@ -2679,7 +2734,7 @@ mod tests {
             }
         });
         let mark = record::mark();
-        let (count, synced) = file.write_synced(b"lost?", 0).unwrap();
+        let (count, synced) = file.write_synced(b"lost?", 0, Writer::Daemon).unwrap();
         let events: Vec<Event> = record::since(mark, &[id])
             .into_iter()
             .map(|(_, event)| event)
@@ -2688,7 +2743,7 @@ mod tests {
         assert_eq!(count, 5);
         assert_eq!(synced.unwrap_err().kind(), std::io::ErrorKind::Other);
 
-        let (count, synced) = file.write_synced(b"kept", 0).unwrap();
+        let (count, synced) = file.write_synced(b"kept", 0, Writer::Daemon).unwrap();
         assert_eq!(count, 4);
         assert!(synced.is_ok());
         of.after_each_write(|| {});
@@ -2791,7 +2846,7 @@ mod tests {
     ) -> Asked<io::Result<[u8; 8]>> {
         let file = Arc::clone(file);
         ask(move || {
-            let (count, synced) = file.write_synced(data, offset).unwrap();
+            let (count, synced) = file.write_synced(data, offset, Writer::Daemon).unwrap();
             let after = file.attributes().unwrap();
             let written = synced.map(|synced| Written::synced(count as u32, after, synced));
             written.map(|written| {
@@ -3178,7 +3233,7 @@ mod tests {
                 (Arc::clone(&table), Arc::clone(&of), dir.path().to_owned());
             ask(move || {
                 let file = open(&files, &path, "0", Access::Write, &export);
-                let (_, synced) = file.write_synced(b"stable", 0).unwrap();
+                let (_, synced) = file.write_synced(b"stable", 0, Writer::Daemon).unwrap();
                 synced.is_ok()
             })
         };
@@ -3222,7 +3277,7 @@ mod tests {
         use std::sync::{Arc, Mutex, mpsc};
         use std::time::{Duration, Instant};
 
-        use super::{OneFile, one_file};
+        use super::{OneFile, Writer, one_file};
         use crate::fsal::durable::{self, record};
         use crate::fsal::{Durable, Written};
 
@@ -3397,8 +3452,9 @@ mod tests {
                             match roll(&dice) % 10 {
                                 0..=5 => {
                                     let called = tick();
-                                    let (count, synced) =
-                                        file.write_synced(b"modelled", offset).unwrap();
+                                    let (count, synced) = file
+                                        .write_synced(b"modelled", offset, Writer::Daemon)
+                                        .unwrap();
                                     let written = WRITTEN_AT.get();
                                     let after = file.attributes().unwrap();
                                     let answer = synced
@@ -3417,7 +3473,8 @@ mod tests {
                                     });
                                 }
                                 6..=7 => {
-                                    let unsynced = file.write_unsynced(b"modelled", offset);
+                                    let unsynced =
+                                        file.write_unsynced(b"modelled", offset, Writer::Daemon);
                                     let unsynced = unsynced.unwrap();
                                     let written = WRITTEN_AT.get();
                                     requests.push(Request::Unstable {
@@ -3617,7 +3674,7 @@ mod tests {
         let before = descriptors();
         let newcomer = open(&table, dir.path(), "2", Access::Write, &of);
         assert_eq!(text(&newcomer), "2");
-        assert_eq!(newcomer.write_unsynced(b"written", 0).unwrap().count(), 7);
+        assert_eq!(newcomer.write_unsynced(b"written", 0, Writer::Daemon).unwrap().count(), 7);
         assert!(!newcomer.kept());
         assert_eq!(table.kept_now(), 2);
         assert_eq!(descriptors(), before + 1);
@@ -3638,11 +3695,11 @@ mod tests {
         let dir = files(1);
         let (table, of) = (OpenFiles::holding(4), export(dir.path()));
         let reader = open(&table, dir.path(), "0", Access::Read, &of);
-        assert!(reader.write_unsynced(b"refused", 0).is_err(), "open for reading");
+        assert!(reader.write_unsynced(b"refused", 0, Writer::Daemon).is_err(), "open for reading");
         let before = descriptors();
         let writer = open(&table, dir.path(), "0", Access::Write, &of);
         assert!(!Arc::ptr_eq(&reader.file, &writer.file));
-        assert_eq!(writer.write_synced(b"W", 0).unwrap().0, 1);
+        assert_eq!(writer.write_synced(b"W", 0, Writer::Daemon).unwrap().0, 1);
         assert!(writer.sync().is_ok());
         assert_eq!((table.kept_now(), descriptors()), (1, before + 1));
         let later = open(&table, dir.path(), "0", Access::Read, &of);

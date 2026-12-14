@@ -77,7 +77,7 @@ mod pool;
 use handles::calls::{self, Access, Exclusive, Sync};
 use handles::fsid::Fsids;
 use handles::kernel::KernelHandles;
-use handles::open_files::{Export, OpenFile, OpenFiles};
+use handles::open_files::{Export, OpenFile, OpenFiles, Writer};
 use handles::sections::{Ends, Pair, Section};
 pub use handles::wire::{HandleKey, MIN_KEY_LEN};
 use handles::{Change, HandleScheme, ObjectId, Pinned, Unopened, ftype_of};
@@ -664,7 +664,7 @@ impl Filesystem for LocalFilesystem {
         let handle = handle.clone();
         self.on_pool(move |pool| {
             let object = pool.open(&handle, Requires::RegularFile)?;
-            write_held(&object, &files, &export, at)
+            write_held(&object, &files, &export, at, Writer::Daemon)
         })
         .await?
     }
@@ -1088,7 +1088,9 @@ impl Filesystem for LocalFilesystem {
         let (files, export) = self.files();
         let trip = self.on_pool(move |pool| {
             let (object, ()) = judged(pool, &handle, &gate, |_| Ok(()))?;
-            Ok(write_held(&object, &files, &export, at))
+            let caller = Caller::of(&gate.who);
+            let by = writer(object.meta(), &caller);
+            Ok(write_held(&object, &files, &export, at, by))
         });
         trip.await
             .unwrap_or_else(|error| Err(Stopped::Failed(error)))
@@ -2837,7 +2839,34 @@ fn read_held_now(
     Now::Answered(Ok((into, after)))
 }
 
-/// WRITE's work on the regular file `object` holds.
+/// Who WRITE's `pwrite` of the object whose `fstat` the gate judged is
+/// made as: the caller, `caller`, for a regular file with the set-uid or
+/// set-gid bit, so that the kernel takes away what its rule says a write
+/// by that caller takes (`as_caller::pwrite`); the daemon for every other
+/// file, with no system call more. The rule itself is the kernel's: which
+/// caller loses which bit is not asked here (a root caller keeps both, as
+/// nfsd's uid 0 keeps `CAP_FSETID`; a set-gid file without group execute
+/// keeps its bit for a member of its group), only whether there is a bit
+/// the rule could take. Linux nfsd writes every file as the caller
+/// (`nfsd_vfs_write`, fs/nfsd/vfs.c, under `nfsd_setuser`).
+///
+/// The mode is the one the gate read, before the write's section: a
+/// SETATTR that gives the file a bit after that, and before the `pwrite`,
+/// leaves the file as "the write, then the change of mode" would (its
+/// data, and the bit). The gate's decision of the caller's permission is
+/// taken on the same reading.
+fn writer<'a>(judged: &fs::Metadata, caller: &'a Caller) -> Writer<'a> {
+    // S_ISUID | S_ISGID.
+    let set_id = judged.mode() & 0o6000 != 0;
+    if judged.file_type().is_file() && set_id {
+        Writer::Caller(caller)
+    } else {
+        Writer::Daemon
+    }
+}
+
+/// WRITE's work on the regular file `object` holds, its `pwrite` made as
+/// `by` says ([`writer`]).
 ///
 /// No O_CREAT: the handle names a file that exists, and a file that
 /// vanished must fail rather than reappear owned by the daemon. O_CREAT
@@ -2849,6 +2878,7 @@ fn write_held(
     files: &OpenFiles,
     export: &Arc<Export>,
     at: WriteAt,
+    by: Writer<'_>,
 ) -> Result<Written> {
     let (offset, data, how) = (at.offset(), at.shared(), at.how());
     let id = object.id();
@@ -2861,7 +2891,7 @@ fn write_held(
     // is ever closed (`handles::open_files`). One that is not kept is
     // closed with this request, so the write is synced now and says so.
     let written = if how == Stability::Unstable && file.kept() {
-        file.write_unsynced(&data, offset)
+        file.write_unsynced(&data, offset, by)
             .context("Failed to write file")?
     } else {
         // Asked to be on stable storage, with the file's metadata or with
@@ -2876,7 +2906,7 @@ fn write_held(
         // never asks for DATA_SYNC: it sends UNSTABLE or FILE_SYNC
         // (`nfs_pgio_rpcsetup`, fs/nfs/pagelist.c, v6.12).
         let (bytes_written, synced) = file
-            .write_synced(&data, offset)
+            .write_synced(&data, offset, by)
             .context("Failed to write file")?;
         let after = file.attributes();
         answered(
@@ -3366,7 +3396,11 @@ impl Removal<'_> {
 /// 1. The size, through the file opened for writing (`ftruncate(2)`),
 ///    which marks the mtime and ctime changed, whatever the size was: what
 ///    nfsd asks of its size change too (`ATTR_SIZE | ATTR_CTIME |
-///    ATTR_MTIME`, `__nfsd_setattr` in fs/nfsd/vfs.c).
+///    ATTR_MTIME`, `__nfsd_setattr` in fs/nfsd/vfs.c). Made as the
+///    daemon, it keeps the set-uid and set-gid bits whoever asks, as
+///    nfsd's does: nfsd asks no `ATTR_KILL_*` with it, where a process's
+///    own `ftruncate` without `CAP_FSETID` would take them (`do_truncate`,
+///    fs/open.c). A WRITE's is the kernel's rule (`writer`).
 /// 2. The mode, then the owner. A change of owner of anything but a
 ///    directory clears the set-uid bit, and the set-gid bit of a
 ///    group-executable object, of the mode just set (fs/open.c
@@ -3888,6 +3922,103 @@ mod tests {
         let (_, after) = checked.done.unwrap();
         assert_eq!(checked.attrs.size, 7, "the gate's");
         assert_eq!(after.map(|after| after.size), Some(13), "after the sync");
+    }
+
+    /// A WRITE's gate for the client `uid`, in its own group.
+    fn writing(uid: u32) -> Gate {
+        use crate::fsal::access::{Identity, WRITE, Want};
+        Gate {
+            kind: Requires::RegularFile,
+            read_only: false,
+            who: Identity::new(uid, uid, []),
+            want: Want::Bits(WRITE),
+        }
+    }
+
+    /// A file `name` of mode `mode`, anyone's to write, in the export of
+    /// `fs` at `dir`: its handle.
+    async fn file_of_mode(fs: &LocalFilesystem, dir: &Path, name: &str, mode: u32) -> FileHandle {
+        std::fs::write(dir.join(name), b"content").unwrap();
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        let root = fs.root_file_handle();
+        fs.lookup(&root, &checked_lookup(name)).await.unwrap()
+    }
+
+    /// Only the WRITE of a file with the set-uid or set-gid bit is made as
+    /// its caller: a client's WRITEs of a file with neither, sent UNSTABLE
+    /// and FILE_SYNC, put no identity on a thread (not one system call
+    /// more than before, `as_caller`'s six), and keep the file's mode; the
+    /// same client's WRITE of a set-uid file, and of a set-gid one, each
+    /// put one on, once, and the bits go.
+    #[tokio::test]
+    async fn only_the_write_of_a_set_id_file_is_made_as_its_caller() {
+        if !running_as_root() {
+            eprintln!("skipping: needs root to act as another uid");
+            return;
+        }
+        let (fs, temp_dir) = create_test_fs();
+        let dir = temp_dir.path();
+        let mut made = Vec::new();
+        for (name, mode) in [("plain", 0o777), ("set-uid", 0o4777), ("set-gid", 0o2777)] {
+            let file = file_of_mode(&fs, dir, name, mode).await;
+            for how in [Stability::Unstable, Stability::FileSync] {
+                let before = fs.export.writes_as_a_caller();
+                let at = WriteAt::new(0, b"x").unwrap().asking(how);
+                fs.write_checked(&file, writing(4321), at)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let acted = fs.export.writes_as_a_caller() - before;
+                let mode = std::fs::metadata(dir.join(name)).unwrap().mode() & 0o7777;
+                made.push((name, how, acted, mode));
+            }
+        }
+        use Stability::{FileSync, Unstable};
+        let wanted = [
+            ("plain", Unstable, 0, 0o777),
+            ("plain", FileSync, 0, 0o777),
+            ("set-uid", Unstable, 1, 0o777),
+            // The bit went with the first write: as the daemon again.
+            ("set-uid", FileSync, 0, 0o777),
+            ("set-gid", Unstable, 1, 0o777),
+            ("set-gid", FileSync, 0, 0o777),
+        ];
+        assert_eq!(made, wanted);
+    }
+
+    /// A WRITE made as its caller, asked to be stable, is synced as the
+    /// daemon: when its sync starts the thread that makes it has the
+    /// daemon's identity, its capabilities included (the caller's is put
+    /// on for the `pwrite` alone), and the write took the set-uid bit away.
+    #[tokio::test]
+    async fn a_write_made_as_its_caller_is_synced_as_the_daemon() {
+        use super::handles::as_caller::tests::identity_of_this_thread;
+        if !running_as_root() {
+            eprintln!("skipping: needs root to act as another uid");
+            return;
+        }
+        let (fs, temp_dir) = create_test_fs();
+        let file = file_of_mode(&fs, temp_dir.path(), "set-uid", 0o4777).await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let at_sync = Arc::clone(&seen);
+        fs.export.before_each_sync(move || {
+            at_sync.lock().unwrap().push(identity_of_this_thread());
+        });
+        // Every thread's but while it makes one call as a caller.
+        let daemon = identity_of_this_thread();
+        let at = WriteAt::new(0, b"x").unwrap().asking(Stability::FileSync);
+        let written = fs
+            .write_checked(&file, writing(4321), at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.committed(), Stability::FileSync);
+        assert_eq!(fs.export.writes_as_a_caller(), 1);
+        assert_eq!(*seen.lock().unwrap(), vec![daemon]);
+        let mode = std::fs::metadata(temp_dir.path().join("set-uid"))
+            .unwrap()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o777);
     }
 
     /// What a READ and a WRITE answer about their file comes with the
