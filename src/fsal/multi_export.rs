@@ -27,6 +27,7 @@ use crate::metrics::{ExportMetrics, ExportMetricsSnapshot};
 
 use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem, Shared};
+use super::locks::{LockObject, Locking};
 use super::name::{EntryName, LookupName};
 use super::{
     Around, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
@@ -821,6 +822,17 @@ impl MultiExportFilesystem {
                 }
             })
             .collect()
+    }
+}
+
+/// The export the handle is of answers, by its uid as every call is
+/// routed. Not counted as a request of the export: the front end that
+/// asks (none yet) counts its own calls.
+impl Locking for MultiExportFilesystem {
+    fn lock_object(&self, handle: &FileHandle) -> Result<LockObject> {
+        let snapshot = self.state.load();
+        let (_, entry) = snapshot.entry_for_handle(handle)?;
+        entry.fs.lock_object(handle)
     }
 }
 
@@ -1634,6 +1646,61 @@ mod tests {
             assert!(unmounted.success());
         }
     }
+    }
+
+    /// One file reached through two exports of one filesystem, by a hard
+    /// link, is one object to lock, with one arbiter: a lock taken through
+    /// one export is in the way through the other. Another file is
+    /// another object. The key is had from the handle alone: a file
+    /// removed still has one, and a handle never issued is refused as
+    /// not ours.
+    #[tokio::test]
+    async fn one_file_through_two_exports_is_one_object_to_lock() {
+        use crate::fsal::Unusable;
+        use crate::fsal::locks::{Acquired, Mode, OwnerToken, Range};
+        let dir = TempDir::new().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(a.join("f"), b"f").unwrap();
+        std::fs::write(a.join("h"), b"h").unwrap();
+        std::fs::hard_link(a.join("f"), b.join("g")).unwrap();
+        let router = MultiExportFilesystem::build_from_config(
+            &[export("/a", 1, a.clone(), false), export("/b", 2, b, false)],
+            HandleKey::for_test(),
+        )
+        .unwrap();
+        let root = |name: &str| router.root_handle_for(name).unwrap();
+        let (in_a, in_b) = (root("/a"), root("/b"));
+        let f = router.lookup(&in_a, &checked_lookup("f")).await.unwrap();
+        let g = router.lookup(&in_b, &checked_lookup("g")).await.unwrap();
+        let h = router.lookup(&in_a, &checked_lookup("h")).await.unwrap();
+        assert_ne!(f, g, "two exports, two handles");
+        let (of, og, oh) = (
+            router.lock_object(&f).unwrap(),
+            router.lock_object(&g).unwrap(),
+            router.lock_object(&h).unwrap(),
+        );
+        assert_eq!(of.key, og.key);
+        assert_ne!(of.key, oh.key);
+        assert!(of.key.as_bytes().starts_with(b"\x05local"));
+        assert!(Arc::ptr_eq(&of.arbiter, &og.arbiter));
+        assert!(Arc::ptr_eq(&of.arbiter, &oh.arbiter));
+        let (one, two) = (OwnerToken::new(b"1"), OwnerToken::new(b"2"));
+        let (all, x) = (Range::WHOLE, Mode::Exclusive);
+        let through_f = of.arbiter.acquire(&of.key, &one, all, x, false).await;
+        assert_eq!(through_f.unwrap(), Acquired::Granted);
+        let through_g = og.arbiter.acquire(&og.key, &two, all, x, false).await;
+        assert!(matches!(through_g.unwrap(), Acquired::Conflict(_)));
+        let other = oh.arbiter.acquire(&oh.key, &two, all, x, false).await;
+        assert_eq!(other.unwrap(), Acquired::Granted);
+
+        std::fs::remove_file(a.join("h")).unwrap();
+        assert_eq!(router.lock_object(&h).unwrap().key, oh.key);
+        let mut forged = f.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        let refused = router.lock_object(&forged).unwrap_err();
+        assert_eq!(HandleError::of(&refused), Some(Unusable::NotOurs));
     }
 
     /// Build a router with two exports rooted at fresh temp dirs.

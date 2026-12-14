@@ -50,6 +50,8 @@ use tracing::{debug, error, warn};
 use rustix::fs::AtFlags;
 
 use super::handle::FileHandle;
+use super::locks::memory::MemoryArbiter;
+use super::locks::{LockKey, LockObject, Locking};
 use super::name::{EntryName, LookupName};
 use super::{
     Applied, Around, Before, Boundary, Caller, Changed, Checked, CreateHow, Durable,
@@ -157,14 +159,18 @@ pub fn open_files_for(limit: Option<u64>) -> usize {
 
 /// What the exports of one server share: the write verifiers of the
 /// filesystems they are on, one a filesystem, so that two exports of one
-/// filesystem answer one verifier (`crate::fsal::durable`), and the files
+/// filesystem answer one verifier (`crate::fsal::durable`); the files
 /// they keep open, a bounded number for all of them together
-/// (`handles::open_files`). The router makes one and builds every export
-/// with it ([`LocalFilesystem::sharing`]), those added at run time too.
+/// (`handles::open_files`); and the arbiter of their locks, one for all,
+/// so that a file reached through two exports is one object to lock
+/// (`crate::fsal::locks::memory`). The router makes one and builds every
+/// export with it ([`LocalFilesystem::sharing`]), those added at run time
+/// too.
 #[derive(Clone)]
 pub struct Shared {
     verifiers: Arc<WriteVerifiers>,
     open_files: Arc<OpenFiles>,
+    locks: Arc<MemoryArbiter>,
 }
 
 impl Shared {
@@ -173,6 +179,7 @@ impl Shared {
         Self {
             verifiers: Arc::default(),
             open_files: Arc::new(OpenFiles::holding(open_files)),
+            locks: Arc::default(),
         }
     }
 
@@ -229,6 +236,10 @@ impl Default for Shared {
     }
 }
 
+/// The name the local backend's lock keys begin with
+/// ([`LockKey::new`]).
+const LOCK_KEYS: &str = "local";
+
 /// Local filesystem implementation
 pub struct LocalFilesystem {
     /// How the handles of this export work: everything that concerns a
@@ -241,6 +252,9 @@ pub struct LocalFilesystem {
     /// The files kept open, of this export and of the others of the
     /// server: what READ, WRITE and COMMIT go through.
     open_files: Arc<OpenFiles>,
+    /// The arbiter of the locks of this export and of the others of the
+    /// server.
+    locks: Arc<MemoryArbiter>,
     /// This export, as the open files know it.
     export: Arc<Export>,
     /// For tests: what to do the moment an object is held by its handle
@@ -416,6 +430,7 @@ impl LocalFilesystem {
             export: Arc::new(Export::of(Arc::clone(&canary), fsids)),
             canary,
             open_files: Arc::clone(&shared.open_files),
+            locks: Arc::clone(&shared.locks),
             #[cfg(test)]
             pinned_hook: Arc::default(),
         })
@@ -3600,6 +3615,20 @@ impl ExportRegistry for LocalFilesystem {
     }
 }
 
+/// The object a handle names is its inode, as the export's scheme names it
+/// from the handle alone (`HandleScheme::lock_key`); the arbiter is the
+/// server's one ([`Shared`]).
+impl Locking for LocalFilesystem {
+    fn lock_object(&self, handle: &FileHandle) -> Result<LockObject> {
+        let key = self.handles.lock_key(handle)?;
+        let arbiter: Arc<MemoryArbiter> = Arc::clone(&self.locks);
+        Ok(LockObject {
+            key: LockKey::new(LOCK_KEYS, &key),
+            arbiter,
+        })
+    }
+}
+
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
@@ -6738,6 +6767,9 @@ mod tests {
         fn check(&self, handle: &FileHandle) -> Result<(), HandleError> {
             self.0.check(handle)
         }
+        fn lock_key(&self, handle: &FileHandle) -> Result<Vec<u8>, HandleError> {
+            self.0.lock_key(handle)
+        }
         fn reached(&self, reached: handles::Reached) -> io::Result<Pinned> {
             self.0.reached(reached)
         }
@@ -6806,6 +6838,9 @@ mod tests {
         }
         fn check(&self, handle: &FileHandle) -> Result<(), HandleError> {
             self.0.check(handle)
+        }
+        fn lock_key(&self, handle: &FileHandle) -> Result<Vec<u8>, HandleError> {
+            self.0.lock_key(handle)
         }
         fn reached(&self, reached: handles::Reached) -> io::Result<Pinned> {
             self.0.reached(reached)
