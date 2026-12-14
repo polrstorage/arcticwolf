@@ -53,7 +53,7 @@ pub async fn handle_readdirplus(
     // through LOOKUP, which refuses. nfsd comes to the same: it lists
     // with `NFSD_MAY_READ` and looks each entry up as the caller
     // (`dir_reply::DirReply::plus`).
-    let dir = match super::access_check::require(
+    let (dir, on) = match super::access_check::require_seen(
         filesystem,
         &args.dir.0,
         cred,
@@ -70,7 +70,6 @@ pub async fn handle_readdirplus(
         }
     };
     let who = super::access_check::identity_for(filesystem, &args.dir.0, cred);
-    let on = crate::fsal::Subject::from(&dir);
     let looks = crate::fsal::access::allows(&on, &who, super::perm::EXEC);
 
     // `args.dircount` bounds nothing: `dir_reply` says why.

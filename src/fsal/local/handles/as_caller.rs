@@ -1139,4 +1139,134 @@ pub(in crate::fsal::local) mod tests {
         assert_eq!(identity_of_this_thread(), before);
     }
     }
+
+    /// Whether the kernel lets `who` have `want` (of `R_OK`, `W_OK`,
+    /// `X_OK`) of the entry `name` of the directory `parent` holds:
+    /// `faccessat2(2)` by the effective ids (`AT_EACCESS`), made as `who`.
+    /// The directory is one anyone may search, with no ACL, so that only
+    /// the entry's own mode and ACL decide. (rustix's `accessat` refuses
+    /// `AT_EMPTY_PATH` itself, EINVAL, before the kernel is asked.)
+    /// Test-only: it asks the kernel what the gate is held to.
+    fn kernel_allows(who: &Caller, parent: BorrowedFd<'_>, name: &CStr, want: u32) -> bool {
+        use rustix::fs::{Access, AtFlags};
+        let access = Access::from_bits_retain(want);
+        let asked = || rustix::fs::accessat(parent, name, access, AtFlags::EACCESS);
+        match acting(who, asked) {
+            Ok(Ok(())) => true,
+            Ok(Err(Refused::Denied)) => false,
+            other => panic!("faccessat2 as {who:?} for {want}: {other:?}"),
+        }
+    }
+
+    /// A small generator of fixed seed: the same cases every run.
+    struct Draw(u64);
+
+    impl Draw {
+        fn next(&mut self, below: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % u64::from(below)) as u32
+        }
+
+        fn some(&mut self, of: &[u32]) -> Vec<u32> {
+            of.iter().copied().filter(|_| self.next(2) == 1).collect()
+        }
+    }
+
+    alone_test! {
+    Setup::Plain,
+    /// The gate's rule (`access::allows`) against the kernel's own answer,
+    /// on random valid ACLs of a file and of a directory owned by 1000,
+    /// group 100, for random callers asking each sum of read, write and
+    /// execute. Drawn so that every point where the rule's order matters
+    /// comes up: ids from a small pool (the owner among the named users
+    /// too), every permission 0 to 7 and masks of 0 (group bits all
+    /// zero), named users that are also in a matching group, callers in
+    /// several groups of different permissions, the owner, others, and
+    /// the superuser (on files with and without an execute bit).
+    fn the_gate_answers_as_the_kernel_on_random_acls(_alone) {
+        use crate::fsal::access::{Acl, Gate, Identity, Object, Subject, Want, allows};
+        let base = tempfile::TempDir::new().unwrap();
+        let parent = directory(base.path(), "open", 0o777, 0, 0);
+        let (users, groups) = ([1000, 2000, 2001], [100, 200, 201]);
+        let mut draw = Draw(0x5eed_ac11_u64);
+        let mut differ = Vec::new();
+        for round in 0..48 {
+            let mut entries: Vec<(u16, u32, u32)> = vec![(1, draw.next(8), NO_ID)];
+            entries.extend(draw.some(&users).into_iter().map(|uid| (2, draw.next(8), uid)));
+            entries.push((4, draw.next(8), NO_ID));
+            entries.extend(draw.some(&groups[1..]).into_iter().map(|gid| (8, draw.next(8), gid)));
+            if entries.len() > 2 || draw.next(2) == 1 {
+                entries.push((0x10, draw.next(8), NO_ID));
+            }
+            entries.push((0x20, draw.next(8), NO_ID));
+            let mut value = 2u32.to_le_bytes().to_vec();
+            for (tag, perm, id) in &entries {
+                value.extend_from_slice(&tag.to_le_bytes());
+                value.extend_from_slice(&(*perm as u16).to_le_bytes());
+                value.extend_from_slice(&id.to_le_bytes());
+            }
+            for kind in ["file", "dir"] {
+                let name = format!("{kind}{round}");
+                let path = base.path().join("open").join(&name);
+                if kind == "file" {
+                    std::fs::write(&path, b"").unwrap();
+                } else {
+                    std::fs::create_dir(&path).unwrap();
+                }
+                std::os::unix::fs::chown(&path, Some(1000), Some(100)).unwrap();
+                let flags = rustix::fs::XattrFlags::empty();
+                rustix::fs::setxattr(&path, "system.posix_acl_access", &value, flags).unwrap();
+                // What the server reads: the mode the ACL left, the ACL
+                // as the kernel gives it back (none where it equals the
+                // mode).
+                let meta = std::fs::metadata(&path).unwrap();
+                let mut room = vec![0u8; 4096];
+                let acl = match rustix::fs::getxattr(&path, "system.posix_acl_access", &mut room[..]) {
+                    Ok(read) => Acl::from_xattr(&room[..read]).unwrap(),
+                    Err(rustix::io::Errno::NODATA) => None,
+                    Err(errno) => panic!("{errno}"),
+                };
+                let object = Object {
+                    ftype: if kind == "file" {
+                        crate::fsal::FileType::RegularFile
+                    } else {
+                        crate::fsal::FileType::Directory
+                    },
+                    mode: std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777,
+                    uid: 1000,
+                    gid: 100,
+                };
+                let name = c(&name);
+                for _ in 0..8 {
+                    let uid = match draw.next(5) {
+                        0 => 0,
+                        1 => 1000,
+                        2 | 3 => users[draw.next(3) as usize],
+                        _ => 3000,
+                    };
+                    let gid = [100, 200, 201, 300][draw.next(4) as usize];
+                    let more = draw.some(&groups);
+                    let who = Identity::new(uid, gid, more.iter().copied());
+                    let caller = Caller::client(uid, gid, more.clone());
+                    for want in 1..=7 {
+                        let gate = Gate {
+                            kind: crate::fsal::Requires::Any,
+                            read_only: false,
+                            who: who.clone(),
+                            want: Want::Bits(want),
+                        };
+                        let on = Subject::of(object, &gate, &acl).unwrap();
+                        let (ours, kernel) = (allows(&on, &who, want), kernel_allows(&caller, parent.as_fd(), &name, want));
+                        if ours != kernel {
+                            differ.push(format!("{kind} mode {:o} {entries:?}: {uid}/{gid}/{more:?} wants {want}: gate {ours}, kernel {kernel}", object.mode));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ.iter().take(12).cloned().collect::<Vec<_>>().join("\n"));
+    }
+    }
 }

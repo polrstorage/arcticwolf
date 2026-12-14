@@ -159,22 +159,25 @@ fn refuses(registry: &dyn ExportRegistry, handle: &FileHandle, read_only: ReadOn
     read_only == ReadOnly::Refuses && registry.is_read_only(handle)
 }
 
-/// The attributes of the object `handle` names, once `gate` lets the
-/// request through on them: a handle the backend cannot resolve maps
-/// through [`classify_handle_error`] (usually `NFS3ERR_STALE`); then the
-/// gate's refusal, in its order (the kind, the export, the permission),
-/// is answered by [`refused_status`].
+/// The attributes of the object `handle` names, and the object as the
+/// gate judged it (the mode alone), once `gate` lets the request through
+/// on them: a handle the backend cannot resolve maps through
+/// [`classify_handle_error`] (usually `NFS3ERR_STALE`); then the gate's
+/// refusal, in its order (the kind, the export, the permission), is
+/// answered by [`refused_status`].
 async fn judged(
     backend: &dyn NfsBackend,
     handle: &FileHandle,
     gate: &Gate,
-) -> Result<FileAttributes, nfsstat3> {
+) -> Result<(FileAttributes, Subject), nfsstat3> {
     let attrs = backend
         .getattr(handle)
         .await
         .map_err(|e| classify_handle_error(&e))?;
-    gate.judge(&Subject::from(&attrs)).map_err(refused_status)?;
-    Ok(attrs)
+    let on = Subject::of((&attrs).into(), gate, &crate::fsal::access::NoAcls)
+        .map_err(|e| classify_handle_error(&e.into()))?;
+    gate.judge(&on).map_err(refused_status)?;
+    Ok((attrs, on))
 }
 
 /// Fetch `handle`'s attributes, require an object of the kind `kind` in
@@ -196,6 +199,22 @@ pub async fn require(
     read_only: ReadOnly,
     want: u32,
 ) -> Result<FileAttributes, nfsstat3> {
+    require_seen(backend, handle, cred, kind, read_only, want)
+        .await
+        .map(|(attrs, _)| attrs)
+}
+
+/// [`require`], with the object as its gate judged it:
+/// for a handler that judges the same caller on it again (READDIRPLUS's
+/// search of the directory for the entries' handles).
+pub async fn require_seen(
+    backend: &dyn NfsBackend,
+    handle: &FileHandle,
+    cred: &Credentials,
+    kind: Requires,
+    read_only: ReadOnly,
+    want: u32,
+) -> Result<(FileAttributes, Subject), nfsstat3> {
     let gate = gate(backend, handle, cred, kind, read_only, Want::Bits(want));
     judged(backend, handle, &gate).await
 }
@@ -222,7 +241,7 @@ mod tests {
         want: u32,
     ) -> Result<FileAttributes, nfsstat3> {
         let gate = gate(backend, handle, cred, kind, read_only, Want::Io(want));
-        judged(backend, handle, &gate).await
+        judged(backend, handle, &gate).await.map(|(attrs, _)| attrs)
     }
 
     /// The attributes of the object `handle` names, which has to be of the
@@ -236,7 +255,8 @@ mod tests {
         read_only: ReadOnly,
     ) -> Result<FileAttributes, nfsstat3> {
         let refused = refuses(backend, handle, read_only);
-        judged(backend, handle, &Gate::without_permission(kind, refused)).await
+        let gate = Gate::without_permission(kind, refused);
+        judged(backend, handle, &gate).await.map(|(attrs, _)| attrs)
     }
 
     /// Who an object `cred` makes in the directory `dir_handle` is made as:

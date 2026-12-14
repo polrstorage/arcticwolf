@@ -105,7 +105,8 @@ mod tests {
             who: who.clone(),
             want,
         };
-        gate.judge(&Subject::from(attrs)).map_err(refused_status)
+        gate.judge(&Subject::mode_only(attrs.into()))
+            .map_err(refused_status)
     }
 
     /// The gate of a request that requires `kind`, on an export that
@@ -137,7 +138,7 @@ mod tests {
     /// What ACCESS grants `who` on `attrs` of everything it can be asked,
     /// on an export that takes changes and on a read-only one.
     fn granted(attrs: &FileAttributes, who: &Identity) -> String {
-        let (all, on) = (0x3f, Subject::from(attrs));
+        let (all, on) = (0x3f, Subject::mode_only(attrs.into()));
         format!(
             "{:02x} {:02x}",
             access::granted(&on, who, all, false),
@@ -190,8 +191,7 @@ mod tests {
                         let want = Want::Bits(WRITE | EXEC);
                         let gate = judged(&dir, who, Requires::Directory, false, want);
                         cell(gate.and_then(|()| {
-                            access::may_unname(&Subject::from(&dir), owner, who)
-                                .map_err(refused_status)
+                            access::may_unname(&(&dir).into(), owner, who).map_err(refused_status)
                         }))
                     })
                     .collect();
