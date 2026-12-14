@@ -72,6 +72,8 @@ use async_trait::async_trait;
 
 use super::FileHandle;
 
+pub mod memory;
+
 /// The object a lock is on, as the backend names it: equal for every
 /// handle of one object, whatever export or name it was reached by, and
 /// never equal for two objects of one server, whatever backends they are

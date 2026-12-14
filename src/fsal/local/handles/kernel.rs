@@ -424,6 +424,19 @@ fn confirm(
     Ok(sealed)
 }
 
+/// The bytes an object is locked by: the length of the filesystem's
+/// identity (a byte), the identity, the kernel handle's type (4 bytes,
+/// big-endian) and its bytes. The identity is at most 16 bytes, and the
+/// handle's bytes come last, so no two objects read alike.
+fn lock_key_bytes(volume: &[u8], kernel: &KernelFh) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + volume.len() + 4 + kernel.bytes.len());
+    key.push(u8::try_from(volume.len()).unwrap_or(u8::MAX));
+    key.extend_from_slice(volume);
+    key.extend_from_slice(&kernel.handle_type.to_be_bytes());
+    key.extend_from_slice(&kernel.bytes);
+    key
+}
+
 /// The error for a boundary met: of the kind a refusal has, with the
 /// boundary inside for a front end to act on.
 fn at(boundary: Boundary) -> io::Error {
@@ -474,6 +487,19 @@ impl HandleScheme for KernelHandles {
 
     fn check(&self, handle: &FileHandle) -> Result<(), HandleError> {
         wire::open(handle, self.export(), &self.key).map(|_| ())
+    }
+
+    /// The identity of the filesystem and the kernel's handle, from the
+    /// handle once it verifies (`wire::open`): the inode, which is what
+    /// Linux nfsd's locks are on (the VFS's lock list of the inode,
+    /// fs/locks.c), whatever export or name reached it. The kernel gives
+    /// one object one handle on one superblock, through any mount of it;
+    /// the one exception known, a directory of an XFS mounted again with
+    /// `inode32` (`Filesystem`'s doc), is no regular file, and only a
+    /// regular file is locked.
+    fn lock_key(&self, handle: &FileHandle) -> Result<Vec<u8>, HandleError> {
+        let kernel = wire::open(handle, self.export(), &self.key)?;
+        Ok(lock_key_bytes(&self.volume.bytes, &kernel))
     }
 
     fn reached(&self, reached: Reached) -> io::Result<Pinned> {

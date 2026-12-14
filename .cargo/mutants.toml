@@ -20,6 +20,13 @@
 minimum_test_timeout = 60
 
 exclude_re = [
+    # The arbiter in memory loses no lock by itself: `revoked` answers an
+    # empty list, which is what the mutant answers too.
+    'src/fsal/locks/memory\.rs:\d+:\d+: replace <impl LockArbiter for MemoryArbiter>::revoked -> Vec<Revoked> with vec!\[\]$',
+    # A call that keeps the arbiter's count where it is never leaves it
+    # over its bound, which it never is: growth past it is refused. So
+    # refusing such a call when over the bound refuses nothing.
+    'src/fsal/locks/memory\.rs:\d+:\d+: replace < with <= in MemoryArbiter::replace$',
     # perm::MODIFY_ENTRIES is WRITE | EXEC. The two are different bits, so
     # `^` gives the same value as `|`. Mutants inside a function end with
     # " in <function>"; the `$` keeps this entry to the constant.

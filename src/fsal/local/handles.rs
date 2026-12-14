@@ -388,6 +388,14 @@ pub(super) trait HandleScheme: Send + Sync {
     /// which names no scheme's types, so it is not used.
     fn check(&self, handle: &FileHandle) -> Result<(), HandleError>;
 
+    /// The bytes the object `handle` names is locked by
+    /// (`crate::fsal::locks::LockKey`): equal for every handle of one
+    /// object, whatever export of the filesystem issued it, and never for
+    /// two objects. Refused as [`check`](Self::check) refuses; otherwise,
+    /// like it, makes no system call and holds nothing, so that the
+    /// object's being there is not asked here.
+    fn lock_key(&self, handle: &FileHandle) -> Result<Vec<u8>, HandleError>;
+
     /// The object the backend reached from a directory it holds, held by
     /// `reached`, which `calls` opened through that directory without
     /// following a link: as a [`Pinned`]. Fails when the descriptor cannot
@@ -1304,6 +1312,10 @@ mod tests {
             self.inner.check(handle)
         }
 
+        fn lock_key(&self, handle: &FileHandle) -> Result<Vec<u8>, HandleError> {
+            self.inner.lock_key(handle)
+        }
+
         fn reached(&self, fd: Reached) -> io::Result<Pinned> {
             self.inner.reached(fd)
         }
@@ -2000,6 +2012,10 @@ mod tests {
 
         fn check(&self, handle: &FileHandle) -> Result<(), HandleError> {
             self.0.check(handle)
+        }
+
+        fn lock_key(&self, handle: &FileHandle) -> Result<Vec<u8>, HandleError> {
+            self.0.lock_key(handle)
         }
 
         fn reached(&self, fd: Reached) -> io::Result<Pinned> {
