@@ -188,6 +188,57 @@ async fn a_directory_changed_before_the_section_is_judged_as_it_is_then() {
     }
 }
 
+/// REMOVE's gate is judged again in the section on the directory's ACL
+/// as the section reads it: an ACL that lets the stranger in when the
+/// directory is opened (his own entry `rwx`, and everyone's: mode 0o777)
+/// and denies him by his own entry once the section is had (others still
+/// `rwx`) stops the removal: `Stopped::Refused`, and the entry stays. A
+/// section judging on the mode alone, or on the ACL its open read, would
+/// let him through.
+#[tokio::test]
+async fn an_acl_changed_before_the_section_is_judged_as_it_is_then() {
+    let tree = TempDir::new().unwrap();
+    let path = tree.path().join("d");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("entry"), b"e").unwrap();
+    let fs = LocalFilesystem::new(tree.path(), 1, HandleKey::for_test()).unwrap();
+    let dir = fs
+        .lookup(&fs.root_file_handle(), &checked_lookup("d"))
+        .await
+        .unwrap();
+    let owner = std::fs::metadata(&path).unwrap().uid();
+    let uid = owner.wrapping_add(1).max(1);
+    if !acl_for(&path, uid, 7, 7) {
+        eprintln!("skipping: no POSIX ACLs here");
+        return;
+    }
+    let gate = Gate {
+        kind: Requires::Directory,
+        read_only: false,
+        who: Identity::new(uid, 65000, []),
+        want: Want::Bits(WRITE | EXEC),
+    };
+    let (id, changed) = (identity(&path), path.clone());
+    let inside_hook = sections::inside::add(Arc::new(move |of| {
+        if of == id {
+            assert!(acl_for(&changed, uid, 0, 7));
+        }
+    }));
+    let answer = fs.remove_checked(&dir, gate, &checked_entry("entry")).await;
+    drop(inside_hook);
+    assert!(
+        matches!(
+            answer,
+            Err(Stopped::Refused {
+                refused: Refused::Denied,
+                ..
+            })
+        ),
+        "{answer:?}"
+    );
+    assert!(path.join("entry").exists(), "the entry stays");
+}
+
 /// A WRITE's `pwrite` is made inside the file's shared section, and the
 /// section is given up before the sync the write is answered from.
 #[tokio::test]
@@ -687,8 +738,9 @@ async fn a_making_reads_its_directory_once_had_and_before_it_goes() {
 }
 
 /// Each making the kernel refuses the caller, made as the caller once the
-/// gate (which reads the mode, 0o777) let it through: an ACL that denies
-/// the caller, EACCES, and an immutable directory, EPERM. The answer is
+/// gate let it through: an ACL that denies the caller, set once the gate
+/// was judged in the section (the gate reads the ACL too, and would
+/// refuse first), EACCES; and an immutable directory, EPERM. The answer is
 /// the making's error, and it carries the kernel's refusal as the
 /// `Refused` (`Denied`, `NotPermitted`), whatever context is around it
 /// (MKNOD's words, CREATE's directory, the entry's name); nothing is
@@ -708,13 +760,20 @@ async fn a_making_the_kernel_refuses_the_caller_carries_the_refusal() {
             let (tree, fs, dir) = with_a_directory(0o777).await;
             let path = tree.path().join("d");
             let fixed = wanted == Refused::NotPermitted;
+            let (id, denied) = (identity(&path), path.clone());
+            let making_hook = (!fixed).then(|| {
+                crate::fsal::local::before_making::add(Arc::new(move |of| {
+                    if of == id {
+                        assert!(deny_by_acl(&denied, 4321), "no POSIX ACLs here");
+                    }
+                }))
+            });
             if fixed {
                 assert!(set_flags(&path, FS_IMMUTABLE_FL), "no inode flags here");
-            } else {
-                assert!(deny_by_acl(&path, 4321), "no POSIX ACLs here");
             }
             let sent = SetAttributes::default();
             let answer = make(&fs, &dir, stranger(), "new", maker, sent).await;
+            drop(making_hook);
             if fixed {
                 assert!(set_flags(&path, 0));
             }
@@ -793,23 +852,24 @@ async fn a_making_is_judged_again_in_the_directorys_section() {
     }
 }
 
-/// Give the directory at `path` a POSIX ACL that lets the user `uid` do
-/// anything, its other entries all `rwx` (so its mode reads 0o777);
-/// `false` where the filesystem has no ACLs.
-fn grant_by_acl(path: &std::path::Path, uid: u32) -> bool {
+/// Give the directory at `path` a POSIX ACL that gives the user `uid`
+/// `perm`, the owner and the group `rwx` and others `other` (0: its mode
+/// reads 0o770, and only the ACL can let the user in); `false` where the
+/// filesystem has no ACLs.
+fn acl_for(path: &std::path::Path, uid: u32, perm: u16, other: u16) -> bool {
     // `system.posix_acl_access`: a version, then (tag, permission, id)
     // for the owner, the user, the group, the mask, the others
     // (include/uapi/linux/posix_acl_xattr.h, posix_acl.h).
     let mut acl = 2u32.to_le_bytes().to_vec();
-    for (tag, id) in [
-        (1u16, u32::MAX),
-        (2, uid),
-        (4, u32::MAX),
-        (0x10, u32::MAX),
-        (0x20, u32::MAX),
+    for (tag, perm, id) in [
+        (1u16, 7u16, u32::MAX),
+        (2, perm, uid),
+        (4, 7, u32::MAX),
+        (0x10, 7, u32::MAX),
+        (0x20, other, u32::MAX),
     ] {
         acl.extend_from_slice(&tag.to_le_bytes());
-        acl.extend_from_slice(&7u16.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
         acl.extend_from_slice(&id.to_le_bytes());
     }
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
@@ -827,13 +887,15 @@ fn grant_by_acl(path: &std::path::Path, uid: u32) -> bool {
     rc == 0
 }
 
-/// The gate judged again in the directory's section stops the making,
-/// even where the filesystem itself would let the caller in: an ACL
-/// grants the stranger write, and the directory's mode, changed between
-/// the backend's open and its section, no longer does. The making as the
-/// caller would work (the kernel reads the ACL); the gate, which reads the
-/// mode, refuses it first, and nothing is made. A gate judged only after
-/// the making would leave the object made and answer a refusal.
+/// The gate is judged in the directory's section on the ACL as the
+/// section reads it, before the making: an ACL lets the stranger in when
+/// the backend opens the directory (its mode, 0o770, lets him in nowhere)
+/// and is changed to one that denies him between that open and the
+/// section. The gate there refuses (`Stopped::Refused`), and nothing is
+/// made; a gate that carried the ACL its open read would let the making
+/// through to the kernel, whose refusal is the making's error, not this.
+/// With the ACL left as it is, the stranger the ACL alone lets in makes
+/// the entry: the gate lets him through, and the kernel lets him in.
 #[tokio::test]
 async fn the_gate_in_the_section_comes_before_the_making() {
     if !nix::unistd::geteuid().is_root() {
@@ -844,7 +906,8 @@ async fn the_gate_in_the_section_comes_before_the_making() {
         let (tree, fs, dir) = with_a_directory(0o777).await;
         let path = tree.path().join("d");
         let gate = strangers(&path);
-        if !grant_by_acl(&path, gate.who.uid) {
+        let uid = gate.who.uid;
+        if !acl_for(&path, uid, 7, 0) {
             eprintln!("skipping: no POSIX ACLs here");
             return;
         }
@@ -852,13 +915,19 @@ async fn the_gate_in_the_section_comes_before_the_making() {
         let changed = path.clone();
         let inside_hook = sections::inside::add(Arc::new(move |of| {
             if of == id {
-                // The group's bits are the ACL's mask: the user entry
-                // keeps rwx, the others lose write.
-                chmod(&changed, 0o775);
+                assert!(acl_for(&changed, uid, 0, 0));
             }
         }));
-        let answer = make(&fs, &dir, gate, "new", maker, SetAttributes::default()).await;
+        let answer = make(&fs, &dir, gate.clone(), "new", maker, Default::default()).await;
         drop(inside_hook);
+        assert!(acl_for(&path, uid, 7, 0));
+        let made = make(&fs, &dir, gate, "made", maker, Default::default()).await;
+        let made = made.map(|changed| changed.done.map(|_| ()));
+        assert!(matches!(made, Ok(Ok(()))), "{maker:?}: {made:?}");
+        assert!(
+            std::fs::symlink_metadata(path.join("made")).is_ok(),
+            "{maker:?}"
+        );
         assert!(
             matches!(
                 answer,

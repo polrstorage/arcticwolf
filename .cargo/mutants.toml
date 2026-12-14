@@ -77,4 +77,13 @@ exclude_re = [
     # time, `(word << 8) | byte`: the shift leaves the low eight bits zero,
     # so `^` gives the same word as `|`.
     'src/fsal/access\.rs:\d+:\d+: replace \| with \^ in Acl::from_xattr$',
+    # The first read of an ACL has room for 32 entries (`4 + 8 * 32`) only
+    # to spare a second read: with less room (`8 / 32` is 0, `8 + 32` is
+    # room for five entries) the kernel answers ERANGE and the value is
+    # read again at its size, the same ACL; with more (`4 * 8 * 32`) it is
+    # read once, the same ACL. And an error of that first read other than
+    # ERANGE, taken for ERANGE, is met again by the second read of the
+    # same object, which answers what the first would have.
+    'src/fsal/local/handles/proc_fd\.rs:\d+:\d+: replace (\* with [/+]|\+ with \*) in access_acl_at$',
+    'src/fsal/local/handles/proc_fd\.rs:\d+:\d+: replace match guard errno == Errno::RANGE with true in access_acl_at$',
 ]

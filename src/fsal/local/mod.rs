@@ -586,6 +586,19 @@ impl Filesystem for LocalFilesystem {
         .await?
     }
 
+    async fn look(&self, handle: &FileHandle, gate: &Gate) -> Result<(FileAttributes, Subject)> {
+        // GETATTR's look, and the ACL read in the same trip, beside the
+        // `fstat` the open made, where the rule asks for it.
+        self.on_worker((handle.clone(), gate.clone()), |pool, (handle, gate), _| {
+            pool::done(|| -> Result<(FileAttributes, Subject)> {
+                let (object, fsid) = pool.open_with_fsid(&handle, Requires::Any)?;
+                let on = subject(&gate, &object, object.meta())?;
+                Ok((Self::metadata_to_attr(object.meta(), fsid), on))
+            })
+        })
+        .await?
+    }
+
     async fn read(
         &self,
         handle: &FileHandle,
@@ -2016,6 +2029,8 @@ fn make_checked<T>(
     let (made, ends) = {
         let section = Section::of(&dir).map_err(|error| Stopped::Failed(error.into()))?;
         judged_again(pool, &dir, &section, gate)?;
+        #[cfg(test)]
+        before_making::now(dir.id());
         let now = object_of(section.before());
         let made = make(&section, &now);
         (made, section.ended())
@@ -2181,10 +2196,11 @@ impl<'a> Rest<'a> {
     }
 }
 
-/// For tests: what a test does in CREATE's section once the name was
-/// found free and the gate judged again, before the file is made: where
-/// something put at the name behind the server's back (a process on the
-/// host) meets the making. Every hook added is called
+/// For tests: what a test does in a making's section once the gate was
+/// judged again (for CREATE, once the name was found free), before the
+/// object is made: where something put at the name behind the server's
+/// back (a process on the host) meets the making, or a change that only
+/// the kernel, judging the making as the caller, then sees. Every hook added is called
 /// (`handles::sections::hooks`): each acts only on its own directory.
 #[cfg(test)]
 pub(in crate::fsal::local) mod before_making {
@@ -2198,7 +2214,7 @@ pub(in crate::fsal::local) mod before_making {
         HOOKS.add(hook)
     }
 
-    /// Called with the directory CREATE makes its file in.
+    /// Called with the directory a making makes its object in.
     pub(super) fn now(dir: ObjectId) {
         HOOKS.call(dir);
     }
@@ -2657,11 +2673,23 @@ fn object_of(meta: &fs::Metadata) -> Object {
     }
 }
 
-/// What `gate` is judged on, of the object `_held` holds as the `fstat`
-/// `meta` read it, made anew for each judgment ([`Subject::of`]). Its ACL
-/// is not read: the mode decides (`access::NoAcls`).
-fn subject(gate: &Gate, _held: &Pinned, meta: &fs::Metadata) -> io::Result<Subject> {
-    Subject::of(object_of(meta), gate, &access::NoAcls)
+/// The object a request holds, as the source of its access ACL: read
+/// from the object itself, through its descriptor, when it is asked for
+/// (`calls::access_acl`).
+struct Held<'a>(&'a Pinned);
+
+impl access::AclSource for Held<'_> {
+    fn access_acl(&self) -> io::Result<Option<access::Acl>> {
+        calls::access_acl(self.0)
+    }
+}
+
+/// What `gate` is judged on, of the object `held` holds as the `fstat`
+/// `meta` read it: its ACL read now, from the object, where the rule asks
+/// for it ([`Subject::of`]). Made anew for each judgment, the one in a
+/// section on an ACL read in the section, never on one read before it.
+fn subject(gate: &Gate, held: &Pinned, meta: &fs::Metadata) -> io::Result<Subject> {
+    Subject::of(object_of(meta), gate, &Held(held))
 }
 
 /// `gate` judged on the object `held` holds as `meta` read it
@@ -3584,6 +3612,40 @@ impl LocalFilesystem {
         });
         count
     }
+}
+
+/// For tests outside the backend: do `then` in each making's section in
+/// the directory at `dir`, once its gate was judged there and before the
+/// object is made (`before_making`), until what this gives is dropped.
+#[cfg(test)]
+pub(crate) fn before_making_in(
+    dir: &Path,
+    then: impl Fn() + Send + std::marker::Sync + 'static,
+) -> Hooked {
+    let id = identity_at(dir).unwrap();
+    Hooked(Some(before_making::add(Arc::new(move |of| {
+        if of == id {
+            then();
+        }
+    }))))
+}
+
+/// A hook of a test, there until this is dropped.
+#[cfg(test)]
+pub(crate) struct Hooked(Option<handles::sections::hooks::Added>);
+
+#[cfg(test)]
+impl Drop for Hooked {
+    fn drop(&mut self) {
+        drop(self.0.take());
+    }
+}
+
+/// For tests: how many times the backend has read the access ACL of what
+/// is at `path` itself, a link included, in this process.
+#[cfg(test)]
+pub(crate) fn acl_reads_of(path: &Path) -> usize {
+    calls::acl_reads_of(path)
 }
 
 /// For tests: the identity of what is at `entry` itself, a link included.
@@ -6193,6 +6255,7 @@ mod tests {
             Op::Link
             | Op::LinkChecked
             | Op::Getattr
+            | Op::Look
             | Op::Read
             | Op::Write
             | Op::Setattr
@@ -6433,6 +6496,11 @@ mod tests {
                         .map(|checked| checked.done.map(|found| found.0));
                     handle(unchecked(looked))
                 }
+                Op::Look => said(
+                    fs.look(file, &Gate::without_permission(Requires::Any, false))
+                        .await
+                        .map(|(is, _)| format!("{:?} {:o}", is.ftype, is.mode)),
+                ),
                 Op::Getattr => said(fs.getattr(file).await.map(|is| {
                     let whose = format!("{}:{}", is.uid, is.gid);
                     format!(
@@ -6748,8 +6816,8 @@ mod tests {
             }
         }
 
-        // Thirty-one operations, four of them with two handles.
-        assert_eq!(cases, 35);
+        // Thirty-two operations, four of them with two handles.
+        assert_eq!(cases, 36);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -7037,6 +7105,10 @@ pub(crate) mod descriptors_per_request {
                 }
                 Op::Getattr => {
                     fs.getattr(file).await?;
+                }
+                Op::Look => {
+                    fs.look(file, &Gate::without_permission(Requires::Any, false))
+                        .await?;
                 }
                 Op::Read => {
                     fs.read(file, ReadRange::clamped(0, 4), Vec::new())
@@ -7409,7 +7481,7 @@ pub(crate) mod descriptors_per_request {
                 }
                 done += 1;
             }
-            assert_eq!(done, 31, "every operation of the backend");
+            assert_eq!(done, 32, "every operation of the backend");
             assert!(failed.is_empty(), "\n{}\n", failed.join("\n"));
         });
     }
@@ -7441,6 +7513,7 @@ mod trips {
         match op {
             Op::Lookup
             | Op::Getattr
+            | Op::Look
             | Op::Read
             | Op::Readdir
             | Op::Write
@@ -7580,6 +7653,10 @@ mod trips {
                 }
                 Op::Getattr => {
                     fs.getattr(file).await?;
+                }
+                Op::Look => {
+                    fs.look(file, &Gate::without_permission(Requires::Any, false))
+                        .await?;
                 }
                 Op::Read => {
                     fs.read(file, ReadRange::clamped(0, 4), Vec::new()).await?;
@@ -7740,7 +7817,7 @@ mod trips {
             .map(|&(op, _, _)| (op, TRIPS, opened(op)))
             .collect();
         assert_eq!(made, stated);
-        assert_eq!(made.len(), 31, "every operation of the backend");
+        assert_eq!(made.len(), 32, "every operation of the backend");
 
         // The forms that take another way through their call: a WRITE
         // answered unsynced, through the descriptor kept since the calls
@@ -7785,6 +7862,7 @@ mod trips {
         let door = [
             Op::Lookup,
             Op::Getattr,
+            Op::Look,
             Op::Read,
             Op::Readlink,
             Op::FsStats,
@@ -7804,7 +7882,7 @@ mod trips {
             })
             .collect();
         assert_eq!(made, stated);
-        assert_eq!(made.len(), 31, "every operation of the backend");
+        assert_eq!(made.len(), 32, "every operation of the backend");
         assert_eq!(places.taken(), 0);
         let on_worker = places.counted().on_worker_total.load(Ordering::SeqCst);
         assert!(on_worker >= door.len() as u64, "{on_worker}");

@@ -1489,6 +1489,15 @@ mod tests {
                 t.worked(fs.getattr(file).await)?,
                 t.failed(fs.getattr(&never_issued).await)?,
             ),
+            Op::Look => {
+                let gate = crate::fsal::Gate::without_permission(crate::fsal::Requires::Any, false);
+                let attrs = |looked: anyhow::Result<_>| looked.map(|(attrs, _)| attrs);
+                (
+                    nothing,
+                    t.worked(attrs(fs.look(file, &gate).await))?,
+                    t.failed(attrs(fs.look(&never_issued, &gate).await))?,
+                )
+            }
             Op::Read => (
                 nothing,
                 t.worked(
@@ -1790,7 +1799,7 @@ mod tests {
             }
         }
 
-        assert_eq!(cases, 31);
+        assert_eq!(cases, 32);
         assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
     }
 
@@ -1817,6 +1826,7 @@ mod tests {
         let (wanted, told) = match op {
             Op::Lookup
             | Op::Getattr
+            | Op::Look
             | Op::Read
             | Op::Readdir
             | Op::Write

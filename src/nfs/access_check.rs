@@ -160,22 +160,22 @@ fn refuses(registry: &dyn ExportRegistry, handle: &FileHandle, read_only: ReadOn
 }
 
 /// The attributes of the object `handle` names, and the object as the
-/// gate judged it (the mode alone), once `gate` lets the request through
-/// on them: a handle the backend cannot resolve maps through
-/// [`classify_handle_error`] (usually `NFS3ERR_STALE`); then the gate's
-/// refusal, in its order (the kind, the export, the permission), is
-/// answered by [`refused_status`].
+/// gate judged it, once `gate` lets the request through on them (one
+/// [`look`](crate::fsal::Filesystem::look), the ACL read in it where the
+/// rule asks): a handle the backend cannot resolve, or an ACL that cannot
+/// be read, maps through [`classify_handle_error`] (usually
+/// `NFS3ERR_STALE`, `NFS3ERR_IO` for the ACL); then the gate's refusal,
+/// in its order (the kind, the export, the permission), is answered by
+/// [`refused_status`].
 async fn judged(
     backend: &dyn NfsBackend,
     handle: &FileHandle,
     gate: &Gate,
 ) -> Result<(FileAttributes, Subject), nfsstat3> {
-    let attrs = backend
-        .getattr(handle)
+    let (attrs, on) = backend
+        .look(handle, gate)
         .await
         .map_err(|e| classify_handle_error(&e))?;
-    let on = Subject::of((&attrs).into(), gate, &crate::fsal::access::NoAcls)
-        .map_err(|e| classify_handle_error(&e.into()))?;
     gate.judge(&on).map_err(refused_status)?;
     Ok((attrs, on))
 }
@@ -204,7 +204,7 @@ pub async fn require(
         .map(|(attrs, _)| attrs)
 }
 
-/// [`require`], with the object as its gate judged it:
+/// [`require`], with the object as its gate judged it, its ACL with it:
 /// for a handler that judges the same caller on it again (READDIRPLUS's
 /// search of the directory for the entries' handles).
 pub async fn require_seen(

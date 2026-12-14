@@ -336,6 +336,10 @@ async fn every_change_is_synced_before_it_is_answered() {
         match op {
             Op::Lookup => holds(s, "LOOKUP", &[], fs.lookup(root, &checked_lookup("file"))).await,
             Op::Getattr => holds(s, "GETATTR", &[], fs.getattr(file)).await,
+            Op::Look => {
+                let gate = crate::fsal::Gate::without_permission(crate::fsal::Requires::Any, false);
+                holds(s, "LOOK", &[], fs.look(file, &gate)).await
+            }
             Op::Read => {
                 holds(
                     s,
@@ -650,6 +654,7 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
         match op {
             Op::Lookup
             | Op::Getattr
+            | Op::Look
             | Op::Read
             | Op::Readdir
             | Op::Readlink
