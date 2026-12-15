@@ -161,8 +161,8 @@ The schema is enforced by three layers:
   and so cannot use `deny_unknown_fields`. `serde_ignored` cannot see flatten
   leftovers, so it complements rather than replaces the cascade above.
 - `Config::validate()` then enforces invariants (uid != 0, unique uid, unique
-  name, name starts with `/`, local backend path is absolute, handle key file
-  path is absolute) before the server starts.
+  name, name starts with `/`, `clients` written, local backend path is
+  absolute, handle key file path is absolute) before the server starts.
 
 Any of these layers rejecting input causes a fail-fast startup error rather
 than silent fallback.
@@ -319,6 +319,21 @@ Required fields:
   exports. The value is encoded into the first 4 bytes of every file handle this
   export hands out, so collisions would make handles ambiguous. `0` is reserved as an
   invalid sentinel and is rejected.
+- `clients` — the hosts that may use the export: IPv4 and IPv6 addresses
+  (`"192.0.2.7"`, `"2001:db8::7"`) and prefixes (`"10.0.0.0/8"`, `"fd00::/8"`),
+  or `["*"]` for every host (`src/clients.rs`). No host names. Refused at
+  startup, each with its own message: the key missing (it says what to write),
+  an empty list, `"*"` beside other entries, an entry that is no address, a
+  prefix longer than its family, and a prefix with bits set past its length
+  (`"10.0.0.7/8"`: the message offers `"10.0.0.0/8"` or `"10.0.0.7"`;
+  `exportfs` masks it silently). An IPv4 caller that reaches a dual-stack
+  listener as `::ffff:a.b.c.d` is its IPv4 address. What a host is answered,
+  as Linux nfsd answers it: one that no export lists, `AUTH_BADCRED` for every
+  NFS and NLM call but NULL; a handle of an export that does not list it,
+  `NFS3ERR_STALE`; MNT of such an export, `MNT3ERR_ACCES`. EXPORT lists every
+  export to every caller, with its clients as groups. The list rides
+  `arcticwolfctl exports update --clients` and holds from each client's next
+  call.
 - `backend` — storage backend discriminator. Currently only `"local"` is supported.
   The field is deserialized as a tagged enum (`#[serde(tag = "backend")]`) so adding
   S3/Ceph/etc. later only requires a new enum variant — the TOML shape stays the same.
@@ -336,6 +351,12 @@ Required fields:
 Optional fields:
 
 - `read_only` — if `true`, deny writes against this export. Defaults to `false`.
+- `insecure_ports` — if `true`, take calls from ports of 1024 or more. Defaults
+  to `false`, as `exportfs`'s `secure`: such a call is answered `NFS3ERR_PERM`
+  (after the list: a host the export does not list is `NFS3ERR_STALE` first),
+  its MNT `MNT3ERR_ACCES`. A Linux client mounting as root sends from a
+  reserved port unless mounted `noresvport`. Rides `exports update
+  --insecure-ports`.
 - `squash` — identity mapping applied to every caller, same meaning as in
   `exportfs(8)`: `"root"` (default) maps uid 0 / gid 0 to `anonuid`/`anongid`,
   `"all"` maps every caller, `"none"` trusts the `AUTH_SYS` credential as sent.
@@ -366,6 +387,7 @@ Optional fields:
 - duplicate `uid` across exports
 - duplicate `name` across exports
 - `name` not starting with `/`
+- an export without `clients`, or with a list that is none (above)
 - a relative `handle_key_file`
 - `server.max_connections` below 3, or above what the descriptor limit allows
 
@@ -748,6 +770,7 @@ handle_key_file = "/etc/arcticwolf/handle.key"
 [[exports]]
 name = "/data"
 uid = 1
+clients = ["10.0.0.0/8"]
 backend = "local"
 path = "/srv/nfs/data"
 ```

@@ -481,6 +481,40 @@ cmd_verify() {
   fi
   echo "unknown dirpath correctly rejected"
 
+  # Which clients may use an export (crate::clients). Every export here
+  # takes calls from reserved ports only, as nfsd's `secure`: a root
+  # mount sends from one, a `noresvport` mount does not and is refused
+  # (NFS3ERR_PERM, or MNT3ERR_ACCES for an MNT from such a port). An
+  # export whose clients name another address refuses this host's MNT,
+  # MNT3ERR_ACCES ("access denied by server"), and serves it once an
+  # update at run time lists it again.
+  log "Verify which clients may mount: the port rule, and the list"
+  sudo mkdir -p /mnt/nfs_refused
+  if said=$(sudo mount -t nfs -o nfsvers=3,tcp,nolock,noresvport "${ip}:/data" /mnt/nfs_refused 2>&1); then
+    sudo umount /mnt/nfs_refused || true
+    echo "FAILURE: a mount from a port of 1024 or more was served" >&2
+    exit 1
+  fi
+  echo "a noresvport mount of a secure export is refused: ${said}"
+  admin() {
+    kc exec deploy/arcticwolf -- ./target/release/arcticwolfctl --socket "${ADMIN_SOCKET}" "$@"
+  }
+  admin exports update --name /backup --clients 192.0.2.1
+  if said=$(sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/backup" /mnt/nfs_refused 2>&1); then
+    sudo umount /mnt/nfs_refused || true
+    admin exports update --name /backup --clients '*'
+    echo "FAILURE: an export that names another address was mounted" >&2
+    exit 1
+  fi
+  admin exports update --name /backup --clients '*'
+  if [[ "${said}" != *"access denied by server"* ]]; then
+    echo "FAILURE: the mount was refused, but not as MNT3ERR_ACCES: ${said}" >&2
+    exit 1
+  fi
+  sudo mount -t nfs -o nfsvers=3,tcp,nolock "${ip}:/backup" /mnt/nfs_refused
+  sudo umount /mnt/nfs_refused
+  echo "an export that names another address is refused, and served once it lists this host"
+
   # The server now evaluates every call against the AUTH_SYS credential:
   # POSIX mode bits on the object, ownership of new objects, and the
   # export's squash policy. Exercise each with a real Linux client, as
@@ -1392,7 +1426,7 @@ cmd_posix() {
   [ "${NFSTEST_CASES}" = all ] || subset=(--subset)
   run_suite nfstest_posix "${REPO_ROOT}/ci/nfstest-posix.known-failures" "${POSIX_MINUTES}" \
     "nfstest_posix -s localhost --export=/data --nfsversion=3 \
-      -o nolock,noresvport --runtest=${NFSTEST_CASES}" "${subset[@]}"
+      -o nolock --runtest=${NFSTEST_CASES}" "${subset[@]}"
 }
 
 # The checker that judges the suites' runs, held to its own tests first

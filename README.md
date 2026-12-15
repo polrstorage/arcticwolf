@@ -56,6 +56,19 @@ for their answer (read in Apple's sources, not measured).
 You do not need to set `rsize` or `wsize`: the client uses the transfer
 sizes the server advertises.
 
+Each export names the hosts that may mount it (`clients` in the
+configuration: addresses, prefixes, or `"*"`), and takes calls from
+reserved ports (below 1024) only unless it says `insecure_ports = true`.
+A Linux client mounting as root sends from a reserved port unless
+mounted `noresvport`; macOS needs `-o resvport`. A host the export does
+not list, or one mounting from another port, is refused the mount:
+`mount.nfs` says "access denied by server". A host no export lists gets
+no answer to any call but NULL other than a refusal of its credential,
+which the client reports as "permission denied" (EACCES). A mount whose
+host is taken off the list at run time fails from its next call: ESTALE
+when another export still lists the host, EACCES when none does.
+`showmount -e <server>` lists every export with its clients.
+
 POSIX ACLs set on the server's side of an export are honoured, as the
 server's kernel honours them, but clients cannot read or set them: the
 server does not serve NFSACL, so `getfacl` on a mount shows the mode alone.

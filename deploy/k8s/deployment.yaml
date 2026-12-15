@@ -24,6 +24,11 @@ data:
     # covered against a real Linux NFS client; /scratch keeps the default
     # root squash so ci/nfstest.sh can check that a root caller lands as
     # anonuid while a plain user keeps its own uid.
+    #
+    # `clients = ["*"]` serves every host that reaches the node: narrow it
+    # to the addresses and prefixes of your clients ("10.0.0.0/8"). Calls
+    # from ports of 1024 or more are refused unless an export says
+    # `insecure_ports = true`; a root mount sends from a reserved port.
     [[exports]]
     name = "/data"
     clients = ["*"]
