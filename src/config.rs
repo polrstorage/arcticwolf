@@ -143,6 +143,28 @@ pub struct ExportConfig {
     pub backend: BackendConfig,
 }
 
+impl ExportConfig {
+    /// The export `name`, of uid `uid`, of the local directory `path`, with
+    /// every other key as the configuration file has it when not written:
+    /// writable, root squashed to the anonymous ids, the kernel's handles.
+    /// The one place a test writes an export, so that a key added later is
+    /// given its value here.
+    pub fn local(name: impl Into<String>, uid: u32, path: impl Into<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            uid,
+            read_only: false,
+            squash: Squash::default(),
+            anonuid: DEFAULT_ANON_ID,
+            anongid: DEFAULT_ANON_ID,
+            backend: BackendConfig::Local {
+                path: path.into(),
+                handles: Handles::Kernel,
+            },
+        }
+    }
+}
+
 /// A uid or gid that squashed and anonymous callers act as: any but
 /// `4294967295`, which is `-1`, no id. Linux takes that value for "leave it
 /// as it is" wherever an id is set (`setresuid(2)`, `chown(2)`), so a
@@ -418,18 +440,11 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server: ServerConfig::default(),
-            exports: vec![ExportConfig {
-                name: "/".to_string(),
-                uid: 1,
-                read_only: false,
-                squash: Default::default(),
-                anonuid: crate::config::DEFAULT_ANON_ID,
-                anongid: crate::config::DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: PathBuf::from("/tmp/nfs_exports"),
-                    handles: Handles::Kernel,
-                },
-            }],
+            exports: vec![crate::config::ExportConfig::local(
+                "/",
+                1,
+                PathBuf::from("/tmp/nfs_exports"),
+            )],
             logging: LoggingConfig::default(),
             admin: AdminConfig::default(),
             audit: AuditConfig::default(),
@@ -613,18 +628,7 @@ mod tests {
     use super::*;
 
     fn local_export(name: &str, uid: u32, path: &str) -> ExportConfig {
-        ExportConfig {
-            name: name.to_string(),
-            uid,
-            read_only: false,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: PathBuf::from(path),
-                handles: Handles::Kernel,
-            },
-        }
+        crate::config::ExportConfig::local(name, uid, PathBuf::from(path))
     }
 
     #[test]
@@ -1044,18 +1048,11 @@ path = "/srv/data"
     #[test]
     fn test_validate_rejects_relative_local_path() {
         let mut config = Config::default();
-        config.exports = vec![ExportConfig {
-            name: "/data".to_string(),
-            uid: 1,
-            read_only: false,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: PathBuf::from("relative/path"),
-                handles: Handles::Kernel,
-            },
-        }];
+        config.exports = vec![crate::config::ExportConfig::local(
+            "/data",
+            1,
+            PathBuf::from("relative/path"),
+        )];
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("must be absolute"), "got: {}", err);
     }

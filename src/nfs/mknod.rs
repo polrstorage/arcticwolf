@@ -626,7 +626,7 @@ mod tests {
             eprintln!("skipping: needs root to make objects as another caller");
             return;
         }
-        use crate::config::{BackendConfig, ExportConfig, Handles, Squash};
+        use crate::config::{ExportConfig, Squash};
         use crate::fsal::{ExportRegistry, MultiExportFilesystem};
         use std::os::unix::fs::PermissionsExt;
         let temp = TempDir::new().unwrap();
@@ -639,16 +639,8 @@ mod tests {
                 std::fs::create_dir(&path).unwrap();
                 std::fs::set_permissions(&path, PermissionsExt::from_mode(0o777)).unwrap();
                 ExportConfig {
-                    name: format!("/{name}"),
-                    uid: index as u32 + 1,
-                    read_only: false,
-                    squash,
-                    anonuid: crate::config::DEFAULT_ANON_ID,
-                    anongid: crate::config::DEFAULT_ANON_ID,
-                    backend: BackendConfig::Local {
-                        path,
-                        handles: Handles::Kernel,
-                    },
+                    squash: squash,
+                    ..ExportConfig::local(format!("/{name}"), index as u32 + 1, path)
                 }
             })
             .collect();

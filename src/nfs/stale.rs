@@ -597,20 +597,14 @@ mod tests {
     /// says: every question is passed on as it is.
     #[test]
     fn the_exports_are_the_backends() {
-        use crate::config::{BackendConfig, ExportConfig, Handles};
+        use crate::config::ExportConfig;
         use crate::fsal::MultiExportFilesystem;
         let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
         let export = |uid: u32, dir: &TempDir| ExportConfig {
-            name: format!("/e{uid}"),
-            uid,
             read_only: uid == 2,
-            squash: Default::default(),
             anonuid: crate::config::AnonId::new(7).unwrap(),
             anongid: crate::config::AnonId::new(8).unwrap(),
-            backend: BackendConfig::Local {
-                path: dir.path().to_path_buf(),
-                handles: Handles::Kernel,
-            },
+            ..ExportConfig::local(format!("/e{uid}"), uid, dir.path().to_path_buf())
         };
         let backend = MultiExportFilesystem::build_from_config(
             &[

@@ -205,7 +205,7 @@ pub async fn dispatch_procedure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{BackendConfig, ExportConfig};
+    use crate::config::ExportConfig;
     use crate::fsal::MultiExportFilesystem;
     use crate::protocol::v3::rpc::RpcMessage;
     use std::sync::atomic::Ordering::Relaxed;
@@ -243,18 +243,7 @@ mod tests {
     /// fail on the empty arg buffer without affecting what we assert.
     fn test_backend() -> (MultiExportFilesystem, TempDir) {
         let dir = TempDir::new().expect("tempdir");
-        let exports = vec![ExportConfig {
-            name: "/data".to_string(),
-            uid: 1,
-            read_only: false,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: dir.path().to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
-        }];
+        let exports = vec![ExportConfig::local("/data", 1, dir.path().to_path_buf())];
         let fs =
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build backend");

@@ -214,22 +214,11 @@ impl AdminContext {
     pub fn for_test_with_audit(
         audit: Arc<dyn AuditWriter>,
     ) -> (Arc<Self>, tempfile::TempDir, TestLogFilterGuard) {
-        use crate::config::{BackendConfig, Config, ExportConfig};
+        use crate::config::{Config, ExportConfig};
 
         let tmp = tempfile::tempdir().expect("create tempdir for admin test context");
         let config = Config {
-            exports: vec![ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
-                read_only: false,
-                squash: Default::default(),
-                anonuid: crate::config::DEFAULT_ANON_ID,
-                anongid: crate::config::DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: tmp.path().to_path_buf(),
-                    handles: crate::config::Handles::Kernel,
-                },
-            }],
+            exports: vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())],
             ..Config::default()
         };
         let filesystem: Arc<MultiExportFilesystem> = Arc::new(

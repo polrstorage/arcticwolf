@@ -810,7 +810,7 @@ mod tests {
             eprintln!("skipping: needs root to chown to another uid");
             return;
         }
-        use crate::config::{BackendConfig, ExportConfig, Handles, Squash};
+        use crate::config::{ExportConfig, Squash};
         use crate::fsal::{ExportRegistry, MultiExportFilesystem};
         let temp = tempfile::TempDir::new().unwrap();
         let exports: Vec<ExportConfig> = ["one", "two"]
@@ -819,16 +819,12 @@ mod tests {
             .map(|(index, name)| {
                 made(&temp.path().join(name), Some(0o777), 0);
                 ExportConfig {
-                    name: format!("/{name}"),
-                    uid: index as u32 + 1,
-                    read_only: false,
                     squash: Squash::None,
-                    anonuid: crate::config::DEFAULT_ANON_ID,
-                    anongid: crate::config::DEFAULT_ANON_ID,
-                    backend: BackendConfig::Local {
-                        path: temp.path().join(name),
-                        handles: Handles::Kernel,
-                    },
+                    ..ExportConfig::local(
+                        format!("/{name}"),
+                        index as u32 + 1,
+                        temp.path().join(name),
+                    )
                 }
             })
             .collect();
@@ -1335,7 +1331,7 @@ mod tests {
             eprintln!("skipping: needs root to chown to another uid");
             return;
         }
-        use crate::config::{BackendConfig, ExportConfig, Handles, Squash};
+        use crate::config::ExportConfig;
         use crate::fsal::{ExportRegistry, Filesystem, MultiExportFilesystem};
         let temp = tempfile::TempDir::new().unwrap();
         let top = temp.path();
@@ -1343,18 +1339,7 @@ mod tests {
         made(&top.join("b"), Some(0o777), 0);
         made(&top.join("a/theirs"), Some(0o755), 2000);
         made(&top.join("a/open"), Some(0o777), 2000);
-        let export = ExportConfig {
-            name: "/data".to_string(),
-            uid: 1,
-            read_only: false,
-            squash: Squash::Root,
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: top.to_path_buf(),
-                handles: Handles::Kernel,
-            },
-        };
+        let export = ExportConfig::local("/data", 1, top.to_path_buf());
         let fs =
             MultiExportFilesystem::build_from_config(&[export], crate::fsal::HandleKey::for_test())
                 .unwrap();

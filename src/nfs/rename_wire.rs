@@ -30,7 +30,7 @@ mod tests {
     use tempfile::TempDir;
     use xdr_codec::Unpack;
 
-    use crate::config::{BackendConfig, ExportConfig, Squash};
+    use crate::config::{ExportConfig, Squash};
     use crate::fsal::name::checked_lookup;
     use crate::fsal::{ExportRegistry, FileHandle, Filesystem, MultiExportFilesystem};
     use crate::protocol::v3::nfs::{NfsMessage, fattr3, nfsstat3, nfstime3};
@@ -153,16 +153,8 @@ mod tests {
 
     fn export(name: &str, uid: u32, path: &Path) -> ExportConfig {
         ExportConfig {
-            name: name.to_string(),
-            uid,
-            read_only: false,
             squash: Squash::None,
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: path.to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
+            ..ExportConfig::local(name, uid, path.to_path_buf())
         }
     }
 

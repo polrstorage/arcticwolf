@@ -331,22 +331,14 @@ mod tests {
     /// refusal has the kind of link(2)'s own EXDEV.
     #[tokio::test]
     async fn handles_of_two_exports_are_xdev() {
-        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Squash};
+        use crate::config::{ExportConfig, Squash};
         use crate::fsal::{ExportRegistry, MultiExportFilesystem};
 
         let (data, backup) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         std::fs::write(data.path().join("file"), b"data").unwrap();
         let export = |name: &str, uid: u32, dir: &TempDir| ExportConfig {
-            name: name.to_string(),
-            uid,
-            read_only: false,
             squash: Squash::None,
-            anonuid: DEFAULT_ANON_ID,
-            anongid: DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: dir.path().to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
+            ..ExportConfig::local(name, uid, dir.path().to_path_buf())
         };
         let router = MultiExportFilesystem::build_from_config(
             &[export("/data", 1, &data), export("/backup", 2, &backup)],
@@ -373,7 +365,7 @@ mod tests {
     /// NFS3ERR_ROFS (the file in it too); nothing is linked.
     #[tokio::test]
     async fn a_directory_that_is_none_or_read_only_is_refused() {
-        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Squash};
+        use crate::config::{ExportConfig, Squash};
         use crate::fsal::{ExportRegistry, MultiExportFilesystem};
 
         let (data, ro) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -381,16 +373,9 @@ mod tests {
             std::fs::write(dir.path().join("file"), b"data").unwrap();
         }
         let export = |name: &str, uid: u32, dir: &TempDir, read_only: bool| ExportConfig {
-            name: name.to_string(),
-            uid,
-            read_only,
+            read_only: read_only,
             squash: Squash::None,
-            anonuid: DEFAULT_ANON_ID,
-            anongid: DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: dir.path().to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
+            ..ExportConfig::local(name, uid, dir.path().to_path_buf())
         };
         let router = MultiExportFilesystem::build_from_config(
             &[
@@ -462,7 +447,7 @@ mod tests {
     /// linked.
     #[tokio::test]
     async fn a_link_by_parts_refuses_what_the_backend_refuses() {
-        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Squash};
+        use crate::config::{ExportConfig, Squash};
         use crate::fsal::faulty::{FaultyBackend, Op};
         use crate::fsal::{ExportRegistry, MultiExportFilesystem};
 
@@ -470,16 +455,9 @@ mod tests {
         std::fs::write(ro.path().join("file"), b"data").unwrap();
 
         let config = ExportConfig {
-            name: "/ro".to_string(),
-            uid: 1,
             read_only: true,
             squash: Squash::None,
-            anonuid: DEFAULT_ANON_ID,
-            anongid: DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: ro.path().to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
+            ..ExportConfig::local("/ro", 1, ro.path().to_path_buf())
         };
         let router =
             MultiExportFilesystem::build_from_config(&[config], crate::fsal::HandleKey::for_test())

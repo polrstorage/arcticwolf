@@ -322,24 +322,13 @@ mod tests {
     /// one `AdminContext::for_test` carries is attached to no subscriber).
     fn context_over(filter: LogFilter) -> (std::sync::Arc<AdminContext>, tempfile::TempDir) {
         use crate::admin::context::ServerMetadata;
-        use crate::config::{BackendConfig, Config, ExportConfig};
+        use crate::config::{Config, ExportConfig};
         use crate::fsal::MultiExportFilesystem;
         use std::sync::Arc;
 
         let tmp = tempfile::tempdir().expect("tempdir for behavioral test");
         let config = Config {
-            exports: vec![ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
-                read_only: false,
-                squash: Default::default(),
-                anonuid: crate::config::DEFAULT_ANON_ID,
-                anongid: crate::config::DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: tmp.path().to_path_buf(),
-                    handles: crate::config::Handles::Kernel,
-                },
-            }],
+            exports: vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())],
             ..Config::default()
         };
         let filesystem: Arc<MultiExportFilesystem> = Arc::new(

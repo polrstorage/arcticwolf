@@ -1619,7 +1619,7 @@ mod tests {
         );
     }
     }
-    use crate::config::{ExportConfig, Handles, ServerConfig};
+    use crate::config::{ExportConfig, ServerConfig};
     use crate::test_volumes::volume_test;
     use std::path::Path;
     use tempfile::TempDir;
@@ -1628,16 +1628,8 @@ mod tests {
         Config {
             server,
             exports: vec![ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
                 read_only: true,
-                squash: Default::default(),
-                anonuid: crate::config::DEFAULT_ANON_ID,
-                anongid: crate::config::DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: export.to_path_buf(),
-                    handles: Handles::Kernel,
-                },
+                ..ExportConfig::local("/data", 1, export.to_path_buf())
             }],
             ..Config::default()
         }

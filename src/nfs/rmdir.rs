@@ -311,23 +311,15 @@ mod tests {
     /// gate judged them after and none before.
     #[tokio::test]
     async fn an_export_configured_read_only_is_rofs() {
-        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig};
+        use crate::config::ExportConfig;
         use crate::fsal::{ExportRegistry, MultiExportFilesystem};
 
         let root = TempDir::new().unwrap();
         fs::create_dir(root.path().join("empty")).unwrap();
         let backend = MultiExportFilesystem::build_from_config(
             &[ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
                 read_only: true,
-                squash: Default::default(),
-                anonuid: DEFAULT_ANON_ID,
-                anongid: DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: root.path().to_path_buf(),
-                    handles: crate::config::Handles::Kernel,
-                },
+                ..ExportConfig::local("/data", 1, root.path().to_path_buf())
             }],
             crate::fsal::HandleKey::for_test(),
         )

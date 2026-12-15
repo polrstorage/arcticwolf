@@ -27,7 +27,7 @@ mod tests {
     use tempfile::TempDir;
     use xdr_codec::{Pack, Unpack};
 
-    use crate::config::{BackendConfig, ExportConfig, Squash};
+    use crate::config::{ExportConfig, Squash};
     use crate::fsal::name::checked_lookup;
     use crate::fsal::{ExportRegistry, FileHandle, Filesystem, MultiExportFilesystem};
     use crate::protocol::v3::nfs::{NfsMessage, fattr3, nfsstat3, nfstime3};
@@ -118,16 +118,8 @@ mod tests {
             std::fs::set_permissions(export.path(), std::fs::Permissions::from_mode(0o777))
                 .unwrap();
             let config = ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
-                read_only: false,
                 squash: Squash::None,
-                anonuid: crate::config::DEFAULT_ANON_ID,
-                anongid: crate::config::DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: export.path().to_path_buf(),
-                    handles: crate::config::Handles::Kernel,
-                },
+                ..ExportConfig::local("/data", 1, export.path().to_path_buf())
             };
             let key = crate::fsal::HandleKey::for_test();
             let backend = MultiExportFilesystem::build_from_config(&[config], key).unwrap();

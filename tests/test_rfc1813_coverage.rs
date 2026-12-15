@@ -39,7 +39,7 @@ type Cell = (String, String);
 mod handle_table {
     use std::collections::BTreeSet;
 
-    use arcticwolf::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Handles, Squash};
+    use arcticwolf::config::{ExportConfig, Squash};
     use arcticwolf::fsal::{ExportRegistry, HandleKey, MultiExportFilesystem};
     use arcticwolf::metrics::Metrics;
     use arcticwolf::protocol::v3::nfs::nfsstat3;
@@ -211,16 +211,8 @@ mod handle_table {
             std::fs::write(dir.path().join("f"), b"f").unwrap();
             std::fs::write(dir.path().join("gone"), b"gone").unwrap();
             let export = ExportConfig {
-                name: "/t".to_string(),
-                uid: 1,
-                read_only: false,
                 squash: Squash::None,
-                anonuid: DEFAULT_ANON_ID,
-                anongid: DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: dir.path().to_path_buf(),
-                    handles: Handles::Kernel,
-                },
+                ..ExportConfig::local("/t", 1, dir.path().to_path_buf())
             };
             let backend =
                 MultiExportFilesystem::build_from_config(&[export], HandleKey::for_test()).unwrap();

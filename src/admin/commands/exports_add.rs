@@ -85,20 +85,11 @@ pub fn handle(context: &AdminContext, config: &ExportConfig, dry_run: bool) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::BackendConfig;
 
     fn cfg(name: &str, uid: u32, path: std::path::PathBuf, read_only: bool) -> ExportConfig {
         ExportConfig {
-            name: name.to_string(),
-            uid,
-            read_only,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path,
-                handles: crate::config::Handles::Kernel,
-            },
+            read_only: read_only,
+            ..ExportConfig::local(name, uid, path)
         }
     }
 

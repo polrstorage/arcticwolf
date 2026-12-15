@@ -9,23 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arcticwolf::admin::{self, AdminContext, AdminRequest, AdminResponse};
-use arcticwolf::config::{BackendConfig, ExportConfig};
+use arcticwolf::config::ExportConfig;
 use arcticwolf::fsal::multi_export::ExportSelector;
 use arcticwolf::shutdown::InFlight;
 use tokio_util::sync::CancellationToken;
 
 fn cfg(name: &str, uid: u32, path: PathBuf, read_only: bool) -> ExportConfig {
     ExportConfig {
-        name: name.to_string(),
-        uid,
-        read_only,
-        squash: Default::default(),
-        anonuid: arcticwolf::config::DEFAULT_ANON_ID,
-        anongid: arcticwolf::config::DEFAULT_ANON_ID,
-        backend: BackendConfig::Local {
-            path,
-            handles: arcticwolf::config::Handles::Kernel,
-        },
+        read_only: read_only,
+        ..ExportConfig::local(name, uid, path)
     }
 }
 

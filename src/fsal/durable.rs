@@ -1597,18 +1597,7 @@ mod tests {
             let second_s = second.to_str().unwrap();
             run(&["--bind", inner_s, second_s]);
             run(&["-o", "remount,ro,bind", second_s]);
-            let both = [(2, &at), (3, &second)].map(|(uid, path)| crate::config::ExportConfig {
-                name: format!("/ro{uid}"),
-                uid,
-                read_only: false,
-                squash: Default::default(),
-                anonuid: crate::config::DEFAULT_ANON_ID,
-                anongid: crate::config::DEFAULT_ANON_ID,
-                backend: crate::config::BackendConfig::Local {
-                    path: path.clone(),
-                    handles: crate::config::Handles::Kernel,
-                },
-            });
+            let both = [(2, &at), (3, &second)].map(|(uid, path)| crate::config::ExportConfig::local(format!("/ro{uid}"), uid, path.clone()));
             let multi = crate::fsal::multi_export::MultiExportFilesystem::build_from_config(
                 &both,
                 crate::fsal::HandleKey::for_test(),

@@ -39,7 +39,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Handles, Squash};
+    use crate::config::{ExportConfig, Squash};
     use crate::fsal::{ExportRegistry, FileHandle, Filesystem, HandleKey, MultiExportFilesystem};
     use crate::metrics::Metrics;
     use crate::protocol::v3::nfs::nfsstat3;
@@ -276,16 +276,8 @@ mod tests {
     /// The configuration of an export `name` with `uid` at `path`.
     fn export(name: &str, uid: u32, path: &Path) -> ExportConfig {
         ExportConfig {
-            name: name.to_string(),
-            uid,
-            read_only: false,
             squash: Squash::None,
-            anonuid: DEFAULT_ANON_ID,
-            anongid: DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: path.to_path_buf(),
-                handles: Handles::Kernel,
-            },
+            ..ExportConfig::local(name, uid, path.to_path_buf())
         }
     }
 

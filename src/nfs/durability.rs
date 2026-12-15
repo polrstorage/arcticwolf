@@ -315,7 +315,7 @@ mod tests {
     /// answers. An export on another filesystem has another verifier,
     /// which that failure leaves as it is.
     fn the_exports_of_one_filesystem_share_its_verifier() {
-        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Handles};
+        use crate::config::ExportConfig;
         use crate::fsal::{ExportRegistry, MultiExportFilesystem};
         use crate::test_volumes::Volume;
 
@@ -342,16 +342,8 @@ mod tests {
             .iter()
             .zip(1..)
             .map(|(root, uid)| ExportConfig {
-                name: format!("/export{uid}"),
-                uid,
-                read_only: false,
                 squash: crate::config::Squash::None,
-                anonuid: DEFAULT_ANON_ID,
-                anongid: DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: root.to_path_buf(),
-                    handles: Handles::Kernel,
-                },
+                ..ExportConfig::local(format!("/export{uid}"), uid, root.to_path_buf())
             })
             .collect();
         let served =
