@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use arcticwolf::admin::{DEFAULT_ADMIN_SOCKET_PATH, client};
+use arcticwolf::clients::ClientList;
 use arcticwolf::config::{AnonId, BackendConfig, DEFAULT_ANON_ID, ExportConfig, Squash};
-use arcticwolf::fsal::multi_export::ExportSelector;
+use arcticwolf::fsal::multi_export::{ExportChange, ExportSelector};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser, Debug)]
@@ -119,6 +120,13 @@ struct ExportsAddArgs {
     /// Mark the new export read-only.
     #[arg(long, default_value_t = false)]
     read_only: bool,
+    /// The hosts that may use it, comma-separated: addresses, prefixes
+    /// (`10.0.0.0/8`), or `*` for every host.
+    #[arg(long, value_delimiter = ',', required = true)]
+    clients: Vec<String>,
+    /// Take calls from ports of 1024 or more.
+    #[arg(long, default_value_t = false)]
+    insecure_ports: bool,
     /// Identity squashing: `root` (default, like exportfs), `all` or `none`.
     #[arg(long, value_enum, default_value_t = SquashKind::Root)]
     squash: SquashKind,
@@ -186,12 +194,18 @@ struct ExportsUpdateArgs {
     /// Select the export by its uid.
     #[arg(long)]
     uid: Option<u32>,
-    /// New `read_only` value. v1 requires this — `update_export` rejects a
-    /// no-field-change call. Use `action = Set` so the flag takes an
-    /// explicit `true`/`false` value rather than acting as a presence
-    /// switch.
-    #[arg(long, action = clap::ArgAction::Set, required = true)]
-    read_only: bool,
+    /// New `read_only` value. At least one of the three fields is given:
+    /// `update_export` rejects a call that changes nothing. `action = Set`
+    /// so the flag takes an explicit `true`/`false` value rather than
+    /// acting as a presence switch.
+    #[arg(long, action = clap::ArgAction::Set)]
+    read_only: Option<bool>,
+    /// New `clients`, comma-separated, replacing the list whole.
+    #[arg(long, value_delimiter = ',')]
+    clients: Option<Vec<String>>,
+    /// New `insecure_ports` value.
+    #[arg(long, action = clap::ArgAction::Set)]
+    insecure_ports: Option<bool>,
     /// Validate against the live snapshot without mutating it.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
@@ -385,6 +399,8 @@ fn export_config_from(args: &ExportsAddArgs) -> Result<ExportConfig, String> {
                 squash: args.squash.into(),
                 anonuid: args.anonuid,
                 anongid: args.anongid,
+                clients: Some(ClientList::try_from(args.clients.clone())?),
+                insecure_ports: args.insecure_ports,
                 backend: BackendConfig::Local {
                     path,
                     handles: arcticwolf::config::Handles::Kernel,
@@ -474,14 +490,25 @@ async fn run_exports_update(cli: &Cli, args: &ExportsUpdateArgs) -> ExitCode {
         eprintln!("arcticwolfctl: exactly one of --name or --uid is required");
         return ExitCode::FAILURE;
     };
-    let data =
-        match client::exports_update(&cli.socket, selector, args.read_only, args.dry_run).await {
-            Ok(data) => data,
-            Err(err) => {
-                eprintln!("arcticwolfctl: exports update failed: {err:#}");
-                return ExitCode::FAILURE;
-            }
-        };
+    let clients = match args.clients.clone().map(ClientList::try_from).transpose() {
+        Ok(clients) => clients,
+        Err(err) => {
+            eprintln!("arcticwolfctl: exports update: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let change = ExportChange {
+        read_only: args.read_only,
+        clients,
+        insecure_ports: args.insecure_ports,
+    };
+    let data = match client::exports_update(&cli.socket, selector, change, args.dry_run).await {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("arcticwolfctl: exports update failed: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     match client::render_exports_update(&data, cli.json) {
         Ok(text) => {
             println!("{text}");
@@ -790,6 +817,8 @@ mod tests {
             squash: SquashKind::Root,
             anonuid: DEFAULT_ANON_ID,
             anongid: DEFAULT_ANON_ID,
+            clients: vec!["*".to_string()],
+            insecure_ports: false,
             dry_run: false,
         };
         let code = run_exports_add(
@@ -805,6 +834,8 @@ mod tests {
                         squash: args.squash,
                         anonuid: args.anonuid,
                         anongid: args.anongid,
+                        clients: args.clients.clone(),
+                        insecure_ports: args.insecure_ports,
                         dry_run: args.dry_run,
                     }),
                 },
@@ -835,6 +866,8 @@ mod tests {
             "s3",
             "--path",
             "/srv/extra",
+            "--clients",
+            "*",
         ]);
         let err = result.expect_err("unsupported --fsal must fail at parse time");
         // Don't pin the exact wording — only that clap is the source and
@@ -890,7 +923,9 @@ mod tests {
         let args = ExportsUpdateArgs {
             name: Some("/data".to_string()),
             uid: None,
-            read_only: true,
+            read_only: Some(true),
+            clients: None,
+            insecure_ports: None,
             dry_run: false,
         };
         let code = run_exports_update(
@@ -901,6 +936,8 @@ mod tests {
                         name: args.name.clone(),
                         uid: args.uid,
                         read_only: args.read_only,
+                        clients: args.clients.clone(),
+                        insecure_ports: args.insecure_ports,
                         dry_run: args.dry_run,
                     }),
                 },
@@ -947,6 +984,8 @@ mod tests {
             squash: SquashKind::Root,
             anonuid: DEFAULT_ANON_ID,
             anongid: DEFAULT_ANON_ID,
+            clients: vec!["*".to_string()],
+            insecure_ports: false,
             dry_run: false,
         };
         let code = run_exports_add(
@@ -962,6 +1001,8 @@ mod tests {
                         squash: args.squash,
                         anonuid: args.anonuid,
                         anongid: args.anongid,
+                        clients: args.clients.clone(),
+                        insecure_ports: args.insecure_ports,
                         dry_run: args.dry_run,
                     }),
                 },
@@ -1009,7 +1050,9 @@ mod tests {
         let args = ExportsUpdateArgs {
             name: Some("/data".to_string()),
             uid: None,
-            read_only: true,
+            read_only: Some(true),
+            clients: None,
+            insecure_ports: None,
             dry_run: false,
         };
         let code = run_exports_update(
@@ -1020,6 +1063,8 @@ mod tests {
                         name: args.name.clone(),
                         uid: args.uid,
                         read_only: args.read_only,
+                        clients: args.clients.clone(),
+                        insecure_ports: args.insecure_ports,
                         dry_run: args.dry_run,
                     }),
                 },
@@ -1144,12 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parse_exports_update_requires_read_only_flag() {
-        // Missing --read-only → clap error.
-        assert!(
-            Cli::try_parse_from(["arcticwolfctl", "exports", "update", "--name", "/data"]).is_err(),
-            "missing --read-only must fail"
-        );
+    fn cli_parse_exports_update_takes_each_field() {
         // With --read-only → ok.
         Cli::try_parse_from([
             "arcticwolfctl",
@@ -1161,6 +1201,30 @@ mod tests {
             "true",
         ])
         .expect("update --read-only=true must parse");
+        let parsed = Cli::try_parse_from([
+            "arcticwolfctl",
+            "exports",
+            "update",
+            "--name",
+            "/data",
+            "--clients",
+            "10.0.0.0/8,192.0.2.7",
+            "--insecure-ports",
+            "false",
+        ])
+        .expect("update --clients --insecure-ports must parse");
+        let Command::Exports {
+            action: ExportsAction::Update(args),
+        } = parsed.command
+        else {
+            panic!("an update");
+        };
+        assert_eq!(
+            args.clients,
+            Some(vec!["10.0.0.0/8".to_string(), "192.0.2.7".to_string()])
+        );
+        assert_eq!(args.insecure_ports, Some(false));
+        assert_eq!(args.read_only, None);
     }
 
     /// `--read-only false` must parse exactly like `--read-only true`.
@@ -1195,7 +1259,26 @@ mod tests {
             "local",
             "--path",
             "/srv/extra",
+            "--clients",
+            "*",
         ])
         .expect("typical exports add must parse");
+        // An export added without its clients is refused, as at startup.
+        assert!(
+            Cli::try_parse_from([
+                "arcticwolfctl",
+                "exports",
+                "add",
+                "--name",
+                "/extra",
+                "--uid",
+                "9",
+                "--fsal",
+                "local",
+                "--path",
+                "/srv/extra",
+            ])
+            .is_err()
+        );
     }
 }

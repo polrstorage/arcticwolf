@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::clients::{Access, ClientList};
 use crate::config::{BackendConfig as ConfigBackend, ExportConfig, Handles};
 use crate::metrics::{ExportMetrics, ExportMetricsSnapshot};
 
@@ -79,6 +80,7 @@ pub(crate) fn validate_export_name(name: &str) -> Result<()> {
 /// already-loaded snapshot.
 fn validate_input_invariants(config: &ExportConfig) -> Result<()> {
     validate_export_name(&config.name)?;
+    config.access()?;
     if config.uid == 0 {
         bail!(
             "Export '{}' has uid 0; uid must be a non-zero u32",
@@ -172,6 +174,9 @@ struct ExportEntry {
     name: String,
     read_only: bool,
     squash: SquashPolicy,
+    /// Which hosts may use the export, from which ports
+    /// (`crate::clients`).
+    access: Access,
     /// Short discriminator for the active backend variant (`"local"`).
     /// Reported in the `exports list` admin response so operators can see
     /// which FSAL each export is using without consulting the config.
@@ -266,6 +271,58 @@ pub struct UpdatedExport {
     pub name: String,
     pub prev_read_only: bool,
     pub new_read_only: bool,
+    /// The export's `clients` before and after, as written.
+    pub prev_clients: Vec<String>,
+    pub new_clients: Vec<String>,
+    pub prev_insecure_ports: bool,
+    pub new_insecure_ports: bool,
+}
+
+/// What an update of an export changes: each field given, and nothing
+/// else. A change of `clients` or `insecure_ports` holds from each
+/// client's next call, as `exportfs -r` (which flushes the kernel's caches
+/// of both, utils/exportfs/exportfs.c `cache_flush`): every call reads
+/// the export set afresh.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clients: Option<ClientList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insecure_ports: Option<bool>,
+}
+
+impl ExportChange {
+    /// `entry` as changed.
+    fn applied_to(&self, entry: &ExportEntry) -> ExportEntry {
+        let mut changed = entry.clone();
+        if let Some(read_only) = self.read_only {
+            changed.read_only = read_only;
+        }
+        if let Some(clients) = &self.clients {
+            changed.access.clients = clients.clone();
+        }
+        if let Some(insecure_ports) = self.insecure_ports {
+            changed.access.insecure_ports = insecure_ports;
+        }
+        changed
+    }
+
+    /// What `uid`'s `entry` becomes, said for the response.
+    fn described(&self, uid: u32, entry: &ExportEntry) -> UpdatedExport {
+        let after = self.applied_to(entry);
+        UpdatedExport {
+            uid,
+            name: entry.name.clone(),
+            prev_read_only: entry.read_only,
+            new_read_only: after.read_only,
+            prev_clients: entry.access.clients.specs(),
+            new_clients: after.access.clients.specs(),
+            prev_insecure_ports: entry.access.insecure_ports,
+            new_insecure_ports: after.access.insecure_ports,
+        }
+    }
 }
 
 /// Selector used by admin mutations to identify an existing export.
@@ -421,6 +478,7 @@ impl MultiExportFilesystem {
                 name: export.name.clone(),
                 read_only: export.read_only,
                 squash: export.squash_policy(),
+                access: export.access()?,
                 fsal: export.backend.name(),
                 fs: Arc::new(fs),
                 metrics: Arc::new(ExportMetrics::default()),
@@ -611,6 +669,7 @@ impl MultiExportFilesystem {
             name: config.name.clone(),
             read_only: config.read_only,
             squash: config.squash_policy(),
+            access: config.access()?,
             fsal: config.backend.name(),
             fs: Arc::new(fs),
             // A freshly-added export starts with zeroed counters; a uid
@@ -731,25 +790,30 @@ impl MultiExportFilesystem {
         Ok((uid, entry.name.clone()))
     }
 
-    /// Dry-run counterpart to [`update_export`]. Returns
-    /// `(uid, name, current_read_only)` for the matched export, so the
-    /// caller can render a `from → to` diff in the response.
-    pub fn dry_run_update(&self, selector: &ExportSelector) -> Result<(u32, String, bool)> {
+    /// Dry-run counterpart to [`update_export`]: what the update would
+    /// make of the matched export, which is left as it is.
+    pub fn dry_run_update(
+        &self,
+        selector: &ExportSelector,
+        change: &ExportChange,
+    ) -> Result<UpdatedExport> {
+        if change == &ExportChange::default() {
+            bail!("update_export called with no fields to mutate");
+        }
         let current = self.state.load();
         let (uid, entry) = Self::resolve_selector(&current, selector)?;
-        Ok((uid, entry.name.clone(), entry.read_only))
+        Ok(change.described(uid, entry))
     }
 
     /// Update mutable fields on an existing export.
     ///
-    /// V1 only supports flipping `read_only`. Renaming an export or moving
+    /// `read_only`, `clients` and `insecure_ports` ([`ExportChange`]). Renaming an export or moving
     /// its backing path requires more care (handles already issued to
     /// clients embed the uid, not the name, so a rename is observable
     /// without invalidating handles, but a path change would silently
     /// re-route them) and is deferred to a future phase per the issue plan.
     ///
-    /// Returns the (uid, name, prev_read_only, new_read_only) describing the
-    /// swap, all sourced from the snapshot loaded *under the write lock* so
+    /// Returns what each field was and became, all sourced from the snapshot loaded *under the write lock* so
     /// the response cannot disagree with the snapshot that was just stored.
     ///
     /// Serialized against other admin mutations via `write_lock`; readers
@@ -757,12 +821,11 @@ impl MultiExportFilesystem {
     pub fn update_export(
         &self,
         selector: &ExportSelector,
-        new_read_only: Option<bool>,
+        change: &ExportChange,
     ) -> Result<UpdatedExport> {
-        let new_ro = match new_read_only {
-            Some(ro) => ro,
-            None => bail!("update_export called with no fields to mutate"),
-        };
+        if change == &ExportChange::default() {
+            bail!("update_export called with no fields to mutate");
+        }
 
         let _guard = self
             .write_lock
@@ -770,13 +833,9 @@ impl MultiExportFilesystem {
             .unwrap_or_else(PoisonError::into_inner);
         let current = self.state.load();
         let (uid, entry) = Self::resolve_selector(&current, selector)?;
-        let name = entry.name.clone();
-        let prev_ro = entry.read_only;
-
-        let mut updated = entry.clone();
-        updated.read_only = new_ro;
+        let updated = change.described(uid, entry);
         let mut by_uid = current.by_uid.clone();
-        by_uid.insert(uid, updated);
+        by_uid.insert(uid, change.applied_to(entry));
 
         let new_snapshot = ExportsSnapshot {
             by_uid,
@@ -785,12 +844,7 @@ impl MultiExportFilesystem {
         };
         drop(current);
         self.state.store(Arc::new(new_snapshot));
-        Ok(UpdatedExport {
-            uid,
-            name,
-            prev_read_only: prev_ro,
-            new_read_only: new_ro,
-        })
+        Ok(updated)
     }
 
     /// Snapshot per-export operational counters, one entry per live export,
@@ -863,6 +917,8 @@ impl ExportRegistry for MultiExportFilesystem {
                 anonuid: entry.squash.anonuid,
                 anongid: entry.squash.anongid,
                 fsal: entry.fsal.to_string(),
+                clients: entry.access.clients.specs(),
+                insecure_ports: entry.access.insecure_ports,
             })
             .collect()
     }
@@ -2597,6 +2653,8 @@ mod tests {
                     anonuid: DEFAULT_ANON_ID,
                     anongid: DEFAULT_ANON_ID,
                     fsal: "local".to_string(),
+                    clients: vec!["*".to_string()],
+                    insecure_ports: false,
                 },
                 ExportInfo {
                     name: "/backup".to_string(),
@@ -2606,6 +2664,8 @@ mod tests {
                     anonuid: DEFAULT_ANON_ID,
                     anongid: DEFAULT_ANON_ID,
                     fsal: "local".to_string(),
+                    clients: vec!["*".to_string()],
+                    insecure_ports: false,
                 },
             ]
         );
@@ -3165,7 +3225,13 @@ mod tests {
 
         // Flip /data to ro.
         let updated = router
-            .update_export(&ExportSelector::Name("/data".to_string()), Some(true))
+            .update_export(
+                &ExportSelector::Name("/data".to_string()),
+                &ExportChange {
+                    read_only: Some(true),
+                    ..Default::default()
+                },
+            )
             .expect("update must succeed");
         assert_eq!(updated.uid, 1);
         assert_eq!(updated.name, "/data");
@@ -3177,7 +3243,13 @@ mod tests {
 
         // Flip /backup to rw via uid selector.
         let updated = router
-            .update_export(&ExportSelector::Uid(2), Some(false))
+            .update_export(
+                &ExportSelector::Uid(2),
+                &ExportChange {
+                    read_only: Some(false),
+                    ..Default::default()
+                },
+            )
             .expect("update must succeed");
         assert_eq!(updated.uid, 2);
         assert_eq!(updated.name, "/backup");
@@ -3197,7 +3269,10 @@ mod tests {
     fn update_export_no_change_args_errors() {
         let (router, _data, _backup) = build_two_export_router();
         let err = router
-            .update_export(&ExportSelector::Name("/data".to_string()), None)
+            .update_export(
+                &ExportSelector::Name("/data".to_string()),
+                &ExportChange::default(),
+            )
             .expect_err("no-op update must fail")
             .to_string();
         assert!(err.contains("no fields to mutate"), "got: {err}");
@@ -3207,7 +3282,13 @@ mod tests {
     fn update_export_errors_when_not_found() {
         let (router, _data, _backup) = build_two_export_router();
         let err = router
-            .update_export(&ExportSelector::Name("/missing".to_string()), Some(true))
+            .update_export(
+                &ExportSelector::Name("/missing".to_string()),
+                &ExportChange {
+                    read_only: Some(true),
+                    ..Default::default()
+                },
+            )
             .expect_err("missing export must fail")
             .to_string();
         assert!(err.contains("No export named"), "got: {err}");
@@ -3388,7 +3469,13 @@ mod tests {
 
         // Flip read_only — rebuilds the snapshot copy-on-write.
         router
-            .update_export(&ExportSelector::Uid(1), Some(true))
+            .update_export(
+                &ExportSelector::Uid(1),
+                &ExportChange {
+                    read_only: Some(true),
+                    ..Default::default()
+                },
+            )
             .expect("update must succeed");
 
         let after = router.state.load().by_uid[&1].metrics.clone();

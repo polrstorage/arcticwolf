@@ -402,9 +402,9 @@ fn dispatch(context: &AdminContext, frame: &[u8]) -> AdminResponse {
         }
         AdminRequest::ExportsUpdate {
             selector,
-            read_only,
+            change,
             dry_run,
-        } => commands::exports_update::handle(context, &selector, read_only, dry_run),
+        } => commands::exports_update::handle(context, &selector, &change, dry_run),
         AdminRequest::ConfigShow => commands::config_show::handle(context),
         AdminRequest::Metrics => commands::metrics::handle(context),
     }

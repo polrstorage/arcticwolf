@@ -110,14 +110,14 @@ pub async fn exports_remove(
 pub async fn exports_update(
     socket_path: &Path,
     selector: ExportSelector,
-    read_only: bool,
+    change: crate::fsal::multi_export::ExportChange,
     dry_run: bool,
 ) -> Result<Value> {
     fetch(
         socket_path,
         &AdminRequest::ExportsUpdate {
             selector,
-            read_only,
+            change,
             dry_run,
         },
     )
@@ -314,18 +314,25 @@ pub fn render_exports_update(data: &Value, json: bool) -> Result<String> {
     if data["dry_run"].as_bool().unwrap_or(false) {
         let would = &data["would_update"];
         return Ok(format!(
-            "Dry-run: would update export {} (uid {}): read_only = {} -> {}",
+            "Dry-run: would update export {} (uid {}): read_only = {} -> {}, clients = {} -> {}, \
+             insecure_ports = {} -> {}",
             field(would, "name"),
             field(would, "uid"),
             field(&would["from"], "read_only"),
             field(&would["to"], "read_only"),
+            field(&would["from"], "clients"),
+            field(&would["to"], "clients"),
+            field(&would["from"], "insecure_ports"),
+            field(&would["to"], "insecure_ports"),
         ));
     }
     Ok(format!(
-        "Updated export {} (uid {}): read_only = {}",
+        "Updated export {} (uid {}): read_only = {}, clients = {}, insecure_ports = {}",
         field(data, "name"),
         field(data, "uid"),
         field(data, "read_only"),
+        field(data, "clients"),
+        field(data, "insecure_ports"),
     ))
 }
 
@@ -432,6 +439,41 @@ mod tests {
         let rendered = render_log_level_get(&data, true).expect("render json");
         let parsed: Value = serde_json::from_str(&rendered).expect("json round trip");
         assert_eq!(parsed, data);
+    }
+
+    /// `exports update` says each of the three keys, what it was and
+    /// became in a dry run, what it is after an update.
+    #[test]
+    fn render_exports_update_says_every_key() {
+        let keys = |read_only, clients: &[&str], insecure_ports| {
+            json!({
+                "read_only": read_only,
+                "clients": clients,
+                "insecure_ports": insecure_ports,
+            })
+        };
+        let dry = json!({
+            "dry_run": true,
+            "would_update": {
+                "uid": 1,
+                "name": "/data",
+                "from": keys(false, &["*"], false),
+                "to": keys(true, &["192.0.2.0/24"], true),
+            },
+        });
+        assert_eq!(
+            render_exports_update(&dry, false).expect("render"),
+            "Dry-run: would update export /data (uid 1): read_only = false -> true, \
+             clients = [\"*\"] -> [\"192.0.2.0/24\"], insecure_ports = false -> true"
+        );
+        let mut done = keys(true, &["192.0.2.0/24"], false);
+        done["uid"] = json!(1);
+        done["name"] = json!("/data");
+        assert_eq!(
+            render_exports_update(&done, false).expect("render"),
+            "Updated export /data (uid 1): read_only = true, clients = [\"192.0.2.0/24\"], \
+             insecure_ports = false"
+        );
     }
 
     // ----- `exports list` table-rendering tests. ------------------------

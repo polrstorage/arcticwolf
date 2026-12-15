@@ -198,7 +198,10 @@ async fn exports_update_flips_read_only() {
     admin::client::exports_update(
         &socket_path,
         ExportSelector::Name("/data".to_string()),
-        true,
+        arcticwolf::fsal::multi_export::ExportChange {
+            read_only: Some(true),
+            ..Default::default()
+        },
         false,
     )
     .await
@@ -219,7 +222,10 @@ async fn exports_update_missing_export_errors() {
         &socket_path,
         &AdminRequest::ExportsUpdate {
             selector: ExportSelector::Uid(999),
-            read_only: true,
+            change: arcticwolf::fsal::multi_export::ExportChange {
+                read_only: Some(true),
+                ..Default::default()
+            },
             dry_run: false,
         },
     )
@@ -274,7 +280,10 @@ async fn dry_run_does_not_mutate_state_across_add_remove_update() {
     let resp = admin::client::exports_update(
         &socket_path,
         ExportSelector::Name("/data".to_string()),
-        true,
+        arcticwolf::fsal::multi_export::ExportChange {
+            read_only: Some(true),
+            ..Default::default()
+        },
         true,
     )
     .await
@@ -309,7 +318,10 @@ async fn config_show_returns_startup_config() {
     admin::client::exports_update(
         &socket_path,
         ExportSelector::Name("/data".to_string()),
-        true,
+        arcticwolf::fsal::multi_export::ExportChange {
+            read_only: Some(true),
+            ..Default::default()
+        },
         false,
     )
     .await
