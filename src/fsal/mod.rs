@@ -370,7 +370,7 @@ impl Requires {
 /// give more than 16.
 ///
 /// An id of `u32::MAX` is `-1`, no id, and no caller has one: the front
-/// end maps it away (`crate::nfs::access_check::identity_for`), and a
+/// end maps it away (`crate::squash::identity_for`), and a
 /// backend refuses a caller that has one (`InvalidInput`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller(Who);

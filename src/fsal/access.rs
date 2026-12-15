@@ -126,7 +126,7 @@ impl PartialEq for Groups {
 impl Eq for Groups {}
 
 /// Who asks: a caller's uid, gid and supplementary groups, as the export's
-/// squash policy leaves them (for NFSv3, `crate::nfs::access_check::identity_for`).
+/// squash policy leaves them (for NFSv3, `crate::squash::identity_for`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub uid: u32,
