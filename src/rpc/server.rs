@@ -141,11 +141,11 @@ impl RpcService {
         metrics: Arc<Metrics>,
     ) -> Self {
         Self {
+            limits: ConnectionLimits::for_programs(&allowed_programs),
             registry,
             filesystem,
             allowed_programs,
             metrics,
-            limits: ConnectionLimits::default(),
             budget: Arc::new(ConnectionBudget::new(usize::MAX)),
             locks: Locks::Off,
         }
@@ -4080,6 +4080,90 @@ mod tests {
                 .await
                 .expect("the drain ends")
                 .unwrap();
+        }
+
+        /// An NLM call of `procedure`, xid `xid`, AUTH_NONE, with `args`,
+        /// with its record mark.
+        fn nlm_call(xid: u32, procedure: u32, args: impl xdr_codec::Pack<Vec<u8>>) -> Vec<u8> {
+            let mut body = Vec::new();
+            for word in [xid, 0, 2, 100021, 4, procedure, 0, 0, 0, 0] {
+                body.extend_from_slice(&word.to_be_bytes());
+            }
+            args.pack(&mut body).unwrap();
+            let mut call = (body.len() as u32 | 0x8000_0000).to_be_bytes().to_vec();
+            call.extend_from_slice(&body);
+            call
+        }
+
+        /// One request at a time, in the order received, on an NLM
+        /// connection that a granted LOCK has proven (an unproven one has
+        /// one at a time whatever the listener): a LOCK held at the
+        /// backend and the UNLOCK its client sent behind it run one after
+        /// the other. The UNLOCK is not dispatched while the LOCK waits,
+        /// the replies come in order, and no lock is left. Run side by
+        /// side, the UNLOCK would release nothing and the LOCK would be
+        /// left held.
+        #[tokio::test]
+        async fn an_nlm_connection_runs_its_calls_one_at_a_time_in_order() {
+            use crate::fsal::faulty::Op;
+            use crate::nlm::stage::{A, Stage};
+            use crate::protocol::v3::nlm::{netobj, nlm4_lockargs, nlm4_unlockargs};
+            let stage = Stage::new();
+            let f = stage.file("f", 1000, 0o666).await;
+            let g = stage.file("g", 1000, 0o666).await;
+            let filesystem: Arc<dyn crate::fsal::multi_export::Served> =
+                Arc::new(crate::fsal::multi_export::Everyone(stage.backend.clone()));
+            let server = RpcServer::bind(
+                "127.0.0.1:0",
+                Registry::new(),
+                filesystem,
+                vec![100021],
+                Arc::new(Metrics::new()),
+            )
+            .await
+            .unwrap()
+            .with_locks(stage.service());
+            assert_eq!(server.service.limits.most_in_flight, 1);
+            let served = served_by(tempfile::tempdir().unwrap(), server);
+            let who = A.process(0);
+            let lock = |fh| nlm4_lockargs {
+                cookie: netobj(vec![1]),
+                block: false,
+                exclusive: true,
+                alock: who.alock(fh, 0, 0),
+                reclaim: false,
+                state: 3,
+            };
+            let unlock = nlm4_unlockargs {
+                cookie: netobj(vec![2]),
+                alock: who.alock(&f, 0, 0),
+            };
+            let mut client = served.connect();
+            client.write_all(&nlm_call(1, 2, lock(&g))).await.unwrap();
+            let (got, body) = reply_of(&mut client).await.expect("a reply");
+            assert_eq!((got, &body[32..36]), (1, &[0, 0, 0, 0][..]), "proven");
+            let held = stage.backend.hold(Op::Look);
+            client.write_all(&nlm_call(2, 2, lock(&f))).await.unwrap();
+            client.write_all(&nlm_call(3, 4, unlock)).await.unwrap();
+            tokio::time::timeout(CEILING, held.arrived(1))
+                .await
+                .expect("the LOCK reaches the backend");
+            let unlocks = || served.metrics.nlm_ops.count(crate::nlm::Procedure::Unlock);
+            for _ in 0..1000 {
+                if unlocks() > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(unlocks(), 0, "the UNLOCK waits behind the LOCK");
+            held.let_all_go();
+            for xid in [2, 3] {
+                let (got, body) = reply_of(&mut client).await.expect("a reply");
+                assert_eq!(got, xid);
+                assert_eq!(body[32..36], [0, 0, 0, 0], "NLM4_GRANTED");
+            }
+            assert_eq!(stage.counts().locks, 1, "g's alone");
+            served.stop().await;
         }
     }
 }
