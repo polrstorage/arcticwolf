@@ -172,6 +172,12 @@ handle_key_file = "/etc/arcticwolf/handle.key"
 #   name       - export path advertised to clients; must start with '/'
 #   uid        - non-zero, unique per-export identifier (used in file handles)
 #   backend    - storage backend type; currently only "local"
+#   clients    - the hosts that may use the export: IPv4 and IPv6 addresses
+#                ("192.0.2.7", "2001:db8::7") and prefixes ("10.0.0.0/8",
+#                "fd00::/8"), or ["*"] for every host. No host names. A host
+#                that no export lists is refused every NFS call but NULL
+#                (AUTH_BADCRED), and its MNT (MNT3ERR_ACCES); a listed host
+#                gets NFS3ERR_STALE for an export that does not list it.
 #
 # Optional keys:
 #   read_only  - if true, deny writes against this export (default: false)
@@ -181,6 +187,11 @@ handle_key_file = "/etc/arcticwolf/handle.key"
 #                mapped to anonuid/anongid.
 #   anonuid    - uid for squashed/anonymous callers (default: 65534)
 #   anongid    - gid for squashed/anonymous callers (default: 65534)
+#   insecure_ports - if true, take calls from ports of 1024 or more
+#                (default: false, as exportfs's "secure"). A Linux client
+#                mounting as root sends from a reserved port unless mounted
+#                "noresvport"; macOS needs "resvport". A call from another
+#                port is refused: NFS3ERR_PERM, MNT3ERR_ACCES.
 #
 # Backend-specific keys (sit alongside the keys above):
 #   local backend: path    - absolute path on the server's local filesystem
@@ -190,6 +201,7 @@ handle_key_file = "/etc/arcticwolf/handle.key"
 [[exports]]
 name = "/data"
 uid = 1
+clients = ["10.0.0.0/8", "192.0.2.7", "fd00::/8"]
 read_only = false
 # Explicit defaults, shown for reference.
 squash = "root"
@@ -202,6 +214,7 @@ handles = "kernel"
 [[exports]]
 name = "/backup"
 uid = 2
+clients = ["192.0.2.7"]
 read_only = true
 backend = "local"
 path = "/srv/nfs/backup"

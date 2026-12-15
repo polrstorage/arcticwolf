@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use crate::clients::{Access, ClientList, Prefix};
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 const DEFAULT_CONFIG_PATH: &str = "/etc/arcticwolf/config.toml";
 
 #[derive(Parser, Debug)]
@@ -138,6 +141,15 @@ pub struct ExportConfig {
     /// gid that squashed callers (and `AUTH_NONE` callers) act as.
     #[serde(default = "default_anon_id")]
     pub anongid: AnonId,
+    /// The hosts that may use the export (`crate::clients`). Required:
+    /// `None` only while the file is read, so that [`ExportConfig::access`]
+    /// can say what to write rather than serde's "missing field".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clients: Option<ClientList>,
+    /// Whether a call may come from a port of 1024 or more
+    /// (`crate::clients::RESERVED_PORTS`); `insecure` in `exports(5)`.
+    #[serde(default)]
+    pub insecure_ports: bool,
     /// Backend-specific configuration. Discriminated by the `backend` field.
     #[serde(flatten)]
     pub backend: BackendConfig,
@@ -157,11 +169,32 @@ impl ExportConfig {
             squash: Squash::default(),
             anonuid: DEFAULT_ANON_ID,
             anongid: DEFAULT_ANON_ID,
+            clients: Some(ClientList::Everyone),
+            insecure_ports: false,
             backend: BackendConfig::Local {
                 path: path.into(),
                 handles: Handles::Kernel,
             },
         }
+    }
+
+    /// The export's rules on its callers, or, when `clients` is not
+    /// written, what to write: an export that names no hosts is refused
+    /// rather than served to everyone, as `exportfs` and NFS-Ganesha
+    /// both make the operator say who.
+    pub fn access(&self) -> anyhow::Result<Access> {
+        let Some(clients) = self.clients.clone() else {
+            bail!(
+                "export {:?} has no `clients`: write the hosts that may use it, as addresses \
+                 and prefixes (clients = [\"192.0.2.7\", \"10.0.0.0/8\"]), or \
+                 clients = [\"*\"] for every host",
+                self.name
+            );
+        };
+        Ok(Access {
+            clients,
+            insecure_ports: self.insecure_ports,
+        })
     }
 }
 
@@ -440,11 +473,15 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server: ServerConfig::default(),
-            exports: vec![crate::config::ExportConfig::local(
-                "/",
-                1,
-                PathBuf::from("/tmp/nfs_exports"),
-            )],
+            // With no configuration file, only this host may mount: the
+            // loopback addresses of both families.
+            exports: vec![ExportConfig {
+                clients: Some(ClientList::Listed(vec![
+                    Prefix::host(Ipv4Addr::LOCALHOST.into()),
+                    Prefix::host(Ipv6Addr::LOCALHOST.into()),
+                ])),
+                ..ExportConfig::local("/", 1, PathBuf::from("/tmp/nfs_exports"))
+            }],
             logging: LoggingConfig::default(),
             admin: AdminConfig::default(),
             audit: AuditConfig::default(),
@@ -597,6 +634,7 @@ impl Config {
             }
             seen_uids.insert(export.uid, export.name.as_str());
             crate::fsal::multi_export::validate_export_name(&export.name)?;
+            export.access()?;
             if !seen_names.insert(export.name.as_str()) {
                 bail!("Duplicate export name '{}'", export.name);
             }
@@ -646,7 +684,7 @@ mod tests {
     fn nlm_port_is_read_and_ports_are_not_shared() {
         let with = |server: &str| {
             let toml = format!(
-                "[server]\n{server}\n[[exports]]\nname = \"/data\"\nuid = 1\n\
+                "[server]\n{server}\n[[exports]]\nclients = [\"*\"]\nname = \"/data\"\nuid = 1\n\
                  backend = \"local\"\npath = \"/srv/data\"\n"
             );
             let config: Config = toml::from_str(&toml).unwrap();
@@ -751,12 +789,14 @@ mod tests {
             mount_port = 20048
 
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
             path = "/srv/data"
 
             [[exports]]
+            clients = ["*"]
             name = "/backup"
             uid = 2
             read_only = true
@@ -798,6 +838,7 @@ mod tests {
         // `backend = "local"` discriminator selects the Local variant.
         let toml = r#"
             [[exports]]
+            clients = ["*"]
             name = "/exp"
             uid = 7
             backend = "local"
@@ -812,10 +853,61 @@ mod tests {
         }
     }
 
+    /// An export without `clients` does not start, and says what to
+    /// write; so does every list that cannot be one, each with its own
+    /// reason (`crate::clients` holds them all).
+    #[test]
+    fn an_export_must_say_its_clients() {
+        let export = |clients: &str| {
+            format!(
+                "[[exports]]\nname = \"/data\"\nuid = 1\n{clients}backend = \"local\"\n\
+                 path = \"/srv/data\"\n"
+            )
+        };
+        let unwritten = load_from_str(&export("")).unwrap().validate().unwrap_err();
+        let words = unwritten.to_string();
+        assert!(words.contains("\"/data\" has no `clients`"), "{words}");
+        assert!(
+            words.contains("clients = [\"*\"] for every host"),
+            "{words}"
+        );
+        for (clients, reason) in [
+            ("[]", "names no host"),
+            ("[\"10.0.0.0/33\"]", "too long"),
+            ("[\"10.0.0.7/8\"]", "has bits set past its prefix"),
+            ("[\"nfs.example\"]", "host names are not taken"),
+        ] {
+            let refused = load_from_str(&export(&format!("clients = {clients}\n"))).unwrap_err();
+            assert!(
+                format!("{refused:#}").contains(reason),
+                "{clients}: {refused:#}"
+            );
+        }
+        let config = load_from_str(&export(
+            "clients = [\"10.0.0.0/8\"]\ninsecure_ports = true\n",
+        ))
+        .unwrap();
+        let access = config.exports[0].access().unwrap();
+        assert!(access.insecure_ports);
+        assert_eq!(access.clients.specs(), ["10.0.0.0/8"]);
+        // Unwritten, the port rule holds.
+        let config = load_from_str(&export("clients = [\"*\"]\n")).unwrap();
+        assert!(!config.exports[0].insecure_ports);
+    }
+
+    /// With no configuration file, only this host may use the export.
+    #[test]
+    fn the_default_export_is_for_this_host_alone() {
+        let access = Config::default().exports[0].access().unwrap();
+        assert_eq!(access.clients.specs(), ["127.0.0.1", "::1"]);
+        assert!(!access.insecure_ports);
+    }
+
     #[test]
     fn test_squash_defaults_to_root_and_nobody() {
         let toml = r#"
 [[exports]]
+clients = ["*"]
 name = "/data"
 uid = 1
 backend = "local"
@@ -833,6 +925,7 @@ path = "/srv/data"
     fn test_squash_keys_parse() {
         let toml = r#"
 [[exports]]
+clients = ["*"]
 name = "/data"
 uid = 1
 squash = "none"
@@ -848,7 +941,7 @@ path = "/srv/data"
         assert_eq!(export.anongid, 4001);
         for (text, want) in [("root", Squash::Root), ("all", Squash::All)] {
             let toml = format!(
-                "[[exports]]\nname = \"/d\"\nuid = 1\nsquash = \"{text}\"\nbackend = \"local\"\npath = \"/srv\"\n"
+                "[[exports]]\nclients = [\"*\"]\nname = \"/d\"\nuid = 1\nsquash = \"{text}\"\nbackend = \"local\"\npath = \"/srv\"\n"
             );
             let config: Config = toml::from_str(&toml).expect("parse");
             assert_eq!(config.exports[0].squash, want);
@@ -860,6 +953,7 @@ path = "/srv/data"
     fn test_squash_rejects_unknown_mode() {
         let toml = r#"
 [[exports]]
+clients = ["*"]
 name = "/data"
 uid = 1
 squash = "root_squash"
@@ -880,6 +974,7 @@ path = "/srv/data"
         // rather than silently fall through to a default.
         let toml = r#"
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "s3"
@@ -1001,7 +1096,7 @@ path = "/srv/data"
 
         let toml = |key: &str, id: u32| {
             let text = format!(
-                "[[exports]]\nname = \"/data\"\nuid = 1\n{key} = {id}\n\
+                "[[exports]]\nclients = [\"*\"]\nname = \"/data\"\nuid = 1\n{key} = {id}\n\
                  backend = \"local\"\npath = \"/srv/data\"\n"
             );
             toml::from_str::<Config>(&text)
@@ -1123,6 +1218,7 @@ path = "/srv/data"
         // produces the error, the load path must fail fast.
         let toml = r#"
 [[exports]]
+clients = ["*"]
 name = "/data"
 uid = 1
 backend = "local"
@@ -1149,6 +1245,7 @@ bind_addres = "127.0.0.1"   # typo: should be bind_address
 nfs_port = 2049
 
 [[exports]]
+clients = ["*"]
 name = "/data"
 uid = 1
 backend = "local"
@@ -1168,6 +1265,7 @@ path = "/srv/data"
         // fail to parse rather than be silently dropped.
         let toml = r#"
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
@@ -1211,6 +1309,7 @@ path = "/srv/data"
         // need to touch their TOML to keep building.
         let toml = r#"
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
@@ -1238,6 +1337,7 @@ path = "/srv/data"
             socket_mode = 0o640
 
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
@@ -1266,6 +1366,7 @@ path = "/srv/data"
             socket_mode = 384
 
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
@@ -1319,6 +1420,7 @@ path = "/srv/data"
             socket_perms = 384
 
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
@@ -1338,6 +1440,7 @@ path = "/srv/data"
         // audit section. The audit subsystem must be opt-in.
         let toml = r#"
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
@@ -1400,6 +1503,7 @@ path = "/srv/data"
         // yield the 30-second default drain timeout. The section is opt-in.
         let toml = r#"
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
@@ -1419,6 +1523,7 @@ path = "/srv/data"
             drain_timeout_seconds = 5
 
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
@@ -1438,6 +1543,7 @@ path = "/srv/data"
             drain_timeout = 5
 
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
@@ -1459,6 +1565,7 @@ path = "/srv/data"
             file = "/tmp/y"
 
             [[exports]]
+            clients = ["*"]
             name = "/data"
             uid = 1
             backend = "local"
@@ -1475,7 +1582,7 @@ path = "/srv/data"
     /// the extra line `export`.
     fn with(server: &str, export: &str) -> Result<Config, toml::de::Error> {
         toml::from_str(&format!(
-            "[server]\n{server}\n[[exports]]\nname = \"/d\"\nuid = 1\nbackend = \"local\"\n\
+            "[server]\n{server}\n[[exports]]\nclients = [\"*\"]\nname = \"/d\"\nuid = 1\nbackend = \"local\"\n\
              path = \"/srv\"\n{export}\n"
         ))
     }
@@ -1507,7 +1614,7 @@ path = "/srv/data"
         let origin = std::path::Path::new("/etc/arcticwolf/config.toml");
         for value in ["\"hmac-sha256\"", "\"none\""] {
             let text = format!(
-                "[server]\nhandle_signature = {value}\n\n[[exports]]\nname = \"/d\"\n\
+                "[server]\nhandle_signature = {value}\n\n[[exports]]\nclients = [\"*\"]\nname = \"/d\"\n\
                  uid = 1\nbackend = \"local\"\npath = \"/srv\"\n"
             );
             let error = Config::parse(&text, origin).unwrap_err().to_string();
@@ -1517,7 +1624,7 @@ path = "/srv/data"
                  server.handle_signature"
             );
         }
-        let text = "[[exports]]\nname = \"/d\"\nuid = 1\nbackend = \"local\"\npath = \"/srv\"\n";
+        let text = "[[exports]]\nclients = [\"*\"]\nname = \"/d\"\nuid = 1\nbackend = \"local\"\npath = \"/srv\"\n";
         assert!(Config::parse(text, origin).is_ok());
     }
 
@@ -1526,7 +1633,7 @@ path = "/srv/data"
     #[test]
     fn max_connections_is_read_and_held_to_the_fewest_the_server_serves_with() {
         let parsed: Config = toml::from_str(
-            "[server]\nmax_connections = 300\n[[exports]]\nname = \"/data\"\nuid = 1\n\
+            "[server]\nmax_connections = 300\n[[exports]]\nclients = [\"*\"]\nname = \"/data\"\nuid = 1\n\
              backend = \"local\"\npath = \"/srv\"\n",
         )
         .unwrap();

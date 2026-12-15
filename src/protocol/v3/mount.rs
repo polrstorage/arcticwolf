@@ -136,6 +136,8 @@ mod tests {
             anonuid: crate::config::DEFAULT_ANON_ID,
             anongid: crate::config::DEFAULT_ANON_ID,
             fsal: "local".to_string(),
+            clients: vec!["*".to_string()],
+            insecure_ports: false,
         }];
         let bytes = MountMessage::serialize_exports(&exports);
 
@@ -162,6 +164,8 @@ mod tests {
                 anonuid: crate::config::DEFAULT_ANON_ID,
                 anongid: crate::config::DEFAULT_ANON_ID,
                 fsal: "local".to_string(),
+                clients: vec!["*".to_string()],
+                insecure_ports: false,
             },
             ExportInfo {
                 name: "/backup".to_string(),
@@ -171,6 +175,8 @@ mod tests {
                 anonuid: crate::config::DEFAULT_ANON_ID,
                 anongid: crate::config::DEFAULT_ANON_ID,
                 fsal: "local".to_string(),
+                clients: vec!["*".to_string()],
+                insecure_ports: false,
             },
         ];
         let bytes = MountMessage::serialize_exports(&exports);

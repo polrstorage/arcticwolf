@@ -53,12 +53,13 @@ pub enum AdminRequest {
         #[serde(default)]
         dry_run: bool,
     },
-    /// `arcticwolfctl exports update` — mutate a live export's fields.
-    /// v1 only mutates `read_only`; future fields land as additional
-    /// optional members on this variant.
+    /// `arcticwolfctl exports update` — mutate a live export's fields:
+    /// `read_only`, `clients`, `insecure_ports`, each optional on the wire
+    /// ([`ExportChange`](crate::fsal::multi_export::ExportChange)).
     ExportsUpdate {
         selector: ExportSelector,
-        read_only: bool,
+        #[serde(flatten)]
+        change: crate::fsal::multi_export::ExportChange,
         #[serde(default)]
         dry_run: bool,
     },
@@ -160,7 +161,10 @@ mod tests {
         assert_eq!(
             tag(AdminRequest::ExportsUpdate {
                 selector: ExportSelector::Uid(1),
-                read_only: true,
+                change: crate::fsal::multi_export::ExportChange {
+                    read_only: Some(true),
+                    ..Default::default()
+                },
                 dry_run: false,
             }),
             "exports-update"
@@ -204,7 +208,10 @@ mod tests {
             },
             AdminRequest::ExportsUpdate {
                 selector: ExportSelector::Uid(1),
-                read_only: true,
+                change: crate::fsal::multi_export::ExportChange {
+                    read_only: Some(true),
+                    ..Default::default()
+                },
                 dry_run: false,
             },
             AdminRequest::ConfigShow,

@@ -70,7 +70,7 @@ impl Setup {
         let path = self.dir.path().join("config.toml");
         let text = format!(
             "[server]\nbind_address = \"0.0.0.0\"\nhandle_key_file = \"{}\"\n{server}\n\
-             [[exports]]\nname = \"/data\"\nuid = 1\nbackend = \"local\"\npath = \"{}\"\n\
+             [[exports]]\nclients = [\"*\"]\nname = \"/data\"\nuid = 1\nbackend = \"local\"\npath = \"{}\"\n\
              handles = \"kernel\"\n\n[logging]\nlevel = \"warn\"\n",
             self.key().display(),
             self.dir.path().join("export").display()

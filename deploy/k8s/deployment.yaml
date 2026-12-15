@@ -26,6 +26,7 @@ data:
     # anonuid while a plain user keeps its own uid.
     [[exports]]
     name = "/data"
+    clients = ["*"]
     uid = 1
     read_only = false
     # The POSIX suite runs as root on the client and expects to behave as
@@ -37,6 +38,7 @@ data:
 
     [[exports]]
     name = "/backup"
+    clients = ["*"]
     uid = 2
     read_only = true
     backend = "local"
@@ -45,6 +47,7 @@ data:
 
     [[exports]]
     name = "/scratch"
+    clients = ["*"]
     uid = 3
     squash = "root"
     backend = "local"

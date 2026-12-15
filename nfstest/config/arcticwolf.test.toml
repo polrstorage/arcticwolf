@@ -20,6 +20,7 @@ handle_key_file = "/run/arcticwolf/handle.key"
 
 [[exports]]
 name = "/data"
+clients = ["*"]
 uid = 1
 read_only = false
 backend = "local"
@@ -28,6 +29,7 @@ handles = "kernel"
 
 [[exports]]
 name = "/backup"
+clients = ["*"]
 uid = 2
 read_only = true
 backend = "local"

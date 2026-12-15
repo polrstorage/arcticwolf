@@ -1519,6 +1519,11 @@ pub struct ExportInfo {
     /// Short FSAL discriminator (`"local"` today). Forward-compatible: when
     /// other backends land, this becomes their variant name.
     pub fsal: String,
+    /// The hosts that may use it, as written (`crate::clients`): EXPORT's
+    /// groups.
+    pub clients: Vec<String>,
+    /// Whether it takes calls from ports of 1024 or more.
+    pub insecure_ports: bool,
 }
 
 /// Per-export identity mapping, resolved from `ExportConfig`.
