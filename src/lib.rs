@@ -32,6 +32,7 @@ pub mod portmap;
 pub mod protocol;
 pub mod rpc;
 pub mod shutdown;
+pub mod squash;
 pub mod startup;
 #[cfg(test)]
 pub(crate) mod test_allocations;
