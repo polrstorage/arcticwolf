@@ -17,7 +17,7 @@ common:
     # until the manifest or the lockfile changes instead of being downloaded
     # again after every source edit
     RUN mkdir -p src/bin \
-        && touch src/lib.rs src/main.rs src/bin/arcticwolfctl.rs \
+        && touch src/lib.rs src/main.rs src/bin/arcticwolfctl.rs src/bin/arcticwolf-nfs.rs \
         && cargo fetch
 
     # Copy build script for XDR type generation
@@ -102,6 +102,7 @@ build:
     ARG RELEASE_TARGET=release-compile
     FROM +${RELEASE_TARGET}
     SAVE ARTIFACT target/release/arcticwolf AS LOCAL build/release/arcticwolf
+    SAVE ARTIFACT target/release/arcticwolf-nfs AS LOCAL build/release/arcticwolf-nfs
     SAVE ARTIFACT target/release/arcticwolfctl AS LOCAL build/release/arcticwolfctl
 
 # earthly -P +test

@@ -413,6 +413,11 @@ cmd_verify() {
   log "Verify per-export isolation"
   sudo bash -c 'echo data-only > /mnt/nfs_data/hello-data.txt'
   sudo test -f /mnt/nfs_data/hello-data.txt
+  local mount_port
+  mount_port=$(rpcinfo -p "${ip}" | awk '$1 == 100005 && $2 == 3 && $3 == "tcp" {print $4}')
+  kc exec deploy/arcticwolf -- ./target/release/arcticwolf-nfs cat \
+    --mount-addr "${ip}:${mount_port}" --nfs-addr "${ip}:2049" --export /data hello-data.txt |
+    sudo cmp - /mnt/nfs_data/hello-data.txt
   if sudo test -e /mnt/nfs_backup/hello-data.txt; then
     echo "ISOLATION FAILURE: /data file visible in /backup mount" >&2
     exit 1

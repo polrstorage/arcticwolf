@@ -9,8 +9,6 @@ rust-version = "1.88"
 name = "arcticwolf"
 path = "src/lib.rs"
 
-# Both binaries are declared explicitly: `arcticwolf` is the NFS daemon and
-# `arcticwolfctl` is the operator admin client (issue #25).
 [[bin]]
 name = "arcticwolf"
 path = "src/main.rs"
@@ -18,6 +16,10 @@ path = "src/main.rs"
 [[bin]]
 name = "arcticwolfctl"
 path = "src/bin/arcticwolfctl.rs"
+
+[[bin]]
+name = "arcticwolf-nfs"
+path = "src/bin/arcticwolf-nfs.rs"
 
 [dependencies]
 # Pinned to 1.52's patch releases: the daemon's runtime uses an unstable
