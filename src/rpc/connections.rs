@@ -168,6 +168,37 @@ pub struct ConnectionLimits {
     pub most_in_flight: usize,
 }
 
+impl ConnectionLimits {
+    /// The limits of a listener that serves `programs`: the default, but
+    /// one request at a time for a listener of the lock manager alone,
+    /// proven connections too.
+    ///
+    /// An NLM connection runs its requests one at a time, in the order
+    /// received, as lockd does (one thread: fs/lockd/svc.c, `lockd_get`).
+    /// The hazard is the order, not a duplicate: a Linux client whose
+    /// blocking lock call is killed sends UNLOCK behind its LOCK
+    /// (fs/lockd/clntproc.c, `nlmclnt_lock`: `out_unlock`), and a LOCK
+    /// executed after that UNLOCK leaves a lock nobody releases. With one
+    /// request in flight the next record is not read before the reply to
+    /// the last is written (`rpc::server`, `read_requests`).
+    ///
+    /// A listener that served NLM with another program would keep the
+    /// default, so that NFS never drops to one request at a time; the
+    /// order of its NLM calls would then not be held. No configuration
+    /// makes one: each program has a port of its own, and two listeners
+    /// may not share one (`crate::config`, `Server::validate`).
+    pub fn for_programs(programs: &[u32]) -> Self {
+        let nlm_alone = !programs.is_empty()
+            && programs
+                .iter()
+                .all(|&program| program == crate::nlm::NLM_PROGRAM);
+        Self {
+            most_in_flight: if nlm_alone { 1 } else { MOST_IN_FLIGHT },
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for ConnectionLimits {
     fn default() -> Self {
         Self {
@@ -694,7 +725,14 @@ impl Connection {
 /// the server accepted it for this caller (nfsd: `fh_verify`,
 /// `svc_xprt_set_valid`). The reply's verifier is the empty AUTH_NONE one
 /// the server sends.
+///
+/// Or an NLM TEST or LOCK, accepted and answered SUCCESS, whose status
+/// is one only a handle the server let the caller lock gets
+/// ([`nlm_shows_access`]).
 pub(crate) fn shows_access(request: &[u8], reply: &[u8]) -> bool {
+    if crate::rpc::programs::nlm4_procedure_of(request).is_some() {
+        return nlm_shows_access(request, reply);
+    }
     let word = |bytes: &[u8], at: usize| {
         bytes
             .get(at..at + 4)
@@ -711,6 +749,37 @@ pub(crate) fn shows_access(request: &[u8], reply: &[u8]) -> bool {
         && word(reply, 20) == Some(0)
         && word(reply, 24) == Some(0);
     nfs_call && ok
+}
+
+/// Whether `reply` to the NLM call `request` shows the caller may use
+/// the server: a TEST or a LOCK, accepted, SUCCESS, and answered
+/// NLM4_GRANTED, NLM4_DENIED, NLM4_BLOCKED or NLM4_DEADLCK, which come
+/// only once the handle verified and the caller was let lock the file
+/// (`crate::nlm::service`, the order). With locks off they are never
+/// answered, so no NLM call proves a connection then. CANCEL and UNLOCK
+/// never prove one: with locks off they are answered GRANTED from the
+/// call alone. The status follows the reply's header and its cookie (a
+/// length, then the bytes padded to four).
+fn nlm_shows_access(request: &[u8], reply: &[u8]) -> bool {
+    use crate::nlm::Procedure;
+    let word = |at: usize| {
+        reply
+            .get(at..at.saturating_add(4))
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_be_bytes)
+    };
+    let locking = matches!(
+        crate::rpc::programs::nlm4_procedure_of(request),
+        Some(Procedure::Test | Procedure::Lock)
+    );
+    let accepted =
+        word(4) == Some(1) && word(8) == Some(0) && word(16) == Some(0) && word(20) == Some(0);
+    let status = word(24).and_then(|cookie| {
+        let padded = usize::try_from(cookie).ok()?.checked_next_multiple_of(4)?;
+        word(28usize.checked_add(padded)?)
+    });
+    // NLM4_GRANTED, NLM4_DENIED, NLM4_BLOCKED, NLM4_DEADLCK.
+    locking && accepted && matches!(status, Some(0 | 1 | 3 | 5))
 }
 
 /// Where connections come from: a TCP listener, or in tests a listener
@@ -1214,6 +1283,76 @@ pub(crate) mod tests {
             !shows_access(&call(100003, 1), &reply(0, 0)[..24]),
             "short reply"
         );
+    }
+
+    /// An NLM call (version 4) of `proc_`, and a reply to it with a
+    /// cookie of `cookie` bytes and `status`.
+    fn nlm_call(proc_: u32) -> Vec<u8> {
+        let mut call = call(100021, proc_);
+        call[16..20].copy_from_slice(&4u32.to_be_bytes());
+        call
+    }
+
+    fn nlm_reply(cookie: u32, status: u32) -> Vec<u8> {
+        let mut reply = reply(0, cookie);
+        reply.extend(std::iter::repeat_n(7, cookie.next_multiple_of(4) as usize));
+        reply.extend_from_slice(&status.to_be_bytes());
+        reply
+    }
+
+    /// A TEST or a LOCK answered GRANTED, DENIED, BLOCKED or DEADLCK
+    /// proves its connection, whatever the cookie's length; another
+    /// status, another procedure, or a reply cut short does not.
+    #[test]
+    fn an_nlm_lock_answered_after_its_handle_shows_access() {
+        for status in [0, 1, 3, 5] {
+            for cookie in [0, 1, 4, 5, 8] {
+                assert!(shows_access(&nlm_call(2), &nlm_reply(cookie, status)));
+                assert!(shows_access(&nlm_call(1), &nlm_reply(cookie, status)));
+            }
+        }
+        for status in [2, 4, 6, 7, 8, 9] {
+            assert!(
+                !shows_access(&nlm_call(2), &nlm_reply(4, status)),
+                "{status}"
+            );
+        }
+        for proc_ in [0, 3, 4, 5, 20, 22] {
+            assert!(!shows_access(&nlm_call(proc_), &nlm_reply(4, 0)), "{proc_}");
+        }
+        let short = nlm_reply(4, 0);
+        assert!(!shows_access(&nlm_call(2), &short[..short.len() - 1]));
+        let mut v1 = nlm_call(2);
+        v1[16..20].copy_from_slice(&1u32.to_be_bytes());
+        assert!(!shows_access(&v1, &nlm_reply(4, 0)), "version 1");
+        assert!(!shows_access(&nlm_call(2), &reply(1, 0)), "PROG_UNAVAIL");
+        // Each word of the reply's header alone: a call, not a reply; a
+        // reply denied; a verifier with a body; an accept_stat other
+        // than SUCCESS.
+        for (at, word) in [(4, 0u32), (8, 1), (16, 4), (20, 1)] {
+            let mut reply = nlm_reply(4, 0);
+            reply[at..at + 4].copy_from_slice(&word.to_be_bytes());
+            assert!(!shows_access(&nlm_call(2), &reply), "word {at}");
+        }
+        // And of the request's: a reply sent as a request, a call of
+        // another RPC version.
+        for (at, word) in [(4, 1u32), (8, 3)] {
+            let mut request = nlm_call(2);
+            request[at..at + 4].copy_from_slice(&word.to_be_bytes());
+            assert!(!shows_access(&request, &nlm_reply(4, 0)), "word {at}");
+        }
+    }
+
+    /// A listener of the lock manager alone runs one request at a time;
+    /// every other listener, one that serves NLM with another program
+    /// among them, keeps the default.
+    #[test]
+    fn a_lock_manager_listener_runs_one_request_at_a_time() {
+        assert_eq!(ConnectionLimits::for_programs(&[100021]).most_in_flight, 1);
+        for programs in [&[100003][..], &[100021, 100003], &[100000], &[]] {
+            let limits = ConnectionLimits::for_programs(programs);
+            assert_eq!(limits, ConnectionLimits::default(), "{programs:?}");
+        }
     }
 
     #[test]

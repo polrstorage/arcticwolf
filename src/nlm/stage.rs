@@ -235,6 +235,14 @@ mod tests {
             }
         }
 
+        /// The lock service the stage's calls are decided by.
+        pub fn service(&self) -> Arc<LockService> {
+            match &self.locks {
+                Locks::On(service) => service.clone(),
+                Locks::Off => unreachable!("a stage has locks on"),
+            }
+        }
+
         pub fn path(&self, name: &str) -> PathBuf {
             self.export.path().join(name)
         }

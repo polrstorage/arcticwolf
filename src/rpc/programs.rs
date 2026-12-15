@@ -252,6 +252,24 @@ pub(crate) fn nfs3_procedure_of(record: &[u8]) -> Option<crate::nfs::Procedure> 
     }
 }
 
+/// The NLM version 4 procedure a record calls, told as
+/// [`nfs3_procedure_of`] tells an NFSv3 one: by the whole header.
+pub(crate) fn nlm4_procedure_of(record: &[u8]) -> Option<crate::nlm::Procedure> {
+    let word = |at: usize| {
+        record
+            .get(at..at + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_be_bytes)
+    };
+    if word(4)? != msg_type::CALL as u32 || word(8)? != RPC_VERSION_SERVED {
+        return None;
+    }
+    match resolve(&[crate::nlm::NLM_PROGRAM], word(12)?, word(16)?, word(20)?) {
+        Ok(Procedure::Nlm4(procedure)) => Some(procedure),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
