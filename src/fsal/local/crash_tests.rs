@@ -301,13 +301,16 @@ fn set_up(export: &Path) {
 }
 
 /// The handle of the object at `name` (the root is ""), looked up a part
-/// at a time.
-async fn handle(fs: &LocalFilesystem, name: &str) -> FileHandle {
+/// at a time. On a device that fails writes a lookup may fail, and that
+/// is the kernel's answer: btrfs marks a tree block whose write failed no
+/// longer up to date, and a read of it is EIO
+/// (`read_extent_buffer_pages_nowait`, fs/btrfs/extent_io.c, Linux 7.0).
+async fn handle(fs: &LocalFilesystem, name: &str) -> anyhow::Result<FileHandle> {
     let mut at = fs.root_file_handle();
     for part in name.split('/').filter(|part| !part.is_empty()) {
-        at = fs.lookup(&at, &checked_lookup(part)).await.unwrap();
+        at = fs.lookup(&at, &checked_lookup(part)).await?;
     }
-    at
+    Ok(at)
 }
 
 impl Step {
@@ -369,8 +372,8 @@ impl Step {
         let entry = checked_entry;
         let (caller, superuser) = (caller(), superuser());
         let owner = &caller;
-        let to = &handle(fs, "to").await;
-        let from = &handle(fs, "from").await;
+        let to = &handle(fs, "to").await?;
+        let from = &handle(fs, "from").await?;
         let fifo = FileType::NamedPipe;
         match self {
             Step::Create => {
@@ -393,14 +396,17 @@ impl Step {
                     .await?;
             }
             Step::Write => {
-                fs.write(&handle(fs, "w").await, WriteAt::new(3, b"written").unwrap())
-                    .await?;
+                fs.write(
+                    &handle(fs, "w").await?,
+                    WriteAt::new(3, b"written").unwrap(),
+                )
+                .await?;
             }
             Step::Commit => {
                 // What a client does that writes UNSTABLE: the write is
                 // answered unsynced, and the COMMIT is what puts it on
                 // stable storage.
-                let c = &handle(fs, "c").await;
+                let c = &handle(fs, "c").await?;
                 let unsynced = WriteAt::new(0, b"committed")
                     .unwrap()
                     .asking(Stability::Unstable);
@@ -410,12 +416,12 @@ impl Step {
                 anyhow::ensure!(*committed == written.verifier(), "another verifier");
             }
             Step::WriteChecked => {
-                let w = &handle(fs, "w-checked").await;
+                let w = &handle(fs, "w-checked").await?;
                 let at = WriteAt::new(3, b"written").unwrap();
                 crate::fsal::unchecked(fs.write_checked(w, crate::fsal::any_file(), at).await)?;
             }
             Step::CommitChecked => {
-                let c = &handle(fs, "c-checked").await;
+                let c = &handle(fs, "c-checked").await?;
                 let unsynced = WriteAt::new(0, b"committed")
                     .unwrap()
                     .asking(Stability::Unstable);
@@ -534,7 +540,7 @@ impl Step {
             }
             Step::LinkChecked => {
                 let op = crate::fsal::faulty::Op::LinkChecked;
-                let file = handle(fs, "linked-checked").await;
+                let file = handle(fs, "linked-checked").await?;
                 crate::fsal::faulty::link_as(op, fs, &file, to, &entry("linked-checked-2")).await?;
             }
             Step::LinkFile | Step::LinkSymlink | Step::LinkFifo => {
@@ -543,7 +549,8 @@ impl Step {
                     Step::LinkSymlink => ("linked-sl", "linked-sl-2"),
                     _ => ("linked-pipe", "linked-pipe-2"),
                 };
-                fs.link(&handle(fs, object).await, to, &entry(name)).await?;
+                fs.link(&handle(fs, object).await?, to, &entry(name))
+                    .await?;
             }
             Step::SetattrFileChecked | Step::SetattrFifoChecked => {
                 let op = crate::fsal::faulty::Op::SetattrChecked;
@@ -553,7 +560,7 @@ impl Step {
                     }
                     _ => ("pipe-checked", every(Some(0o640), None, 9_000_000)),
                 };
-                let object = handle(fs, name).await;
+                let object = handle(fs, name).await?;
                 crate::fsal::faulty::setattr_as(op, fs, &object, &attrs).await?;
             }
             Step::SetattrNothingDirectory | Step::SetattrNothingRoot => {
@@ -562,7 +569,7 @@ impl Step {
                 } else {
                     "sd"
                 };
-                fs.setattr(&handle(fs, name).await, &SetAttributes::default())
+                fs.setattr(&handle(fs, name).await?, &SetAttributes::default())
                     .await?;
             }
             Step::SetattrFile
@@ -577,7 +584,7 @@ impl Step {
                     Step::SetattrFifo => ("pipe", every(Some(0o640), None, 6_000_000)),
                     _ => ("chr", every(Some(0o660), None, 7_000_000)),
                 };
-                fs.setattr(&handle(fs, name).await, &attrs).await?;
+                fs.setattr(&handle(fs, name).await?, &attrs).await?;
             }
         }
         Ok(())
@@ -600,7 +607,7 @@ async fn operate(export: &Path, step: Step) -> Option<Told> {
     let (there, gone) = step.told();
     let mut told = Told::new();
     for name in there {
-        let object = handle(&fs, name).await;
+        let object = handle(&fs, name).await.unwrap();
         told.insert(name.to_string(), Some(fs.getattr(&object).await.unwrap()));
     }
     for name in gone {
@@ -967,7 +974,7 @@ fn full_and_served(kind: &'static str) -> Vec<String> {
         async move {
             let fs = LocalFilesystem::new(&export, 1, HandleKey::for_test())
                 .map_err(|e| format!("not served: {e:#}"))?;
-            let dir = handle(&fs, dir).await;
+            let dir = handle(&fs, dir).await.unwrap();
             let removed = fs.remove(&dir, &checked_entry(name)).await;
             removed.map(drop).map_err(|e| format!("{e:#}"))
         }
@@ -1115,8 +1122,11 @@ fn a_failure_another_meets_reaches_the_writer(kind: &'static str, other: Other) 
     let mut wrong = Vec::new();
     let fs = runtime.block_on(async {
         let fs = LocalFilesystem::new(&export, 1, HandleKey::for_test()).unwrap();
-        let a = handle(&fs, "a").await;
-        let (sl, elsewhere) = (handle(&fs, "sl").await, handle(&fs, "elsewhere").await);
+        let a = handle(&fs, "a").await.unwrap();
+        let (sl, elsewhere) = (
+            handle(&fs, "sl").await.unwrap(),
+            handle(&fs, "elsewhere").await.unwrap(),
+        );
         volume.settle();
         let data = vec![b'u'; 1 << 20];
         let unsynced = WriteAt::new(0, &data).unwrap().asking(Stability::Unstable);
@@ -1205,7 +1215,10 @@ fn unsynced_data_meets_another_verifier_after_a_restart(kind: &'static str) -> V
         let unsynced = WriteAt::new(0, b"unsynced")
             .unwrap()
             .asking(Stability::Unstable);
-        let written = fs.write(&handle(&fs, "u").await, unsynced).await.unwrap();
+        let written = fs
+            .write(&handle(&fs, "u").await.unwrap(), unsynced)
+            .await
+            .unwrap();
         (fs, written)
     });
     if written.committed() != Stability::Unstable {
@@ -1218,7 +1231,7 @@ fn unsynced_data_meets_another_verifier_after_a_restart(kind: &'static str) -> V
     volume.crash();
     let committed = runtime.block_on(async {
         let fs = LocalFilesystem::new(&export, 1, HandleKey::for_test()).unwrap();
-        let committed = fs.commit(&handle(&fs, "u").await, 0, 0).await;
+        let committed = fs.commit(&handle(&fs, "u").await.unwrap(), 0, 0).await;
         committed.map(|verifier| *verifier)
     });
     match committed {
@@ -1363,7 +1376,7 @@ fn a_stable_write_another_sync_was_told_of(kind: &'static str) -> Vec<String> {
     let mut wrong = Vec::new();
     let fs = runtime.block_on(async {
         let fs = LocalFilesystem::new(&export, 1, HandleKey::for_test()).unwrap();
-        let a = handle(&fs, "a").await;
+        let a = handle(&fs, "a").await.unwrap();
         let (files, of, device, path) = (
             Arc::clone(&fs.open_files),
             Arc::clone(&fs.export),
@@ -1495,7 +1508,7 @@ fn covered_by_a_sync_another_started(kind: &'static str, device: Device) -> Vec<
     let mut wrong = Vec::new();
     let (fs, answers, syncs) = runtime.block_on(async {
         let fs = Arc::new(LocalFilesystem::new(&export, 1, HandleKey::for_test()).unwrap());
-        let a = handle(&fs, "a").await;
+        let a = handle(&fs, "a").await.unwrap();
         let regular = crate::fsal::Requires::RegularFile;
         let held = super::handles::Pinned::open_for_test(&path, regular).unwrap();
         let (object, id) = (held.id(), record::at(&path));
@@ -1663,7 +1676,10 @@ fn a_passing_failure_reaches_the_writer(kind: &'static str, next: Next) -> Vec<S
     let shared = super::Shared::keeping(1);
     let fs = runtime.block_on(async {
         let fs = LocalFilesystem::sharing(&export, 1, HandleKey::for_test(), &shared).unwrap();
-        let (a, b) = (handle(&fs, "a").await, handle(&fs, "b").await);
+        let (a, b) = (
+            handle(&fs, "a").await.unwrap(),
+            handle(&fs, "b").await.unwrap(),
+        );
         let data = vec![b'u'; MEGABYTE];
         let unsynced = WriteAt::new(0, &data).unwrap().asking(Stability::Unstable);
         volume.settle();
