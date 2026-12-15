@@ -1,0 +1,12 @@
+# Cells of errors.txt that no handler test is expected to assert, and why:
+#
+#   <procedure> <status> <reason>
+#
+# `*` in place of the procedure stands for every procedure that lists the
+# status. tests/test_nlm4_coverage.rs fails when a line names no cell, or
+# a named cell that a test asserts.
+
+* ROFS          a read-only export is NLM4_FAILED, as nfsd's nlm_fopen answers nfserr_rofs
+TEST DEADLCK    a TEST waits for nothing, so closes no cycle
+CANCEL DEADLCK  a CANCEL waits for nothing, so closes no cycle
+UNLOCK DEADLCK  an UNLOCK waits for nothing, so closes no cycle
