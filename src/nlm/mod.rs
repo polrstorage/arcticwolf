@@ -102,6 +102,7 @@
 
 pub mod arbiter;
 pub mod cancel;
+pub mod edge;
 pub mod free_all;
 pub mod granted;
 pub mod lock;

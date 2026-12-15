@@ -92,6 +92,11 @@ impl ClientName {
             name: Arc::from(name),
         })
     }
+
+    /// The front end it is a client of.
+    pub fn front(&self) -> Front {
+        self.front
+    }
 }
 
 /// A client's incarnation: NLM the NSM state number its LOCKs carry,
