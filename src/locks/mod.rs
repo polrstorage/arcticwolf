@@ -272,6 +272,10 @@ pub struct Bounds {
 pub const OWNER_BYTES: usize = 2 * MOST_NAME_BYTES + (2 * MOST_NAME_BYTES + 6) + 3 * 16;
 /// What one lock costs at most, beside the arbiter's range.
 pub const LOCK_BYTES: usize = std::mem::size_of::<Lock>() + OWNER_BYTES;
+/// What a record made by a split costs beside its owner's bytes, which
+/// it shares with the other part: one for each range the arbiter may
+/// hold past the books' `locks` (`Bounds::bytes`).
+pub const SPLIT_BYTES: usize = std::mem::size_of::<Lock>();
 /// What one waiter costs at most.
 pub const WAITER_BYTES: usize = std::mem::size_of::<Waiter>() + OWNER_BYTES;
 /// What one client's entry costs, beside its owners.

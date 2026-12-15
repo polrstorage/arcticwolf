@@ -2973,7 +2973,7 @@ mod tests {
             // may raise the hard one again); it runs this test alone.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
             let nothing_set = crate::startup::Configured::default();
-            let budget = crate::startup::connection_budget(nothing_set, 0, 0)
+            let budget = crate::startup::connection_budget(nothing_set, 0, 0, 0)
                 .unwrap()
                 .0;
             assert_eq!((budget.connections, budget.shared), (EACH, EACH));
