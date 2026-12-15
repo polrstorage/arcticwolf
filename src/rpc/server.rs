@@ -15,6 +15,8 @@ use tracing::{debug, error, info, warn};
 use crate::fsal::ExportRegistry;
 use crate::fsal::multi_export::Served;
 use crate::metrics::Metrics;
+use crate::nlm::Locks;
+use crate::nlm::service::LockService;
 use crate::portmap::Registry;
 use crate::protocol::v3::rpc::{GarbageArgs, Header, RpcMessage, rpc_call_msg};
 use crate::rpc::auth;
@@ -43,6 +45,7 @@ struct RpcService {
     metrics: Arc<Metrics>,
     limits: ConnectionLimits,
     budget: Arc<ConnectionBudget>,
+    locks: Locks,
 }
 
 /// The capacity a connection's record buffer starts with and is brought
@@ -76,6 +79,15 @@ impl RpcServer {
     /// `crate::startup::connection_budget` sets.
     pub fn with_budget(mut self, budget: Arc<ConnectionBudget>) -> Self {
         self.service.budget = budget;
+        self
+    }
+
+    /// Has this listener's lock calls decided by `service` (locks on,
+    /// `crate::nlm::service`) rather than refused (`Locks::Off`, which a
+    /// listener has unless told this). Only a listener that serves NLM
+    /// asks it.
+    pub fn with_locks(mut self, service: Arc<LockService>) -> Self {
+        self.service.locks = Locks::On(service);
         self
     }
 
@@ -135,6 +147,7 @@ impl RpcService {
             metrics,
             limits: ConnectionLimits::default(),
             budget: Arc::new(ConnectionBudget::new(usize::MAX)),
+            locks: Locks::Off,
         }
     }
 
@@ -169,6 +182,7 @@ impl RpcService {
             filesystem: self.filesystem.clone(),
             allowed_programs: self.allowed_programs.clone(),
             metrics: self.metrics.clone(),
+            locks: self.locks.clone(),
         });
         connections::accept_until_shutdown(listener, listening, |socket, peer_addr, connection| {
             let serving = Arc::clone(&serving);
@@ -426,6 +440,27 @@ struct Serving {
     filesystem: Arc<dyn Served>,
     allowed_programs: Vec<u32>,
     metrics: Arc<Metrics>,
+    locks: Locks,
+}
+
+/// What a listener offers: its programs, and how NLM's lock calls are
+/// decided on it.
+#[derive(Clone, Copy)]
+struct Offered<'a> {
+    programs: &'a [u32],
+    locks: &'a Locks,
+}
+
+impl<'a> Offered<'a> {
+    /// `programs`, with locks off.
+    #[cfg(test)]
+    fn off(programs: &'a [u32]) -> Self {
+        static OFF: Locks = Locks::Off;
+        Offered {
+            programs,
+            locks: &OFF,
+        }
+    }
 }
 
 /// What a connection's reader and its writer share.
@@ -700,7 +735,10 @@ async fn answer(record: &Bytes, serving: &Serving, peer: Peer) -> Option<BytesMu
         record,
         &serving.registry,
         serving.filesystem.as_ref(),
-        &serving.allowed_programs,
+        Offered {
+            programs: &serving.allowed_programs,
+            locks: &serving.locks,
+        },
         &serving.metrics,
         peer,
     )
@@ -919,7 +957,7 @@ async fn handle_rpc_message(
     data: &Bytes,
     registry: &Registry,
     filesystem: &dyn Served,
-    allowed_programs: &[u32],
+    offered: Offered<'_>,
     metrics: &Metrics,
     peer: Peer,
 ) -> Result<Option<BytesMut>> {
@@ -974,16 +1012,7 @@ async fn handle_rpc_message(
     // alike; the error counter is bumped below if it was refused or failed.
     metrics.server.rpc_requests_total.fetch_add(1, Relaxed);
 
-    let result = route_rpc_call(
-        &call,
-        data,
-        registry,
-        filesystem,
-        allowed_programs,
-        metrics,
-        peer,
-    )
-    .await;
+    let result = route_rpc_call(&call, data, registry, filesystem, offered, metrics, peer).await;
     if !matches!(result, Ok(Routed::Answered(_))) {
         metrics.server.rpc_errors_total.fetch_add(1, Relaxed);
     }
@@ -1023,7 +1052,7 @@ async fn route_rpc_call(
     data: &Bytes,
     registry: &Registry,
     served: &dyn Served,
-    allowed_programs: &[u32],
+    offered: Offered<'_>,
     metrics: &Metrics,
     peer: Peer,
 ) -> Result<Routed> {
@@ -1052,7 +1081,7 @@ async fn route_rpc_call(
     // says why a Linux client does not loop on it). MOUNT and portmap are
     // not refused here: MNT answers ACCES itself (`crate::mount::mnt`).
     let checked = [crate::nfs::NFS_PROGRAM, crate::nlm::NLM_PROGRAM].contains(&call.prog)
-        && allowed_programs.contains(&call.prog);
+        && offered.programs.contains(&call.prog);
     if checked && call.proc_ != 0 && !served.names(peer.address()) {
         metrics
             .server
@@ -1068,7 +1097,7 @@ async fn route_rpc_call(
 
     // The program, version and procedure, each one this port serves; or
     // the reply that says which is not (`programs`).
-    let procedure = match programs::resolve(allowed_programs, call.prog, call.vers, call.proc_) {
+    let procedure = match programs::resolve(offered.programs, call.prog, call.vers, call.proc_) {
         Ok(procedure) => procedure,
         Err(refusal) => {
             debug!(
@@ -1107,14 +1136,20 @@ async fn route_rpc_call(
             crate::nfs::dispatch_procedure(procedure, call, &args, filesystem, metrics, &cred, peer)
                 .await
         }
-        // Lock calls are decided by an arbiter that keeps no locks: each
-        // is answered NLM4_DENIED_NOLOCKS. The only error is arguments
-        // that do not decode, answered GARBAGE_ARGS below; nothing else
-        // can become the PROG_UNAVAIL a handler's error is answered
-        // (`crate::nlm`, "No RPC-level refusal").
+        // Lock calls are decided by the listener's locks: refused with
+        // locks off, by the books with locks on (`crate::nlm`). The only
+        // error is arguments that do not decode, answered GARBAGE_ARGS
+        // below; nothing else can become the PROG_UNAVAIL a handler's
+        // error is answered (`crate::nlm`, "No RPC-level refusal").
         Procedure::Nlm4(procedure) => {
-            let arbiter = crate::nlm::arbiter::NoLocks;
-            crate::nlm::handle_nlm_call(procedure, call, args_data, &arbiter, metrics, peer)
+            let asked = crate::nlm::Call {
+                msg: call,
+                cred: &cred,
+                peer,
+            };
+            let locks = offered.locks;
+            crate::nlm::handle_nlm_call(procedure, asked, args_data, filesystem, locks, metrics)
+                .await
                 .map_err(anyhow::Error::from)
         }
     };
@@ -1147,7 +1182,7 @@ mod tests {
             &record,
             registry,
             filesystem,
-            allowed_programs,
+            Offered::off(allowed_programs),
             metrics,
             peer,
         )
@@ -1340,7 +1375,7 @@ mod tests {
             &record,
             &registry,
             filesystem.as_ref(),
-            programs,
+            Offered::off(programs),
             &metrics,
             Peer::IN_PROCESS,
         )
@@ -1399,7 +1434,7 @@ mod tests {
             &Bytes::from(record),
             &registry,
             filesystem.as_ref(),
-            &[100021],
+            Offered::off(&[100021]),
             &metrics,
             Peer::IN_PROCESS,
         )
@@ -1554,7 +1589,7 @@ mod tests {
                 &Bytes::from(record),
                 &registry,
                 filesystem.as_ref(),
-                &[100003],
+                Offered::off(&[100003]),
                 &metrics,
                 Peer::IN_PROCESS,
             )
@@ -1591,7 +1626,7 @@ mod tests {
                     &record,
                     registry,
                     filesystem.as_ref(),
-                    &[prog],
+                    Offered::off(&[prog]),
                     metrics,
                     Peer::IN_PROCESS,
                 )

@@ -1621,10 +1621,11 @@ pub enum Unmountable {
 ///
 /// The server holds a single `Arc<dyn NfsBackend>` and hands each dispatcher
 /// the trait view it needs: MOUNT receives `&dyn ExportRegistry`, NFS still
-/// receives `&dyn Filesystem`.
-pub trait NfsBackend: Filesystem + ExportRegistry {}
+/// receives `&dyn Filesystem`, and NLM the backend's [`locks::Locking`]
+/// with them, the object a handle names for locking.
+pub trait NfsBackend: Filesystem + ExportRegistry + locks::Locking {}
 
-impl<T: Filesystem + ExportRegistry> NfsBackend for T {}
+impl<T: Filesystem + ExportRegistry + locks::Locking> NfsBackend for T {}
 
 /// FSAL-side backend configuration.
 ///

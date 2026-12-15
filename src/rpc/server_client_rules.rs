@@ -78,7 +78,7 @@ impl Stage {
                 &Bytes::from(record),
                 &Registry::new(),
                 served,
-                &[prog],
+                Offered::off(&[prog]),
                 &self.metrics,
                 from,
             ),
@@ -311,6 +311,7 @@ fn a_host_no_export_lists_holds_no_proven_connection() {
         filesystem: stage.router.clone(),
         allowed_programs: vec![100003],
         metrics: Arc::new(Metrics::new()),
+        locks: Locks::Off,
     };
     let connection = |address: &str| {
         let budget = crate::rpc::connections::ConnectionBudget::new(4);
