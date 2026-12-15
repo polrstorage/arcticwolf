@@ -37,6 +37,16 @@
 //! (`crate::protocol::v3::nlm`); and `every_procedure_is_answered_with_a_reply_not_a_refusal`
 //! holds it for every procedure of the version.
 //!
+//! One RPC-level refusal is the caller's, not the call's: a host that no
+//! export lists is answered AUTH_BADCRED for every call but NULL, as
+//! nfsd's `lockd_authenticate` answers it (`crate::rpc::server`,
+//! `route_rpc_call`). It does not loop (read in v6.12 and v7.0, the same
+//! in both): `rpc_decode_header` (net/sunrpc/clnt.c) sends the call
+//! twice more (`tk_garb_retry`, 2: net/sunrpc/sched.c,
+//! `rpc_init_task_statistics`) and then fails it with EACCES, which is
+//! one of the two errors on which `nlmclnt_unlock_callback` stops; a
+//! LOCK so failed sends its UNLOCK, which ends the same way.
+//!
 //! Arguments that do not decode are answered GARBAGE_ARGS, as everywhere
 //! (`crate::protocol::v3::rpc::GarbageArgs`). The Linux client sends the
 //! call twice more and then fails it with EIO (net/sunrpc/clnt.c,

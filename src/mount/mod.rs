@@ -76,7 +76,7 @@ pub async fn handle_mount_call(
     );
     match procedure {
         Procedure::Null => null::handle(call),
-        Procedure::Mnt => mnt::handle(call, args_data, registry).await,
+        Procedure::Mnt => mnt::handle(call, args_data, registry, peer).await,
         Procedure::Dump => dump::handle(call),
         Procedure::Umnt => umnt::handle(call, args_data),
         Procedure::Umntall => umntall::handle(call),

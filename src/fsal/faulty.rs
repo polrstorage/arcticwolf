@@ -556,6 +556,7 @@ impl<B> FaultyBackend<B> {
                     Unusable::Gone => {
                         HandleError::gone(std::io::Error::from(ErrorKind::StaleNetworkFileHandle))
                     }
+                    Unusable::PortNotReserved => HandleError::port_not_reserved("injected: port"),
                 };
                 Err(anyhow::Error::new(error).context(format!("injected failure of {op:?}")))
             }
@@ -1026,6 +1027,10 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
 impl<B: ExportRegistry> ExportRegistry for FaultyBackend<B> {
     fn root_handle_for(&self, name: &str) -> Option<FileHandle> {
         self.inner.root_handle_for(name)
+    }
+
+    fn mount(&self, name: &str) -> Result<FileHandle, super::Unmountable> {
+        self.inner.mount(name)
     }
 
     fn list_exports(&self) -> Vec<ExportInfo> {

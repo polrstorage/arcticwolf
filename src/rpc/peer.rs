@@ -56,6 +56,13 @@ impl Peer {
     }
 }
 
+impl From<Peer> for crate::clients::Client {
+    /// The peer as an export's rules see it.
+    fn from(peer: Peer) -> Self {
+        Self::new(peer.address(), peer.port())
+    }
+}
+
 impl From<SocketAddr> for Peer {
     fn from(address: SocketAddr) -> Self {
         Self::new(address)

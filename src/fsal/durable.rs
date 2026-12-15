@@ -1602,7 +1602,8 @@ mod tests {
                 &both,
                 crate::fsal::HandleKey::for_test(),
             )
-            .unwrap();
+            .unwrap()
+            .serving(crate::clients::Client::IN_PROCESS);
             assert_eq!(multi.descriptors_to_come(), 2);
             drop(multi);
             let _ = Command::new("umount").arg(&second).status();

@@ -120,7 +120,8 @@ async fn serving(
     fs: &Arc<LocalFilesystem>,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> (u16, tokio::task::JoinHandle<anyhow::Result<()>>) {
-    let backend: Arc<dyn crate::fsal::NfsBackend> = fs.clone();
+    let backend: Arc<dyn crate::fsal::multi_export::Served> =
+        Arc::new(crate::fsal::multi_export::Everyone(Arc::clone(fs)));
     let server = crate::rpc::server::RpcServer::bind(
         "127.0.0.1:0",
         crate::portmap::Registry::new(),

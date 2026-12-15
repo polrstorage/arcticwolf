@@ -60,7 +60,7 @@ mod tests {
     /// An export (squash none) of a fresh directory, mode 0o755.
     struct Stage {
         export: TempDir,
-        backend: MultiExportFilesystem,
+        backend: crate::fsal::multi_export::InProcess,
     }
 
     impl Stage {
@@ -71,7 +71,9 @@ mod tests {
                 ..ExportConfig::local("/data", 1, export.path().to_path_buf())
             };
             let key = crate::fsal::HandleKey::for_test();
-            let backend = MultiExportFilesystem::build_from_config(&[config], key).unwrap();
+            let backend = MultiExportFilesystem::build_from_config(&[config], key)
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
             Stage { export, backend }
         }
 

@@ -1572,6 +1572,13 @@ pub trait ExportRegistry: Send + Sync {
     /// Returns `None` if no export matches.
     fn root_handle_for(&self, name: &str) -> Option<FileHandle>;
 
+    /// The root handle of the export advertised as `name`, as the caller
+    /// may mount it, or why not: what MNT answers
+    /// (`crate::mount::mnt`). By default, any export found.
+    fn mount(&self, name: &str) -> Result<FileHandle, Unmountable> {
+        self.root_handle_for(name).ok_or(Unmountable::NotExported)
+    }
+
     /// List every configured export in deterministic order.
     fn list_exports(&self) -> Vec<ExportInfo>;
 
@@ -1599,6 +1606,15 @@ pub trait ExportRegistry: Send + Sync {
     fn retired_uids(&self) -> Vec<u32> {
         Vec::new()
     }
+}
+
+/// Why an MNT of a name gives no handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmountable {
+    /// No export is advertised under it.
+    NotExported,
+    /// The export may not be used by the caller (`crate::clients`).
+    Refused(crate::clients::Refusal),
 }
 
 /// Combined trait used by [`crate::rpc::server::RpcServer`].

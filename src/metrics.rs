@@ -98,7 +98,7 @@ impl Metrics {
     ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .., "requests_in_flight": .., ..., "backend_calls_on_worker_total": .., "backend_calls_no_place_total": .., "reads_fell_back_total": .. },
     ///   "nfs_ops": { "getattr": .., "read": .., ... },
     ///   "nlm_ops": { "test": .., "lock": .., ... },
-    ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .., "listing_looks_failed": .. } ],
+    ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .., "listing_looks_failed": .., "refused": .. } ],
     ///   "admin":   { "commands_total": .., "by_command": { "status": .., ... } }
     /// }
     /// ```
@@ -121,6 +121,7 @@ impl Metrics {
                 "duplicates_dropped_in_flight_total": self.server.duplicates_dropped_in_flight_total.load(Ordering::Relaxed),
                 "duplicates_dropped_answered_total": self.server.duplicates_dropped_answered_total.load(Ordering::Relaxed),
                 "connections_refused_total": self.server.connections_refused_total.load(Ordering::Relaxed),
+                "calls_from_unlisted_hosts_total": self.server.calls_from_unlisted_hosts_total.load(Ordering::Relaxed),
                 "connections_closed_for_limit_total": self.server.connections_closed_for_limit_total.load(Ordering::Relaxed),
                 "connections_closed_for_budget_total": self.server.connections_closed_for_budget_total.load(Ordering::Relaxed),
                 "connections_idle_closed_total": self.server.connections_idle_closed_total.load(Ordering::Relaxed),
@@ -207,6 +208,11 @@ pub struct ServerMetrics {
     /// Connections closed at once on accept because the server held as
     /// many as its descriptor budget allows (`crate::rpc::connections`).
     pub connections_refused_total: AtomicU64,
+    /// NFS and NLM calls, NULL aside, answered AUTH_BADCRED because no
+    /// export lists the host they came from (`crate::rpc::server`,
+    /// `route_rpc_call`). Refusals by one export's rules are counted with
+    /// the export (`ExportMetrics::refused`).
+    pub calls_from_unlisted_hosts_total: AtomicU64,
     /// Connections told to close because a listener had too many whose
     /// peer had not proven it may use the server.
     pub connections_closed_for_limit_total: AtomicU64,
@@ -411,6 +417,12 @@ pub struct ExportMetrics {
     /// server is short of something (descriptors, say), and clients are
     /// paying a LOOKUP an entry.
     pub listing_looks_failed: AtomicU64,
+    /// Calls and MNTs of the export refused to a caller by its rules
+    /// (`crate::clients`): a host it does not list, a port it does not
+    /// take. Once a call, however many of its handles a RENAME or LINK
+    /// sends and whatever it asked of the export first
+    /// (`ExportsSnapshot::entry_for_handle` in `crate::fsal::multi_export`).
+    pub refused: AtomicU64,
 }
 
 impl ExportMetrics {
@@ -436,6 +448,7 @@ pub struct ExportMetricsSnapshot {
     pub bytes_written: u64,
     pub errors: u64,
     pub listing_looks_failed: u64,
+    pub refused: u64,
 }
 
 /// Admin-command counters.
@@ -608,6 +621,7 @@ mod tests {
             bytes_written: 50,
             errors: 1,
             listing_looks_failed: 4,
+            refused: 0,
         }];
         let snap = m.snapshot_json(42, exports);
 
@@ -761,6 +775,7 @@ mod tests {
             bytes_written: 0,
             errors: 0,
             listing_looks_failed: 0,
+            refused: 0,
         };
         assert_eq!(
             serde_json::to_value(&snap).unwrap(),
@@ -771,7 +786,8 @@ mod tests {
                 "bytes_read": 0,
                 "bytes_written": 0,
                 "errors": 0,
-                "listing_looks_failed": 0
+                "listing_looks_failed": 0,
+                "refused": 0
             })
         );
     }
@@ -849,6 +865,7 @@ mod tests {
                     "duplicates_dropped_in_flight_total": 0,
                     "duplicates_dropped_answered_total": 0,
                     "connections_refused_total": 0,
+                    "calls_from_unlisted_hosts_total": 0,
                     "connections_closed_for_limit_total": 0,
                     "connections_closed_for_budget_total": 0,
                     "connections_idle_closed_total": 0,

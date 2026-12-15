@@ -140,7 +140,11 @@ mod tests {
 
     /// One request of `procedure` with `arguments`, to `backend`: the
     /// reply's bytes after the RPC header.
-    async fn request(backend: &MultiExportFilesystem, procedure: u32, arguments: &[u8]) -> Vec<u8> {
+    async fn request(
+        backend: &crate::fsal::multi_export::InProcess,
+        procedure: u32,
+        arguments: &[u8],
+    ) -> Vec<u8> {
         let words = [0x0a0b_0c0d_u32, 0, 2, 100_003, 3, procedure, 0, 0, 0, 0];
         let header: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
         let call = RpcMessage::deserialize_call(&header).unwrap();
@@ -161,7 +165,7 @@ mod tests {
     }
 
     /// GETATTR of `handle`: the file id of what it names, or the status.
-    async fn getattr(backend: &MultiExportFilesystem, handle: &[u8]) -> Answer<u64> {
+    async fn getattr(backend: &crate::fsal::multi_export::InProcess, handle: &[u8]) -> Answer<u64> {
         let mut wire = Vec::new();
         xdr_codec::pack_opaque_flex(handle, None, &mut wire).unwrap();
         let reply = request(backend, 1, &wire).await;
@@ -177,7 +181,11 @@ mod tests {
     }
 
     /// LOOKUP of `name` in `dir`: the handle, or the status.
-    async fn lookup(backend: &MultiExportFilesystem, dir: &[u8], name: &str) -> Answer<FileHandle> {
+    async fn lookup(
+        backend: &crate::fsal::multi_export::InProcess,
+        dir: &[u8],
+        name: &str,
+    ) -> Answer<FileHandle> {
         let mut wire = Vec::new();
         xdr_codec::pack_opaque_flex(dir, None, &mut wire).unwrap();
         xdr_codec::pack_opaque_flex(name.as_bytes(), None, &mut wire).unwrap();
@@ -288,7 +296,7 @@ mod tests {
         _base: TempDir,
         a: PathBuf,
         b: PathBuf,
-        backend: MultiExportFilesystem,
+        backend: crate::fsal::multi_export::InProcess,
         /// Every handle seen, with the file id GETATTR gave for it.
         seen: Vec<(FileHandle, u64)>,
     }
@@ -313,12 +321,13 @@ mod tests {
             }
         }
 
-        fn build(a: &Path, b: &Path) -> MultiExportFilesystem {
+        fn build(a: &Path, b: &Path) -> crate::fsal::multi_export::InProcess {
             MultiExportFilesystem::build_from_config(
                 &[export("/a", 1, a), export("/b", 2, b)],
                 HandleKey::for_test(),
             )
             .unwrap()
+            .serving(crate::clients::Client::IN_PROCESS)
         }
 
         /// The backend dropped, and built again as it was: a restart.
@@ -505,7 +514,8 @@ mod tests {
             &[export("/a", 1, &stage.a), export("/b", 2, &stage.b)],
             other,
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let mut at = backend.root_handle_for("/a").unwrap();
         for name in path.split('/') {
             at = lookup(&backend, &at, name).await.unwrap();
@@ -520,7 +530,8 @@ mod tests {
             &[export("/a", 1, &stage.a), export("/b", 2, &stage.b)],
             HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let mut at = backend.root_handle_for("/a").unwrap();
         for name in ["here", "object"] {
             at = lookup(&backend, &at, name).await.unwrap();
@@ -529,7 +540,7 @@ mod tests {
     }
 
     /// WRITE of four bytes at 0 through `handle`: the status.
-    async fn write(backend: &MultiExportFilesystem, handle: &[u8]) -> i32 {
+    async fn write(backend: &crate::fsal::multi_export::InProcess, handle: &[u8]) -> i32 {
         let mut wire = Vec::new();
         xdr_codec::pack_opaque_flex(handle, None, &mut wire).unwrap();
         for word in [0u32, 0, 4, 2] {
@@ -565,7 +576,8 @@ mod tests {
             &[guarded("/a", 1, &s.a), export("/b", 2, &s.b)],
             HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         // The handle of `/a`'s file, as the stage's server (the same key,
         // the same uid and root) issued it: `/a` squashes every caller to
         // nobody, who may not search its directories under every umask.
@@ -582,7 +594,8 @@ mod tests {
             &[export("/b", 1, &s.b)],
             HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         assert_eq!(write(&restarted, &handle).await, STALE, "after the restart");
         assert_eq!(getattr(&restarted, &handle).await, Err(STALE));
         assert_eq!(std::fs::read(&object).unwrap(), b"content");
@@ -643,7 +656,8 @@ mod tests {
             &[guarded("/a", 1, &s.a), export("/a2", 2, &s.a)],
             HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let handle = issued_by_another_server(&s).await;
         assert!(getattr(&backend, &handle).await.is_ok());
         let mut as_two = handle.clone();
@@ -735,7 +749,8 @@ mod tests {
             async move {
                 let forger =
                     MultiExportFilesystem::build_from_config(&[export("/f", 1, &base)], key)
-                        .unwrap();
+                        .unwrap()
+                        .serving(crate::clients::Client::IN_PROCESS);
                 let mut at = forger.root_handle_for("/f").unwrap();
                 for name in path.split('/') {
                     at = lookup(&forger, &at, name).await.unwrap();

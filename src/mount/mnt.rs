@@ -7,15 +7,27 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, info, warn};
 
-use crate::fsal::ExportRegistry;
-use crate::protocol::v3::mount::{MNT3ERR_NOENT, MountMessage};
+use crate::clients::Refusal;
+use crate::fsal::{ExportRegistry, Unmountable};
+use crate::protocol::v3::mount::{MNT3ERR_ACCES, MNT3ERR_NOENT, MountMessage};
 use crate::protocol::v3::rpc::{RpcMessage, rpc_call_msg};
+use crate::rpc::peer::Peer;
 
 /// Handle MOUNT MNT procedure.
 ///
-/// Resolves the client-supplied dirpath against the export registry.
-/// Returns the export's root file handle on hit, or
-/// `mountstat3::MNT3ERR_NOENT` if no export matches.
+/// Resolves the client-supplied dirpath against the export registry, as
+/// `peer` may mount it (`ExportRegistry::mount`). Returns the export's
+/// root file handle; MNT3ERR_ACCES when the export does not list the
+/// caller or does not take its port, as mountd answers both
+/// (`get_rootfh`, nfs-utils utils/mountd/mountd.c: `auth_authenticate`
+/// gave no export); MNT3ERR_NOENT when no export has the name. There
+/// mountd says ACCES too; NOENT is kept because EXPORT lists every name
+/// to every caller anyway, and it tells an operator with a typo in the
+/// path from one missing in the list.
+///
+/// Every MNT is logged with the caller's address and the path, escaped
+/// (what a client sends is any bytes): a refusal at warn, as mountd logs
+/// "refused mount request from ...".
 ///
 /// Arguments: dirpath (string)
 /// Returns: mountres3 (file handle + auth flavors on success, or status only)
@@ -23,6 +35,7 @@ pub async fn handle(
     call: &rpc_call_msg,
     args_data: &[u8],
     registry: &dyn ExportRegistry,
+    peer: Peer,
 ) -> Result<BytesMut> {
     debug!(
         "MOUNT MNT: xid={}, prog={}, vers={}, proc={}",
@@ -30,27 +43,29 @@ pub async fn handle(
     );
 
     let dirpath = MountMessage::deserialize_dirpath(args_data)?;
-    info!("MOUNT MNT request for path: '{}'", dirpath);
 
     let rpc_reply = RpcMessage::create_null_reply(call.xid);
     let rpc_header = RpcMessage::serialize_reply(&rpc_reply)?;
 
-    let mount_body = match registry.root_handle_for(&dirpath) {
-        Some(handle) => {
-            info!(
-                "Resolved export '{}' to root handle ({} bytes)",
-                dirpath,
-                handle.len()
-            );
+    let mount_body = match registry.mount(&dirpath) {
+        Ok(handle) => {
+            info!("MNT of {dirpath:?} from {peer}");
             let mount_res = MountMessage::create_mount_ok(handle);
             MountMessage::serialize_mountres3(&mount_res)?
         }
-        None => {
-            warn!(
-                "MOUNT MNT: no export matches dirpath '{}'; returning MNT3ERR_NOENT",
-                dirpath
-            );
+        Err(Unmountable::NotExported) => {
+            warn!("MNT of {dirpath:?} from {peer} refused: no export has that name");
             MountMessage::serialize_mount_status(MNT3ERR_NOENT)
+        }
+        Err(Unmountable::Refused(refusal)) => {
+            let why = match refusal {
+                Refusal::NotListed => "the export does not list the host",
+                Refusal::PortNotReserved => {
+                    "the export takes reserved ports only (insecure_ports = false)"
+                }
+            };
+            warn!("MNT of {dirpath:?} from {peer} refused: {why}");
+            MountMessage::serialize_mount_status(MNT3ERR_ACCES)
         }
     };
 
@@ -151,7 +166,9 @@ mod tests {
         let registry = FakeRegistry::with_exports(&[("/data", 7)]);
         let call = make_mnt_call(42);
         let args = encode_dirpath("/data");
-        let response = super::handle(&call, &args, &registry).await.unwrap();
+        let response = super::handle(&call, &args, &registry, Peer::IN_PROCESS)
+            .await
+            .unwrap();
 
         let body = mnt_body(&response, 42);
         // MNT3_OK discriminator = 0, followed by fhandle3 (4-byte length + bytes).
@@ -171,7 +188,9 @@ mod tests {
         let registry = FakeRegistry::with_exports(&[("/data", 1)]);
         let call = make_mnt_call(99);
         let args = encode_dirpath("/missing");
-        let response = super::handle(&call, &args, &registry).await.unwrap();
+        let response = super::handle(&call, &args, &registry, Peer::IN_PROCESS)
+            .await
+            .unwrap();
 
         let body = mnt_body(&response, 99);
         // MNT3ERR_NOENT = 2, void payload → exactly 4 bytes.
@@ -185,7 +204,9 @@ mod tests {
         let registry = FakeRegistry::with_exports(&[("/data", 1)]);
         let call = make_mnt_call(7);
         let args = encode_dirpath("");
-        let response = super::handle(&call, &args, &registry).await.unwrap();
+        let response = super::handle(&call, &args, &registry, Peer::IN_PROCESS)
+            .await
+            .unwrap();
 
         let body = mnt_body(&response, 7);
         assert_eq!(body, &[0, 0, 0, 2]);

@@ -832,7 +832,8 @@ mod tests {
         made(&temp.path().join("one/file"), None, 1000);
         let fs =
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
-                .unwrap();
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
         let one = fs.root_handle_for("/one").unwrap();
         let two = fs.root_handle_for("/two").unwrap();
         for name in ["theirs", "file"] {
@@ -1342,7 +1343,8 @@ mod tests {
         let export = ExportConfig::local("/data", 1, top.to_path_buf());
         let fs =
             MultiExportFilesystem::build_from_config(&[export], crate::fsal::HandleKey::for_test())
-                .unwrap();
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
         let root = fs.root_handle_for("/data").unwrap();
         let entry = crate::fsal::name::checked_lookup;
         let a = fs.lookup(&root, &entry("a")).await.unwrap();

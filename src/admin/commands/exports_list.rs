@@ -9,7 +9,6 @@
 use serde_json::json;
 
 use crate::admin::{AdminContext, AdminResponse};
-use crate::fsal::ExportRegistry;
 
 /// `exports list` — return the active exports + retired uids.
 pub fn handle(context: &AdminContext) -> AdminResponse {

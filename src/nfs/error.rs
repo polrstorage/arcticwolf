@@ -374,6 +374,11 @@ pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
 ///   file handle no longer exists or access to it has been revoked" (RFC
 ///   1813 section 2.6); nfsd turns a handle it cannot decode into
 ///   `-ESTALE`, `nfserr_stale`.
+/// - [`Unusable::PortNotReserved`]: `NFS3ERR_PERM`, what nfsd answers a
+///   call from a port of 1024 or more on an export without `insecure`
+///   (`nfsd_setuser_and_check_port`, fs/nfsd/nfsfh.c, v6.12 and v7.0),
+///   whatever the procedure: this is the one place it becomes a status,
+///   for every procedure that takes a handle (`super::stale`).
 ///
 /// The match has no catch-all: a fourth reason is one this does not
 /// compile without.
@@ -381,6 +386,7 @@ pub(crate) fn handle_status(e: &anyhow::Error) -> Option<nfsstat3> {
     HandleError::of(e).map(|why| match why {
         Unusable::Malformed => nfsstat3::NFS3ERR_BADHANDLE,
         Unusable::NotOurs | Unusable::Gone => nfsstat3::NFS3ERR_STALE,
+        Unusable::PortNotReserved => nfsstat3::NFS3ERR_PERM,
     })
 }
 

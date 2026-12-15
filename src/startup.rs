@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use crate::config::{BackendConfig, Config};
-use crate::fsal::{ExportRegistry, MultiExportFilesystem};
+use crate::fsal::MultiExportFilesystem;
 
 /// The exports a server starts with, and the banner's lines about them.
 pub struct Exports {

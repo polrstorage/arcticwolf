@@ -447,7 +447,8 @@ mod tests {
             }],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
 
         let args = remove_args(backend.root_handle_for("/data").unwrap(), "file");
         let reply = handle_remove(&args, &backend, &Credentials::root()).await;

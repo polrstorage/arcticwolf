@@ -241,12 +241,13 @@ mod tests {
     /// A real single-export `MultiExportFilesystem` rooted at a tempdir. The
     /// per-op counter is bumped before the handler runs, so the handlers can
     /// fail on the empty arg buffer without affecting what we assert.
-    fn test_backend() -> (MultiExportFilesystem, TempDir) {
+    fn test_backend() -> (crate::fsal::multi_export::InProcess, TempDir) {
         let dir = TempDir::new().expect("tempdir");
         let exports = vec![ExportConfig::local("/data", 1, dir.path().to_path_buf())];
         let fs =
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
-                .expect("build backend");
+                .expect("build backend")
+                .serving(crate::clients::Client::IN_PROCESS);
         (fs, dir)
     }
 

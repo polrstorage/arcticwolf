@@ -99,7 +99,7 @@ mod tests {
     struct Stage {
         _data: TempDir,
         _ro: TempDir,
-        backend: FaultyBackend<MultiExportFilesystem>,
+        backend: FaultyBackend<crate::fsal::multi_export::InProcess>,
     }
 
     impl Stage {
@@ -119,7 +119,8 @@ mod tests {
                 &exports,
                 crate::fsal::HandleKey::for_test(),
             )
-            .unwrap();
+            .unwrap()
+            .serving(crate::clients::Client::IN_PROCESS);
             Stage {
                 _data: data,
                 _ro: ro,

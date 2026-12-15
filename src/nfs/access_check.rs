@@ -302,7 +302,8 @@ mod tests {
             ],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
 
         let rw = router.root_handle_for("/data").unwrap();
         assert!(!refuses(&router, &rw, ReadOnly::Refuses));
@@ -319,7 +320,8 @@ mod tests {
             ],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
 
         let ro = router.root_handle_for("/backup").unwrap();
         assert!(refuses(&router, &ro, ReadOnly::Refuses));
@@ -336,7 +338,8 @@ mod tests {
             &[export("/data", 1, data.path().to_path_buf(), false)],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
 
         let bogus: FileHandle = vec![0xff; 32];
         assert!(!refuses(&router, &bogus, ReadOnly::Refuses));
@@ -355,7 +358,8 @@ mod tests {
             ],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let root_h = router.root_handle_for("/root").unwrap();
         let all_h = router.root_handle_for("/all").unwrap();
         let none_h = router.root_handle_for("/none").unwrap();
@@ -408,7 +412,8 @@ mod tests {
             ],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         for export in ["/root", "/none"] {
             let handle = router.root_handle_for(export).unwrap();
             let sent = |uid, gid, gids: &[u32]| {
@@ -469,7 +474,8 @@ mod tests {
             )],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let root = router.root_handle_for("/data").unwrap();
         let handle = async |name: &str| {
             crate::fsal::Filesystem::lookup(&router, &root, &checked_lookup(name))
@@ -503,7 +509,8 @@ mod tests {
             &[export("/data", 1, data.path().to_path_buf(), false)],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let bogus: FileHandle = vec![0xff; 32];
         let who = identity_for(&router, &bogus, &Credentials::root());
         assert_eq!(who.uid, DEFAULT_ANON_ID.get());
@@ -529,7 +536,8 @@ mod tests {
             )],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let root_h = router.root_handle_for("/data").unwrap();
         let f = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("f"))
             .await
@@ -654,7 +662,8 @@ mod tests {
             )],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let root_h = router.root_handle_for("/data").unwrap();
         let f = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("f"))
             .await
@@ -749,7 +758,8 @@ mod tests {
             )],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let root_h = router.root_handle_for("/data").unwrap();
         let cred = Credentials::Sys {
             uid: 1000,
@@ -810,7 +820,8 @@ mod tests {
             )],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let root_h = router.root_handle_for("/data").unwrap();
         let dir = crate::fsal::Filesystem::lookup(&router, &root_h, &checked_lookup("dir"))
             .await
@@ -963,7 +974,8 @@ mod tests {
             }],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let root = router.root_handle_for("/data").unwrap();
         let (file, dir, link) = (
             crate::fsal::Filesystem::lookup(&router, &root, &checked_lookup("file"))

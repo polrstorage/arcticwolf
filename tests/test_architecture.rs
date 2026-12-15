@@ -1677,3 +1677,104 @@ fn an_unchanged_answer_is_made_in_one_place() {
         "Durable::unchanged in setattr_held at lines {in_setattr_held:?}"
     );
 }
+
+/// The functions of the export router (src/fsal/multi_export.rs) that read
+/// its exports by uid or by name, each with why it may. Every handle and
+/// every name a caller sends reaches an export through `entry_for_handle`
+/// or `entry_for_name`, with the caller, and those ask the export's rules
+/// on it (`crate::clients`): a host it does not list, a port it does not
+/// take. Every other reader is no caller's.
+const READS_EXPORTS: &[(&str, &str)] = &[
+    ("struct ExportsSnapshot", "where they are kept"),
+    (
+        "judged",
+        "a caller's handle, its rules asked (`entry_for_handle`, `peek_for_handle`)",
+    ),
+    ("entry_for_name", "a caller's MNT, its rules asked"),
+    (
+        "names",
+        "whether any export lists an address: the lists alone",
+    ),
+    ("volume_of", "startup's banner"),
+    ("volume_warning_of", "startup's banner"),
+    ("descriptors_to_come", "startup's connection budget"),
+    ("build_sharing", "startup builds the exports"),
+    ("resolve_selector", "the admin socket's selector"),
+    ("add_export", "the admin socket"),
+    ("remove_export", "the admin socket"),
+    ("dry_run_add", "the admin socket"),
+    ("update_export", "the admin socket"),
+    (
+        "list_exports",
+        "EXPORT and the admin socket: every export to every caller",
+    ),
+    ("export_metrics", "the admin socket's counters"),
+];
+
+/// The item a line of Rust is in, as far as a line can tell: the last
+/// `fn` named, or the last `struct` opened.
+fn item_of<'a>(line: &'a str, item: &'a str) -> &'a str {
+    let code = line.trim_start();
+    let code = code.strip_prefix("pub(crate) ").unwrap_or(code);
+    let code = code.strip_prefix("pub ").unwrap_or(code);
+    if let Some(rest) = code.strip_prefix("struct ") {
+        let name = rest
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .next();
+        return name.map_or(item, |name| {
+            &line[line.find("struct ").unwrap_or(0)..][..7 + name.len()]
+        });
+    }
+    match line.find("fn ") {
+        Some(at)
+            if line[..at]
+                .trim_start()
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == ' ' || c == '(' || c == ')') =>
+        {
+            let rest = &line[at + 3..];
+            let end = rest
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(rest.len());
+            &rest[..end]
+        }
+        _ => item,
+    }
+}
+
+#[test]
+fn an_export_is_reached_from_a_caller_only_through_its_rules() {
+    let source = fs::read_to_string("src/fsal/multi_export.rs").unwrap();
+    let mut item = "";
+    let mut found = Vec::new();
+    for (at, line) in production_lines(&source) {
+        item = item_of(line, item);
+        let reads = line.contains("by_uid") || line.contains("by_name");
+        if reads && !READS_EXPORTS.iter().any(|(allowed, _)| *allowed == item) {
+            found.push(format!("src/fsal/multi_export.rs:{at}: in `{item}`"));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "these read the exports by uid or by name outside the functions that ask the export's \
+         rules on the caller: reach an export through `ExportsSnapshot::entry_for_handle` or \
+         `entry_for_name`, or, for a call no NFS, MOUNT or NLM caller reaches, name the \
+         function in READS_EXPORTS with why:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn item_of_names_the_function_or_the_struct() {
+    assert_eq!(item_of("    fn entry_for_handle(", ""), "entry_for_handle");
+    assert_eq!(item_of("    pub fn names(&self) -> bool {", "x"), "names");
+    assert_eq!(item_of("    async fn across(", "x"), "across");
+    assert_eq!(
+        item_of("struct ExportsSnapshot {", "x"),
+        "struct ExportsSnapshot"
+    );
+    assert_eq!(
+        item_of("        let by_uid = 1;", "add_export"),
+        "add_export"
+    );
+}

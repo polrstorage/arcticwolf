@@ -323,7 +323,8 @@ mod tests {
             }],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let top = backend.root_handle_for("/data").unwrap();
         let parent = NfsMessage::fsal_to_fattr3(&backend.getattr(&top).await.unwrap());
 

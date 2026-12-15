@@ -581,6 +581,8 @@ pub(crate) struct Connection {
     /// Who is at the other end: every call of the connection comes from
     /// it.
     pub peer: Peer,
+    /// Set once a refusal of its calls was logged ([`Connection::unlisted`]).
+    pub refusal_logged: Arc<AtomicBool>,
 }
 
 impl Connection {
@@ -604,6 +606,29 @@ impl Connection {
             self.proven.store(true, Ordering::Relaxed);
         }
         succeeded
+    }
+}
+
+impl Connection {
+    /// Notes that a call of the connection was refused because no export
+    /// lists its peer: the connection is unproven from then on, counted
+    /// and closed for the limit with the others, and has one request at a
+    /// time, until a call of an export that lists it again proves it.
+    /// nfsd never takes `XPT_PEER_VALID` back (it is only set, by
+    /// `svc_xprt_set_valid`, include/linux/sunrpc/svc_xprt.h, v7.0), so
+    /// a host taken off every list at run time would keep its proven
+    /// connections for as long as it calls. Logged at warn once a
+    /// connection; each refusal is counted
+    /// (`calls_from_unlisted_hosts_total`).
+    pub(crate) fn unlisted(&self) {
+        self.proven.store(false, Ordering::Relaxed);
+        if !self.refusal_logged.swap(true, Ordering::Relaxed) {
+            warn!(
+                "calls from {} refused (AUTH_BADCRED): no export lists the host; \
+                 logged once a connection",
+                self.peer
+            );
+        }
     }
 }
 
@@ -733,6 +758,7 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
             most_in_flight: limits.most_in_flight,
             in_flight: Arc::clone(in_flight),
             peer: Peer::new(peer),
+            refusal_logged: Arc::default(),
         };
         let (close, proven) = (connection.close.clone(), connection.proven.clone());
         let slot = match budget.admit(&close, &proven) {
@@ -1040,6 +1066,7 @@ pub(crate) mod tests {
             most_in_flight: 16,
             in_flight: Arc::new(InFlight::new()),
             peer: Peer::IN_PROCESS,
+            refusal_logged: Arc::default(),
         };
         assert_eq!(connection.may_have_in_flight(), 1);
         connection.proven.store(true, Ordering::Relaxed);

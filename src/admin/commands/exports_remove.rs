@@ -6,7 +6,6 @@
 use serde_json::json;
 
 use crate::admin::{AdminContext, AdminResponse};
-use crate::fsal::ExportRegistry;
 use crate::fsal::multi_export::ExportSelector;
 
 /// `exports remove <selector>` — remove or pre-flight a removal.

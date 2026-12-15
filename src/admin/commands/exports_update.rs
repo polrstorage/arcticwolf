@@ -73,7 +73,6 @@ pub fn handle(
 mod tests {
     use super::*;
     use crate::clients::ClientList;
-    use crate::fsal::ExportRegistry;
 
     fn read_only(value: bool) -> ExportChange {
         ExportChange {
