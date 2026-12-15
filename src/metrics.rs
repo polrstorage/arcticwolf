@@ -122,6 +122,7 @@ impl Metrics {
                 "duplicates_dropped_answered_total": self.server.duplicates_dropped_answered_total.load(Ordering::Relaxed),
                 "connections_refused_total": self.server.connections_refused_total.load(Ordering::Relaxed),
                 "calls_from_unlisted_hosts_total": self.server.calls_from_unlisted_hosts_total.load(Ordering::Relaxed),
+                "connections_refused_per_address_total": self.server.connections_refused_per_address_total.load(Ordering::Relaxed),
                 "connections_closed_for_limit_total": self.server.connections_closed_for_limit_total.load(Ordering::Relaxed),
                 "connections_closed_for_budget_total": self.server.connections_closed_for_budget_total.load(Ordering::Relaxed),
                 "connections_idle_closed_total": self.server.connections_idle_closed_total.load(Ordering::Relaxed),
@@ -213,6 +214,9 @@ pub struct ServerMetrics {
     /// `route_rpc_call`). Refusals by one export's rules are counted with
     /// the export (`ExportMetrics::refused`).
     pub calls_from_unlisted_hosts_total: AtomicU64,
+    /// Connections closed at once on accept because their address held
+    /// as many as one may (`ConnectionBudget::most_from_one_address`).
+    pub connections_refused_per_address_total: AtomicU64,
     /// Connections told to close because a listener had too many whose
     /// peer had not proven it may use the server.
     pub connections_closed_for_limit_total: AtomicU64,
@@ -866,6 +870,7 @@ mod tests {
                     "duplicates_dropped_answered_total": 0,
                     "connections_refused_total": 0,
                     "calls_from_unlisted_hosts_total": 0,
+                    "connections_refused_per_address_total": 0,
                     "connections_closed_for_limit_total": 0,
                     "connections_closed_for_budget_total": 0,
                     "connections_idle_closed_total": 0,

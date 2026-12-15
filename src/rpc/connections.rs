@@ -106,10 +106,10 @@
 //! skips (`svc_age_temp_xprts`: `kref_read(&xprt->xpt_ref) > 1`), and
 //! closing it would take the backchannel down.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -201,17 +201,20 @@ pub struct ConnectionBudget {
     shared_in_all: usize,
 }
 
-/// The connections holding a place, oldest first.
+/// The connections holding a place, oldest first, and how many of them
+/// each address holds.
 #[derive(Debug, Default)]
 struct Members {
     by_age: BTreeMap<u64, Member>,
     accepted: u64,
+    of_address: HashMap<IpAddr, usize>,
 }
 
 #[derive(Debug)]
 struct Member {
     close: CancellationToken,
     proven: Arc<AtomicBool>,
+    address: IpAddr,
 }
 
 /// Connections beyond the budget while those told to close for it end.
@@ -340,6 +343,11 @@ enum Admission {
         displaced: bool,
     },
     Refused,
+    /// Its address holds as many as one may
+    /// ([`ConnectionBudget::most_from_one_address`]): `held`.
+    TooManyFromAddress {
+        held: usize,
+    },
 }
 
 impl ConnectionBudget {
@@ -381,34 +389,69 @@ impl ConnectionBudget {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A place for the connection that `close` closes and `proven` says
-    /// proven, held until the [`Slot`] is dropped.
-    fn admit(self: &Arc<Self>, close: &CancellationToken, proven: &Arc<AtomicBool>) -> Admission {
+    /// The most connections one address holds at once: half of the
+    /// budget ([`max`](Self::max), `[server] max_connections` or what
+    /// startup worked out from the descriptors and the memory), and never
+    /// fewer than one client mounting needs
+    /// ([`crate::startup::FEWEST_CONNECTIONS`]). Without it one host,
+    /// listed, could prove every place and keep every other host out
+    /// (`crate::limits`). nfsd has no such bound: it does not even keep a
+    /// connection's address (net/sunrpc/svc_xprt.c, `svc_check_conn_limits`,
+    /// v6.12 and v7.0). Far above what a client needs: `nconnect` is at
+    /// most 16 connections a mount.
+    pub fn most_from_one_address(&self) -> usize {
+        (self.max() / 2).max(crate::startup::FEWEST_CONNECTIONS)
+    }
+
+    /// A place for the connection from `address` that `close` closes and
+    /// `proven` says proven, held until the [`Slot`] is dropped. An
+    /// IPv4-mapped `address` is counted as the IPv4 address it maps.
+    fn admit(
+        self: &Arc<Self>,
+        close: &CancellationToken,
+        proven: &Arc<AtomicBool>,
+        address: IpAddr,
+    ) -> Admission {
+        let address = address.to_canonical();
         let mut members = self.members();
         let max = self.max();
         let live = members.by_age.len();
         if live >= max.saturating_add(SPARE_CONNECTIONS) {
             return Admission::Refused;
         }
-        let mut closing = members
+        let closing = members
             .by_age
             .values()
             .filter(|member| member.close.is_cancelled())
             .count();
-        let mut displaced = false;
-        if live - closing >= max {
-            let oldest_unproven = members.by_age.values().find(|member| {
-                !member.proven.load(Ordering::Relaxed) && !member.close.is_cancelled()
-            });
-            if let Some(member) = oldest_unproven {
-                member.close.cancel();
-                closing += 1;
-                displaced = true;
+        let oldest_unproven = if live - closing >= max {
+            members
+                .by_age
+                .values()
+                .find(|member| {
+                    !member.proven.load(Ordering::Relaxed) && !member.close.is_cancelled()
+                })
+                .map(|member| member.close.clone())
+        } else {
+            None
+        };
+        if live - closing - usize::from(oldest_unproven.is_some()) >= max {
+            if let Some(close) = oldest_unproven {
+                close.cancel();
             }
-        }
-        if live - closing >= max {
             return Admission::Refused;
         }
+        // Past its address's share, a connection is refused before it
+        // takes anyone's place; at a budget it could not enter anyway,
+        // the budget's refusal is what it is told.
+        let held = members.of_address.get(&address).copied().unwrap_or(0);
+        if held >= self.most_from_one_address() {
+            return Admission::TooManyFromAddress { held };
+        }
+        let displaced = oldest_unproven.is_some_and(|close| {
+            close.cancel();
+            true
+        });
         let key = members.accepted;
         members.accepted += 1;
         members.by_age.insert(
@@ -416,8 +459,10 @@ impl ConnectionBudget {
             Member {
                 close: close.clone(),
                 proven: Arc::clone(proven),
+                address,
             },
         );
+        *members.of_address.entry(address).or_default() += 1;
         let slot = Slot {
             budget: Arc::clone(self),
             key,
@@ -449,11 +494,14 @@ impl ConnectionBudget {
     #[cfg(test)]
     pub(crate) fn hold_places(self: &Arc<Self>, count: usize) -> Vec<impl Drop> {
         (0..count)
-            .filter_map(|_| {
+            .filter_map(|index| {
                 let proven = Arc::new(AtomicBool::new(true));
-                match self.admit(&CancellationToken::new(), &proven) {
+                // Each from an address of its own: the bound per address
+                // is not what these hold places for.
+                let address = IpAddr::from((index as u32).to_be_bytes());
+                match self.admit(&CancellationToken::new(), &proven, address) {
                     Admission::Admitted { slot, .. } => Some(slot),
-                    Admission::Refused => None,
+                    Admission::Refused | Admission::TooManyFromAddress { .. } => None,
                 }
             })
             .collect()
@@ -469,7 +517,15 @@ struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.budget.members().by_age.remove(&self.key);
+        let mut members = self.budget.members();
+        if let Some(member) = members.by_age.remove(&self.key)
+            && let Some(held) = members.of_address.get_mut(&member.address)
+        {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                members.of_address.remove(&member.address);
+            }
+        }
     }
 }
 
@@ -706,6 +762,7 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
     let mut failures = AcceptFailures::default();
     let mut full = RateLimit::default();
     let mut over_budget = RateLimit::default();
+    let mut one_address = RateLimit::default();
     let reports = Arc::new(Reports::default());
     let mut paused_until: Option<Instant> = None;
     loop {
@@ -761,7 +818,7 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
             refusal_logged: Arc::default(),
         };
         let (close, proven) = (connection.close.clone(), connection.proven.clone());
-        let slot = match budget.admit(&close, &proven) {
+        let slot = match budget.admit(&close, &proven, peer.ip()) {
             Admission::Admitted { slot, displaced } => {
                 if displaced {
                     metrics
@@ -778,6 +835,24 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
                     }
                 }
                 slot
+            }
+            Admission::TooManyFromAddress { held } => {
+                // One address holds as many as it may: this one is closed
+                // now, before it could take the place of anyone's.
+                drop(stream);
+                metrics
+                    .server
+                    .connections_refused_per_address_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if one_address.allows(now) {
+                    warn!(
+                        server = label,
+                        "connection from {} refused: the address holds {held} connections, the \
+                         most one address may (half the server's)",
+                        peer.ip().to_canonical()
+                    );
+                }
+                continue;
             }
             Admission::Refused => {
                 // At the budget, with every open connection proven or
@@ -1246,10 +1321,35 @@ pub(crate) mod tests {
         tasks.abort_all();
     }
 
-    /// A listener whose accepts are what the test sends it.
+    /// A listener whose accepts are what the test sends it, each from an
+    /// address of its own in 127.0.0.0/8: what a test of the budget holds
+    /// places with is not the bound per address
+    /// (`ConnectionBudget::most_from_one_address`).
     pub(crate) struct Scripted(pub mpsc::UnboundedReceiver<io::Result<DuplexStream>>);
 
     impl Listener for Scripted {
+        type Stream = DuplexStream;
+        fn accept(
+            &mut self,
+        ) -> impl Future<Output = io::Result<(DuplexStream, SocketAddr)>> + Send {
+            static ACCEPTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            async {
+                match self.0.recv().await {
+                    Some(next) => next.map(|stream| {
+                        let n = ACCEPTED.fetch_add(1, Ordering::Relaxed) % 0xff_fffe + 1;
+                        let address = std::net::Ipv4Addr::from(0x7f00_0000 | n);
+                        (stream, SocketAddr::from((address, 9)))
+                    }),
+                    None => std::future::pending().await,
+                }
+            }
+        }
+    }
+
+    /// [`Scripted`], every connection from 127.0.0.1.
+    struct FromOneAddress(mpsc::UnboundedReceiver<io::Result<DuplexStream>>);
+
+    impl Listener for FromOneAddress {
         type Stream = DuplexStream;
         fn accept(
             &mut self,
@@ -1300,6 +1400,17 @@ pub(crate) mod tests {
     }
 
     fn server_with_budget(limits: ConnectionLimits, budget: usize) -> Server {
+        scripted_server(limits, budget, Scripted)
+    }
+
+    fn scripted_server<L>(
+        limits: ConnectionLimits,
+        budget: usize,
+        listener: fn(mpsc::UnboundedReceiver<io::Result<DuplexStream>>) -> L,
+    ) -> Server
+    where
+        L: Listener<Stream = DuplexStream> + Send + 'static,
+    {
         let (accepts, script) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         let in_flight = Arc::new(InFlight::new());
@@ -1317,7 +1428,7 @@ pub(crate) mod tests {
                     shutdown: &shutdown,
                     in_flight: &in_flight,
                 };
-                accept_until_shutdown(Scripted(script), listening, |stream, _, connection| {
+                accept_until_shutdown(listener(script), listening, |stream, _, connection| {
                     echo(stream, connection)
                 })
                 .await
@@ -1331,6 +1442,132 @@ pub(crate) mod tests {
             metrics,
             task,
         }
+    }
+
+    /// One address holds at most half the budget's connections, never
+    /// fewer than one client mounting needs; an IPv4-mapped address is
+    /// its IPv4 one; a place is given back when its connection ends.
+    #[test]
+    fn one_address_holds_at_most_half_the_connections() {
+        assert_eq!(ConnectionBudget::new(264).most_from_one_address(), 132);
+        assert_eq!(ConnectionBudget::new(11).most_from_one_address(), 5);
+        assert_eq!(ConnectionBudget::new(3).most_from_one_address(), 3);
+        let budget = Arc::new(ConnectionBudget::new(10));
+        let v4 = IpAddr::from([192, 0, 2, 7]);
+        let mapped: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        let admit = |address| {
+            let proven = Arc::new(AtomicBool::new(true));
+            budget.admit(&CancellationToken::new(), &proven, address)
+        };
+        let mut held = Vec::new();
+        for n in 0..5 {
+            match admit(if n % 2 == 0 { v4 } else { mapped }) {
+                Admission::Admitted { slot, .. } => held.push(slot),
+                _ => panic!("place {n} refused"),
+            }
+        }
+        assert!(matches!(
+            admit(v4),
+            Admission::TooManyFromAddress { held: 5 }
+        ));
+        assert!(matches!(
+            admit(mapped),
+            Admission::TooManyFromAddress { held: 5 }
+        ));
+        assert!(matches!(
+            admit(IpAddr::from([192, 0, 2, 8])),
+            Admission::Admitted { .. }
+        ));
+        // One place given back is one: the four still held are counted.
+        held.pop();
+        match admit(v4) {
+            Admission::Admitted { slot, .. } => held.push(slot),
+            _ => panic!("a place given back"),
+        }
+        assert!(matches!(
+            admit(v4),
+            Admission::TooManyFromAddress { held: 5 }
+        ));
+    }
+
+    /// At a budget held by unproven connections, a newcomer past its
+    /// address's share takes nobody's place; one of another address does.
+    /// At a budget it could not enter anyway, it is told the budget's
+    /// refusal.
+    #[test]
+    fn past_its_share_a_connection_takes_no_place() {
+        let budget = Arc::new(ConnectionBudget::new(6));
+        let (one, other) = (IpAddr::from([192, 0, 2, 7]), IpAddr::from([192, 0, 2, 8]));
+        let mut held = Vec::new();
+        let mut closes = Vec::new();
+        for (address, proven) in [(one, true), (one, true), (one, true)]
+            .into_iter()
+            .chain([(other, false); 3])
+        {
+            let close = CancellationToken::new();
+            let proven = Arc::new(AtomicBool::new(proven));
+            match budget.admit(&close, &proven, address) {
+                Admission::Admitted { slot, .. } => held.push((slot, proven)),
+                _ => panic!("refused below the budget"),
+            }
+            closes.push(close);
+        }
+        let admit = |address| {
+            let proven = Arc::new(AtomicBool::new(false));
+            budget.admit(&CancellationToken::new(), &proven, address)
+        };
+        assert!(matches!(
+            admit(one),
+            Admission::TooManyFromAddress { held: 3 }
+        ));
+        assert!(!closes.iter().any(CancellationToken::is_cancelled));
+        for (_, proven) in &held {
+            proven.store(true, Ordering::Relaxed);
+        }
+        assert!(matches!(admit(one), Admission::Refused));
+        held[3].1.store(false, Ordering::Relaxed);
+        let third = IpAddr::from([192, 0, 2, 9]);
+        assert!(matches!(
+            admit(third),
+            Admission::Admitted {
+                displaced: true,
+                ..
+            }
+        ));
+        assert!(closes[3].is_cancelled());
+    }
+
+    /// At the most one address may hold, its next connection is closed at
+    /// once, counted, and takes nobody's place; one of its connections
+    /// that closes lets the next in.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_past_its_addresss_share_is_closed_at_once() {
+        // Every connection from 127.0.0.1: four of eight.
+        let server = scripted_server(ConnectionLimits::default(), 8, FromOneAddress);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let mut connection = server.connect();
+            assert!(answers(&mut connection).await);
+            held.push(connection);
+        }
+        let mut fifth = server.connect();
+        assert!(!answers(&mut fifth).await, "closed at once");
+        let counters = &server.metrics.server;
+        let refused = &counters.connections_refused_per_address_total;
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            counters
+                .connections_closed_for_budget_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        for connection in &mut held {
+            assert!(answers(connection).await, "those held go on");
+        }
+        drop(held.pop());
+        settle().await;
+        let mut next = server.connect();
+        assert!(answers(&mut next).await, "a place given back");
     }
 
     /// The reviewer's probe of the budget: at it, a newcomer takes the
@@ -1376,10 +1613,10 @@ pub(crate) mod tests {
             CancellationToken::new(),
             CancellationToken::new(),
         );
-        let _a = budget.admit(&told, &unproven());
-        let _b = budget.admit(&other, &unproven());
+        let _a = budget.admit(&told, &unproven(), IpAddr::from([127, 0, 0, 1]));
+        let _b = budget.admit(&other, &unproven(), IpAddr::from([127, 0, 0, 1]));
         told.cancel();
-        let admitted = budget.admit(&new, &unproven());
+        let admitted = budget.admit(&new, &unproven(), IpAddr::from([127, 0, 0, 1]));
         assert!(matches!(
             admitted,
             Admission::Admitted {
@@ -1397,21 +1634,27 @@ pub(crate) mod tests {
         let budget = Arc::new(ConnectionBudget::new(1));
         let mut slots = Vec::new();
         let mut closes = Vec::new();
-        for _ in 0..=SPARE_CONNECTIONS {
+        // Each from an address of its own: the bound per address is not
+        // what this holds places for.
+        for n in 0..=SPARE_CONNECTIONS {
             let close = CancellationToken::new();
             let proven = Arc::new(AtomicBool::new(false));
-            match budget.admit(&close, &proven) {
+            match budget.admit(&close, &proven, IpAddr::from([127, 0, 0, n as u8 + 1])) {
                 Admission::Admitted { slot, displaced } => {
                     assert_eq!(displaced, !slots.is_empty());
                     slots.push(slot);
                 }
-                Admission::Refused => panic!("refused at {}", slots.len()),
+                _ => panic!("refused at {}", slots.len()),
             }
             closes.push(close);
         }
         assert_eq!(budget.open(), 1 + SPARE_CONNECTIONS);
         let close = CancellationToken::new();
-        let refused = budget.admit(&close, &Arc::new(AtomicBool::new(false)));
+        let refused = budget.admit(
+            &close,
+            &Arc::new(AtomicBool::new(false)),
+            IpAddr::from([127, 0, 0, 100]),
+        );
         assert!(matches!(refused, Admission::Refused));
         assert!(
             closes[..SPARE_CONNECTIONS]
