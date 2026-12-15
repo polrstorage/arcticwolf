@@ -646,7 +646,7 @@ mod tests {
     /// that any other exists; a free name is NFS3ERR_ROFS.
     #[tokio::test]
     async fn in_a_read_only_export_a_taken_name_is_refused_only_a_size() {
-        use crate::config::{DEFAULT_ANON_ID, ExportConfig, Handles, Squash};
+        use crate::config::{ExportConfig, Squash};
         use crate::fsal::{ExportRegistry, MultiExportFilesystem};
 
         let export = TempDir::new().unwrap();
@@ -668,16 +668,9 @@ mod tests {
         assert_eq!(status_of(&reply.unwrap()), nfsstat3::NFS3_OK as i32);
         let router = MultiExportFilesystem::build_from_config(
             &[ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
                 read_only: true,
                 squash: Squash::None,
-                anonuid: DEFAULT_ANON_ID,
-                anongid: DEFAULT_ANON_ID,
-                backend: crate::config::BackendConfig::Local {
-                    path: export.path().to_path_buf(),
-                    handles: Handles::Kernel,
-                },
+                ..ExportConfig::local("/data", 1, export.path().to_path_buf())
             }],
             crate::fsal::HandleKey::for_test(),
         )

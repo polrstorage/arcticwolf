@@ -117,7 +117,6 @@ pub const UNKNOWN_ADMIN_COMMAND_TAG: &str = "<unknown-command>";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::BackendConfig;
     use crate::fsal::multi_export::ExportSelector;
     use serde_json::{Value, json};
     use std::path::PathBuf;
@@ -146,18 +145,7 @@ mod tests {
         assert_eq!(tag(AdminRequest::ExportsList), "exports-list");
         assert_eq!(
             tag(AdminRequest::ExportsAdd {
-                config: ExportConfig {
-                    name: "/data".to_string(),
-                    uid: 1,
-                    read_only: false,
-                    squash: Default::default(),
-                    anonuid: crate::config::DEFAULT_ANON_ID,
-                    anongid: crate::config::DEFAULT_ANON_ID,
-                    backend: BackendConfig::Local {
-                        path: PathBuf::from("/srv/data"),
-                        handles: crate::config::Handles::Kernel,
-                    },
-                },
+                config: ExportConfig::local("/data", 1, PathBuf::from("/srv/data")),
                 dry_run: false,
             }),
             "exports-add"
@@ -207,18 +195,7 @@ mod tests {
             },
             AdminRequest::ExportsList,
             AdminRequest::ExportsAdd {
-                config: ExportConfig {
-                    name: "/data".to_string(),
-                    uid: 1,
-                    read_only: false,
-                    squash: Default::default(),
-                    anonuid: crate::config::DEFAULT_ANON_ID,
-                    anongid: crate::config::DEFAULT_ANON_ID,
-                    backend: BackendConfig::Local {
-                        path: PathBuf::from("/srv/data"),
-                        handles: crate::config::Handles::Kernel,
-                    },
-                },
+                config: ExportConfig::local("/data", 1, PathBuf::from("/srv/data")),
                 dry_run: false,
             },
             AdminRequest::ExportsRemove {

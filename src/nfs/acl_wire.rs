@@ -13,7 +13,7 @@ mod tests {
     use tempfile::TempDir;
     use xdr_codec::{Pack, Unpack};
 
-    use crate::config::{BackendConfig, ExportConfig, Squash};
+    use crate::config::{ExportConfig, Squash};
     use crate::fsal::local::acl_reads_of;
     use crate::fsal::name::checked_lookup;
     use crate::fsal::{ExportRegistry, FileHandle, Filesystem, MultiExportFilesystem};
@@ -67,16 +67,8 @@ mod tests {
         fn new() -> Self {
             let export = TempDir::new().unwrap();
             let config = ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
-                read_only: false,
                 squash: Squash::None,
-                anonuid: crate::config::DEFAULT_ANON_ID,
-                anongid: crate::config::DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: export.path().to_path_buf(),
-                    handles: crate::config::Handles::Kernel,
-                },
+                ..ExportConfig::local("/data", 1, export.path().to_path_buf())
             };
             let key = crate::fsal::HandleKey::for_test();
             let backend = MultiExportFilesystem::build_from_config(&[config], key).unwrap();

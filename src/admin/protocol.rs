@@ -214,20 +214,9 @@ mod tests {
     /// the request decodes.
     #[test]
     fn decode_request_refuses_an_export_whose_anonymous_id_is_none() {
-        use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig, Handles};
+        use crate::config::ExportConfig;
         let request = AdminRequest::ExportsAdd {
-            config: ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
-                read_only: false,
-                squash: Default::default(),
-                anonuid: DEFAULT_ANON_ID,
-                anongid: DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: std::path::PathBuf::from("/srv/data"),
-                    handles: Handles::Kernel,
-                },
-            },
+            config: ExportConfig::local("/data", 1, std::path::PathBuf::from("/srv/data")),
             dry_run: false,
         };
         let sent = |key: &str, id: u32| {

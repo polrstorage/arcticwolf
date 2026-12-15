@@ -1069,7 +1069,7 @@ async fn route_rpc_call(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{BackendConfig, ExportConfig};
+    use crate::config::ExportConfig;
     use crate::fsal::MultiExportFilesystem;
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -1103,18 +1103,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_rpc_header_bumps_decode_errors_only() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let exports = vec![ExportConfig {
-            name: "/data".to_string(),
-            uid: 1,
-            read_only: false,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: tmp.path().to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
-        }];
+        let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
         let filesystem: Arc<dyn NfsBackend> = Arc::new(
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config"),
@@ -1145,18 +1134,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_auth_flavor_is_denied_and_counted() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let exports = vec![ExportConfig {
-            name: "/data".to_string(),
-            uid: 1,
-            read_only: false,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: tmp.path().to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
-        }];
+        let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
         let filesystem: Arc<dyn NfsBackend> = Arc::new(
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config"),
@@ -1194,18 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn auth_sys_call_is_accepted() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let exports = vec![ExportConfig {
-            name: "/data".to_string(),
-            uid: 1,
-            read_only: false,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: tmp.path().to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
-        }];
+        let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
         let filesystem: Arc<dyn NfsBackend> = Arc::new(
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config"),
@@ -1252,18 +1219,7 @@ mod tests {
     #[tokio::test]
     async fn the_arguments_are_found_after_a_credential_and_a_verifier_of_any_length() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let exports = vec![ExportConfig {
-            name: "/data".to_string(),
-            uid: 1,
-            read_only: false,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: tmp.path().to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
-        }];
+        let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
         let served =
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config");
@@ -1299,18 +1255,7 @@ mod tests {
     /// A backend of one empty export, for the calls that never reach it.
     fn empty_backend() -> (tempfile::TempDir, Arc<dyn NfsBackend>) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let exports = vec![ExportConfig {
-            name: "/data".to_string(),
-            uid: 1,
-            read_only: false,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: tmp.path().to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
-        }];
+        let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
         let filesystem: Arc<dyn NfsBackend> = Arc::new(
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config"),
@@ -1676,18 +1621,7 @@ mod tests {
     #[test]
     fn arguments_that_do_not_decode_are_answered_garbage_args() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let exports = vec![ExportConfig {
-            name: "/data".to_string(),
-            uid: 1,
-            read_only: false,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: BackendConfig::Local {
-                path: tmp.path().to_path_buf(),
-                handles: crate::config::Handles::Kernel,
-            },
-        }];
+        let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
         let filesystem: Arc<dyn NfsBackend> = Arc::new(
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config"),
@@ -2173,18 +2107,7 @@ mod tests {
         ) {
             let (export, plain) = nfs_server(limits).await;
             let root = plain.service.filesystem.root_handle_for("/data").unwrap();
-            let exports = vec![ExportConfig {
-                name: "/data".to_string(),
-                uid: 1,
-                read_only: false,
-                squash: Default::default(),
-                anonuid: crate::config::DEFAULT_ANON_ID,
-                anongid: crate::config::DEFAULT_ANON_ID,
-                backend: BackendConfig::Local {
-                    path: export.path().to_path_buf(),
-                    handles: crate::config::Handles::Kernel,
-                },
-            }];
+            let exports = vec![ExportConfig::local("/data", 1, export.path().to_path_buf())];
             drop(plain);
             let faulty = Arc::new(crate::fsal::faulty::FaultyBackend::new(
                 MultiExportFilesystem::build_from_config(

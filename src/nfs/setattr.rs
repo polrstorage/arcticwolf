@@ -1483,7 +1483,7 @@ mod tests {
     /// nothing, none.
     #[tokio::test]
     async fn a_refusal_by_kind_or_export_carries_the_attributes_after() {
-        use crate::config::{BackendConfig as ConfigBackend, ExportConfig, Handles};
+        use crate::config::ExportConfig;
         use crate::fsal::{ExportRegistry, MultiExportFilesystem};
         use crate::protocol::v3::nfs::ftype3;
 
@@ -1509,16 +1509,9 @@ mod tests {
         let read_only = TempDir::new().unwrap();
         fs::write(read_only.path().join("file"), b"data").unwrap();
         let export = ExportConfig {
-            name: "/ro".to_string(),
-            uid: 2,
             read_only: true,
             squash: crate::config::Squash::None,
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: ConfigBackend::Local {
-                path: read_only.path().to_path_buf(),
-                handles: Handles::Kernel,
-            },
+            ..ExportConfig::local("/ro", 2, read_only.path().to_path_buf())
         };
         let router =
             MultiExportFilesystem::build_from_config(&[export], crate::fsal::HandleKey::for_test())

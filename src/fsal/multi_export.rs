@@ -1554,7 +1554,7 @@ fn count_changed<T>(metrics: &ExportMetrics, answer: &Result<Changed<T>, Stopped
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{BackendConfig as ConfigBackend, DEFAULT_ANON_ID, Squash};
+    use crate::config::{DEFAULT_ANON_ID, Squash};
     use crate::fsal::handle::MAX_HANDLE_LEN;
     /// The length of the handles made up here, which no export issued.
     const HANDLE_LEN: usize = 32;
@@ -1564,16 +1564,8 @@ mod tests {
 
     fn export(name: &str, uid: u32, path: PathBuf, read_only: bool) -> ExportConfig {
         ExportConfig {
-            name: name.to_string(),
-            uid,
-            read_only,
-            squash: Default::default(),
-            anonuid: crate::config::DEFAULT_ANON_ID,
-            anongid: crate::config::DEFAULT_ANON_ID,
-            backend: ConfigBackend::Local {
-                path,
-                handles: crate::config::Handles::Kernel,
-            },
+            read_only: read_only,
+            ..ExportConfig::local(name, uid, path)
         }
     }
 

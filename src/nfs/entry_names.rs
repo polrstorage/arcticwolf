@@ -37,7 +37,7 @@ mod tests {
     use tempfile::TempDir;
     use xdr_codec::{Pack, Unpack};
 
-    use crate::config::{BackendConfig, DEFAULT_ANON_ID, ExportConfig};
+    use crate::config::ExportConfig;
     use crate::fsal::{ExportRegistry, FileHandle, Filesystem, MultiExportFilesystem};
     use crate::metrics::Metrics;
     use crate::nfs::dispatch;
@@ -589,18 +589,7 @@ mod tests {
             }
 
             let backend = MultiExportFilesystem::build_from_config(
-                &[ExportConfig {
-                    name: "/data".to_string(),
-                    uid: 1,
-                    read_only: false,
-                    squash: Default::default(),
-                    anonuid: DEFAULT_ANON_ID,
-                    anongid: DEFAULT_ANON_ID,
-                    backend: BackendConfig::Local {
-                        path: at(Path::new(ROOT)),
-                        handles: crate::config::Handles::Kernel,
-                    },
-                }],
+                &[ExportConfig::local("/data", 1, at(Path::new(ROOT)))],
                 crate::fsal::HandleKey::for_test(),
             )
             .unwrap();
@@ -1773,16 +1762,8 @@ mod tests {
             fs::write(root.join(word).join("file"), b"file").unwrap();
             let backend = MultiExportFilesystem::build_from_config(
                 &[ExportConfig {
-                    name: "/data".to_string(),
-                    uid: 1,
-                    read_only: false,
                     squash: crate::config::Squash::None,
-                    anonuid: DEFAULT_ANON_ID,
-                    anongid: DEFAULT_ANON_ID,
-                    backend: BackendConfig::Local {
-                        path: root,
-                        handles: crate::config::Handles::Kernel,
-                    },
+                    ..ExportConfig::local("/data", 1, root)
                 }],
                 crate::fsal::HandleKey::for_test(),
             )

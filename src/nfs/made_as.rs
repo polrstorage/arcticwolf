@@ -20,7 +20,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use crate::config::{BackendConfig, ExportConfig, Handles, Squash};
+    use crate::config::{ExportConfig, Squash};
     use crate::fsal::faulty::FaultyBackend;
     use crate::fsal::name::checked_lookup;
     use crate::fsal::{
@@ -130,16 +130,10 @@ mod tests {
     /// [`ANON`].
     fn export(name: &str, uid: u32, path: &Path, squash: Squash) -> ExportConfig {
         ExportConfig {
-            name: name.to_string(),
-            uid,
-            read_only: false,
-            squash,
+            squash: squash,
             anonuid: crate::config::AnonId::new(ANON.0).unwrap(),
             anongid: crate::config::AnonId::new(ANON.1).unwrap(),
-            backend: BackendConfig::Local {
-                path: path.to_path_buf(),
-                handles: Handles::Kernel,
-            },
+            ..ExportConfig::local(name, uid, path.to_path_buf())
         }
     }
 
