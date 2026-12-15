@@ -87,7 +87,7 @@ mod tests {
 
     /// The status procedure `number` answers `arguments` with, by `cred`.
     async fn status(
-        backend: &MultiExportFilesystem,
+        backend: &crate::fsal::multi_export::InProcess,
         number: u32,
         arguments: &Wire,
         cred: &Credentials,
@@ -180,7 +180,8 @@ mod tests {
             ],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let callers = callers();
         let mut lines = Vec::new();
         for (export, name) in [("rw", "/data"), ("ro", "/ro")] {

@@ -525,7 +525,7 @@ mod tests {
     /// the traps a name followed out of it would reach.
     struct Fixture {
         base: TempDir,
-        backend: MultiExportFilesystem,
+        backend: crate::fsal::multi_export::InProcess,
         owner: (u32, u32),
         root: FileHandle,
         /// The directory the request is given.
@@ -592,7 +592,8 @@ mod tests {
                 &[ExportConfig::local("/data", 1, at(Path::new(ROOT)))],
                 crate::fsal::HandleKey::for_test(),
             )
-            .unwrap();
+            .unwrap()
+            .serving(crate::clients::Client::IN_PROCESS);
             let root = backend.root_handle_for("/data").unwrap();
             let named = |name: &'static str| {
                 let backend = &backend;
@@ -895,7 +896,7 @@ mod tests {
     /// The traps `carried` reveals: those whose identity its attributes
     /// carry, or the object a handle it carries names.
     async fn revealed(
-        backend: &MultiExportFilesystem,
+        backend: &crate::fsal::multi_export::InProcess,
         carried: &Carried,
         traps: &[(PathBuf, Identity)],
     ) -> Vec<PathBuf> {
@@ -1767,7 +1768,8 @@ mod tests {
                 }],
                 crate::fsal::HandleKey::for_test(),
             )
-            .unwrap();
+            .unwrap()
+            .serving(crate::clients::Client::IN_PROCESS);
             let top = backend.root_handle_for("/data").unwrap();
             let dir = backend.lookup(&top, &checked_lookup(word)).await.unwrap();
             let long = "n".repeat(300);

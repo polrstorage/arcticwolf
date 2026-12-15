@@ -20,9 +20,10 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::clients::{Access, ClientList};
+use crate::clients::{Access, Client, ClientList, Refusal};
 use crate::config::{BackendConfig as ConfigBackend, ExportConfig, Handles};
 use crate::metrics::{ExportMetrics, ExportMetricsSnapshot};
 
@@ -30,11 +31,13 @@ use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem, Shared};
 use super::locks::{LockObject, Locking};
 use super::name::{EntryName, LookupName};
+use tracing::debug;
+
 use super::{
     Around, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
     FileAttributes, FileType, Filesystem, FsStats, Gate, Linked, Listing, Made, ReadRange,
-    RenameEnd, Renamed, SetAttributes, SquashPolicy, Stopped, StoppedAt, Subject, Verifier,
-    WriteAt, Written, by_parts,
+    RenameEnd, Renamed, SetAttributes, SquashPolicy, Stopped, StoppedAt, Subject, Unmountable,
+    Verifier, WriteAt, Written, by_parts,
 };
 
 /// Normalize and validate an export name.
@@ -230,7 +233,47 @@ impl ExportsSnapshot {
     ///
     /// The words start with `"Invalid handle"`, which the handlers that
     /// still choose a status by an error's words answer by.
-    fn entry_for_handle(&self, handle: &FileHandle) -> Result<(u32, &ExportEntry), HandleError> {
+    ///
+    /// Then the export's rules on `client` (`crate::clients`), in nfsd's
+    /// order: an export that does not list it is one it does not have,
+    /// not ours (`rqst_exp_find` finds none for its domain:
+    /// NFS3ERR_STALE); one it may not call from its port, after that
+    /// (`nfsd_setuser_and_check_port`: NFS3ERR_PERM). This is the one way
+    /// from a handle to an export, and every handle a caller sends goes
+    /// through it with the caller; `tests/test_architecture.rs` holds that
+    /// nothing else reads `by_uid` but the admin calls.
+    ///
+    /// A refusal is counted with the export (`ExportMetrics::refused`)
+    /// once a call: `refused`, the call's own, is set by the first; a
+    /// handler that asks again (READLINK reads the attributes, then the
+    /// link) is not counted twice.
+    fn entry_for_handle(
+        &self,
+        handle: &FileHandle,
+        client: Client,
+        refused: &AtomicBool,
+    ) -> Result<(u32, &ExportEntry), HandleError> {
+        self.judged(handle, client, Some(refused))
+    }
+
+    /// [`entry_for_handle`](Self::entry_for_handle), for what a call asks
+    /// of an export besides its operation (its read-only flag, its squash
+    /// policy, whether two handles are of it): the same answer, and a
+    /// refusal not counted, as the operation that follows counts it.
+    fn peek_for_handle(
+        &self,
+        handle: &FileHandle,
+        client: Client,
+    ) -> Result<(u32, &ExportEntry), HandleError> {
+        self.judged(handle, client, None)
+    }
+
+    fn judged(
+        &self,
+        handle: &FileHandle,
+        client: Client,
+        refused: Option<&AtomicBool>,
+    ) -> Result<(u32, &ExportEntry), HandleError> {
         super::Format::of(handle)?;
         // Never refused after `Format::of`, which needs the version byte
         // after the uid; kept because reading the uid with no refusal
@@ -243,7 +286,46 @@ impl ExportsSnapshot {
                 "Invalid handle: stale export uid {uid} (no such export)"
             ))
         })?;
-        Ok((uid, entry))
+        match entry.access.admits(client) {
+            Ok(()) => Ok((uid, entry)),
+            Err(refusal) => {
+                if refused.is_some_and(|refused| {
+                    !refused.swap(true, std::sync::atomic::Ordering::Relaxed)
+                }) {
+                    entry
+                        .metrics
+                        .refused
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    debug!("export uid {uid} refuses {client}: {refusal:?}");
+                }
+                Err(match refusal {
+                    Refusal::NotListed => HandleError::not_ours(format!(
+                        "Invalid handle: export uid {uid} does not list the client"
+                    )),
+                    Refusal::PortNotReserved => HandleError::port_not_reserved(format!(
+                        "export uid {uid} takes calls from reserved ports only"
+                    )),
+                })
+            }
+        }
+    }
+
+    /// The export `name` names, as `client` may mount it; a refusal
+    /// counted with the export (an MNT asks once).
+    fn entry_for_name(&self, name: &str, client: Client) -> Result<&ExportEntry, Unmountable> {
+        let entry = self
+            .by_name
+            .get(name)
+            .and_then(|uid| self.by_uid.get(uid))
+            .ok_or(Unmountable::NotExported)?;
+        entry.access.admits(client).map_err(|refusal| {
+            entry
+                .metrics
+                .refused
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Unmountable::Refused(refusal)
+        })?;
+        Ok(entry)
     }
 }
 
@@ -384,6 +466,135 @@ pub struct MultiExportFilesystem {
     shared: Shared,
 }
 
+/// The router as one caller sees it: every way from a handle or a name to
+/// an export goes through `ExportsSnapshot::entry_for_handle` or
+/// `entry_for_name` with that caller, which ask the export's rules. The
+/// only type that serves NFS, MOUNT and NLM calls: the router itself
+/// implements no backend trait, so a handler cannot be given it unbound.
+/// `R` is the router: borrowed for a request ([`Served::for_client`]), or
+/// owned by a test ([`MultiExportFilesystem::serving`]).
+pub struct ForClient<R> {
+    router: R,
+    client: Client,
+    /// Set once a call through the view was refused by an export's rules
+    /// and counted (`ExportsSnapshot::entry_for_handle`).
+    refused: AtomicBool,
+}
+
+impl<R: AsRef<MultiExportFilesystem>> ForClient<R> {
+    /// The router underneath, for what is no caller's: the admin calls.
+    pub fn router(&self) -> &MultiExportFilesystem {
+        self.router.as_ref()
+    }
+}
+
+/// In tests only, the view reaches the router's own calls (`add_export`
+/// and the others) as the router does: no handler holds a concrete view,
+/// and shipping code reaches the router by [`ForClient::router`] alone.
+#[cfg(test)]
+impl<R: AsRef<MultiExportFilesystem>> std::ops::Deref for ForClient<R> {
+    type Target = MultiExportFilesystem;
+
+    fn deref(&self) -> &MultiExportFilesystem {
+        self.router.as_ref()
+    }
+}
+
+impl AsRef<MultiExportFilesystem> for MultiExportFilesystem {
+    fn as_ref(&self) -> &MultiExportFilesystem {
+        self
+    }
+}
+
+/// What the RPC server serves: exports a caller reaches only through a
+/// view bound to it (`crate::rpc::server`, `route_rpc_call`).
+pub trait Served: Send + Sync {
+    /// Whether any export lists `address`: a host none lists is refused
+    /// every NFS and NLM call but NULL (nfsd: `svcauth_unix_set_client`,
+    /// net/sunrpc/svcauth_unix.c, AUTH_BADCRED).
+    fn names(&self, address: std::net::IpAddr) -> bool;
+    /// The exports as `client` may use them.
+    fn for_client(&self, client: Client) -> Bound<'_>;
+}
+
+/// A backend bound to one caller, for one request.
+pub enum Bound<'a> {
+    Router(ForClient<&'a MultiExportFilesystem>),
+    /// A test's backend, served to every caller ([`Everyone`]).
+    #[cfg(test)]
+    Unchecked(&'a dyn super::NfsBackend),
+}
+
+impl Bound<'_> {
+    pub fn backend(&self) -> &dyn super::NfsBackend {
+        match self {
+            Self::Router(view) => view,
+            #[cfg(test)]
+            Self::Unchecked(backend) => *backend,
+        }
+    }
+}
+
+impl Served for MultiExportFilesystem {
+    fn names(&self, address: std::net::IpAddr) -> bool {
+        let snapshot = self.state.load();
+        snapshot
+            .by_uid
+            .values()
+            .any(|entry| entry.access.clients.names(address))
+    }
+
+    fn for_client(&self, client: Client) -> Bound<'_> {
+        Bound::Router(self.for_client(client))
+    }
+}
+
+/// A test's backend served as it is, to every caller: what a test of a
+/// handler, not of the rules on callers, gives the server.
+#[cfg(test)]
+pub struct Everyone<B>(pub B);
+
+#[cfg(test)]
+impl<B> Served for Everyone<B>
+where
+    B: std::ops::Deref + Send + Sync,
+    B::Target: super::NfsBackend + Sized,
+{
+    fn names(&self, _address: std::net::IpAddr) -> bool {
+        true
+    }
+
+    fn for_client(&self, _client: Client) -> Bound<'_> {
+        Bound::Unchecked(&*self.0)
+    }
+}
+
+/// The router as a call made in the process itself sees it
+/// ([`Client::IN_PROCESS`], [`MultiExportFilesystem::serving`]): what the
+/// tests of a handler hold.
+pub type InProcess = ForClient<MultiExportFilesystem>;
+
+impl MultiExportFilesystem {
+    /// The router as `client` sees it.
+    pub fn for_client(&self, client: Client) -> ForClient<&Self> {
+        ForClient {
+            router: self,
+            client,
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    /// The router as `client` sees it, for good: what a test that calls
+    /// the backend directly holds.
+    pub fn serving(self, client: Client) -> ForClient<Self> {
+        ForClient {
+            router: self,
+            client,
+            refused: AtomicBool::new(false),
+        }
+    }
+}
+
 impl MultiExportFilesystem {
     /// The most files the exports keep open, all together: descriptors
     /// the connection budget counts as taken (`crate::startup`).
@@ -510,87 +721,6 @@ impl MultiExportFilesystem {
             key,
             shared,
         })
-    }
-
-    /// Resolve `handle` against the live snapshot and return clones of the
-    /// owning backend's `Arc<LocalFilesystem>` and its `Arc<ExportMetrics>`.
-    ///
-    /// This is the single chokepoint every single-handle async trait method
-    /// funnels through: the snapshot `Guard` is dropped when this function
-    /// returns, so the caller awaits on a plain `Arc<LocalFilesystem>` and
-    /// never holds a guard across an await point.
-    ///
-    /// The per-export `requests` counter is bumped here, *after* the handle
-    /// resolves to a live export but *before* the caller awaits the backend
-    /// op — so a stale/unknown handle (which errors out above) is not
-    /// counted against any export, and every dispatched op is.
-    fn inner_for_handle(
-        &self,
-        handle: &FileHandle,
-    ) -> Result<(Arc<LocalFilesystem>, Arc<ExportMetrics>)> {
-        let snapshot = self.state.load();
-        let (_, entry) = snapshot.entry_for_handle(handle)?;
-        entry
-            .metrics
-            .requests
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok((entry.fs.clone(), entry.metrics.clone()))
-    }
-
-    /// Resolve a pair of handles for an inherently single-export operation
-    /// (`rename`, `link`) and return the shared backend.
-    ///
-    /// Both handles must decode to the same export uid; cross-export pairs
-    /// produce an error of kind `CrossesDevices`, the kind of rename(2)'s
-    /// and link(2)'s own `EXDEV`, with a message containing
-    /// `"cross-device"`, so the NFS handlers can map it to `NFS3ERR_XDEV`
-    /// (RFC 1813 §3.3.14 for RENAME, §3.3.15 for LINK) by the kind or, where
-    /// they still go by the message, by that. The shared backend is cloned out before
-    /// the snapshot guard is dropped, preserving the "no guard across
-    /// `.await`" invariant the trait methods rely on.
-    fn inner_for_same_export_pair(
-        &self,
-        a: &FileHandle,
-        b: &FileHandle,
-        op: &str,
-        a_label: &str,
-        b_label: &str,
-    ) -> Result<(Arc<LocalFilesystem>, Arc<ExportMetrics>)> {
-        // Each handle is judged by what needs no kernel, `a` before `b`,
-        // before the two exports are compared: as nfsd verifies both
-        // handles before it answers `nfserr_xdev` (`nfsd_rename`, vfs.c:
-        // 1816-1819, the from directory first; `nfsd_link`, vfs.c:
-        // 1719-1722, the directory first, then the file). A handle that is
-        // malformed or not ours is that, whatever export the other one is
-        // of. LINK passes the file as `a`, where nfsd verifies the
-        // directory first; a client never sees the difference, because the
-        // LINK handler has its gates verify the directory and then the
-        // file through the backend before it calls `link`, so a request
-        // with a handle refused here has been answered already, in nfsd's
-        // order. The same holds for a handle whose object is gone: the
-        // gates meet it first and answer STALE, so XDEV is answered only
-        // for two handles of two exports that both reached their objects
-        // at the gates (one removed between the gates and this call is
-        // XDEV here, where nfsd, verifying under the call, says STALE).
-        let snapshot = self.state.load();
-        let judged = |handle: &FileHandle| {
-            let (uid, entry) = snapshot.entry_for_handle(handle)?;
-            entry.fs.check(handle)?;
-            Ok::<_, HandleError>((uid, entry))
-        };
-        let (a_uid, entry) = judged(a)?;
-        let (b_uid, _) = judged(b)?;
-        if a_uid != b_uid {
-            return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices)).context(format!(
-                "cross-device {} not supported ({} export uid {}, {} export uid {})",
-                op, a_label, a_uid, b_label, b_uid
-            ));
-        }
-        entry
-            .metrics
-            .requests
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok((entry.fs.clone(), entry.metrics.clone()))
     }
 
     /// Resolve `selector` to the matching live export and its uid.
@@ -847,6 +977,37 @@ impl MultiExportFilesystem {
         Ok(updated)
     }
 
+    /// Every export, sorted by uid for stable output: the admin `exports
+    /// list`, and EXPORT (`ExportRegistry::list_exports`).
+    pub fn list_exports(&self) -> Vec<ExportInfo> {
+        let snapshot = self.state.load();
+        let mut entries: Vec<(u32, &ExportEntry)> =
+            snapshot.by_uid.iter().map(|(uid, e)| (*uid, e)).collect();
+        entries.sort_unstable_by_key(|(uid, _)| *uid);
+        entries
+            .into_iter()
+            .map(|(uid, entry)| ExportInfo {
+                name: entry.name.clone(),
+                uid,
+                read_only: entry.read_only,
+                squash: entry.squash.squash,
+                anonuid: entry.squash.anonuid,
+                anongid: entry.squash.anongid,
+                fsal: entry.fsal.to_string(),
+                clients: entry.access.clients.specs(),
+                insecure_ports: entry.access.insecure_ports,
+            })
+            .collect()
+    }
+
+    /// The uids removed this run, ascending.
+    pub fn retired_uids(&self) -> Vec<u32> {
+        let snapshot = self.state.load();
+        let mut uids: Vec<u32> = snapshot.retired_uids.iter().copied().collect();
+        uids.sort_unstable();
+        uids
+    }
+
     /// Snapshot per-export operational counters, one entry per live export,
     /// sorted by uid for deterministic output. Backs the `exports` array of
     /// the admin `metrics` command.
@@ -873,6 +1034,7 @@ impl MultiExportFilesystem {
                     bytes_written: m.bytes_written.load(Relaxed),
                     errors: m.errors.load(Relaxed),
                     listing_looks_failed: m.listing_looks_failed.load(Relaxed),
+                    refused: m.refused.load(Relaxed),
                 }
             })
             .collect()
@@ -880,71 +1042,55 @@ impl MultiExportFilesystem {
 }
 
 /// The export the handle is of answers, by its uid as every call is
-/// routed. Not counted as a request of the export: the front end that
-/// asks (none yet) counts its own calls.
-impl Locking for MultiExportFilesystem {
+/// routed, if the client may use it. Not counted as a request of the
+/// export: the front end that asks counts its own calls.
+impl<R: AsRef<MultiExportFilesystem> + Send + Sync> Locking for ForClient<R> {
     fn lock_object(&self, handle: &FileHandle) -> Result<LockObject> {
-        let snapshot = self.state.load();
-        let (_, entry) = snapshot.entry_for_handle(handle)?;
+        let snapshot = self.router.as_ref().state.load();
+        let (_, entry) = snapshot.entry_for_handle(handle, self.client, &self.refused)?;
         entry.fs.lock_object(handle)
     }
 }
 
-impl ExportRegistry for MultiExportFilesystem {
+impl<R: AsRef<MultiExportFilesystem> + Send + Sync> ExportRegistry for ForClient<R> {
     fn root_handle_for(&self, name: &str) -> Option<FileHandle> {
-        // Synchronous — no `.await` follows, so holding the guard is safe.
-        let snapshot = self.state.load();
-        let uid = snapshot.by_name.get(name)?;
-        let entry = snapshot.by_uid.get(uid)?;
-        Some(entry.fs.root_file_handle())
+        self.mount(name).ok()
     }
 
+    fn mount(&self, name: &str) -> Result<FileHandle, Unmountable> {
+        // Synchronous — no `.await` follows, so holding the guard is safe.
+        let snapshot = self.router.as_ref().state.load();
+        let entry = snapshot.entry_for_name(name, self.client)?;
+        Ok(entry.fs.root_file_handle())
+    }
+
+    /// Every export, to every caller, as mountd's EXPORT lists them
+    /// (`get_exportlist`, nfs-utils utils/mountd/mountd.c: no filter by
+    /// the caller).
     fn list_exports(&self) -> Vec<ExportInfo> {
-        // Sort by uid for stable, predictable output (HashMap iteration
-        // order is otherwise nondeterministic and would destabilize logs
-        // and the eventual MOUNT EXPORT response).
-        let snapshot = self.state.load();
-        let mut entries: Vec<(u32, &ExportEntry)> =
-            snapshot.by_uid.iter().map(|(uid, e)| (*uid, e)).collect();
-        entries.sort_unstable_by_key(|(uid, _)| *uid);
-        entries
-            .into_iter()
-            .map(|(uid, entry)| ExportInfo {
-                name: entry.name.clone(),
-                uid,
-                read_only: entry.read_only,
-                squash: entry.squash.squash,
-                anonuid: entry.squash.anonuid,
-                anongid: entry.squash.anongid,
-                fsal: entry.fsal.to_string(),
-                clients: entry.access.clients.specs(),
-                insecure_ports: entry.access.insecure_ports,
-            })
-            .collect()
+        self.router.as_ref().list_exports()
     }
 
     fn retired_uids(&self) -> Vec<u32> {
-        let snapshot = self.state.load();
-        let mut uids: Vec<u32> = snapshot.retired_uids.iter().copied().collect();
-        uids.sort_unstable();
-        uids
+        self.router.as_ref().retired_uids()
     }
 
+    /// Of an export the client may use; `false` for any other handle,
+    /// which the call that follows refuses.
     fn is_read_only(&self, handle: &FileHandle) -> bool {
-        let snapshot = self.state.load();
-        match handle.as_slice().export_uid() {
-            Some(uid) => snapshot.by_uid.get(&uid).is_some_and(|e| e.read_only),
-            None => false,
-        }
+        let snapshot = self.router.as_ref().state.load();
+        snapshot
+            .peek_for_handle(handle, self.client)
+            .is_ok_and(|(_, entry)| entry.read_only)
     }
 
+    /// Of an export the client may use; the conservative default for any
+    /// other handle, which the call that follows refuses.
     fn squash_policy(&self, handle: &FileHandle) -> SquashPolicy {
-        let snapshot = self.state.load();
-        handle
-            .as_slice()
-            .export_uid()
-            .and_then(|uid| snapshot.by_uid.get(&uid))
-            .map(|e| e.squash)
+        let snapshot = self.router.as_ref().state.load();
+        snapshot
+            .peek_for_handle(handle, self.client)
+            .map(|(_, entry)| entry.squash)
             .unwrap_or_default()
     }
 
@@ -954,7 +1100,7 @@ impl ExportRegistry for MultiExportFilesystem {
 }
 
 #[async_trait]
-impl Filesystem for MultiExportFilesystem {
+impl<R: AsRef<MultiExportFilesystem> + Send + Sync> Filesystem for ForClient<R> {
     // Each method resolves the handle to `(inner backend, per-export
     // metrics)` via `inner_for_handle`/`inner_for_same_export_pair` — which
     // bump the per-export `requests` counter before the op runs — then tags
@@ -1477,7 +1623,88 @@ fn failed<T>(done: &Result<T>) -> bool {
     })
 }
 
-impl MultiExportFilesystem {
+impl<R: AsRef<MultiExportFilesystem> + Send + Sync> ForClient<R> {
+    /// Resolve `handle` against the live snapshot and return clones of the
+    /// owning backend's `Arc<LocalFilesystem>` and its `Arc<ExportMetrics>`.
+    ///
+    /// This is the single chokepoint every single-handle async trait method
+    /// funnels through: the snapshot `Guard` is dropped when this function
+    /// returns, so the caller awaits on a plain `Arc<LocalFilesystem>` and
+    /// never holds a guard across an await point.
+    ///
+    /// The per-export `requests` counter is bumped here, *after* the handle
+    /// resolves to a live export but *before* the caller awaits the backend
+    /// op — so a stale/unknown handle (which errors out above) is not
+    /// counted against any export, and every dispatched op is.
+    fn inner_for_handle(
+        &self,
+        handle: &FileHandle,
+    ) -> Result<(Arc<LocalFilesystem>, Arc<ExportMetrics>)> {
+        let snapshot = self.router.as_ref().state.load();
+        let (_, entry) = snapshot.entry_for_handle(handle, self.client, &self.refused)?;
+        entry
+            .metrics
+            .requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((entry.fs.clone(), entry.metrics.clone()))
+    }
+
+    /// Resolve a pair of handles for an inherently single-export operation
+    /// (`rename`, `link`) and return the shared backend.
+    ///
+    /// Both handles must decode to the same export uid; cross-export pairs
+    /// produce an error of kind `CrossesDevices`, the kind of rename(2)'s
+    /// and link(2)'s own `EXDEV`, with a message containing
+    /// `"cross-device"`, so the NFS handlers can map it to `NFS3ERR_XDEV`
+    /// (RFC 1813 §3.3.14 for RENAME, §3.3.15 for LINK) by the kind or, where
+    /// they still go by the message, by that. The shared backend is cloned out before
+    /// the snapshot guard is dropped, preserving the "no guard across
+    /// `.await`" invariant the trait methods rely on.
+    fn inner_for_same_export_pair(
+        &self,
+        a: &FileHandle,
+        b: &FileHandle,
+        op: &str,
+        a_label: &str,
+        b_label: &str,
+    ) -> Result<(Arc<LocalFilesystem>, Arc<ExportMetrics>)> {
+        // Each handle is judged by what needs no kernel, `a` before `b`,
+        // before the two exports are compared: as nfsd verifies both
+        // handles before it answers `nfserr_xdev` (`nfsd_rename`, vfs.c:
+        // 1816-1819, the from directory first; `nfsd_link`, vfs.c:
+        // 1719-1722, the directory first, then the file). A handle that is
+        // malformed or not ours is that, whatever export the other one is
+        // of. LINK passes the file as `a`, where nfsd verifies the
+        // directory first; a client never sees the difference, because the
+        // LINK handler has its gates verify the directory and then the
+        // file through the backend before it calls `link`, so a request
+        // with a handle refused here has been answered already, in nfsd's
+        // order. The same holds for a handle whose object is gone: the
+        // gates meet it first and answer STALE, so XDEV is answered only
+        // for two handles of two exports that both reached their objects
+        // at the gates (one removed between the gates and this call is
+        // XDEV here, where nfsd, verifying under the call, says STALE).
+        let snapshot = self.router.as_ref().state.load();
+        let judged = |handle: &FileHandle| {
+            let (uid, entry) = snapshot.entry_for_handle(handle, self.client, &self.refused)?;
+            entry.fs.check(handle)?;
+            Ok::<_, HandleError>((uid, entry))
+        };
+        let (a_uid, entry) = judged(a)?;
+        let (b_uid, _) = judged(b)?;
+        if a_uid != b_uid {
+            return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices)).context(format!(
+                "cross-device {} not supported ({} export uid {}, {} export uid {})",
+                op, a_label, a_uid, b_label, b_uid
+            ));
+        }
+        entry
+            .metrics
+            .requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((entry.fs.clone(), entry.metrics.clone()))
+    }
+
     /// `gate`, refusing the change on a read-only export: the router adds
     /// the read-only flag of the export `handle` names to the gate a
     /// changing checked call is handed (WRITE, REMOVE, RMDIR), so that a
@@ -1501,10 +1728,10 @@ impl MultiExportFilesystem {
         first: &FileHandle,
         second: &FileHandle,
     ) -> Option<(Arc<LocalFilesystem>, Arc<ExportMetrics>)> {
-        let snapshot = self.state.load();
+        let snapshot = self.router.as_ref().state.load();
         match (
-            snapshot.entry_for_handle(first),
-            snapshot.entry_for_handle(second),
+            snapshot.peek_for_handle(first, self.client),
+            snapshot.peek_for_handle(second, self.client),
         ) {
             (Ok((a, _)), Ok((b, _))) if a == b => self.inner_for_handle(first).ok(),
             _ => None,
@@ -1667,7 +1894,8 @@ mod tests {
                 std::slice::from_ref(&live_d),
                 HandleKey::for_test(),
             )
-            .unwrap();
+            .unwrap()
+            .serving(crate::clients::Client::IN_PROCESS);
             let dry = router.dry_run_add(&copy_d).err().unwrap().to_string();
             assert!(dry.starts_with("The exports '/live' and '/copy'"), "{dry}");
             let added = router.add_export(&copy_d).err().unwrap().to_string();
@@ -1724,7 +1952,8 @@ mod tests {
             &[export("/a", 1, a.clone(), false), export("/b", 2, b, false)],
             HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let root = |name: &str| router.root_handle_for(name).unwrap();
         let (in_a, in_b) = (root("/a"), root("/b"));
         let f = router.lookup(&in_a, &checked_lookup("f")).await.unwrap();
@@ -1760,7 +1989,7 @@ mod tests {
 
     /// Build a router with two exports rooted at fresh temp dirs.
     /// Returns the router plus the temp dirs (kept alive for the test).
-    fn build_two_export_router() -> (MultiExportFilesystem, TempDir, TempDir) {
+    fn build_two_export_router() -> (InProcess, TempDir, TempDir) {
         let data_dir = TempDir::new().unwrap();
         let backup_dir = TempDir::new().unwrap();
         let exports = vec![
@@ -1769,7 +1998,8 @@ mod tests {
         ];
         let router =
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
-                .expect("build_from_config must succeed for valid exports");
+                .expect("build_from_config must succeed for valid exports")
+                .serving(crate::clients::Client::IN_PROCESS);
         (router, data_dir, backup_dir)
     }
 
@@ -2380,7 +2610,8 @@ mod tests {
             ],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         for (dir, mode) in [("open", 0o777), ("shut", 0o755), ("gone", 0o777)] {
             std::fs::create_dir(one.path().join(dir)).unwrap();
             std::fs::set_permissions(
@@ -2723,7 +2954,8 @@ mod tests {
             ],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let (outer_root, inner_root) = (
             router.root_handle_for("/outer").unwrap(),
             router.root_handle_for("/inner").unwrap(),
@@ -3122,7 +3354,8 @@ mod tests {
         let shared = Shared::keeping(8);
         let fs =
             MultiExportFilesystem::build_sharing(&exports, HandleKey::for_test(), shared.clone())
-                .unwrap();
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
         for (name, dir) in [("/data", &data), ("/backup", &backup)] {
             std::fs::write(dir.path().join("file"), b"content").unwrap();
             let root = fs.root_handle_for(name).unwrap();
@@ -3160,7 +3393,8 @@ mod tests {
         let exports = [export("/data", 1, data.path().to_path_buf(), false)];
         let fs =
             MultiExportFilesystem::build_sharing(&exports, HandleKey::for_test(), shared.clone())
-                .unwrap();
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
         assert_eq!(fs.open_files(), 8);
 
         let root = fs.root_handle_for("/data").unwrap();
@@ -3577,5 +3811,83 @@ mod tests {
         assert_eq!(three.bytes_read, 0);
         assert_eq!(three.bytes_written, 0);
         assert_eq!(three.errors, 0);
+    }
+
+    /// Every way from a caller's handle or name to an export asks the
+    /// export's rules on the caller: the single-handle calls
+    /// (`inner_for_handle`), the pair of RENAME and LINK
+    /// (`inner_for_same_export_pair`, `one_export` and `across`), the lock
+    /// object, the read-only flag and the squash policy, and MNT's name.
+    /// A host the export does not list is told its handle is not ours
+    /// (NFS3ERR_STALE), a port it does not take is told so
+    /// (NFS3ERR_PERM); a listed host on a reserved port reaches it.
+    #[tokio::test]
+    async fn every_way_to_an_export_asks_its_rules() {
+        use crate::clients::{Client, ClientList};
+        use crate::fsal::Unusable;
+        use crate::fsal::name::checked_entry;
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("f"), b"x").unwrap();
+        let router = MultiExportFilesystem::build_from_config(
+            &[ExportConfig {
+                read_only: true,
+                squash: crate::config::Squash::None,
+                clients: ClientList::try_from(vec!["192.0.2.0/24".to_string()]).ok(),
+                ..ExportConfig::local("/a", 1, dir.path())
+            }],
+            HandleKey::for_test(),
+        )
+        .unwrap();
+        let at = |address: &str, port| Client::new(address.parse().unwrap(), port);
+        let served = router.for_client(at("192.0.2.7", 1023));
+        let root = served.root_handle_for("/a").unwrap();
+        let file = served.lookup(&root, &checked_lookup("f")).await.unwrap();
+        assert!(served.is_read_only(&root));
+        assert_eq!(
+            served.squash_policy(&root).squash,
+            crate::config::Squash::None
+        );
+        assert!(served.lock_object(&file).is_ok());
+
+        for (client, why) in [
+            (at("198.51.100.7", 700), Unusable::NotOurs),
+            (at("192.0.2.7", 1024), Unusable::PortNotReserved),
+        ] {
+            let view = router.for_client(client);
+            let of = |error: &anyhow::Error| HandleError::of(error);
+            let wanted = Some(why);
+            assert_eq!(of(&view.getattr(&root).await.unwrap_err()), wanted);
+            assert_eq!(of(&view.lock_object(&file).unwrap_err()), wanted);
+            let (a, b) = (checked_entry("f"), checked_entry("g"));
+            let renamed = view.rename(&root, &a, &root, &b).await.unwrap_err();
+            assert_eq!(of(&renamed), wanted, "{client}: the pair");
+            let gate = crate::fsal::any_file();
+            let end = |name| RenameEnd {
+                dir: &root,
+                gate: gate.clone(),
+                name,
+            };
+            match view.rename_checked(end(&a), end(&b)).await {
+                Err(StoppedAt {
+                    stopped: Stopped::Failed(error),
+                    ..
+                }) => assert_eq!(of(&error), wanted, "{client}: checked"),
+                _ => panic!("{client}: a checked rename must stop at the handle"),
+            }
+            assert!(!view.is_read_only(&root), "{client}");
+            assert_eq!(view.squash_policy(&root), SquashPolicy::default());
+            let refused = match why {
+                Unusable::NotOurs => crate::clients::Refusal::NotListed,
+                _ => crate::clients::Refusal::PortNotReserved,
+            };
+            assert_eq!(view.mount("/a"), Err(Unmountable::Refused(refused)));
+        }
+        assert_eq!(
+            served.mount("/none"),
+            Err(Unmountable::NotExported),
+            "a name no export has"
+        );
+        assert!(router.names("192.0.2.200".parse().unwrap()));
+        assert!(!router.names("192.0.3.1".parse().unwrap()));
     }
 }

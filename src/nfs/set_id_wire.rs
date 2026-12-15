@@ -117,7 +117,7 @@ mod tests {
     struct Stage {
         data: TempDir,
         squashed: TempDir,
-        backend: MultiExportFilesystem,
+        backend: crate::fsal::multi_export::InProcess,
     }
 
     impl Stage {
@@ -131,7 +131,9 @@ mod tests {
                 export("/squashed", 2, squashed.path(), Squash::Root),
             ];
             let key = crate::fsal::HandleKey::for_test();
-            let backend = MultiExportFilesystem::build_from_config(&exports, key).unwrap();
+            let backend = MultiExportFilesystem::build_from_config(&exports, key)
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
             Stage {
                 data,
                 squashed,

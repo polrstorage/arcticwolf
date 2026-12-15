@@ -347,7 +347,7 @@ mod tests {
             })
             .collect();
         let served =
-            MultiExportFilesystem::build_from_config(&exports, HandleKey::for_test()).unwrap();
+            MultiExportFilesystem::build_from_config(&exports, HandleKey::for_test()).unwrap().serving(crate::clients::Client::IN_PROCESS);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

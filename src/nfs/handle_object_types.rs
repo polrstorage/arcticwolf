@@ -518,7 +518,7 @@ mod tests {
     struct Fixture {
         export: TempDir,
         outside: TempDir,
-        backend: MultiExportFilesystem,
+        backend: crate::fsal::multi_export::InProcess,
         /// uid and gid of the owner. The stranger's are one more each.
         owner: (u32, u32),
         /// The handle of each kind, in the order of `KINDS`.
@@ -546,7 +546,8 @@ mod tests {
                 &[ExportConfig::local("/data", 1, export.path().to_path_buf())],
                 crate::fsal::HandleKey::for_test(),
             )
-            .unwrap();
+            .unwrap()
+            .serving(crate::clients::Client::IN_PROCESS);
             let root = backend.root_handle_for("/data").unwrap();
 
             // Handles come from the backend the way the handlers get them:

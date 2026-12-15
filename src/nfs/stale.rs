@@ -537,6 +537,10 @@ impl ExportRegistry for Watched<'_> {
         self.backend.root_handle_for(name)
     }
 
+    fn mount(&self, name: &str) -> Result<FileHandle, crate::fsal::Unmountable> {
+        self.backend.mount(name)
+    }
+
     fn list_exports(&self) -> Vec<ExportInfo> {
         self.backend.list_exports()
     }
@@ -614,7 +618,8 @@ mod tests {
             ],
             HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         backend
             .remove_export(&crate::fsal::multi_export::ExportSelector::Uid(3))
             .unwrap();
@@ -622,6 +627,11 @@ mod tests {
         let root = backend.root_handle_for("/e2").unwrap();
         assert_eq!(watched.root_handle_for("/e2"), Some(root.clone()));
         assert_eq!(watched.root_handle_for("/none"), None);
+        assert_eq!(watched.mount("/e2"), Ok(root.clone()));
+        assert_eq!(
+            watched.mount("/none"),
+            Err(crate::fsal::Unmountable::NotExported)
+        );
         let names =
             |exports: Vec<ExportInfo>| exports.into_iter().map(|e| e.name).collect::<Vec<_>>();
         assert_eq!(names(watched.list_exports()), ["/e1", "/e2"]);

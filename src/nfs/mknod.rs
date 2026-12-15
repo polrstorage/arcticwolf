@@ -646,7 +646,8 @@ mod tests {
             .collect();
         let fs =
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
-                .unwrap();
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
         let devices = [(3u32, (0, 0)), (4, (1, 3)), (3, (7, 0)), (4, (0, 1))];
         let sys = |uid, gid, gids: Vec<u32>| Credentials::Sys { uid, gid, gids };
         let refused = [

@@ -12,7 +12,8 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::fsal::{ExportRegistry, NfsBackend};
+use crate::fsal::ExportRegistry;
+use crate::fsal::multi_export::Served;
 use crate::metrics::Metrics;
 use crate::portmap::Registry;
 use crate::protocol::v3::rpc::{GarbageArgs, Header, RpcMessage, rpc_call_msg};
@@ -37,7 +38,7 @@ pub struct RpcServer {
 
 struct RpcService {
     registry: Registry,
-    filesystem: Arc<dyn NfsBackend>,
+    filesystem: Arc<dyn Served>,
     allowed_programs: Vec<u32>,
     metrics: Arc<Metrics>,
     limits: ConnectionLimits,
@@ -57,7 +58,7 @@ impl RpcServer {
     pub async fn bind(
         addr: &str,
         registry: Registry,
-        filesystem: Arc<dyn NfsBackend>,
+        filesystem: Arc<dyn Served>,
         allowed_programs: Vec<u32>,
         metrics: Arc<Metrics>,
     ) -> Result<Self> {
@@ -123,7 +124,7 @@ impl RpcServer {
 impl RpcService {
     fn new(
         registry: Registry,
-        filesystem: Arc<dyn NfsBackend>,
+        filesystem: Arc<dyn Served>,
         allowed_programs: Vec<u32>,
         metrics: Arc<Metrics>,
     ) -> Self {
@@ -422,7 +423,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 /// What every request of a listener is executed with.
 struct Serving {
     registry: Registry,
-    filesystem: Arc<dyn NfsBackend>,
+    filesystem: Arc<dyn Served>,
     allowed_programs: Vec<u32>,
     metrics: Arc<Metrics>,
 }
@@ -675,6 +676,7 @@ impl Request {
         // be answered differently for: a reply to write even when told
         // to close.
         let succeeded = connection.answered(&record, &bytes);
+        note_refusal(&serving, &connection, &bytes);
         // The request is done with: its record, which may be as long as
         // the longest, is not held while the reply is.
         drop(record);
@@ -724,6 +726,27 @@ async fn answer(record: &Bytes, serving: &Serving, peer: Peer) -> Option<BytesMu
             }
         }
     }
+}
+
+/// A call refused because no export lists the host (now: an update may
+/// have taken it off) leaves its connection unproven
+/// (`Connection::unlisted`). A credential of a flavor not served is
+/// answered AUTH_BADCRED as well; from a listed host, it changes nothing.
+fn note_refusal(serving: &Serving, connection: &Connection, reply: &[u8]) {
+    if denies_credential(reply) && !serving.filesystem.names(connection.peer.address()) {
+        connection.unlisted();
+    }
+}
+
+/// Whether `reply` is MSG_DENIED, AUTH_ERROR, AUTH_BADCRED (RFC 5531
+/// section 9): the words after the xid are REPLY (1), MSG_DENIED (1),
+/// AUTH_ERROR (1) and AUTH_BADCRED (1).
+fn denies_credential(reply: &[u8]) -> bool {
+    reply.get(4..20).is_some_and(|words| {
+        words
+            .chunks_exact(4)
+            .all(|word| word == 1u32.to_be_bytes().as_slice())
+    })
 }
 
 /// Why a reply was not written whole.
@@ -881,9 +904,10 @@ async fn write_reply<W: AsyncWrite + Unpin>(
 /// Handle a complete RPC message from `peer`: its reply, or none for a
 /// record that is not answered.
 ///
-/// Takes `&dyn NfsBackend` so each dispatcher can be handed the trait view
-/// it actually needs: MOUNT only touches `ExportRegistry`, while NFS still
-/// needs the full `Filesystem`. Trait upcasting is stable since Rust 1.86.
+/// Takes the exports as [`Served`]: each dispatcher is handed a view bound
+/// to the caller, as the trait view it needs: MOUNT only touches
+/// `ExportRegistry`, while NFS needs the full `Filesystem`. Trait
+/// upcasting is stable since Rust 1.86.
 ///
 /// What a call is answered before any program's code runs is decided
 /// here, for every program alike, in the order nfsd decides it
@@ -894,7 +918,7 @@ async fn write_reply<W: AsyncWrite + Unpin>(
 async fn handle_rpc_message(
     data: &Bytes,
     registry: &Registry,
-    filesystem: &dyn NfsBackend,
+    filesystem: &dyn Served,
     allowed_programs: &[u32],
     metrics: &Metrics,
     peer: Peer,
@@ -998,7 +1022,7 @@ async fn route_rpc_call(
     call: &rpc_call_msg,
     data: &Bytes,
     registry: &Registry,
-    filesystem: &dyn NfsBackend,
+    served: &dyn Served,
     allowed_programs: &[u32],
     metrics: &Metrics,
     peer: Peer,
@@ -1016,6 +1040,31 @@ async fn route_rpc_call(
             return RpcMessage::create_auth_error_reply(call.xid, stat).map(Routed::Refused);
         }
     };
+
+    // A host no export lists is refused every NFS and NLM call but
+    // procedure 0, at the RPC level, before its version and procedure are
+    // looked at: nfsd asks `pg_authenticate` before `pg_init_request`
+    // (net/sunrpc/svc.c, `svc_process_common`), and
+    // `svcauth_unix_set_client` denies an address no client spec matches
+    // with AUTH_BADCRED (net/sunrpc/svcauth_unix.c; v6.12 and v7.0). lockd
+    // also lets its callbacks through, being a client that servers call
+    // back; this server is none (`crate::nlm`, "No RPC-level refusal",
+    // says why a Linux client does not loop on it). MOUNT and portmap are
+    // not refused here: MNT answers ACCES itself (`crate::mount::mnt`).
+    let checked = [crate::nfs::NFS_PROGRAM, crate::nlm::NLM_PROGRAM].contains(&call.prog)
+        && allowed_programs.contains(&call.prog);
+    if checked && call.proc_ != 0 && !served.names(peer.address()) {
+        metrics
+            .server
+            .calls_from_unlisted_hosts_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        debug!(
+            "Denying xid={} prog={} proc={} from {peer}: no export lists the host",
+            call.xid, call.prog, call.proc_
+        );
+        let denied = crate::protocol::v3::rpc::auth_stat::AUTH_BADCRED;
+        return RpcMessage::create_auth_error_reply(call.xid, denied).map(Routed::Refused);
+    }
 
     // The program, version and procedure, each one this port serves; or
     // the reply that says which is not (`programs`).
@@ -1040,6 +1089,12 @@ async fn route_rpc_call(
     let args = data.slice(args_offset.min(data.len())..);
     let args_data: &[u8] = &args;
 
+    // Every export is reached through a view bound to the caller, which
+    // asks each export's rules on it for every handle and name
+    // (`crate::fsal::multi_export::ForClient`): a procedure, or a
+    // program, added later is checked without knowing it.
+    let bound = served.for_client(peer.into());
+    let filesystem = bound.backend();
     let reply = match procedure {
         Procedure::Portmap2(procedure) => {
             crate::portmap::handle_portmap_call(procedure, call, args_data, registry)
@@ -1067,6 +1122,10 @@ async fn route_rpc_call(
 }
 
 #[cfg(test)]
+#[path = "server_client_rules.rs"]
+mod client_rules;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::ExportConfig;
@@ -1078,7 +1137,7 @@ mod tests {
     async fn handle_rpc_message(
         data: &[u8],
         registry: &Registry,
-        filesystem: &dyn NfsBackend,
+        filesystem: &dyn Served,
         allowed_programs: &[u32],
         metrics: &Metrics,
     ) -> Result<BytesMut> {
@@ -1104,7 +1163,7 @@ mod tests {
     async fn malformed_rpc_header_bumps_decode_errors_only() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
-        let filesystem: Arc<dyn NfsBackend> = Arc::new(
+        let filesystem: Arc<dyn Served> = Arc::new(
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config"),
         );
@@ -1135,7 +1194,7 @@ mod tests {
     async fn unsupported_auth_flavor_is_denied_and_counted() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
-        let filesystem: Arc<dyn NfsBackend> = Arc::new(
+        let filesystem: Arc<dyn Served> = Arc::new(
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config"),
         );
@@ -1173,7 +1232,7 @@ mod tests {
     async fn auth_sys_call_is_accepted() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
-        let filesystem: Arc<dyn NfsBackend> = Arc::new(
+        let filesystem: Arc<dyn Served> = Arc::new(
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config"),
         );
@@ -1223,7 +1282,10 @@ mod tests {
         let served =
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config");
-        let root = served.root_handle_for("/data").unwrap();
+        let root = served
+            .for_client(crate::clients::Client::IN_PROCESS)
+            .root_handle_for("/data")
+            .unwrap();
         let (registry, metrics) = (Registry::new(), Metrics::new());
 
         // AUTH_SYS body: stamp, machinename "client" (6 + 2 pad), uid, gid,
@@ -1253,10 +1315,14 @@ mod tests {
     }
 
     /// A backend of one empty export, for the calls that never reach it.
-    fn empty_backend() -> (tempfile::TempDir, Arc<dyn NfsBackend>) {
+    fn empty_backend() -> (tempfile::TempDir, Arc<dyn Served>) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
-        let filesystem: Arc<dyn NfsBackend> = Arc::new(
+        // Any port: a simulated client (turmoil) calls from a high one.
+        let exports = vec![ExportConfig {
+            insecure_ports: true,
+            ..ExportConfig::local("/data", 1, tmp.path().to_path_buf())
+        }];
+        let filesystem: Arc<dyn Served> = Arc::new(
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config"),
         );
@@ -1470,7 +1536,11 @@ mod tests {
     #[tokio::test]
     async fn a_record_that_is_not_a_call_is_dropped() {
         let (tmp, filesystem) = empty_backend();
-        let root = filesystem.root_handle_for("/data").unwrap();
+        let root = filesystem
+            .for_client(crate::clients::Client::IN_PROCESS)
+            .backend()
+            .root_handle_for("/data")
+            .unwrap();
         for (mtype, third) in [(1, 2), (2, 2), (u32::MAX, 2), (1, 0), (1, 1)] {
             let mut words = vec![25, mtype, third, 100003, 3, 9, 0, 0, 0, 0];
             words.push(root.len() as u32);
@@ -1582,7 +1652,7 @@ mod tests {
     /// binary (libtest says nothing of a failed test until every test has
     /// ended).
     fn answered_within_a_deadline(
-        filesystem: &Arc<dyn NfsBackend>,
+        filesystem: &Arc<dyn Served>,
         frame: Vec<u8>,
     ) -> (Result<BytesMut>, u64, u64) {
         let (sender, answer) = std::sync::mpsc::channel();
@@ -1622,7 +1692,7 @@ mod tests {
     fn arguments_that_do_not_decode_are_answered_garbage_args() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let exports = vec![ExportConfig::local("/data", 1, tmp.path().to_path_buf())];
-        let filesystem: Arc<dyn NfsBackend> = Arc::new(
+        let filesystem: Arc<dyn Served> = Arc::new(
             MultiExportFilesystem::build_from_config(&exports, crate::fsal::HandleKey::for_test())
                 .expect("build_from_config"),
         );
@@ -1705,7 +1775,11 @@ mod tests {
         #[test]
         fn turmoil_serves_null_and_getattr_in_one_process() -> turmoil::Result {
             let (_export, filesystem) = empty_backend();
-            let root = filesystem.root_handle_for("/data").unwrap();
+            let root = filesystem
+                .for_client(crate::clients::Client::IN_PROCESS)
+                .backend()
+                .root_handle_for("/data")
+                .unwrap();
             let service = Arc::new(RpcService::new(
                 Registry::new(),
                 filesystem,
@@ -1805,7 +1879,13 @@ mod tests {
         }
 
         fn served_by(export: tempfile::TempDir, server: RpcServer) -> Served {
-            let root = server.service.filesystem.root_handle_for("/data").unwrap();
+            let root = server
+                .service
+                .filesystem
+                .for_client(crate::clients::Client::IN_PROCESS)
+                .backend()
+                .root_handle_for("/data")
+                .unwrap();
             let metrics = server.service.metrics.clone();
             let in_flight = Arc::new(InFlight::new());
             let (accepts, script) = mpsc::unbounded_channel();
@@ -2077,7 +2157,7 @@ mod tests {
             limits: ConnectionLimits,
         ) -> (
             Served,
-            Arc<crate::fsal::faulty::FaultyBackend<MultiExportFilesystem>>,
+            Arc<crate::fsal::faulty::FaultyBackend<crate::fsal::multi_export::InProcess>>,
         ) {
             let unbounded = Arc::new(ConnectionBudget::new(usize::MAX));
             faulty_served_within(limits, unbounded).await
@@ -2090,7 +2170,7 @@ mod tests {
             budget: Arc<ConnectionBudget>,
         ) -> (
             Served,
-            Arc<crate::fsal::faulty::FaultyBackend<MultiExportFilesystem>>,
+            Arc<crate::fsal::faulty::FaultyBackend<crate::fsal::multi_export::InProcess>>,
         ) {
             let (export, server, faulty) = faulty_nfs_server(limits).await;
             (served_by(export, server.with_budget(budget)), faulty)
@@ -2103,10 +2183,16 @@ mod tests {
         ) -> (
             tempfile::TempDir,
             RpcServer,
-            Arc<crate::fsal::faulty::FaultyBackend<MultiExportFilesystem>>,
+            Arc<crate::fsal::faulty::FaultyBackend<crate::fsal::multi_export::InProcess>>,
         ) {
             let (export, plain) = nfs_server(limits).await;
-            let root = plain.service.filesystem.root_handle_for("/data").unwrap();
+            let root = plain
+                .service
+                .filesystem
+                .for_client(crate::clients::Client::IN_PROCESS)
+                .backend()
+                .root_handle_for("/data")
+                .unwrap();
             let exports = vec![ExportConfig::local("/data", 1, export.path().to_path_buf())];
             drop(plain);
             let faulty = Arc::new(crate::fsal::faulty::FaultyBackend::new(
@@ -2114,9 +2200,11 @@ mod tests {
                     &exports,
                     crate::fsal::HandleKey::for_test(),
                 )
-                .unwrap(),
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS),
             ));
-            let filesystem: Arc<dyn NfsBackend> = faulty.clone();
+            let filesystem: Arc<dyn crate::fsal::multi_export::Served> =
+                Arc::new(crate::fsal::multi_export::Everyone(Arc::clone(&faulty)));
             let mut server = RpcServer::bind(
                 "127.0.0.1:0",
                 Registry::new(),
@@ -2128,7 +2216,13 @@ mod tests {
             .unwrap();
             server.service.limits = limits;
             assert_eq!(
-                server.service.filesystem.root_handle_for("/data").unwrap(),
+                server
+                    .service
+                    .filesystem
+                    .for_client(crate::clients::Client::IN_PROCESS)
+                    .backend()
+                    .root_handle_for("/data")
+                    .unwrap(),
                 root
             );
             (export, server, faulty)
@@ -2810,7 +2904,13 @@ mod tests {
             ] {
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let root = server.service.filesystem.root_handle_for("/data").unwrap();
+            let root = server
+                .service
+                .filesystem
+                .for_client(crate::clients::Client::IN_PROCESS)
+                .backend()
+                .root_handle_for("/data")
+                .unwrap();
             let metrics = server.service.metrics.clone();
             let port = server.local_port().unwrap();
 

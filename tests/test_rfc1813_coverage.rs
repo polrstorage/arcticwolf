@@ -127,7 +127,7 @@ mod handle_table {
     /// handles, and the handles to try.
     struct Stage {
         _dir: tempfile::TempDir,
-        backend: MultiExportFilesystem,
+        backend: arcticwolf::fsal::multi_export::InProcess,
         dir: Vec<u8>,
         file: Vec<u8>,
         tried: Tried,
@@ -167,7 +167,11 @@ mod handle_table {
                 .all(|place| !place.is_empty() && place.iter().all(|&said| said == wanted))
     }
 
-    async fn answer(backend: &MultiExportFilesystem, procedure: u32, arguments: &[u8]) -> u32 {
+    async fn answer(
+        backend: &arcticwolf::fsal::multi_export::InProcess,
+        procedure: u32,
+        arguments: &[u8],
+    ) -> u32 {
         let words = [0x0a0b_0c0d_u32, 0, 2, 100_003, 3, procedure, 0, 0, 0, 0];
         let header: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
         let call = RpcMessage::deserialize_call(&header).unwrap();
@@ -183,7 +187,11 @@ mod handle_table {
         u32::from_be_bytes(reply[24..28].try_into().unwrap())
     }
 
-    async fn lookup(backend: &MultiExportFilesystem, dir: &[u8], name: &str) -> Vec<u8> {
+    async fn lookup(
+        backend: &arcticwolf::fsal::multi_export::InProcess,
+        dir: &[u8],
+        name: &str,
+    ) -> Vec<u8> {
         let mut arguments = Vec::new();
         opaque(&mut arguments, dir);
         opaque(&mut arguments, name.as_bytes());
@@ -215,7 +223,9 @@ mod handle_table {
                 ..ExportConfig::local("/t", 1, dir.path().to_path_buf())
             };
             let backend =
-                MultiExportFilesystem::build_from_config(&[export], HandleKey::for_test()).unwrap();
+                MultiExportFilesystem::build_from_config(&[export], HandleKey::for_test())
+                    .unwrap()
+                    .serving(arcticwolf::clients::Client::IN_PROCESS);
             let root = backend.root_handle_for("/t").unwrap();
             let d = lookup(&backend, &root, "d").await;
             let file = lookup(&backend, &root, "f").await;

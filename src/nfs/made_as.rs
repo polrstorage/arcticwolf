@@ -178,7 +178,8 @@ mod tests {
             ],
             HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let plain = Credentials::Sys {
             uid: 1000,
             gid: 100,

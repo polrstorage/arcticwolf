@@ -127,7 +127,7 @@ fn reworded(error: HandleError) -> HandleError {
             debug!("A handle not ours: {error}");
             HandleError::not_ours(NEVER_ISSUED)
         }
-        Unusable::Gone => error,
+        Unusable::Gone | Unusable::PortNotReserved => error,
     }
 }
 

@@ -146,7 +146,7 @@ mod tests {
     struct Stage {
         data: TempDir,
         _other: TempDir,
-        backend: MultiExportFilesystem,
+        backend: crate::fsal::multi_export::InProcess,
         root: FileHandle,
         other: FileHandle,
     }
@@ -184,7 +184,9 @@ mod tests {
                 export("/data", 1, data.path()),
                 export("/other", 2, other.path()),
             ];
-            let backend = MultiExportFilesystem::build_from_config(&configs, key).unwrap();
+            let backend = MultiExportFilesystem::build_from_config(&configs, key)
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
             let root = backend.root_handle_for("/data").unwrap();
             let other_root = backend.root_handle_for("/other").unwrap();
             let stage = Stage {

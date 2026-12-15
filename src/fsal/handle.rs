@@ -178,6 +178,13 @@ pub enum Unusable {
     NotOurs,
     /// It is one the server issued, and the object it names is gone.
     Gone,
+    /// It is one the server issued, of an export that takes calls from
+    /// reserved ports only, and the call came from another
+    /// (`crate::clients`): nfsd's `nfsd_setuser_and_check_port`,
+    /// NFS3ERR_PERM. Said once the export is found, so a handle of an
+    /// export that does not list the caller is [`NotOurs`](Self::NotOurs)
+    /// first, whatever the port.
+    PortNotReserved,
 }
 
 /// A handle that reaches no object, as an error: why ([`Unusable`]), in
@@ -206,6 +213,16 @@ impl HandleError {
     pub fn not_ours(words: impl Into<String>) -> Self {
         Self {
             why: Unusable::NotOurs,
+            words: words.into(),
+            cause: None,
+        }
+    }
+
+    /// A handle of an export the caller may not use from its port
+    /// ([`Unusable::PortNotReserved`]), said in `words`.
+    pub fn port_not_reserved(words: impl Into<String>) -> Self {
+        Self {
+            why: Unusable::PortNotReserved,
             words: words.into(),
             cause: None,
         }

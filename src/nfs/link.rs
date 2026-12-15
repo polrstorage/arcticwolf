@@ -344,7 +344,8 @@ mod tests {
             &[export("/data", 1, &data), export("/backup", 2, &backup)],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let file = router
             .lookup(
                 &router.root_handle_for("/data").unwrap(),
@@ -384,7 +385,8 @@ mod tests {
             ],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let (top, ro_top) = (
             router.root_handle_for("/data").unwrap(),
             router.root_handle_for("/ro").unwrap(),
@@ -461,7 +463,8 @@ mod tests {
         };
         let router =
             MultiExportFilesystem::build_from_config(&[config], crate::fsal::HandleKey::for_test())
-                .unwrap();
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
         let top = router.root_handle_for("/ro").unwrap();
         let file = router.lookup(&top, &checked_lookup("file")).await.unwrap();
         let backend = FaultyBackend::new(router);

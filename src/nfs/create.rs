@@ -674,7 +674,8 @@ mod tests {
             }],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let root = router.root_handle_for("/data").unwrap();
         let ask = |xid, args: Vec<u8>| {
             let router = &router;

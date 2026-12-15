@@ -368,7 +368,7 @@ async fn serve(
     // (`arcticwolf::startup`), which says what to print of them.
     let started = arcticwolf::startup::exports(&config)?;
     let multi_export = started.filesystem;
-    let filesystem: Arc<dyn fsal::NfsBackend> = multi_export.clone();
+    let filesystem: Arc<dyn fsal::multi_export::Served> = multi_export.clone();
 
     for line in &started.said {
         println!("{line}");

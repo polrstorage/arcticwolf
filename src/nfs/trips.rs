@@ -73,7 +73,7 @@ mod tests {
     /// The status procedure `number` answers `arguments` with, and the
     /// trips the request made. NULL has no status: it is answered OK.
     async fn run(
-        backend: &MultiExportFilesystem,
+        backend: &crate::fsal::multi_export::InProcess,
         number: u32,
         arguments: &Wire,
         cred: &Credentials,
@@ -234,7 +234,8 @@ mod tests {
             ],
             crate::fsal::HandleKey::for_test(),
         )
-        .unwrap();
+        .unwrap()
+        .serving(crate::clients::Client::IN_PROCESS);
         let root = router.root_handle_for("/data").unwrap();
         let ro_root = router.root_handle_for("/ro").unwrap();
         let other_root = router.root_handle_for("/other").unwrap();

@@ -1515,7 +1515,8 @@ mod tests {
         };
         let router =
             MultiExportFilesystem::build_from_config(&[export], crate::fsal::HandleKey::for_test())
-                .unwrap();
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
         let ro_root = router.root_handle_for("/ro").unwrap();
         let file = router
             .lookup(&ro_root, &checked_lookup("file"))

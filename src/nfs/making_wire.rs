@@ -107,7 +107,7 @@ mod tests {
     /// long ago so that a change shows in its times.
     struct Stage {
         export: TempDir,
-        backend: MultiExportFilesystem,
+        backend: crate::fsal::multi_export::InProcess,
         root: FileHandle,
     }
 
@@ -122,7 +122,9 @@ mod tests {
                 ..ExportConfig::local("/data", 1, export.path().to_path_buf())
             };
             let key = crate::fsal::HandleKey::for_test();
-            let backend = MultiExportFilesystem::build_from_config(&[config], key).unwrap();
+            let backend = MultiExportFilesystem::build_from_config(&[config], key)
+                .unwrap()
+                .serving(crate::clients::Client::IN_PROCESS);
             let root = backend.root_handle_for("/data").unwrap();
             let stage = Stage {
                 export,

@@ -35,6 +35,7 @@ pub use generated::*;
 /// Bound to the xdrgen-generated enum so the wire value stays in sync if the
 /// XDR definition is ever renumbered.
 pub const MNT3ERR_NOENT: u32 = mountstat3::MNT3ERR_NOENT as u32;
+pub const MNT3ERR_ACCES: u32 = mountstat3::MNT3ERR_ACCESS as u32;
 
 /// Wrapper for MOUNT messages providing serialization helpers
 pub struct MountMessage;
@@ -107,7 +108,16 @@ impl MountMessage {
             let pad = (4 - (name_bytes.len() % 4)) % 4;
             buf.extend(std::iter::repeat_n(0u8, pad));
 
-            // ex_groups: empty list — no host ACL support in v1.
+            // ex_groups: the export's clients as written, each a
+            // `groupnode` (more-follows, then the name), as mountd lists
+            // an export's client specs (`get_exportlist`).
+            for group in &export.clients {
+                buf.extend_from_slice(&1u32.to_be_bytes());
+                let group = group.as_bytes();
+                buf.extend_from_slice(&(group.len() as u32).to_be_bytes());
+                buf.extend_from_slice(group);
+                buf.extend(std::iter::repeat_n(0u8, (4 - group.len() % 4) % 4));
+            }
             buf.extend_from_slice(&0u32.to_be_bytes());
         }
         // End-of-list marker.
@@ -136,7 +146,7 @@ mod tests {
             anonuid: crate::config::DEFAULT_ANON_ID,
             anongid: crate::config::DEFAULT_ANON_ID,
             fsal: "local".to_string(),
-            clients: vec!["*".to_string()],
+            clients: vec!["192.0.2.0/24".to_string(), "*".to_string()],
             insecure_ports: false,
         }];
         let bytes = MountMessage::serialize_exports(&exports);
@@ -145,11 +155,17 @@ mod tests {
         //   00 00 00 01            list-continues
         //   00 00 00 05            string length = 5
         //   2f 64 61 74 61 00 00 00  "/data" + 3 bytes padding
-        //   00 00 00 00            ex_groups = empty list
+        //   00 00 00 01            a group follows
+        //   00 00 00 0c "192.0.2.0/24" (12 bytes, no padding)
+        //   00 00 00 01 00 00 00 01 "*" + 3 bytes padding
+        //   00 00 00 00            ex_groups ends
         //   00 00 00 00            list-terminator
-        let expected: &[u8] = &[
-            0, 0, 0, 1, 0, 0, 0, 5, b'/', b'd', b'a', b't', b'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ];
+        let mut expected: Vec<u8> = vec![0, 0, 0, 1, 0, 0, 0, 5];
+        expected.extend_from_slice(b"/data\0\0\0");
+        expected.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 12]);
+        expected.extend_from_slice(b"192.0.2.0/24");
+        expected.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, b'*', 0, 0, 0]);
+        expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(bytes.as_ref(), expected);
     }
 
@@ -164,7 +180,7 @@ mod tests {
                 anonuid: crate::config::DEFAULT_ANON_ID,
                 anongid: crate::config::DEFAULT_ANON_ID,
                 fsal: "local".to_string(),
-                clients: vec!["*".to_string()],
+                clients: vec![],
                 insecure_ports: false,
             },
             ExportInfo {
@@ -175,7 +191,7 @@ mod tests {
                 anonuid: crate::config::DEFAULT_ANON_ID,
                 anongid: crate::config::DEFAULT_ANON_ID,
                 fsal: "local".to_string(),
-                clients: vec!["*".to_string()],
+                clients: vec![],
                 insecure_ports: false,
             },
         ];

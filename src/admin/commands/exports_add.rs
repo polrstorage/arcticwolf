@@ -11,7 +11,6 @@ use serde_json::json;
 
 use crate::admin::{AdminContext, AdminResponse};
 use crate::config::ExportConfig;
-use crate::fsal::ExportRegistry;
 
 /// `exports add <config>` — add or pre-flight an export.
 pub fn handle(context: &AdminContext, config: &ExportConfig, dry_run: bool) -> AdminResponse {

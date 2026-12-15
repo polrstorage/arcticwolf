@@ -72,7 +72,7 @@ mod tests {
     struct Stage {
         _data: TempDir,
         _ro: TempDir,
-        backend: FaultyBackend<MultiExportFilesystem>,
+        backend: FaultyBackend<crate::fsal::multi_export::InProcess>,
         file: FileHandle,
         dir: FileHandle,
         gone: FileHandle,
@@ -104,7 +104,8 @@ mod tests {
                 ],
                 crate::fsal::HandleKey::for_test(),
             )
-            .unwrap();
+            .unwrap()
+            .serving(crate::clients::Client::IN_PROCESS);
             let root = router.root_handle_for("/data").unwrap();
             let ro_root = router.root_handle_for("/ro").unwrap();
             let handle = async |dir: &FileHandle, name: &str| {

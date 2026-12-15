@@ -2014,7 +2014,7 @@ mod tests {
                     Unopened::Handle(error) => Unopened::Handle(match error.why() {
                         Unusable::Malformed => HandleError::malformed("no such handle here"),
                         Unusable::NotOurs => HandleError::not_ours("no such handle here"),
-                        Unusable::Gone => error,
+                        Unusable::Gone | Unusable::PortNotReserved => error,
                     }),
                     other => other,
                 })
