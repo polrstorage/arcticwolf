@@ -1,0 +1,6 @@
+# Cells of errors.txt that no handler test asserts yet, one per line:
+#
+#   <procedure> <status>
+#
+# tests/test_nlm4_coverage.rs fails when an untested cell is missing here,
+# and when a cell listed here is tested.

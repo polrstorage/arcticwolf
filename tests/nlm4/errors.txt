@@ -1,0 +1,20 @@
+# The statuses each lock procedure of NLM version 4 may answer, without
+# the NLM4_ prefix. One procedure per line.
+#
+# Sources. XNFS Version 3W chapter 10 gives each procedure's "Return
+# Codes" for version 3 (the pages NLM_TEST, NLM_LOCK, NLM_CANCEL,
+# NLM_UNLOCK); chapter 14 says version 4's procedures are "semantically the
+# same" and adds DEADLCK, ROFS, STALE_FH, FBIG and FAILED to the statuses
+# without saying which procedure answers them, so each line has those five
+# too. RFC 1813 Appendix II section 6 gives the enumeration only (6.1.4).
+# A status this server answers that the XNFS does not list for that
+# procedure is on its line too, with the nfsd function that answers it.
+#
+# CANCEL: DENIED_NOLOCKS is answered for a host or an owner the server
+# cannot hold (fs/lockd/svc4proc.c, nlm4svc_retrieve_args: no_locks).
+# UNLOCK: DENIED_NOLOCKS also for an unlock the VFS failed (fs/lockd/
+# svclock.c, nlmsvc_unlock), here a release the arbiter owes.
+TEST GRANTED DENIED DENIED_NOLOCKS DENIED_GRACE_PERIOD DEADLCK ROFS STALE_FH FBIG FAILED
+LOCK GRANTED DENIED DENIED_NOLOCKS BLOCKED DENIED_GRACE_PERIOD DEADLCK ROFS STALE_FH FBIG FAILED
+CANCEL GRANTED DENIED DENIED_GRACE_PERIOD DENIED_NOLOCKS DEADLCK ROFS STALE_FH FBIG FAILED
+UNLOCK GRANTED DENIED_GRACE_PERIOD DENIED_NOLOCKS DEADLCK ROFS STALE_FH FBIG FAILED
