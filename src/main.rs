@@ -538,6 +538,9 @@ async fn serve(
         configured(&config),
         multi_export.descriptors_to_come(),
         multi_export.open_files(),
+        // No lock service is built yet (`arcticwolf::nlm::service`): the
+        // server that builds one keeps `startup::lock_books_memory` here.
+        0,
     )?;
     for warning in warnings {
         eprintln!("Warning: {warning}");

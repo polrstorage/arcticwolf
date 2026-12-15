@@ -30,6 +30,10 @@ use super::{
 /// client from coming near it.
 pub const MOST_RANGES: usize = 1 << 16;
 
+/// What one range costs the arbiter: its entry (40 bytes on a 64-bit
+/// target, `a_range_costs_what_the_bound_says`).
+pub const ENTRY_BYTES: usize = std::mem::size_of::<Entry>();
+
 /// The arbiter in memory. See the module's doc.
 pub struct MemoryArbiter {
     state: Mutex<State>,

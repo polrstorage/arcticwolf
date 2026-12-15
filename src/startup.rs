@@ -217,7 +217,9 @@ pub struct Budget {
     pub open_files: usize,
     /// The connections the descriptors allow, with their shared requests.
     pub by_descriptors: usize,
-    /// The memory the process may use, in bytes, when known.
+    /// The memory the process may use, in bytes, when known; less what
+    /// the lock books are kept, when a lock service is built
+    /// ([`memory_for_connections`]).
     pub memory: Option<u64>,
     /// The connections the memory allows, with their shared requests.
     pub by_memory: usize,
@@ -421,6 +423,11 @@ fn arenas_set_by_operator(
 /// they are open yet, so that a full table never takes a descriptor a
 /// connection or a request was counted on.
 ///
+/// `kept_for_locks`: the bytes the lock books and their arbiter may
+/// hold at most ([`lock_books_memory`]), taken from the connections'
+/// share of the memory ([`memory_for_connections`]); 0 while no lock
+/// service is built.
+///
 /// Also the warnings to print where startup warnings go: the limit that
 /// could not be raised, and a `max_connections` above what the memory
 /// allows (accepted: the operator knows the site).
@@ -428,6 +435,7 @@ pub fn connection_budget(
     configured: Configured,
     to_come: usize,
     open_files: usize,
+    kept_for_locks: u64,
 ) -> Result<(Budget, Vec<String>)> {
     let mut warnings: Vec<String> = raise_descriptor_limit().into_iter().collect();
     let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
@@ -437,7 +445,7 @@ pub fn connection_budget(
         .count()
         .saturating_sub(1)
         .saturating_add(to_come);
-    let memory = memory_limit();
+    let memory = memory_for_connections(memory_limit(), kept_for_locks);
     let budget = budget_keeping(limit, open, open_files, memory, configured)?;
     warnings.extend(budget.memory_warning());
     Ok((budget, warnings))
@@ -737,6 +745,29 @@ pub fn blocking_threads_within(
     }
 }
 
+/// The most memory a lock service's books and the arbiter in memory
+/// hold with `bounds`: the books' entries at their most
+/// (`Bounds::bytes`), and for each range the arbiter may hold
+/// (`MOST_RANGES`) its entry and the books' record of a split that made
+/// it. What [`connection_budget`] is told to keep, by whoever builds a
+/// lock service (pull request 4, in `main.rs`).
+pub fn lock_books_memory(bounds: &crate::locks::Bounds) -> u64 {
+    use crate::fsal::locks::memory::{ENTRY_BYTES, MOST_RANGES};
+    let per_range = ENTRY_BYTES.saturating_add(crate::locks::SPLIT_BYTES);
+    let bytes = bounds
+        .bytes()
+        .saturating_add(MOST_RANGES.saturating_mul(per_range));
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// The memory the connections' budget is worked out from, `kept` bytes
+/// being held by the lock books: `kept` comes out of the connections'
+/// share (`memory / MEMORY_SHARE_DIVISOR`), so the memory is told
+/// `MEMORY_SHARE_DIVISOR` times less of it.
+pub fn memory_for_connections(memory: Option<u64>, kept: u64) -> Option<u64> {
+    memory.map(|memory| memory.saturating_sub(kept.saturating_mul(MEMORY_SHARE_DIVISOR)))
+}
+
 /// [`connection_budget`] from its readings.
 pub fn budget_keeping(
     limit: Option<u64>,
@@ -939,6 +970,42 @@ mod tests {
         connections: None,
         shared: None,
     };
+
+    /// The lock books at their default bounds cost their entries and, for
+    /// each of the arbiter's 65,536 ranges, 40 bytes and a split record;
+    /// what they keep comes out of the connections' share, so a budget
+    /// worked out with it has fewer connections by that many bytes.
+    #[test]
+    fn the_lock_books_are_kept_out_of_the_connections_share() {
+        use crate::fsal::locks::memory::MOST_RANGES;
+        use crate::locks::{Bounds, SPLIT_BYTES};
+        let bounds = Bounds::default();
+        let expected = bounds.bytes() + MOST_RANGES * (40 + SPLIT_BYTES);
+        assert_eq!(lock_books_memory(&bounds), expected as u64);
+        let bigger = Bounds {
+            locks: bounds.locks + 1,
+            ..bounds
+        };
+        assert!(lock_books_memory(&bigger) > lock_books_memory(&bounds));
+        assert_eq!(memory_for_connections(Some(1000), 100), Some(800));
+        assert_eq!(memory_for_connections(Some(100), 100), Some(0));
+        assert_eq!(memory_for_connections(None, 100), None);
+        assert_eq!(memory_for_connections(Some(1000), 0), Some(1000));
+        let memory = 4u64 << 30;
+        let kept = lock_books_memory(&bounds);
+        let with = budget_keeping(
+            None,
+            20,
+            0,
+            memory_for_connections(Some(memory), kept),
+            DEFAULT,
+        );
+        let without = budget_keeping(None, 20, 0, Some(memory), DEFAULT).unwrap();
+        let per = (crate::rpc::connections::CONNECTION_MEMORY
+            + crate::rpc::connections::REQUEST_MEMORY) as u64;
+        let fewer = (without.connections - with.unwrap().connections) as u64;
+        assert!(fewer >= kept / per && fewer <= kept / per + 1, "{fewer}");
+    }
 
     /// The runtime may have a thread for every request that can be in
     /// flight at once, and eight more: one for each connection, the
@@ -1603,7 +1670,7 @@ mod tests {
         setrlimit(Resource::Nofile, limit).unwrap();
         assert_eq!(raise_descriptor_limit(), None);
         assert_eq!(getrlimit(Resource::Nofile).current, hard);
-        let (budget, warnings) = connection_budget(Configured::default(), 0, 0).unwrap();
+        let (budget, warnings) = connection_budget(Configured::default(), 0, 0, 0).unwrap();
         assert_eq!(budget.limit, hard);
         assert!(warnings.is_empty(), "{warnings:?}");
 
