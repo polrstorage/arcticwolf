@@ -123,6 +123,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::metrics::Metrics;
+use crate::rpc::peer::Peer;
 use crate::rpc::record::RecordError;
 use crate::shutdown::{InFlight, InFlightGuard};
 
@@ -577,6 +578,9 @@ pub(crate) struct Connection {
     /// Where the requests in flight of every connection are counted, for
     /// the drain to say.
     pub in_flight: Arc<InFlight>,
+    /// Who is at the other end: every call of the connection comes from
+    /// it.
+    pub peer: Peer,
 }
 
 impl Connection {
@@ -728,6 +732,7 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
             permits: budget.permits(),
             most_in_flight: limits.most_in_flight,
             in_flight: Arc::clone(in_flight),
+            peer: Peer::new(peer),
         };
         let (close, proven) = (connection.close.clone(), connection.proven.clone());
         let slot = match budget.admit(&close, &proven) {
@@ -1034,6 +1039,7 @@ pub(crate) mod tests {
             permits: ConnectionBudget::new(1).permits(),
             most_in_flight: 16,
             in_flight: Arc::new(InFlight::new()),
+            peer: Peer::IN_PROCESS,
         };
         assert_eq!(connection.may_have_in_flight(), 1);
         connection.proven.store(true, Ordering::Relaxed);

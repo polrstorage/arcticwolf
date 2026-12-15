@@ -21,6 +21,7 @@ use crate::rpc::connections::{
     self, Connection, ConnectionBudget, ConnectionLimits, Listener, Listening, Permit,
 };
 use crate::rpc::duplicates::{CopyOf, Duplicates, Original, Seen};
+use crate::rpc::peer::Peer;
 use crate::rpc::programs::{self, Procedure};
 use crate::rpc::record::{self, Next, RecordError};
 use crate::shutdown::InFlight;
@@ -664,7 +665,7 @@ impl Request {
             close,
         } = self;
         let _unwound = ClosesWhenUnwound(close);
-        let Some(bytes) = answer(&record, &serving).await else {
+        let Some(bytes) = answer(&record, &serving, connection.peer).await else {
             return;
         };
         // A peer that proved it may use the server is no longer counted
@@ -689,16 +690,17 @@ impl Request {
     }
 }
 
-/// The reply to the request in `record`; none when it is not answered
-/// (a record that is no call, [`Header::NotACall`]) or when not even an
-/// error could be made into one.
-async fn answer(record: &Bytes, serving: &Serving) -> Option<BytesMut> {
+/// The reply to the request in `record`, which came from `peer`; none
+/// when it is not answered (a record that is no call,
+/// [`Header::NotACall`]) or when not even an error could be made into one.
+async fn answer(record: &Bytes, serving: &Serving, peer: Peer) -> Option<BytesMut> {
     let handled = handle_rpc_message(
         record,
         &serving.registry,
         serving.filesystem.as_ref(),
         &serving.allowed_programs,
         &serving.metrics,
+        peer,
     )
     .await;
     match handled {
@@ -876,8 +878,8 @@ async fn write_reply<W: AsyncWrite + Unpin>(
     }
 }
 
-/// Handle a complete RPC message: its reply, or none for a record that
-/// is not answered.
+/// Handle a complete RPC message from `peer`: its reply, or none for a
+/// record that is not answered.
 ///
 /// Takes `&dyn NfsBackend` so each dispatcher can be handed the trait view
 /// it actually needs: MOUNT only touches `ExportRegistry`, while NFS still
@@ -895,6 +897,7 @@ async fn handle_rpc_message(
     filesystem: &dyn NfsBackend,
     allowed_programs: &[u32],
     metrics: &Metrics,
+    peer: Peer,
 ) -> Result<Option<BytesMut>> {
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -947,7 +950,16 @@ async fn handle_rpc_message(
     // alike; the error counter is bumped below if it was refused or failed.
     metrics.server.rpc_requests_total.fetch_add(1, Relaxed);
 
-    let result = route_rpc_call(&call, data, registry, filesystem, allowed_programs, metrics).await;
+    let result = route_rpc_call(
+        &call,
+        data,
+        registry,
+        filesystem,
+        allowed_programs,
+        metrics,
+        peer,
+    )
+    .await;
     if !matches!(result, Ok(Routed::Answered(_))) {
         metrics.server.rpc_errors_total.fetch_add(1, Relaxed);
     }
@@ -973,11 +985,15 @@ enum Routed {
     Refused(BytesMut),
 }
 
-/// Route an already-decoded RPC call to its program handler.
+/// Route an already-decoded RPC call, from `peer`, to its program handler.
 ///
 /// Split out of [`handle_rpc_message`] so the request/error counters wrap a
 /// single call site: every `Err` this returns (a downstream handler
 /// failure) and every call it refuses is counted once as an RPC error.
+///
+/// Every call of every program passes here, and each program's
+/// dispatcher but portmap's is given the peer: what the caller may do
+/// is decided with it (`crate::rpc::peer`).
 async fn route_rpc_call(
     call: &rpc_call_msg,
     data: &Bytes,
@@ -985,6 +1001,7 @@ async fn route_rpc_call(
     filesystem: &dyn NfsBackend,
     allowed_programs: &[u32],
     metrics: &Metrics,
+    peer: Peer,
 ) -> Result<Routed> {
     // Authenticate before looking at the program, as nfsd does
     // (`svc_process_common`: `svc_authenticate` comes first). A denied
@@ -1029,10 +1046,11 @@ async fn route_rpc_call(
         }
         Procedure::Mount3(procedure) => {
             let exports = filesystem as &dyn ExportRegistry;
-            crate::mount::handle_mount_call(procedure, call, args_data, exports).await
+            crate::mount::handle_mount_call(procedure, call, args_data, exports, peer).await
         }
         Procedure::Nfs3(procedure) => {
-            crate::nfs::dispatch_procedure(procedure, call, &args, filesystem, metrics, &cred).await
+            crate::nfs::dispatch_procedure(procedure, call, &args, filesystem, metrics, &cred, peer)
+                .await
         }
         // Lock calls are decided by an arbiter that keeps no locks: each
         // is answered NLM4_DENIED_NOLOCKS. The only error is arguments
@@ -1041,7 +1059,7 @@ async fn route_rpc_call(
         // (`crate::nlm`, "No RPC-level refusal").
         Procedure::Nlm4(procedure) => {
             let arbiter = crate::nlm::arbiter::NoLocks;
-            crate::nlm::handle_nlm_call(procedure, call, args_data, &arbiter, metrics)
+            crate::nlm::handle_nlm_call(procedure, call, args_data, &arbiter, metrics, peer)
                 .map_err(anyhow::Error::from)
         }
     };
@@ -1065,9 +1083,17 @@ mod tests {
         metrics: &Metrics,
     ) -> Result<BytesMut> {
         let record = Bytes::copy_from_slice(data);
-        super::handle_rpc_message(&record, registry, filesystem, allowed_programs, metrics)
-            .await?
-            .ok_or_else(|| anyhow!("not answered"))
+        let peer = Peer::IN_PROCESS;
+        super::handle_rpc_message(
+            &record,
+            registry,
+            filesystem,
+            allowed_programs,
+            metrics,
+            peer,
+        )
+        .await?
+        .ok_or_else(|| anyhow!("not answered"))
     }
 
     /// A frame whose RPC call header can't be decoded must bump
@@ -1299,10 +1325,16 @@ mod tests {
         let (_tmp, filesystem) = empty_backend();
         let (registry, metrics) = (Registry::new(), Metrics::new());
         let record: Bytes = words.iter().flat_map(|w| w.to_be_bytes()).collect();
-        let reply =
-            super::handle_rpc_message(&record, &registry, filesystem.as_ref(), programs, &metrics)
-                .await
-                .expect("a reply or none, not an error");
+        let reply = super::handle_rpc_message(
+            &record,
+            &registry,
+            filesystem.as_ref(),
+            programs,
+            &metrics,
+            Peer::IN_PROCESS,
+        )
+        .await
+        .expect("a reply or none, not an error");
         let words = reply.map(|reply| {
             reply
                 .chunks_exact(4)
@@ -1358,6 +1390,7 @@ mod tests {
             filesystem.as_ref(),
             &[100021],
             &metrics,
+            Peer::IN_PROCESS,
         )
         .await
         .expect("a reply, not an error")
@@ -1508,6 +1541,7 @@ mod tests {
                 filesystem.as_ref(),
                 &[100003],
                 &metrics,
+                Peer::IN_PROCESS,
             )
             .await
             .expect("not an error");
@@ -1544,6 +1578,7 @@ mod tests {
                     filesystem.as_ref(),
                     &[prog],
                     metrics,
+                    Peer::IN_PROCESS,
                 )
                 .await
                 .unwrap()

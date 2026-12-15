@@ -20,6 +20,7 @@ use tracing::debug;
 
 use crate::fsal::ExportRegistry;
 use crate::protocol::v3::rpc::rpc_call_msg;
+use crate::rpc::peer::Peer;
 
 /// MOUNT program number (RFC 1813)
 pub const MOUNT_PROGRAM: u32 = 100005;
@@ -52,9 +53,9 @@ pub enum Procedure {
 }
 }
 
-/// Dispatch a MOUNT procedure call to its handler. The program, version
-/// and procedure were checked by the RPC layer (`crate::rpc::programs`),
-/// which answers any other.
+/// Dispatch a MOUNT procedure call, from `peer`, to its handler. The
+/// program, version and procedure were checked by the RPC layer
+/// (`crate::rpc::programs`), which answers any other.
 ///
 /// MOUNT only needs the `ExportRegistry` slice of the backend: MNT resolves
 /// a dirpath to a root handle, EXPORT enumerates configured exports, and
@@ -67,9 +68,10 @@ pub async fn handle_mount_call(
     call: &rpc_call_msg,
     args_data: &[u8],
     registry: &dyn ExportRegistry,
+    peer: Peer,
 ) -> Result<BytesMut> {
     debug!(
-        "Dispatching MOUNT call: proc={:?}, xid={}",
+        "Dispatching MOUNT call: proc={:?}, xid={}, from {peer}",
         procedure, call.xid
     );
     match procedure {
@@ -131,7 +133,14 @@ mod tests {
         }
         .create_filesystem(1)
         .unwrap();
-        let null = handle_mount_call(Procedure::Null, &call(0), &[], fs.as_ref()).await;
+        let null = handle_mount_call(
+            Procedure::Null,
+            &call(0),
+            &[],
+            fs.as_ref(),
+            Peer::IN_PROCESS,
+        )
+        .await;
         assert_eq!(&null.unwrap()[..8], &[0, 0, 0, 5, 0, 0, 0, 1]);
         // UMNT acknowledges a path that decodes. One that does not is
         // `GarbageArgs`, answered GARBAGE_ARGS, as mountd answers it
@@ -141,11 +150,18 @@ mod tests {
         // not read which path it named.
         let umnt = call(procedures::UMNT);
         let path = [0, 0, 0, 1, b'/', 0, 0, 0];
-        let reply = handle_mount_call(Procedure::Umnt, &umnt, &path, fs.as_ref())
+        let reply = handle_mount_call(Procedure::Umnt, &umnt, &path, fs.as_ref(), Peer::IN_PROCESS)
             .await
             .unwrap();
         assert_eq!(&reply[..8], &[0, 0, 0, 5, 0, 0, 0, 1]);
-        let cut = handle_mount_call(Procedure::Umnt, &umnt, &path[..4], fs.as_ref()).await;
+        let cut = handle_mount_call(
+            Procedure::Umnt,
+            &umnt,
+            &path[..4],
+            fs.as_ref(),
+            Peer::IN_PROCESS,
+        )
+        .await;
         let garbage = cut.is_err_and(|e| e.is::<crate::protocol::v3::rpc::GarbageArgs>());
         assert!(garbage, "a path of 1 byte with none sent");
     }

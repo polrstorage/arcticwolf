@@ -18,6 +18,7 @@ use crate::protocol::v3::nfs::NfsMessage;
 use crate::protocol::v3::reply::to_rpc_reply;
 use crate::protocol::v3::rpc::rpc_call_msg;
 use crate::rpc::auth::Credentials;
+use crate::rpc::peer::Peer;
 
 use super::{
     access, commit, create, fsinfo, fsstat, getattr, link, lookup, mkdir, mknod, null, pathconf,
@@ -97,7 +98,8 @@ pub enum Procedure {
 /// The call's version and procedure are checked here as the server checks
 /// them (`crate::rpc::programs`); one it would not execute is an error.
 /// The server itself calls [`dispatch_procedure`] with the procedure it
-/// has checked.
+/// has checked, and the peer the call came from; a call made here came
+/// over no connection, and is given [`Peer::IN_PROCESS`].
 pub async fn dispatch_record(
     call: &rpc_call_msg,
     args: &Bytes,
@@ -107,7 +109,8 @@ pub async fn dispatch_record(
 ) -> Result<BytesMut> {
     match crate::rpc::programs::resolve(&[NFS_PROGRAM], call.prog, call.vers, call.proc_)? {
         crate::rpc::programs::Procedure::Nfs3(procedure) => {
-            dispatch_procedure(procedure, call, args, backend, metrics, cred).await
+            let peer = Peer::IN_PROCESS;
+            dispatch_procedure(procedure, call, args, backend, metrics, cred, peer).await
         }
         // Not reached: on a port that serves NFS alone, the table maps
         // every call it does not refuse to an NFSv3 procedure. A client
@@ -119,8 +122,8 @@ pub async fn dispatch_record(
 }
 
 /// Executes `procedure`, of NFS version 3, the call `call`, whose
-/// arguments are `args`: what the server calls once the RPC layer has
-/// found the call to be one (`crate::rpc::programs`).
+/// arguments are `args`, from `peer`: what the server calls once the RPC
+/// layer has found the call to be one (`crate::rpc::programs`).
 pub async fn dispatch_procedure(
     procedure: Procedure,
     call: &rpc_call_msg,
@@ -128,11 +131,12 @@ pub async fn dispatch_procedure(
     backend: &dyn NfsBackend,
     metrics: &Metrics,
     cred: &Credentials,
+    peer: Peer,
 ) -> Result<BytesMut> {
     let args_data: &[u8] = args;
     let xid = call.xid;
 
-    debug!("NFS dispatcher: procedure={:?}, xid={}", procedure, xid);
+    debug!("NFS dispatcher: procedure={procedure:?}, xid={xid}, from {peer}");
 
     // Count the op on entry, before the handler runs — an op that the
     // handler later rejects (bad args, stale handle) still counts as a

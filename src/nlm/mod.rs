@@ -108,6 +108,7 @@ use tracing::debug;
 use crate::metrics::Metrics;
 use crate::protocol::v3::nlm::NlmMessage;
 use crate::protocol::v3::rpc::{GarbageArgs, rpc_call_msg};
+use crate::rpc::peer::Peer;
 use arbiter::Arbiter;
 
 /// NLM program number (RFC 1813 Appendix II section 6).
@@ -187,8 +188,9 @@ impl Procedure {
 }
 
 /// Executes `procedure`, of NLM version 4, the call `call` with arguments
-/// `args`, lock calls decided by `arbiter`. The program, version and
-/// procedure were checked by the RPC layer (`crate::rpc::programs`).
+/// `args` from `peer`, lock calls decided by `arbiter`. The program,
+/// version and procedure were checked by the RPC layer
+/// (`crate::rpc::programs`).
 ///
 /// The arguments are decoded here, and nowhere else: that is the only
 /// error, `GarbageArgs`, answered GARBAGE_ARGS. A handler is given
@@ -200,8 +202,12 @@ pub fn handle_nlm_call(
     args: &[u8],
     arbiter: &dyn Arbiter,
     metrics: &Metrics,
+    peer: Peer,
 ) -> Result<BytesMut, GarbageArgs> {
-    debug!("NLM call: proc={:?}, xid={}", procedure, call.xid);
+    debug!(
+        "NLM call: proc={procedure:?}, xid={}, from {peer}",
+        call.xid
+    );
     metrics.nlm_ops.record(procedure);
     let testargs = || NlmMessage::deserialize_testargs(args);
     let lockargs = || NlmMessage::deserialize_lockargs(args);
@@ -462,7 +468,14 @@ mod tests {
             let metrics = Metrics::new();
             let (args, expected) = as_a_client_sends(procedure);
             let call = call(procedure as u32);
-            let reply = handle_nlm_call(procedure, &call, &args, &NoLocks, &metrics);
+            let reply = handle_nlm_call(
+                procedure,
+                &call,
+                &args,
+                &NoLocks,
+                &metrics,
+                Peer::IN_PROCESS,
+            );
             let reply = words(&reply.unwrap());
             assert_eq!(reply[..6], [41, 1, 0, 0, 0, 0], "{procedure:?}");
             assert_eq!(reply[6..], expected[..], "{procedure:?}");
@@ -482,11 +495,25 @@ mod tests {
                     continue;
                 }
                 let short = &args[..cut];
-                let answered = handle_nlm_call(procedure, &call, short, &NoLocks, &Metrics::new());
+                let answered = handle_nlm_call(
+                    procedure,
+                    &call,
+                    short,
+                    &NoLocks,
+                    &Metrics::new(),
+                    Peer::IN_PROCESS,
+                );
                 assert!(answered.is_err(), "{procedure:?} cut to {cut}");
             }
         }
-        let null = handle_nlm_call(Procedure::Null, &call(0), &[], &NoLocks, &Metrics::new());
+        let null = handle_nlm_call(
+            Procedure::Null,
+            &call(0),
+            &[],
+            &NoLocks,
+            &Metrics::new(),
+            Peer::IN_PROCESS,
+        );
         assert!(null.is_ok());
     }
 
@@ -537,7 +564,14 @@ mod tests {
             for &procedure in Procedure::ALL {
                 let (args, _) = as_a_client_sends(procedure);
                 let call = call(procedure as u32);
-                let reply = handle_nlm_call(procedure, &call, &args, &told, &Metrics::new());
+                let reply = handle_nlm_call(
+                    procedure,
+                    &call,
+                    &args,
+                    &told,
+                    &Metrics::new(),
+                    Peer::IN_PROCESS,
+                );
                 let reply = words(&reply.unwrap());
                 let mut said = told.1.lock().unwrap();
                 match asked.iter().find(|(p, _)| *p == procedure) {
