@@ -1,22 +1,12 @@
-//! Who decides a lock call, and what it can answer.
+//! What a lock call can be answered, and what a server without locks
+//! answers it ([`NoLocks`]).
 //!
-//! [`Arbiter::decide`] is the one question the NLM handlers ask: each is
-//! given its decoded call, asks once, and encodes what it was answered;
-//! no handler decides a lock itself. Today the arbiter is [`NoLocks`].
-//!
-//! It is the NLM front end's seam, not the backend's: it is synchronous,
-//! cannot fail or defer, and speaks NLM's types, and the FSAL may not
-//! import `crate::nlm` (tests/test_architecture.rs), so a storage backend
-//! cannot implement it. Under it there are now the lock books
-//! (`crate::locks`: clients, owners, waiters, grace, with types that know
-//! no protocol, for NFSv4 too) and the backend's arbiter they ask
-//! (`crate::fsal::locks::LockArbiter`, which a backend keeping locks
-//! itself can replace). Nothing here uses them yet: [`NoLocks`] is the
-//! NLM arbiter.
-//!
-//! What it can answer is an [`Answer`], which becomes an NLM status and
-//! nothing else: there is no answer that makes a handler refuse the call
-//! at the RPC level (`super`, "No RPC-level refusal").
+//! Every lock procedure ends in an [`Answer`], which becomes an NLM
+//! status and nothing else: there is no answer that makes a handler
+//! refuse the call at the RPC level (`super`, "No RPC-level refusal").
+//! With locks off (`super::Locks::Off`) the answer is [`NoLocks`]'s, made
+//! from the decoded call alone; with locks on, the books decide
+//! (`super::service`).
 
 use crate::protocol::v3::nlm::{
     nlm4_cancargs, nlm4_holder, nlm4_lockargs, nlm4_shareargs, nlm4_stats, nlm4_testargs,
@@ -132,12 +122,6 @@ impl Answer {
     }
 }
 
-/// Decides lock calls: the one thing a lock handler asks.
-pub trait Arbiter: Send + Sync {
-    /// What `call` is answered.
-    fn decide(&self, call: LockCall<'_>) -> Answer;
-}
-
 /// The arbiter of a server that keeps no locks. It is what a server set
 /// up without a place for its lock state answers for good.
 ///
@@ -162,8 +146,9 @@ pub trait Arbiter: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoLocks;
 
-impl Arbiter for NoLocks {
-    fn decide(&self, call: LockCall<'_>) -> Answer {
+impl NoLocks {
+    /// What `call` is answered.
+    pub fn decide(&self, call: LockCall<'_>) -> Answer {
         match call {
             LockCall::Test(_) | LockCall::Lock { .. } | LockCall::Share(_) => {
                 Answer::Not(NotGranted::NoLocks)

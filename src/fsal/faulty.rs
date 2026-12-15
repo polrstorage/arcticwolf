@@ -413,6 +413,9 @@ pub struct FaultyBackend<B> {
     /// The checked calls told to be answered by parts
     /// ([`answer_by_parts`](Self::answer_by_parts)).
     by_parts: Mutex<std::collections::HashSet<Op>>,
+    /// The lock arbiter's calls told to fail ([`Self::fail_arbiter`]),
+    /// shared with the arbiters of the objects it names.
+    arbiter_faults: std::sync::Arc<Mutex<std::collections::HashSet<ArbiterCall>>>,
 }
 
 impl<B> FaultyBackend<B> {
@@ -426,6 +429,7 @@ impl<B> FaultyBackend<B> {
             attributes_as: Mutex::new(None),
             held: Mutex::new(HashMap::new()),
             by_parts: Mutex::new(std::collections::HashSet::new()),
+            arbiter_faults: Default::default(),
         }
     }
 
@@ -1051,6 +1055,105 @@ impl<B: ExportRegistry> ExportRegistry for FaultyBackend<B> {
 
     fn retired_uids(&self) -> Vec<u32> {
         self.inner.retired_uids()
+    }
+}
+
+/// A call of the lock arbiter a test can fail
+/// ([`FaultyBackend::fail_arbiter`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArbiterCall {
+    Acquire,
+    Release,
+}
+
+impl<B> FaultyBackend<B> {
+    /// From now on the arbiter of every object this backend names for
+    /// locking fails `call` (`ArbiterError::Failed`: nothing changed), as
+    /// a backend whose locks live elsewhere can.
+    pub fn fail_arbiter(&self, call: ArbiterCall) {
+        self.arbiter_faults.lock().unwrap().insert(call);
+    }
+
+    /// `call` of the arbiter no longer fails.
+    pub fn heal_arbiter(&self, call: ArbiterCall) {
+        self.arbiter_faults.lock().unwrap().remove(&call);
+    }
+}
+
+impl<B: super::locks::Locking> super::locks::Locking for FaultyBackend<B> {
+    fn lock_object(&self, handle: &FileHandle) -> Result<super::locks::LockObject> {
+        let object = self.inner.lock_object(handle)?;
+        let arbiter = std::sync::Arc::new(FaultyArbiter {
+            inner: object.arbiter,
+            faults: std::sync::Arc::clone(&self.arbiter_faults),
+        });
+        Ok(super::locks::LockObject {
+            key: object.key,
+            arbiter,
+        })
+    }
+}
+
+/// The backend's arbiter, failing the calls its backend was told to.
+struct FaultyArbiter {
+    inner: std::sync::Arc<dyn super::locks::LockArbiter>,
+    faults: std::sync::Arc<Mutex<std::collections::HashSet<ArbiterCall>>>,
+}
+
+impl FaultyArbiter {
+    fn check(&self, call: ArbiterCall) -> super::locks::Answer<()> {
+        if self.faults.lock().unwrap().contains(&call) {
+            let error = anyhow::anyhow!("{call:?} failed, as the test told it");
+            return Err(super::locks::ArbiterError::Failed(error));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl super::locks::LockArbiter for FaultyArbiter {
+    async fn test(
+        &self,
+        key: &super::locks::LockKey,
+        who: &super::locks::OwnerToken,
+        range: super::locks::Range,
+        mode: super::locks::Mode,
+    ) -> super::locks::Answer<Option<super::locks::Holder>> {
+        self.inner.test(key, who, range, mode).await
+    }
+
+    async fn acquire(
+        &self,
+        key: &super::locks::LockKey,
+        who: &super::locks::OwnerToken,
+        range: super::locks::Range,
+        mode: super::locks::Mode,
+        reclaim: bool,
+    ) -> super::locks::Answer<super::locks::Acquired> {
+        self.check(ArbiterCall::Acquire)?;
+        self.inner.acquire(key, who, range, mode, reclaim).await
+    }
+
+    async fn release(
+        &self,
+        key: &super::locks::LockKey,
+        who: &super::locks::OwnerToken,
+        range: super::locks::Range,
+    ) -> super::locks::Answer<()> {
+        self.check(ArbiterCall::Release)?;
+        self.inner.release(key, who, range).await
+    }
+
+    fn revoked(&self) -> Vec<super::locks::Revoked> {
+        self.inner.revoked()
+    }
+
+    fn wakeups(&self) -> super::locks::Wakeups {
+        self.inner.wakeups()
+    }
+
+    fn survives(&self) -> super::locks::Survival {
+        self.inner.survives()
     }
 }
 

@@ -188,8 +188,9 @@ async fn a_cancelled_waiter_is_no_longer_in_the_way() {
     assert_eq!(w.lock(0, &b, (0, 9), X, true).await, Outcome::Queued);
     assert_eq!(w.lock(0, &c, (0, 9), S, true).await, Outcome::Queued);
     let (o, r) = (w.object(0), Range::new(0, 9).unwrap());
-    assert!(!within(w.books.cancel(&o, &b, r, S)).await, "another mode");
-    assert!(within(w.books.cancel(&o, &b, r, X)).await);
+    let cancel = |mode| within(w.books.cancel(&o, &b, r, mode));
+    assert_eq!(cancel(S).await, Cancelled::Nothing, "another mode");
+    assert_eq!(cancel(X).await, Cancelled::Waiter);
     w.unlock(0, &a, ALL).await;
     assert_eq!(w.lock(0, &c, (0, 9), S, true).await, Outcome::Granted);
     assert_eq!(w.books.counts().waiters, 0);
@@ -277,7 +278,8 @@ async fn a_deadlock_is_found_within_its_bound_of_steps_and_not_past_it() {
     w3.lock(0, &h, ALL, X, false).await;
     assert_eq!(w3.lock(0, &a, ALL, X, true).await, Outcome::Queued);
     assert_eq!(w3.lock(0, &b, ALL, X, true).await, Outcome::Queued);
-    assert!(within(w3.books.cancel(&w3.object(0), &a, Range::WHOLE, X)).await);
+    let cancelled = within(w3.books.cancel(&w3.object(0), &a, Range::WHOLE, X)).await;
+    assert_eq!(cancelled, Cancelled::Waiter);
     assert_eq!(w3.lock(1, &a, ALL, X, true).await, Outcome::Queued);
     // A waiter granted holds what those behind it wait for: still an edge.
     let w4 = world(Bounds::default());
@@ -429,7 +431,10 @@ async fn a_client_holding_and_awaiting_nothing_is_gone_from_the_books() {
     assert_eq!(w.lock(0, &a, (0, 0), X, true).await, Outcome::Queued);
     assert_eq!(w.lock(0, &c, (0, 0), X, true).await, Outcome::Queued);
     let (o, r) = (w.object(0), Range::new(0, 0).unwrap());
-    assert!(within(w.books.cancel(&o, &a, r, X)).await);
+    assert_eq!(
+        within(w.books.cancel(&o, &a, r, X)).await,
+        Cancelled::Waiter
+    );
     assert_eq!(w.books.counts().clients, 2);
 }
 
@@ -845,4 +850,60 @@ fn an_owners_token_is_its_names_alone() {
         (owner.client(), owner.bytes()),
         (&client("a"), &b"7@host"[..])
     );
+}
+
+/// CANCEL with no waiter left says whether the owner holds what it asked
+/// for: `Held` for a request granted at its last ask (the client may not
+/// have seen that answer), `Nothing` for another mode, a range it does
+/// not hold whole, or another owner.
+#[tokio::test]
+async fn a_cancel_after_the_grant_says_the_lock_is_held() {
+    let w = world(Bounds::default());
+    let (a, b) = (owner("a", 1), owner("b", 1));
+    w.lock(0, &a, ALL, X, false).await;
+    assert_eq!(w.lock(0, &b, (0, 9), X, true).await, Outcome::Queued);
+    w.unlock(0, &a, ALL).await;
+    assert_eq!(w.lock(0, &b, (0, 9), X, true).await, Outcome::Granted);
+    async fn cancelled(w: &World, who: &Owner, (first, last): (u64, u64), mode: Mode) -> Cancelled {
+        let range = Range::new(first, last).unwrap();
+        within(w.books.cancel(&w.object(0), who, range, mode)).await
+    }
+    assert_eq!(cancelled(&w, &b, (0, 9), X).await, Cancelled::Held);
+    assert_eq!(
+        cancelled(&w, &b, (2, 3), X).await,
+        Cancelled::Held,
+        "inside it"
+    );
+    assert_eq!(cancelled(&w, &b, (0, 9), S).await, Cancelled::Nothing);
+    assert_eq!(cancelled(&w, &b, (0, 10), X).await, Cancelled::Nothing);
+    assert_eq!(cancelled(&w, &a, (0, 9), X).await, Cancelled::Nothing);
+    assert_eq!(w.books.counts().locks, 1, "a cancel releases nothing");
+}
+
+/// A client's epoch is the highest other than 0 it was granted or queued
+/// in, and is forgotten with the last of what it held: epoch 0 (a
+/// reclaim) is never one, and a lower one after a higher does not lower
+/// it.
+#[tokio::test]
+async fn a_clients_epoch_is_its_highest_but_zero() {
+    let w = world(Bounds::default());
+    let (a, b) = (owner("a", 1), owner("b", 1));
+    let at = |object, who: &Owner, range, epoch, blocking| {
+        let mut request = w.request(object, who, range, X, blocking);
+        request.epoch = Epoch(epoch);
+        within(w.books.lock(request))
+    };
+    let client = a.client().clone();
+    assert_eq!(w.books.epoch(&client), None);
+    assert_eq!(at(0, &a, (0, 0), 0, false).await, Outcome::Granted);
+    assert_eq!(w.books.epoch(&client), None, "a reclaim's 0");
+    assert_eq!(at(0, &a, (5, 5), 3, false).await, Outcome::Granted);
+    assert_eq!(w.books.epoch(&client), Some(Epoch(3)));
+    assert_eq!(at(1, &a, (5, 5), 2, false).await, Outcome::Granted);
+    assert_eq!(w.books.epoch(&client), Some(Epoch(3)), "not lowered");
+    assert_eq!(at(1, &b, (5, 5), 7, true).await, Outcome::Queued);
+    assert_eq!(w.books.epoch(b.client()), Some(Epoch(7)), "queued");
+    w.unlock(0, &a, ALL).await;
+    w.unlock(1, &a, ALL).await;
+    assert_eq!(w.books.epoch(&client), None);
 }

@@ -190,6 +190,24 @@ pub enum Outcome {
     Failed,
 }
 
+/// What a CANCEL comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cancelled {
+    /// The waiter of that owner, range and mode was queued: it is gone.
+    Waiter,
+    /// No such waiter, and the owner holds no lock of that mode over the
+    /// whole range: nothing was asked for, or it was given up.
+    Nothing,
+    /// No such waiter, and the owner holds a lock of that mode over the
+    /// whole range: the request was granted at an ask whose answer the
+    /// client may not have seen. NLM answers NLM4_DENIED, which makes a
+    /// Linux client send UNLOCK of it (fs/lockd/clntproc.c,
+    /// `nlmclnt_cancel`: -ENOLCK, then `nlmclnt_lock`'s `out_unlock`), as
+    /// nfsd answers a block that is no longer waiting (fs/lockd/svclock.c,
+    /// `nlmsvc_cancel_blocked`: `nlmsvc_unlink_block` nonzero).
+    Held,
+}
+
 /// What an unlock or a release comes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Released {
@@ -352,6 +370,9 @@ struct Slot {
 #[derive(Default)]
 struct ClientEntry {
     locks: usize,
+    /// The highest epoch other than 0 of what it was granted or queued
+    /// while the books had it ([`Books::epoch`]).
+    epoch: Option<Epoch>,
     /// Its owners, with the objects each holds or waits on.
     owners: HashMap<OwnerToken, (Owner, HashSet<LockKey>)>,
 }
@@ -373,8 +394,11 @@ impl Index {
             .find_map(|client| client.owners.get(token).map(|(owner, _)| owner))
     }
 
-    fn note(&mut self, owner: &Owner, key: &LockKey) {
+    fn note(&mut self, owner: &Owner, key: &LockKey, epoch: Epoch) {
         let client = self.clients.entry(owner.client.clone()).or_default();
+        if epoch != Epoch(0) {
+            client.epoch = client.epoch.max(Some(epoch));
+        }
         let entry = client
             .owners
             .entry(owner.token.clone())
@@ -526,6 +550,24 @@ impl Books {
     /// in it than the books do (lockd refuses UNLOCK and CANCEL too).
     pub fn in_grace(&self) -> bool {
         self.grace.in_grace(self.clock.now())
+    }
+
+    /// The highest epoch other than 0 that `client` was granted or queued
+    /// a request in, while it has held or waited for anything without a
+    /// break; `None` when it has nothing, or only requests of epoch 0 (an
+    /// NLM reclaim carries state 0: `nlmclnt_reclaim`, fs/lockd/clntproc.c).
+    /// A front end compares a new epoch with it before
+    /// [`Books::release_client`].
+    pub fn epoch(&self, client: &ClientName) -> Option<Epoch> {
+        unpoisoned(&self.index)
+            .clients
+            .get(client)
+            .and_then(|entry| entry.epoch)
+    }
+
+    /// Whether `client` holds or waits for anything.
+    pub fn knows(&self, client: &ClientName) -> bool {
+        unpoisoned(&self.index).clients.contains_key(client)
     }
 
     pub fn counts(&self) -> Counts {
@@ -894,7 +936,7 @@ impl Books {
                     epoch: *epoch,
                     granted,
                 });
-                index.note(owner, &object.key);
+                index.note(owner, &object.key, *epoch);
                 index.locks = index.locks.saturating_add_signed(added);
                 if let Some(client) = index.clients.get_mut(&owner.client) {
                     client.locks = client.locks.saturating_add_signed(added);
@@ -943,7 +985,7 @@ impl Books {
                 return Outcome::NoResources;
             }
             index.waiters += 1;
-            index.note(&request.owner, &request.object.key);
+            index.note(&request.owner, &request.object.key, request.epoch);
             record.waiters.push_back(Waiter {
                 owner: request.owner.clone(),
                 range: request.range,
@@ -980,14 +1022,16 @@ impl Books {
         .await
     }
 
-    /// CANCEL: the waiter of exactly this owner, range and mode, if any.
+    /// CANCEL: the waiter of exactly this owner, range and mode, taken
+    /// out; or, with none, whether the owner holds that range in that
+    /// mode ([`Cancelled`]).
     pub async fn cancel(
         &self,
         object: &LockObject,
         owner: &Owner,
         range: Range,
         mode: Mode,
-    ) -> bool {
+    ) -> Cancelled {
         let visit = self.visit(object);
         let mut record = visit.slot.record.lock().await;
         let at = record
@@ -997,8 +1041,14 @@ impl Books {
         let waiter = at.and_then(|at| record.waiters.remove(at));
         if let Some(waiter) = &waiter {
             self.unwait(&object.key, &record, waiter);
+            return Cancelled::Waiter;
         }
-        waiter.is_some()
+        let held = |l: &Lock| l.owner == *owner && l.mode == mode && l.range.contains(range);
+        if record.locks.iter().any(held) {
+            Cancelled::Held
+        } else {
+            Cancelled::Nothing
+        }
     }
 
     /// Everything of `owner`: its locks and its waiters.

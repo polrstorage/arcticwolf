@@ -46,6 +46,14 @@ const RULES: &[Rule] = &[
                   into src/fsal/ and let the upper layer import it",
     },
     Rule {
+        layers: &["nlm"],
+        forbidden: &["crate::nfs"],
+        instead: "NLM and NFSv3 are two front ends over one backend: what both \
+                  need (the caller as an export squashes it, the permission \
+                  gate) lives below both, in src/squash.rs and src/fsal/, and \
+                  NFSv4 will need it too",
+    },
+    Rule {
         layers: &["locks"],
         forbidden: &[
             "crate::nfs",

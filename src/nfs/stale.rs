@@ -562,6 +562,13 @@ impl ExportRegistry for Watched<'_> {
     }
 }
 
+/// NFS asks no lock object; given as the backend gives it.
+impl crate::fsal::locks::Locking for Watched<'_> {
+    fn lock_object(&self, handle: &FileHandle) -> Result<crate::fsal::locks::LockObject> {
+        self.backend.lock_object(handle)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

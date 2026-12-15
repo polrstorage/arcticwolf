@@ -53,6 +53,8 @@ pub struct Metrics {
     pub nfs_ops: NfsOpsMetrics,
     /// Per-NLM-procedure invocation counters.
     pub nlm_ops: NlmOpsMetrics,
+    /// What the lock books hold, and what TEST and LOCK came to.
+    pub nlm_locks: NlmLockMetrics,
     /// Admin-command counters.
     pub admin: AdminMetrics,
     /// The backend's read-only calls made on the runtime worker that asks
@@ -98,6 +100,7 @@ impl Metrics {
     ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .., "requests_in_flight": .., ..., "backend_calls_on_worker_total": .., "backend_calls_no_place_total": .., "reads_fell_back_total": .. },
     ///   "nfs_ops": { "getattr": .., "read": .., ... },
     ///   "nlm_ops": { "test": .., "lock": .., ... },
+    ///   "nlm_locks": { "held": .., "waiters": .., "clients": .., "owed": .., "outcomes": { "granted": .., ... } },
     ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .., "listing_looks_failed": .., "refused": .. } ],
     ///   "admin":   { "commands_total": .., "by_command": { "status": .., ... } }
     /// }
@@ -136,6 +139,7 @@ impl Metrics {
             },
             "nfs_ops": self.nfs_ops.to_json(),
             "nlm_ops": self.nlm_ops.to_json(),
+            "nlm_locks": self.nlm_locks.to_json(),
             "exports": exports,
             "admin": self.admin.to_json(),
         })
@@ -394,6 +398,83 @@ impl NlmOpsMetrics {
             .map(|p| (p.name().to_string(), Value::from(self.count(*p))))
             .collect();
         Value::Object(counts)
+    }
+}
+
+/// What the lock books hold, as of the last lock call (`crate::locks::Counts`,
+/// kept by `crate::nlm::service` after each call: zero while locks are
+/// off), and what TEST and LOCK came to, by kind (`crate::locks::Outcome`).
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct NlmLockMetrics {
+    held: AtomicU64,
+    waiters: AtomicU64,
+    clients: AtomicU64,
+    owed: AtomicU64,
+    outcomes: [AtomicU64; NlmLockMetrics::KINDS.len()],
+}
+
+impl NlmLockMetrics {
+    /// The kinds of outcome, in the order of their counters.
+    const KINDS: [&'static str; 7] = [
+        "granted",
+        "denied",
+        "queued",
+        "deadlock",
+        "grace_period",
+        "no_resources",
+        "failed",
+    ];
+
+    /// Count `outcome` under its kind.
+    pub fn record(&self, outcome: &crate::locks::Outcome) {
+        use crate::locks::Outcome;
+        let at = match outcome {
+            Outcome::Granted => 0,
+            Outcome::Denied(_) => 1,
+            Outcome::Queued => 2,
+            Outcome::Deadlock => 3,
+            Outcome::GracePeriod => 4,
+            Outcome::NoResources => 5,
+            Outcome::Failed => 6,
+        };
+        if let Some(counter) = self.outcomes.get(at) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Keep the books' `counts`.
+    pub fn keep(&self, counts: crate::locks::Counts) {
+        let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        self.held.store(as_u64(counts.locks), Ordering::Relaxed);
+        self.waiters
+            .store(as_u64(counts.waiters), Ordering::Relaxed);
+        self.clients
+            .store(as_u64(counts.clients), Ordering::Relaxed);
+        self.owed.store(as_u64(counts.owed), Ordering::Relaxed);
+    }
+
+    /// How many outcomes of `kind` (one of [`Self::KINDS`]) were counted.
+    pub fn count(&self, kind: &str) -> u64 {
+        Self::KINDS
+            .iter()
+            .zip(&self.outcomes)
+            .find(|(k, _)| **k == kind)
+            .map_or(0, |(_, counter)| counter.load(Ordering::Relaxed))
+    }
+
+    fn to_json(&self) -> Value {
+        let outcomes: serde_json::Map<String, Value> = Self::KINDS
+            .iter()
+            .map(|kind| (kind.to_string(), Value::from(self.count(kind))))
+            .collect();
+        json!({
+            "held": self.held.load(Ordering::Relaxed),
+            "waiters": self.waiters.load(Ordering::Relaxed),
+            "clients": self.clients.load(Ordering::Relaxed),
+            "owed": self.owed.load(Ordering::Relaxed),
+            "outcomes": outcomes,
+        })
     }
 }
 
@@ -927,6 +1008,21 @@ mod tests {
                     "unshare": 0,
                     "nm_lock": 0,
                     "free_all": 0,
+                },
+                "nlm_locks": {
+                    "held": 0,
+                    "waiters": 0,
+                    "clients": 0,
+                    "owed": 0,
+                    "outcomes": {
+                        "granted": 0,
+                        "denied": 0,
+                        "queued": 0,
+                        "deadlock": 0,
+                        "grace_period": 0,
+                        "no_resources": 0,
+                        "failed": 0,
+                    },
                 },
                 "exports": [],
                 "admin": {

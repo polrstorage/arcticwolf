@@ -1,8 +1,17 @@
 //! The Network Lock Manager, program 100021, version 4 (RFC 1813
-//! Appendix II section 6; XNFS Version 3W, chapters 9, 10 and 14), as a
-//! server that grants no lock serves it.
+//! Appendix II section 6; XNFS Version 3W, chapters 9, 10 and 14).
 //!
-//! Every lock call is decoded in full and decided by
+//! # Locks on and off
+//!
+//! A listener's lock calls are decided as its [`Locks`] says. With locks
+//! on ([`Locks::On`], a [`service::LockService`]), TEST, LOCK, CANCEL and
+//! UNLOCK are decided by the lock books (`crate::locks`), as
+//! `service`'s doc says; SHARE, UNSHARE and NM_LOCK are answered as with
+//! locks off (NM_LOCK is a lock nobody would be told of at a restart).
+//! No server builds a service yet (`service`, "No half NLM"), so every
+//! listener has locks off, which this doc goes on to describe.
+//!
+//! With locks off, every lock call is decoded in full and decided by
 //! [`arbiter::NoLocks`]: a call that asks for a lock or a share is
 //! answered "no locks available", NLM4_DENIED_NOLOCKS, and one that gives
 //! one up (CANCEL, UNLOCK, UNSHARE) NLM4_GRANTED, since nothing is held.
@@ -108,19 +117,46 @@ pub mod granted;
 pub mod lock;
 pub mod null;
 pub mod results;
+pub mod service;
 pub mod share;
+#[cfg(test)]
+pub(crate) mod stage;
 pub mod test;
 pub mod unlock;
 pub mod unshare;
 
+use std::sync::Arc;
+
 use bytes::BytesMut;
 use tracing::debug;
 
+use crate::fsal::NfsBackend;
 use crate::metrics::Metrics;
 use crate::protocol::v3::nlm::NlmMessage;
 use crate::protocol::v3::rpc::{GarbageArgs, rpc_call_msg};
+use crate::rpc::auth::Credentials;
 use crate::rpc::peer::Peer;
-use arbiter::Arbiter;
+use service::{LockService, On};
+
+/// How a listener's lock calls are decided.
+#[derive(Clone, Default)]
+pub enum Locks {
+    /// Refused: [`arbiter::NoLocks`], from the decoded call alone,
+    /// nothing asked of the backend.
+    #[default]
+    Off,
+    /// Decided by the lock books.
+    On(Arc<LockService>),
+}
+
+/// A call, as its handler is given it: the message, the credential it
+/// came with, and the peer it came from.
+#[derive(Clone, Copy)]
+pub struct Call<'a> {
+    pub msg: &'a rpc_call_msg,
+    pub cred: &'a Credentials,
+    pub peer: Peer,
+}
 
 /// NLM program number (RFC 1813 Appendix II section 6).
 pub const NLM_PROGRAM: u32 = 100021;
@@ -199,7 +235,7 @@ impl Procedure {
 }
 
 /// Executes `procedure`, of NLM version 4, the call `call` with arguments
-/// `args` from `peer`, lock calls decided by `arbiter`. The program,
+/// `args`, lock calls decided by `locks` on `backend`. The program,
 /// version and procedure were checked by the RPC layer
 /// (`crate::rpc::programs`).
 ///
@@ -207,19 +243,31 @@ impl Procedure {
 /// error, `GarbageArgs`, answered GARBAGE_ARGS. A handler is given
 /// decoded arguments and returns the reply's bytes, with no way to fail
 /// ("No RPC-level refusal", above).
-pub fn handle_nlm_call(
+pub async fn handle_nlm_call(
     procedure: Procedure,
-    call: &rpc_call_msg,
+    asked: Call<'_>,
     args: &[u8],
-    arbiter: &dyn Arbiter,
+    backend: &dyn NfsBackend,
+    locks: &Locks,
     metrics: &Metrics,
-    peer: Peer,
 ) -> Result<BytesMut, GarbageArgs> {
+    let (call, peer) = (asked.msg, asked.peer);
     debug!(
         "NLM call: proc={procedure:?}, xid={}, from {peer}",
         call.xid
     );
     metrics.nlm_ops.record(procedure);
+    let on = match locks {
+        Locks::Off => None,
+        Locks::On(service) => Some(On {
+            service,
+            backend,
+            cred: asked.cred,
+            peer,
+            metrics,
+        }),
+    };
+    let on = on.as_ref();
     let testargs = || NlmMessage::deserialize_testargs(args);
     let lockargs = || NlmMessage::deserialize_lockargs(args);
     let cancargs = || NlmMessage::deserialize_cancargs(args);
@@ -227,10 +275,10 @@ pub fn handle_nlm_call(
     let shareargs = || NlmMessage::deserialize_shareargs(args);
     Ok(match procedure {
         Procedure::Null => null::handle(call),
-        Procedure::Test => test::handle(call, &testargs()?, arbiter),
-        Procedure::Lock => lock::handle(call, &lockargs()?, arbiter, true),
-        Procedure::Cancel => cancel::handle(call, &cancargs()?, arbiter),
-        Procedure::Unlock => unlock::handle(call, &unlockargs()?, arbiter),
+        Procedure::Test => test::handle(call, &testargs()?, on).await,
+        Procedure::Lock => lock::handle(call, &lockargs()?, on).await,
+        Procedure::Cancel => cancel::handle(call, &cancargs()?, on).await,
+        Procedure::Unlock => unlock::handle(call, &unlockargs()?, on).await,
         Procedure::Granted => granted::handle(call, &testargs()?),
         Procedure::TestMsg => test::handle_msg(call, &testargs()?),
         Procedure::LockMsg => lock::handle_msg(call, &lockargs()?),
@@ -244,9 +292,9 @@ pub fn handle_nlm_call(
         | Procedure::CancelRes
         | Procedure::UnlockRes
         | Procedure::GrantedRes => results::handle_res(call, &NlmMessage::deserialize_res(args)?),
-        Procedure::Share => share::handle(call, &shareargs()?, arbiter),
-        Procedure::Unshare => unshare::handle(call, &shareargs()?, arbiter),
-        Procedure::NmLock => lock::handle(call, &lockargs()?, arbiter, false),
+        Procedure::Share => share::handle(call, &shareargs()?),
+        Procedure::Unshare => unshare::handle(call, &shareargs()?),
+        Procedure::NmLock => lock::handle_unmonitored(call, &lockargs()?),
         Procedure::FreeAll => free_all::handle(call, &NlmMessage::deserialize_notify(args)?),
     })
 }
@@ -397,10 +445,7 @@ pub(crate) fn as_a_client_sends(procedure: Procedure) -> (Vec<u8>, Vec<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::v3::nlm::{netobj, nlm4_holder};
     use crate::protocol::v3::rpc::RpcMessage;
-    use arbiter::{Answer, LockCall, NoLocks};
-    use std::sync::Mutex;
 
     fn call(proc_: u32) -> rpc_call_msg {
         let mut bytes = Vec::new();
@@ -468,25 +513,39 @@ mod tests {
         }
     }
 
+    /// What the dispatcher answers `procedure` with `args`, locks off,
+    /// on a backend of an empty export (which locks off never asks).
+    async fn off(
+        procedure: Procedure,
+        args: &[u8],
+        metrics: &Metrics,
+    ) -> Result<BytesMut, GarbageArgs> {
+        let tmp = tempfile::tempdir().unwrap();
+        let export = crate::config::ExportConfig::local("/data", 1, tmp.path());
+        let key = crate::fsal::HandleKey::for_test();
+        let backend = crate::fsal::MultiExportFilesystem::build_from_config(&[export], key)
+            .unwrap()
+            .serving(crate::clients::Client::IN_PROCESS);
+        let msg = call(procedure as u32);
+        let asked = Call {
+            msg: &msg,
+            cred: &Credentials::Anonymous,
+            peer: Peer::IN_PROCESS,
+        };
+        handle_nlm_call(procedure, asked, args, &backend, &Locks::Off, metrics).await
+    }
+
     /// Every procedure of the version, given the arguments a client
     /// sends, is answered with a reply of its own (the header of an
     /// accepted SUCCESS, then its result, as the table in this module
     /// says); none ends in an error, which the server would answer at
     /// the RPC level. Each is counted under its own name.
-    #[test]
-    fn every_procedure_is_answered_with_a_reply_not_a_refusal() {
+    #[tokio::test]
+    async fn every_procedure_is_answered_with_a_reply_not_a_refusal() {
         for &procedure in Procedure::ALL {
             let metrics = Metrics::new();
             let (args, expected) = as_a_client_sends(procedure);
-            let call = call(procedure as u32);
-            let reply = handle_nlm_call(
-                procedure,
-                &call,
-                &args,
-                &NoLocks,
-                &metrics,
-                Peer::IN_PROCESS,
-            );
+            let reply = off(procedure, &args, &metrics).await;
             let reply = words(&reply.unwrap());
             assert_eq!(reply[..6], [41, 1, 0, 0, 0, 0], "{procedure:?}");
             assert_eq!(reply[6..], expected[..], "{procedure:?}");
@@ -496,116 +555,20 @@ mod tests {
 
     /// Arguments cut short are the one error, `GarbageArgs`, for every
     /// procedure that takes any; NULL takes none, and is answered.
-    #[test]
-    fn arguments_cut_short_are_garbage_args_and_nothing_else() {
+    #[tokio::test]
+    async fn arguments_cut_short_are_garbage_args_and_nothing_else() {
         for &procedure in Procedure::ALL {
             let (args, _) = as_a_client_sends(procedure);
-            let call = call(procedure as u32);
             for cut in [0, 4, args.len().saturating_sub(1)] {
                 if cut >= args.len() {
                     continue;
                 }
                 let short = &args[..cut];
-                let answered = handle_nlm_call(
-                    procedure,
-                    &call,
-                    short,
-                    &NoLocks,
-                    &Metrics::new(),
-                    Peer::IN_PROCESS,
-                );
+                let answered = off(procedure, short, &Metrics::new()).await;
                 assert!(answered.is_err(), "{procedure:?} cut to {cut}");
             }
         }
-        let null = handle_nlm_call(
-            Procedure::Null,
-            &call(0),
-            &[],
-            &NoLocks,
-            &Metrics::new(),
-            Peer::IN_PROCESS,
-        );
+        let null = off(Procedure::Null, &[], &Metrics::new()).await;
         assert!(null.is_ok());
-    }
-
-    /// An arbiter that says what it is told to, and keeps what it was
-    /// asked.
-    struct Told(Answer, Mutex<Vec<String>>);
-
-    impl Arbiter for Told {
-        fn decide(&self, call: LockCall<'_>) -> Answer {
-            let asked = match call {
-                LockCall::Test(_) => "test".to_string(),
-                LockCall::Lock { monitored, .. } => format!("lock {monitored}"),
-                LockCall::Cancel(_) => "cancel".to_string(),
-                LockCall::Unlock(_) => "unlock".to_string(),
-                LockCall::Share(_) => "share".to_string(),
-                LockCall::Unshare(_) => "unshare".to_string(),
-            };
-            self.1.lock().unwrap().push(asked);
-            self.0.clone()
-        }
-    }
-
-    /// The lock procedures ask the arbiter, once, the call they were
-    /// given, and answer what it said: an arbiter that grants makes them
-    /// all answer NLM4_GRANTED, one that names a holder makes TEST name
-    /// it and the others answer NLM4_DENIED. The procedures that are no
-    /// question about this server's locks ask nothing.
-    #[test]
-    fn the_lock_procedures_answer_what_the_arbiter_says() {
-        let holder = nlm4_holder {
-            exclusive: true,
-            svid: 2,
-            oh: netobj(b"2@b".to_vec()),
-            l_offset: 5,
-            l_len: 6,
-        };
-        let asked = [
-            (Procedure::Test, "test"),
-            (Procedure::Lock, "lock true"),
-            (Procedure::NmLock, "lock false"),
-            (Procedure::Cancel, "cancel"),
-            (Procedure::Unlock, "unlock"),
-            (Procedure::Share, "share"),
-            (Procedure::Unshare, "unshare"),
-        ];
-        for answer in [Answer::Granted, Answer::Conflict(holder)] {
-            let told = Told(answer.clone(), Mutex::new(Vec::new()));
-            for &procedure in Procedure::ALL {
-                let (args, _) = as_a_client_sends(procedure);
-                let call = call(procedure as u32);
-                let reply = handle_nlm_call(
-                    procedure,
-                    &call,
-                    &args,
-                    &told,
-                    &Metrics::new(),
-                    Peer::IN_PROCESS,
-                );
-                let reply = words(&reply.unwrap());
-                let mut said = told.1.lock().unwrap();
-                match asked.iter().find(|(p, _)| *p == procedure) {
-                    Some((_, what)) => {
-                        assert_eq!(said.as_slice(), [what.to_string()], "{procedure:?}");
-                        // After the header and the cookie (two words).
-                        let status = reply.get(8).copied();
-                        assert_eq!(status, Some(answer.status() as u32), "{procedure:?}");
-                    }
-                    None => assert!(said.is_empty(), "{procedure:?} asked {said:?}"),
-                }
-                if procedure == Procedure::Test {
-                    match answer {
-                        // exclusive, svid, oh of three bytes, offset, length.
-                        Answer::Conflict(_) => assert_eq!(
-                            reply[9..],
-                            [1, 2, 3, u32::from_be_bytes(*b"2@b\0"), 0, 5, 0, 6]
-                        ),
-                        _ => assert_eq!(reply.len(), 9),
-                    }
-                }
-                said.clear();
-            }
-        }
     }
 }
