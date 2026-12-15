@@ -60,6 +60,21 @@ POSIX ACLs set on the server's side of an export are honoured, as the
 server's kernel honours them, but clients cannot read or set them: the
 server does not serve NFSACL, so `getfacl` on a mount shows the mode alone.
 
+## Read a file with the userspace NFSv3 client
+
+`make build` produces `build/release/arcticwolf-nfs`. Give it the server's
+MOUNTv3 and NFSv3 TCP addresses, an export, and a regular file path relative
+to the export. Use `rpcinfo -p server` to find the TCP ports (programs 100005
+and 100003, version 3). For example, with mountd on port 20048:
+
+```sh
+build/release/arcticwolf-nfs cat --mount-addr server:20048 --nfs-addr server:2049 --export /data dir/known > known.local
+```
+
+The client uses AUTH_SYS with the caller's effective UID, GID and up to 16
+supplementary groups. The server must accept this identity and ordinary TCP
+source ports. The Rust API is available as `arcticwolf::client::Client`.
+
 ## Looking at the server
 
 `rpcinfo -p <server>` lists the programs the server's portmapper knows:

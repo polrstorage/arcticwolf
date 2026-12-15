@@ -1725,6 +1725,78 @@ mod tests {
             (tmp, server)
         }
 
+        mod read_client {
+            use super::*;
+            use crate::client::{Client, Error};
+
+            #[test]
+            fn turmoil_mount_lookup_and_read() -> turmoil::Result {
+                use std::os::unix::fs::PermissionsExt;
+
+                let (export, filesystem) = empty_backend();
+                let expected: Vec<u8> = (0..10003).map(|i| (i % 251) as u8).collect();
+                std::fs::set_permissions(export.path(), std::fs::Permissions::from_mode(0o755))?;
+                let path = export.path().join("known");
+                std::fs::write(&path, &expected)?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+                let mount = Arc::new(RpcService::new(
+                    Registry::new(),
+                    filesystem.clone(),
+                    vec![100005],
+                    Arc::new(Metrics::new()),
+                ));
+                let nfs = Arc::new(RpcService::new(
+                    Registry::new(),
+                    filesystem,
+                    vec![100003],
+                    Arc::new(Metrics::new()),
+                ));
+                let ready = Arc::new(tokio::sync::Notify::new());
+                let stopped = Arc::new(tokio::sync::Notify::new());
+                let shutdown = CancellationToken::new();
+                let mut sim = turmoil::Builder::new()
+                    .rng_seed(82)
+                    .simulation_duration(Duration::from_secs(30))
+                    .build();
+                sim.host("server", || {
+                    let (mount, nfs) = (mount.clone(), nfs.clone());
+                    let (ready, stopped, shutdown) =
+                        (ready.clone(), stopped.clone(), shutdown.clone());
+                    async move {
+                        let m = turmoil::net::TcpListener::bind("0.0.0.0:20048").await?;
+                        let n = turmoil::net::TcpListener::bind("0.0.0.0:2049").await?;
+                        ready.notify_one();
+                        tokio::join!(
+                            mount.serve_from(m, shutdown.clone(), Arc::new(InFlight::new())),
+                            nfs.serve_from(n, shutdown, Arc::new(InFlight::new())),
+                        );
+                        stopped.notify_one();
+                        Ok(())
+                    }
+                });
+                let (ready, stopped, shutdown) = (ready.clone(), stopped.clone(), shutdown.clone());
+                sim.client("client", async move {
+                    ready.notified().await;
+                    let mut client =
+                        Client::simulated("server:20048", "server:2049", Duration::from_secs(5));
+                    let root = client.mount("/data").await?;
+                    assert!(matches!(
+                        client.lookup(&root, "missing").await,
+                        Err(Error::Nfs(2))
+                    ));
+                    let file = client.lookup(&root, "known").await?;
+                    let mut actual = Vec::new();
+                    client.copy_to(&file, &mut actual).await?;
+                    assert_eq!(actual, expected);
+                    drop(client);
+                    shutdown.cancel();
+                    stopped.notified().await;
+                    Ok(())
+                });
+                sim.run()
+            }
+        }
+
         impl Listener for turmoil::net::TcpListener {
             type Stream = turmoil::net::TcpStream;
 

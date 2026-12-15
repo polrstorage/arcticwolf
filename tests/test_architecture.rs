@@ -668,15 +668,16 @@ fn the_door_of_the_read_only_calls_is_theirs_alone() {
 /// closed, only slower, which no other test sees:
 ///
 /// - `new_multi_thread`, `Runtime::new` and `#[tokio::main]` appear in
-///   shipping code only in src/fsal/local/pool.rs, but for the admin
-///   client, src/bin/arcticwolfctl.rs, which serves nothing;
+///   shipping code only in src/fsal/local/pool.rs, except in the two client
+///   binaries, arcticwolfctl and arcticwolf-nfs, which serve no requests;
 /// - src/main.rs builds its runtime with `daemon_runtime(`.
 #[test]
 fn the_daemon_runs_on_the_runtime_made_in_one_place() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
-    let (only, client) = ("src/fsal/local/pool.rs", "src/bin/arcticwolfctl.rs");
+    let only = "src/fsal/local/pool.rs";
+    let clients = ["src/bin/arcticwolfctl.rs", "src/bin/arcticwolf-nfs.rs"];
     // The files of the modules declared for tests alone (`#[cfg(test)]`
     // and then `mod name;`): none of them ships.
     let mut test_files = Vec::new();
@@ -711,7 +712,7 @@ fn the_daemon_runs_on_the_runtime_made_in_one_place() {
             let makes = ["new_multi_thread", "Runtime::new(", "tokio::main"]
                 .iter()
                 .any(|word| line.contains(word));
-            if makes && shown != only && shown != client {
+            if makes && shown != only && !clients.contains(&shown.as_str()) {
                 elsewhere.push(format!("{shown}:{number}: {}", line.trim()));
             }
         }
