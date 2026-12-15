@@ -239,7 +239,8 @@ def run_test(testcase="read,write"):
 
     # nfstest_posix handles mount/unmount itself; it just needs the server
     # address, the export, and a mount point. nolock: the server grants no locks (we mount
-    # nolock); noresvport avoids requiring a privileged source port.
+    # nolock). No noresvport: the export takes calls from reserved ports only
+    # (config/arcticwolf.test.toml), and the client mounts as root.
     nfstest_cmd = (
         "nfstest_posix "
         f"--server {ip} "
@@ -249,7 +250,7 @@ def run_test(testcase="read,write"):
         f"--runtest={testcase} "
         # nfstest already injects vers=3,proto=tcp,sec=sys from --nfsversion;
         # only add the extras (mount.nfs rejects a duplicate vers= option).
-        "--mtopts nolock,noresvport"
+        "--mtopts nolock"
     )
 
     result = run([
