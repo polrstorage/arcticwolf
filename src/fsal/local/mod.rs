@@ -93,6 +93,18 @@ pub use pool::{daemon_runtime, places_for, workers_for};
 
 use super::handle::{Format, HandleError, Unusable};
 
+/// Whether the filesystem the directory `held` is on keeps what is synced
+/// there: the check every export gets (`handles::journal::required`, the
+/// one place), for a directory that is not an export (the server's state
+/// directory, `crate::fsal::state`). `Err`, in words, for an ext4 without
+/// a journal; `Ok` with a warning where it could not be told.
+pub(in crate::fsal) fn journal_required(
+    held: std::os::fd::BorrowedFd<'_>,
+) -> Result<Option<String>, String> {
+    let (filesystem, _) = handles::startup::filesystem_of(held);
+    handles::journal::required(held, &filesystem)
+}
+
 /// The words the backend says a malformed handle, or one that is not the
 /// scheme's, in, whatever words the scheme used: the type says why
 /// ([`HandleError`]), and the eighteen NFS handlers that still choose a

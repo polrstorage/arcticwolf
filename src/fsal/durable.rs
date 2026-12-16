@@ -918,6 +918,9 @@ pub struct Canary {
     /// the verifier it makes.
     #[cfg(test)]
     before_change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// For tests: how many confirmations it has given ([`Canary::confirms`]).
+    #[cfg(test)]
+    confirmed: AtomicU64,
 }
 
 /// The extended attribute the witness asks to remove, which nobody is
@@ -934,6 +937,8 @@ impl Canary {
             verifier,
             #[cfg(test)]
             before_change: Mutex::new(None),
+            #[cfg(test)]
+            confirmed: AtomicU64::new(0),
         }
     }
 
@@ -980,6 +985,13 @@ impl Canary {
     /// data into a file without syncing it.
     pub(super) fn before_write(&self) -> Before {
         Before(self.verifier.now())
+    }
+
+    /// For tests: how many confirmations it has given, each a sync shown
+    /// to be on a filesystem that can still commit.
+    #[cfg(test)]
+    pub(crate) fn confirms(&self) -> u64 {
+        self.confirmed.load(Ordering::SeqCst)
     }
 
     /// For tests: the write verifier as it is now.
@@ -1046,7 +1058,11 @@ impl Canary {
             Err(error) if wants_room(&error) => witness(self.dir.as_fd()),
             changed => changed,
         };
-        self.seen(confirmed).map(|()| Synced(self.verifier.now()))
+        self.seen(confirmed).map(|()| {
+            #[cfg(test)]
+            self.confirmed.fetch_add(1, Ordering::SeqCst);
+            Synced(self.verifier.now())
+        })
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, Option<fs::File>> {

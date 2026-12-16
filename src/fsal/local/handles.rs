@@ -26,7 +26,7 @@ pub(super) mod as_caller;
 pub(super) mod calls;
 pub(super) mod fh;
 pub(super) mod fsid;
-mod journal;
+pub(super) mod journal;
 pub(super) mod kernel;
 pub(super) mod open_files;
 mod proc_fd;
