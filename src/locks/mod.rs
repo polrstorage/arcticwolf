@@ -334,9 +334,14 @@ impl Bounds {
     /// UNLOCK that splits a lock adds a record past `locks`; each such
     /// split is one at the arbiter too, whose bound stops them, and the
     /// two parts share their owner's bytes. So pull request 3's budget
-    /// adds `size_of::<Lock>()` for each range the arbiter may hold.
+    /// adds `size_of::<Lock>()` for each range the arbiter may hold. And
+    /// each client recorded on stable storage, as many as there may be
+    /// clients ([`records::RECORD_BYTES`]; records loaded at startup past
+    /// that bound are not counted: they go once they hold nothing).
     pub fn bytes(&self) -> usize {
-        self.locks * LOCK_BYTES + self.waiters * WAITER_BYTES + self.clients * CLIENT_BYTES
+        self.locks * LOCK_BYTES
+            + self.waiters * WAITER_BYTES
+            + self.clients * (CLIENT_BYTES + records::RECORD_BYTES)
     }
 }
 
