@@ -86,15 +86,14 @@
 // drops what it has and reads from the start (fs/nfs/dir.c,
 // `find_and_lock_cache_page`).
 //
-// A name that is not UTF-8 cannot be sent as it is yet (names are text
-// here until the change that makes them bytes): it is sent with what is
-// not UTF-8 replaced (U+FFFD), a name no LOOKUP finds. Replaced, a name
-// can pass 255 bytes, and the Linux client refuses the whole reply a
-// longer name is in (fs/nfs/nfs3xdr.c, `decode_inline_filename3`:
-// `NFS3_MAXNAMLEN`), so such an entry is left out, and the listing goes
-// on. In a READDIRPLUS a name that was replaced is sent with no handle
-// and no attributes: they would be of an object the name sent does not
-// lead to.
+// A name is sent as the directory has it, its bytes as they are, UTF-8
+// or not, as nfsd sends it (`svcxdr_encode_entry3_common`,
+// fs/nfsd/nfs3xdr.c): the name a LOOKUP then finds. A name longer than
+// 255 bytes, which no filesystem served here makes (ext4, XFS and btrfs
+// stop at 255), is left out and counted, and the listing goes on: the
+// Linux client refuses the whole reply a longer name is in
+// (fs/nfs/nfs3xdr.c, `decode_inline_filename3`: `NFS3_MAXNAMLEN`), and
+// nfsd's way, the name cut to 255 bytes, sends a name no LOOKUP finds.
 //
 // The reply is written by hand, not through the types generated from
 // `xdr/v3/nfs.x`, which would have every entry built and boxed before
@@ -170,7 +169,9 @@ pub(super) struct DirReply {
     limit: usize,
     /// The entries written.
     entries: usize,
-    /// The entries left out for their names.
+    /// The entries left out for their names: names longer than
+    /// `MAX_NAME` bytes, which no client could take (the top of this
+    /// file). Every other name is sent, whatever its bytes.
     left_out: usize,
     /// What a READDIRPLUS has; `None` for a READDIR.
     plus: Option<Plus>,
@@ -273,7 +274,7 @@ impl DirSink for DirReply {
     }
 
     fn entry(&mut self, entry: &Entry<'_>, look: &mut Look<'_>) -> Taken {
-        let name = String::from_utf8_lossy(entry.name);
+        let name = entry.name;
         if name.len() > MAX_NAME {
             self.left_out += 1;
             return Taken::Yes;
@@ -289,8 +290,7 @@ impl DirSink for DirReply {
                 if named + 2 * ABSENT > left {
                     return Taken::NoRoom;
                 }
-                let is_its_name = matches!(name, std::borrow::Cow::Borrowed(_));
-                let looked = if is_its_name && (plus.looks || entry.which == Which::Itself) {
+                let looked = if plus.looks || entry.which == Which::Itself {
                     plus.looked += 1;
                     // Why a look gave nothing is the backend's to count
                     // (`Listing::looks_failed`): the entry is sent bare
@@ -314,7 +314,7 @@ impl DirSink for DirReply {
         self.reply.put_u64(entry.fileid);
         // A name is at most `MAX_NAME` bytes here.
         self.reply.put_u32(name.len() as u32);
-        self.reply.put_slice(name.as_bytes());
+        self.reply.put_slice(name);
         self.reply.put_bytes(0, padded(name.len()) - name.len());
         self.reply.put_u64(entry.next.to_wire());
         if let Some(looked) = looked {
@@ -689,17 +689,19 @@ mod tests {
 
     /// Who is looked at: every entry when the caller may search the
     /// directory; without that, the directory itself and nothing else. A
-    /// name that is not UTF-8 never is: what is sent is not its name.
+    /// name that is not UTF-8 is looked at as any other: what is sent is
+    /// its name.
     #[test]
     fn only_what_may_be_looked_at_is() {
-        let cases: [(bool, Which, &[u8], usize); 7] = [
+        let cases: [(bool, Which, &[u8], usize); 8] = [
             (true, Which::Entry, b"name", 1),
             (true, Which::Itself, b".", 1),
             (true, Which::Parent, b"..", 1),
             (false, Which::Entry, b"name", 0),
             (false, Which::Itself, b".", 1),
             (false, Which::Parent, b"..", 0),
-            (true, Which::Entry, b"na\xffme", 0),
+            (true, Which::Entry, b"na\xffme", 1),
+            (false, Which::Entry, b"na\xffme", 0),
         ];
         for (looks, which, name, wanted) in cases {
             let mut sink = plus(4096, looks);
@@ -709,21 +711,23 @@ mod tests {
             assert_eq!(looked, wanted, "{looks} {which:?}");
             let handle = if wanted == 1 { 88 + 40 } else { 8 };
             let reply = sink.finish(Ended::EndOfDirectory).unwrap();
-            let name = String::from_utf8_lossy(name).len();
-            assert_eq!(reply.len(), 28 + EMPTY + 24 + padded(name) + handle);
+            assert_eq!(reply.len(), 28 + EMPTY + 24 + padded(name.len()) + handle);
+            // The name is in the reply as it is.
+            assert_eq!(&reply[28 + EMPTY - 8 + 16..][..name.len()], name);
         }
     }
 
-    /// An entry whose name cannot be sent (longer than 255 bytes once
-    /// what is not UTF-8 in it is replaced) is left out, counted, and
-    /// takes no room; the listing goes on past it.
+    /// An entry whose name cannot be sent (longer than 255 bytes, which
+    /// no filesystem served makes) is left out, counted, and takes no
+    /// room; the listing goes on past it. Up to 255 bytes, any bytes are
+    /// sent.
     #[test]
     fn a_name_too_long_to_send_is_left_out_and_counted() {
         let count = (EMPTY + 28) as u32;
         let mut names = DirReply::names(1, count, &attributes(8)).unwrap().unwrap();
         let mut looks = 0;
         for left_out in 1..=3 {
-            let taken = offer(&mut names, Which::Entry, &[0xff; 86], None, &mut looks);
+            let taken = offer(&mut names, Which::Entry, &[0xff; 256], None, &mut looks);
             assert_eq!(taken, Taken::Yes);
             assert_eq!(names.counts(), (0, left_out, 0));
         }
@@ -733,6 +737,13 @@ mod tests {
         assert_eq!(names.counts(), (1, 3, 0));
         let reply = names.finish(Ended::EndOfDirectory).unwrap();
         assert_eq!(reply.len(), 28 + EMPTY + 28);
+
+        let mut names = DirReply::names(1, 4096, &attributes(8)).unwrap().unwrap();
+        let taken = offer(&mut names, Which::Entry, &[0xff; 255], None, &mut looks);
+        assert_eq!(taken, Taken::Yes);
+        assert_eq!(names.counts(), (1, 0, 0));
+        let reply = names.finish(Ended::EndOfDirectory).unwrap();
+        assert_eq!(&reply[28 + EMPTY - 8 + 16..][..255], &[0xff; 255]);
     }
 
     /// How far ahead the directory is read: by the room left for a

@@ -848,18 +848,11 @@ const NAMES_ARE_BYTES: [&str; 2] = ["src/fsal/", "src/nfs/"];
 
 /// The lines there that turn bytes into text and are about no name or
 /// text of a client's, each with why.
-const TEXT_THAT_IS_NO_NAME: [(&str, &str, &str); 2] = [
-    (
-        "src/fsal/local/handles/volume.rs",
-        "entry.file_name().to_string_lossy()",
-        "the kernel's names of a btrfs volume's devices, for an error text",
-    ),
-    (
-        "src/nfs/dir_reply.rs",
-        "String::from_utf8_lossy(entry.name)",
-        "READDIR's replacing of a name that is not UTF-8, which goes next",
-    ),
-];
+const TEXT_THAT_IS_NO_NAME: [(&str, &str, &str); 1] = [(
+    "src/fsal/local/handles/volume.rs",
+    "entry.file_name().to_string_lossy()",
+    "the kernel's names of a btrfs volume's devices, for an error text",
+)];
 
 /// What turns bytes into text: a name so turned is no longer the bytes
 /// the client sent (`from_utf8_lossy`, `to_string_lossy` replace what is
