@@ -76,13 +76,6 @@ pub async fn handle_symlink(
         }
     };
 
-    debug!(
-        "  dir: {} bytes, name: {}, target: {}",
-        args.where_dir.0.len(),
-        args.name,
-        args.symlink.symlink_data.0
-    );
-
     // The name first, before the handle is looked at.
     let name = match super::error::entry_name(&args.name, super::error::NameIn::Symlink) {
         Ok(name) => name,
@@ -104,6 +97,14 @@ pub async fn handle_symlink(
             return refused(xid, nfsstat3::NFS3ERR_INVAL);
         }
     };
+    // Both written escaped (`crate::fsal::name::Escaped`): a newline in
+    // the text starts no log line of the client's.
+    debug!(
+        "  dir: {} bytes, name: {}, target: {}",
+        args.where_dir.0.len(),
+        name,
+        text
+    );
 
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
@@ -483,6 +484,74 @@ mod tests {
                 .unwrap();
             assert_eq!(status_of(&reply), expected, "{set:?}");
         }
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// A link's text is logged escaped wherever it is logged: by SYMLINK
+    /// and READLINK, and by the backend under each. A newline in it, as a
+    /// client may send, starts no log line of the client's choosing, and
+    /// an escape reaches no terminal.
+    fn a_link_text_starts_no_log_line(alone) {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Capture(buf.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        alone.install(subscriber);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = TempDir::new().unwrap();
+            let fs =
+                LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+            let top = fs.root_file_handle();
+            let text = "a\nINJECTED \u{1b}[7mline\r\nAGAIN";
+            let reply = handle_symlink(1, &symlink_args(&top, "link", text), &fs, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+            let link = fs.lookup(&top, &checked_lookup("link")).await.unwrap();
+            let mut args = Vec::new();
+            crate::protocol::v3::nfs::fhandle3(link).pack(&mut args).unwrap();
+            let reply = super::super::readlink::handle_readlink(1, &args, &fs, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+        });
+        let logged = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let escaped = r#""a\nINJECTED \u{1b}[7mline\r\nAGAIN""#;
+        // The handler's line, the backend's, READLINK's and the backend's.
+        let lines: Vec<&str> = logged.lines().filter(|line| line.contains(escaped)).collect();
+        assert!(lines.len() >= 4, "{logged}");
+        for line in logged.lines() {
+            assert!(line.contains("DEBUG") || line.contains("INFO") || line.contains("WARN"), "{line:?}");
+            assert!(!line.contains('\u{1b}') && !line.contains('\r'), "{line:?}");
+        }
+    }
     }
 
     /// A text with a NUL byte in it is NFS3ERR_INVAL from the handler, as

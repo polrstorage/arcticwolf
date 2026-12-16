@@ -685,32 +685,7 @@ fn the_daemon_runs_on_the_runtime_made_in_one_place() {
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
     let (only, client) = ("src/fsal/local/pool.rs", "src/bin/arcticwolfctl.rs");
-    // The files of the modules declared for tests alone (`#[cfg(test)]`
-    // and then `mod name;`): none of them ships.
-    let mut test_files = Vec::new();
-    for file in &files {
-        let source = fs::read_to_string(file).unwrap();
-        let lines: Vec<&str> = source.lines().map(str::trim).collect();
-        let dir = match file.file_name().and_then(|name| name.to_str()) {
-            Some("mod.rs" | "lib.rs" | "main.rs") => file.parent().unwrap().to_path_buf(),
-            _ => file.with_extension(""),
-        };
-        for pair in lines.windows(2) {
-            if pair[0] != "#[cfg(test)]" {
-                continue;
-            }
-            let declared = pair[1]
-                .trim_start_matches("pub(crate) ")
-                .trim_start_matches("pub ");
-            if let Some(name) = declared
-                .strip_prefix("mod ")
-                .and_then(|rest| rest.strip_suffix(';'))
-            {
-                test_files.push(dir.join(format!("{name}.rs")));
-                test_files.push(dir.join(name).join("mod.rs"));
-            }
-        }
-    }
+    let test_files = test_files(&files);
     let mut elsewhere = Vec::new();
     for file in files.iter().filter(|file| !test_files.contains(file)) {
         let shown = file.strip_prefix(root).unwrap().display().to_string();
@@ -737,6 +712,36 @@ fn the_daemon_runs_on_the_runtime_made_in_one_place() {
         builds, 1,
         "src/main.rs builds its runtime with `daemon_runtime(`"
     );
+}
+
+/// The files of the modules declared for tests alone (`#[cfg(test)]` and
+/// then `mod name;`) among `files`: none of them ships.
+fn test_files(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut test_files = Vec::new();
+    for file in files {
+        let source = fs::read_to_string(file).unwrap();
+        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        let dir = match file.file_name().and_then(|name| name.to_str()) {
+            Some("mod.rs" | "lib.rs" | "main.rs") => file.parent().unwrap().to_path_buf(),
+            _ => file.with_extension(""),
+        };
+        for pair in lines.windows(2) {
+            if pair[0] != "#[cfg(test)]" {
+                continue;
+            }
+            let declared = pair[1]
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub ");
+            if let Some(name) = declared
+                .strip_prefix("mod ")
+                .and_then(|rest| rest.strip_suffix(';'))
+            {
+                test_files.push(dir.join(format!("{name}.rs")));
+                test_files.push(dir.join(name).join("mod.rs"));
+            }
+        }
+    }
+    test_files
 }
 
 /// The code of a Rust source, line for line: comments, and the contents of
@@ -833,6 +838,197 @@ fn code_of_blanks_comments_and_literals() {
     ]
     .join("\n");
     assert_eq!(code_of(&source), code);
+}
+
+/// Where a name or a link's text is bytes: below the protocol edge, which
+/// takes them from a request as the bytes they are (src/protocol/v3 and
+/// `entry_name`/`lookup_name` in src/nfs/error.rs) and hands on an
+/// `EntryName`, a `LookupName` or a `LinkText` (src/fsal/name.rs).
+const NAMES_ARE_BYTES: [&str; 2] = ["src/fsal/", "src/nfs/"];
+
+/// The lines there that turn bytes into text and are about no name or
+/// text of a client's, each with why.
+const TEXT_THAT_IS_NO_NAME: [(&str, &str, &str); 2] = [
+    (
+        "src/fsal/local/handles/volume.rs",
+        "entry.file_name().to_string_lossy()",
+        "the kernel's names of a btrfs volume's devices, for an error text",
+    ),
+    (
+        "src/nfs/dir_reply.rs",
+        "String::from_utf8_lossy(entry.name)",
+        "READDIR's replacing of a name that is not UTF-8, which goes next",
+    ),
+];
+
+/// What turns bytes into text: a name so turned is no longer the bytes
+/// the client sent (`from_utf8_lossy`, `to_string_lossy` replace what is
+/// not UTF-8), or is refused for no reason of the protocol's
+/// (`from_utf8`, `to_str`).
+fn turns_into_text(line: &str) -> Option<&'static str> {
+    [
+        "from_utf8_lossy",
+        "from_utf8",
+        "to_string_lossy",
+        "to_str(",
+        "::to_str",
+    ]
+    .into_iter()
+    .find(|needle| line.contains(needle))
+}
+
+/// `code` (from [`code_of`]) with every item under `#[cfg(test)]` (or
+/// `#[cfg(any(test, ...))]`) blanked, its newlines kept: an item ends at
+/// its first `;` outside braces, or at the brace that closes its first.
+fn shipping(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let mut kept: Vec<char> = Vec::with_capacity(chars.len());
+    let mut at = 0;
+    let tests: [Vec<char>; 2] = ["#[cfg(test)]", "#[cfg(any(test"].map(|a| a.chars().collect());
+    while at < chars.len() {
+        if !tests
+            .iter()
+            .any(|attribute| chars[at..].starts_with(attribute))
+        {
+            kept.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        // Past the attribute itself first.
+        let mut end = at;
+        while end < chars.len() && chars[end] != ']' {
+            end += 1;
+        }
+        end = (end + 1).min(chars.len());
+        // Braces, and the parentheses and brackets a `;` may be in.
+        let (mut depth, mut nest) = (0, 0);
+        while end < chars.len() {
+            let c = chars[end];
+            end += 1;
+            match c {
+                '{' => depth += 1,
+                '}' if depth == 1 => break,
+                '}' => depth -= 1,
+                '(' | '[' => nest += 1,
+                ')' | ']' => nest -= 1,
+                ';' if depth == 0 && nest == 0 => break,
+                _ => {}
+            }
+        }
+        for c in &chars[at..end] {
+            kept.push(if *c == '\n' { '\n' } else { ' ' });
+        }
+        at = end;
+    }
+    kept.into_iter().collect()
+}
+
+/// Below the protocol edge a name and a link's text are bytes from the
+/// request to the system call, as nfsd keeps them: no production line
+/// turns one into text. What is left to write one into a log or an error
+/// with is its type's `Display`, which escapes it (`Escaped`,
+/// src/fsal/name.rs): `{}` of the bytes does not compile, and `{:?}`
+/// writes numbers. A link's text with a newline in it, written raw,
+/// started a log line of the client's choosing.
+#[test]
+fn a_name_is_never_turned_into_text_below_the_edge() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let test_files = test_files(&files);
+    let mut wrong = Vec::new();
+    let mut exempt_seen = Vec::new();
+    for file in files.iter().filter(|file| !test_files.contains(file)) {
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        if !NAMES_ARE_BYTES.iter().any(|layer| shown.starts_with(layer)) {
+            continue;
+        }
+        let source = fs::read_to_string(file).unwrap();
+        let code = shipping(&code_of(&source));
+        let source_lines: Vec<&str> = source.lines().collect();
+        for (number, line) in code.lines().enumerate() {
+            let Some(needle) = turns_into_text(line) else {
+                continue;
+            };
+            let written = source_lines[number];
+            let exempt = TEXT_THAT_IS_NO_NAME
+                .iter()
+                .find(|(path, text, _)| shown == *path && written.contains(text));
+            match exempt {
+                Some(exempt) => exempt_seen.push(exempt.1),
+                None => wrong.push(format!("{shown}:{}: `{needle}`", number + 1)),
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "\n{}\n\nA name or a link's text stays bytes below the protocol edge: \
+         keep the `EntryName`, `LookupName` or `LinkText`, and write it with \
+         `{{}}`, its `Display`, which escapes it (src/fsal/name.rs).\n",
+        wrong.join("\n")
+    );
+    // Each exemption still names a line that is there.
+    for (path, text, why) in TEXT_THAT_IS_NO_NAME {
+        assert!(
+            exempt_seen.contains(&text),
+            "{path}: `{text}` ({why}) is no longer there: take it off the list"
+        );
+    }
+}
+
+#[test]
+fn the_names_rule_sees_each_form() {
+    for (line, needle) in [
+        ("let s = String::from_utf8(bytes)?;", "from_utf8"),
+        ("let s = std::str::from_utf8(&name)?;", "from_utf8"),
+        (
+            "let s = String::from_utf8_lossy(entry.name);",
+            "from_utf8_lossy",
+        ),
+        (
+            "let s = os.to_string_lossy().into_owned();",
+            "to_string_lossy",
+        ),
+        ("let s = path.to_str().unwrap();", "to_str("),
+        (
+            "let s = path.file_name().and_then(OsStr::to_str);",
+            "::to_str",
+        ),
+    ] {
+        assert_eq!(turns_into_text(line), Some(needle), "{line}");
+    }
+    for line in [
+        "let name = EntryName::new(&bytes)?;",
+        "calls::open(dir, name.as_bytes())",
+        "debug!(\"{}\", name);",
+    ] {
+        assert_eq!(turns_into_text(line), None, "{line}");
+    }
+
+    let source = "\
+fn shipped() { a.to_str(); }
+#[cfg(test)]
+fn for_tests() {
+    b.to_str();
+}
+#[cfg(test)]
+use std::fs;
+#[cfg(any(test, feature = \"test-util\"))]
+pub mod collect {
+    fn name() { c.to_str() }
+}
+fn also_shipped() {}
+";
+    let kept = shipping(&code_of(source));
+    assert_eq!(kept.lines().count(), source.lines().count());
+    let lines: Vec<&str> = kept
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        ["fn shipped() { a.to_str(); }", "fn also_shipped() {}"]
+    );
 }
 
 /// No child of a test binary runs code of the test's between its fork and
