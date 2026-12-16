@@ -535,7 +535,9 @@ The crash tests (`src/fsal/local/crash_tests.rs`)
 cut the power under ext4, XFS and btrfs after each modifying operation,
 and with the device failing every write, and check everything a client
 was told: they need `dmsetup` (Earthfile `test-env`) and the host
-kernel's `dm-flakey` module, which CI loads (`ci/dm-flakey.sh`).
+kernel's `dm-flakey` module, which CI loads (`ci/dm-flakey.sh`). The
+test of a READ on a runtime worker (`src/fsal/local/door_tests.rs`)
+reads its volume through `dm-delay`, which the same script loads.
 
 ### A new object is made as the caller that asked for it
 
