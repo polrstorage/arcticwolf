@@ -41,8 +41,9 @@ pub const MNT3ERR_ACCES: u32 = mountstat3::MNT3ERR_ACCESS as u32;
 pub struct MountMessage;
 
 impl MountMessage {
-    /// Deserialize MOUNT request arguments (dirpath)
-    pub fn deserialize_dirpath(data: &[u8]) -> Result<String> {
+    /// Deserialize MOUNT request arguments (dirpath): the path's bytes,
+    /// as the client sent them.
+    pub fn deserialize_dirpath(data: &[u8]) -> Result<Vec<u8>> {
         decode_args(data).map(|path_wrapper: dirpath| path_wrapper.0)
     }
 

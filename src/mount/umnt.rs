@@ -7,6 +7,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::{debug, info};
 
+use crate::fsal::name::Escaped;
 use crate::protocol::v3::mount::MountMessage;
 use crate::protocol::v3::rpc::{RpcMessage, rpc_call_msg};
 
@@ -29,12 +30,12 @@ pub fn handle(call: &rpc_call_msg, args_data: &[u8]) -> Result<BytesMut> {
     // procedure); any path that does is acknowledged.
     let dirpath = MountMessage::deserialize_dirpath(args_data)?;
 
-    info!("MOUNT UMNT request for path: '{}'", dirpath);
+    info!("MOUNT UMNT request for path: {}", Escaped(&dirpath));
 
     // TODO: Remove the mount entry from internal state
     // For now, we just acknowledge the unmount request
 
-    info!("Unmounted path '{}'", dirpath);
+    info!("Unmounted path {}", Escaped(&dirpath));
 
     // Return simple success reply (void result)
     let reply = RpcMessage::create_null_reply(call.xid);
