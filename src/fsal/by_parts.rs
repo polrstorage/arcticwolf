@@ -245,7 +245,7 @@ fn taken(error: &anyhow::Error) -> bool {
 /// file of its own there).
 fn exists(name: &EntryName) -> anyhow::Error {
     anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
-        .context(format!("{:?} exists", name.as_str()))
+        .context(format!("{name} exists"))
 }
 
 /// The object `made` names, just made by `who`, with the rest of `sent`

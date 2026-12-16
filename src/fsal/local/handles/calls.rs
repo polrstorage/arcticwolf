@@ -109,7 +109,7 @@ pub(in crate::fsal::local) mod between {
 
 /// The entry `name` of `dir`, opened with `flags`.
 fn open(dir: &Pinned, name: &EntryName, flags: OFlags) -> io::Result<fs::File> {
-    let fd = rustix::fs::openat(dir.fd(), name.as_str(), flags, Mode::empty())?;
+    let fd = rustix::fs::openat(dir.fd(), name.as_bytes(), flags, Mode::empty())?;
     Ok(fs::File::from(fd))
 }
 
@@ -209,12 +209,12 @@ fn asked(mode: u32) -> Mode {
 /// before the identity of the caller is put on (`as_caller`). A checked name holds
 /// no NUL; one that did is no name (`InvalidInput`).
 fn c_name(name: &EntryName) -> io::Result<CString> {
-    c_text(name.as_str())
+    c_text(name.as_bytes())
 }
 
 /// `text` as a C string; with a NUL in it, `InvalidInput`, as the kernel
 /// could not be given it.
-fn c_text(text: &str) -> io::Result<CString> {
+fn c_text(text: &[u8]) -> io::Result<CString> {
     CString::new(text).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
@@ -381,7 +381,7 @@ pub(in crate::fsal::local) fn make_symlink(
     made_as: &Caller,
 ) -> anyhow::Result<Reached> {
     let dir = within.object();
-    let (c_held, c_named) = (c_text(text)?, c_name(name)?);
+    let (c_held, c_named) = (c_text(text.as_bytes())?, c_name(name)?);
     refused(as_caller::symlink(made_as, &c_held, dir.fd(), &c_named))?;
     #[cfg(test)]
     {
@@ -439,7 +439,7 @@ pub(in crate::fsal::local) fn unlink(
     flags: AtFlags,
 ) -> io::Result<()> {
     let dir = within.object();
-    rustix::fs::unlinkat(dir.fd(), name.as_str(), flags)?;
+    rustix::fs::unlinkat(dir.fd(), name.as_bytes(), flags)?;
     #[cfg(test)]
     changed_in(dir);
     Ok(())
@@ -468,7 +468,7 @@ pub(in crate::fsal::local) fn rename(
             refused(renamed)?;
         }
         None => {
-            rustix::fs::renameat(from_dir.fd(), from.as_str(), to_dir.fd(), to.as_str())
+            rustix::fs::renameat(from_dir.fd(), from.as_bytes(), to_dir.fd(), to.as_bytes())
                 .map_err(io::Error::from)?;
         }
     }
@@ -1103,7 +1103,7 @@ mod tests {
     }
 
     fn name(text: &str) -> EntryName {
-        EntryName::new(text).unwrap()
+        EntryName::new(text.as_bytes()).unwrap()
     }
 
     fn running_as_root() -> bool {

@@ -210,7 +210,7 @@ pub(super) fn link(held: &Pinned, dir: &Pinned, name: &EntryName) -> io::Result<
         CWD,
         path_of(held).as_path(),
         dir.fd(),
-        name.as_str(),
+        name.as_bytes(),
         AtFlags::SYMLINK_FOLLOW,
     )?;
     Ok(())

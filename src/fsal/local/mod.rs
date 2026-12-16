@@ -1572,7 +1572,7 @@ fn rename_held(
     let made_as = from_gate.map(|gate| Caller::of(&gate.who));
     let renamed = held.and_then(|()| {
         calls::rename(&pair, from_name, to_name, made_as.as_ref())
-            .with_context(|| format!("{:?} to {:?}", from_name.as_str(), to_name.as_str()))
+            .with_context(|| format!("{from_name} to {to_name}"))
     });
     let one = pair.is_one();
     let (from_ends, to_ends) = pair.ended();
@@ -1590,9 +1590,9 @@ fn rename_held(
                 pool.scheme(),
                 Change::Renamed {
                     from_dir: from_dir.id(),
-                    from_name: from_name.as_str().to_string(),
+                    from_name: from_name.clone(),
                     to_dir: to_dir.id(),
-                    to_name: to_name.as_str().to_string(),
+                    to_name: to_name.clone(),
                     object: moved.object,
                     replaced: replaced.ok().map(|replaced| replaced.object),
                 },
@@ -1687,13 +1687,11 @@ fn link_held(
     if let Err(error) = &linked {
         handles::apparmor::explain_refused_link(error, &file);
     }
-    let linked = linked
-        .with_context(|| format!("{:?}", name.as_str()))
-        .context(format!(
-            "Failed to create hard link in {} to {}",
-            dir.id(),
-            file.id()
-        ));
+    let linked = linked.with_context(|| name.to_string()).context(format!(
+        "Failed to create hard link in {} to {}",
+        dir.id(),
+        file.id()
+    ));
     let ends = section.ended();
     let dir_around = around(pool, &dir, &ends, true);
     // The object as it is after the link, whatever it came to: its link
@@ -1708,7 +1706,7 @@ fn link_held(
             Change::Linked {
                 object: file.id(),
                 dir: dir.id(),
-                name: name.as_str().to_string(),
+                name: name.clone(),
             },
         );
         // The directory of the new name, then the object, whose link
@@ -3246,7 +3244,7 @@ fn at<T, E: Into<anyhow::Error>>(done: Result<T, E>, name: &EntryName) -> Result
 /// error, or an error that already holds one or a refusal, which stays
 /// in its chain.
 fn named(error: impl Into<anyhow::Error>, name: &EntryName) -> anyhow::Error {
-    error.into().context(format!("{:?}", name.as_str()))
+    error.into().context(name.to_string())
 }
 
 /// Tell the handle scheme of `change`; if it fails to take note, say so.
@@ -3264,7 +3262,7 @@ fn created(handles: &dyn HandleScheme, dir: &Pinned, name: &EntryName, made: &Pi
         handles,
         Change::Created {
             dir: dir.id(),
-            name: name.as_str().to_string(),
+            name: name.clone(),
             object: made.id(),
         },
     );
@@ -3443,7 +3441,7 @@ impl Removal<'_> {
                 handles,
                 Change::Removed {
                     dir: dir.id(),
-                    name: name.as_str().to_string(),
+                    name: name.clone(),
                     object,
                     links_before,
                 },
@@ -4871,7 +4869,7 @@ mod tests {
     #[test]
     fn test_path_traversal_prevention() {
         for path in ["../etc/passwd", "subdir/../file", "dir/file", ".."] {
-            assert!(EntryName::new(path).is_err(), "{path}");
+            assert!(EntryName::new(path.as_bytes()).is_err(), "{path}");
         }
     }
 
@@ -5931,7 +5929,7 @@ mod tests {
         crate::fsal::durable::waiting(|| {
             calls::create(
                 &Section::of(&held).unwrap(),
-                &EntryName::new("new").unwrap(),
+                &EntryName::new(b"new").unwrap(),
                 0o644,
                 &Caller::DAEMON,
             )

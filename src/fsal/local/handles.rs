@@ -47,6 +47,7 @@ use std::path::Path;
 use rustix::fs::OFlags;
 
 use crate::fsal::handle::{FileHandle, HandleError};
+use crate::fsal::name::EntryName;
 
 use crate::fsal::{FileType, Requires};
 
@@ -320,7 +321,7 @@ pub(super) enum Change {
     /// `object` was made, as the entry `name` of the directory `dir`.
     Created {
         dir: ObjectId,
-        name: String,
+        name: EntryName,
         object: ObjectId,
     },
     /// The entry `from_name` of `from_dir` is now the entry `to_name` of
@@ -331,9 +332,9 @@ pub(super) enum Change {
     /// both names were links to it: then the call changed nothing.
     Renamed {
         from_dir: ObjectId,
-        from_name: String,
+        from_name: EntryName,
         to_dir: ObjectId,
-        to_name: String,
+        to_name: EntryName,
         object: ObjectId,
         replaced: Option<ObjectId>,
     },
@@ -346,7 +347,7 @@ pub(super) enum Change {
     /// take a name of the object between the read and the call.
     Removed {
         dir: ObjectId,
-        name: String,
+        name: EntryName,
         object: ObjectId,
         links_before: u64,
     },
@@ -355,7 +356,7 @@ pub(super) enum Change {
     Linked {
         object: ObjectId,
         dir: ObjectId,
-        name: String,
+        name: EntryName,
     },
 }
 
@@ -515,8 +516,8 @@ mod tests {
     /// The entry `name` of the directory `dir`, held as the backend holds
     /// it: through the directory, given to the scheme.
     fn entry(scheme: &KernelHandles, dir: &Pinned, name: &str) -> io::Result<Pinned> {
-        let name = EntryName::new(name).unwrap();
-        let fd = rustix::fs::openat(dir.fd(), name.as_str(), HOLD, rustix::fs::Mode::empty())?;
+        let name = EntryName::new(name.as_bytes()).unwrap();
+        let fd = rustix::fs::openat(dir.fd(), name.as_bytes(), HOLD, rustix::fs::Mode::empty())?;
         scheme.reached(Reached(fd))
     }
 
@@ -1470,7 +1471,7 @@ mod tests {
         let fifo = FileType::NamedPipe;
         let created = |dir: ObjectId, name: &str, object: ObjectId| Change::Created {
             dir,
-            name: name.to_string(),
+            name: checked_entry(name),
             object,
         };
         let nothing = Vec::new();
@@ -1596,7 +1597,7 @@ mod tests {
                 std::fs::hard_link(export.join("dir/entry"), export.join("dir/again")).unwrap();
                 let removed = |name: &str, links_before| Change::Removed {
                     dir: t.id("dir"),
-                    name: name.to_string(),
+                    name: checked_entry(name),
                     object: was,
                     links_before,
                 };
@@ -1623,7 +1624,7 @@ mod tests {
                 (
                     vec![Change::Removed {
                         dir: t.id("."),
-                        name: "empty".to_string(),
+                        name: checked_entry("empty"),
                         object: was,
                         // Its name in the root and its own "." on most
                         // filesystems, but not on all: as it is.
@@ -1667,17 +1668,17 @@ mod tests {
                     vec![
                         Change::Renamed {
                             from_dir: t.id("."),
-                            from_name: "file".to_string(),
+                            from_name: checked_entry("file"),
                             to_dir: t.id("dir"),
-                            to_name: "moved".to_string(),
+                            to_name: checked_entry("moved"),
                             object: moved,
                             replaced: None,
                         },
                         Change::Renamed {
                             from_dir: t.id("dir"),
-                            from_name: "entry".to_string(),
+                            from_name: checked_entry("entry"),
                             to_dir: t.id("."),
-                            to_name: "other".to_string(),
+                            to_name: checked_entry("other"),
                             object: entry,
                             replaced: Some(other),
                         },
@@ -1716,7 +1717,7 @@ mod tests {
                     vec![Change::Linked {
                         object: t.id("file"),
                         dir: t.id("dir"),
-                        name: "second".to_string(),
+                        name: checked_entry("second"),
                     }],
                     t.worked(
                         crate::fsal::faulty::link_as(op, fs, file, dir, &checked_entry("second"))
@@ -1831,7 +1832,7 @@ mod tests {
         // Once exchanged, the directory held is at the decoy's path.
         let made = |t: &Told| Change::Created {
             dir: held,
-            name: "new".to_string(),
+            name: checked_entry("new"),
             object: t.id("decoy/new"),
         };
 
@@ -1881,7 +1882,7 @@ mod tests {
             Op::Remove | Op::RemoveChecked => (
                 vec![Change::Removed {
                     dir: held,
-                    name: "entry".to_string(),
+                    name: checked_entry("entry"),
                     object: entry,
                     links_before: 1,
                 }],
@@ -1892,7 +1893,7 @@ mod tests {
             Op::Rmdir | Op::RmdirChecked => (
                 vec![Change::Removed {
                     dir: held,
-                    name: "empty".to_string(),
+                    name: checked_entry("empty"),
                     object: empty,
                     links_before: empty_links,
                 }],
@@ -1932,17 +1933,17 @@ mod tests {
                     vec![
                         Change::Renamed {
                             from_dir: held,
-                            from_name: "entry".to_string(),
+                            from_name: checked_entry("entry"),
                             to_dir: t.id("."),
-                            to_name: "moved".to_string(),
+                            to_name: checked_entry("moved"),
                             object: entry,
                             replaced: None,
                         },
                         Change::Renamed {
                             from_dir: onto.id("."),
-                            from_name: "other".to_string(),
+                            from_name: checked_entry("other"),
                             to_dir: onto_held,
-                            to_name: "entry".to_string(),
+                            to_name: checked_entry("entry"),
                             object: other,
                             replaced: Some(onto_entry),
                         },
@@ -1954,7 +1955,7 @@ mod tests {
                 vec![Change::Linked {
                     object: t.id("file"),
                     dir: held,
-                    name: "second".to_string(),
+                    name: checked_entry("second"),
                 }],
                 t.worked(
                     crate::fsal::faulty::link_as(op, fs, file, dir, &checked_entry("second")).await,
