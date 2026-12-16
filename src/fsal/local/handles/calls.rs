@@ -1144,12 +1144,18 @@ mod tests {
         assert_eq!(meta("missing").unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
     /// An object held says what it is now by itself, whatever became of
     /// its name: the identity its metadata gives, how many names it has
     /// (none, once the last is taken away), and whether it is a regular
     /// file. With no descriptor made to ask.
-    #[test]
-    fn an_object_held_says_which_it_is_and_how_many_names_it_has() {
+    ///
+    /// In a process of its own: the descriptors it counts are the whole
+    /// process's, and in the test binary's the other tests open and close
+    /// thousands a second (files, runtimes, sockets, the pipes of their
+    /// children), one of which now and then falls between the two counts.
+    fn an_object_held_says_which_it_is_and_how_many_names_it_has(_alone) {
         let tree = tree();
         let dir = root_held(&tree);
         let before = std::fs::read_dir("/proc/self/fd").unwrap().count();
@@ -1173,6 +1179,7 @@ mod tests {
         }
         drop(held);
         assert_eq!(std::fs::read_dir("/proc/self/fd").unwrap().count(), before);
+    }
     }
 
     /// A new file is new: a name that is taken, by a file or by a link to
