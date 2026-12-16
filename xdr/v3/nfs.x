@@ -46,8 +46,18 @@ typedef unsigned hyper uint64;
 typedef hyper int64;
 typedef unsigned int uint32;
 typedef int int32;
-typedef string filename3<NFS3_MAXNAMLEN>;
-typedef string nfspath3<NFS3_MAXPATHLEN>;
+/*
+ * filename3 and nfspath3 are `string` in RFC 1813 section 2.5. They are
+ * declared opaque here: the same bytes on the wire (RFC 4506 sections
+ * 4.10 and 4.11), but a name or a link's text that is not UTF-8 decodes
+ * rather than being answered GARBAGE_ARGS. nfsd takes any bytes in both
+ * but a NUL and a `/` in a name (fs/nfsd/nfs3xdr.c,
+ * `svcxdr_decode_filename3`) and a NUL in a link's text
+ * (`svc_fill_symlink_pathname`, net/sunrpc/svc.c), and RFC 1813 section
+ * 3.3.5 has a link's text "not interpreted".
+ */
+typedef opaque filename3<NFS3_MAXNAMLEN>;
+typedef opaque nfspath3<NFS3_MAXPATHLEN>;
 typedef unsigned hyper fileid3;
 typedef unsigned hyper cookie3;
 typedef opaque cookieverf3[COOKIEVERFSIZE];

@@ -211,8 +211,10 @@ mod tests {
     /// A name of 256 bytes that is no UTF-8, or holds a `/` or a NUL, is
     /// NFS3ERR_NAMETOOLONG all the same: its length is told first, and
     /// its bytes are not looked at (`crate::protocol::v3::filename`).
-    /// Within the bound those were GARBAGE_ARGS, ACCES and ACCES, and
-    /// still are.
+    /// Within the bound a `/` or a NUL is ACCES, and a name that is no
+    /// UTF-8 is a name: looked up, NFS3ERR_NOENT when there is none, its
+    /// entry when there is (nfsd decodes it as it is,
+    /// `svcxdr_decode_filename3`).
     #[tokio::test]
     async fn a_long_name_of_any_bytes_is_nametoolong() {
         let temp_dir = TempDir::new().unwrap();
@@ -238,13 +240,19 @@ mod tests {
                 "{byte}"
             );
         }
-        let refused = handle_lookup(1, &sent(&[0xFF; 4]), fs.as_ref(), &Credentials::root())
+        let missing = handle_lookup(1, &sent(&[0xFF; 4]), fs.as_ref(), &Credentials::root())
             .await
-            .unwrap_err();
-        assert!(
-            refused.is::<crate::protocol::v3::rpc::GarbageArgs>(),
-            "{refused:#}"
-        );
+            .unwrap();
+        assert_eq!(status_of(&missing), nfsstat3::NFS3ERR_NOENT as i32);
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(&[0xFF; 4]);
+            std::fs::write(temp_dir.path().join(name), b"x").unwrap();
+        }
+        let found = handle_lookup(1, &sent(&[0xFF; 4]), fs.as_ref(), &Credentials::root())
+            .await
+            .unwrap();
+        assert_eq!(status_of(&found), nfsstat3::NFS3_OK as i32);
         for name in [&b"a/b"[..], &b"a\0b"[..]] {
             let reply = handle_lookup(1, &sent(name), fs.as_ref(), &Credentials::root())
                 .await

@@ -127,18 +127,18 @@ pub fn unpack_string<In: Read>(input: &mut In, maxsz: Option<usize>) -> Result<(
     Ok((String::from_utf8(bytes)?, read))
 }
 
-/// A string of at most `maxsz` bytes, which must be UTF-8, as
-/// [`unpack_string`] reads it; or, for one that claims more, `Err` with
-/// the length it claims: its bytes and padding are then read past and
-/// kept nowhere, so a claim of any length costs nothing, and what is
-/// claimed must still be there whole (a field cut short fails, as every
-/// field does). What the hand-written `filename3` decodes with
-/// (`super::v3::filename`), which a name over its maximum leaves a
-/// request to answer, not undecodable.
-pub fn unpack_string_or_length<In: Read>(
+/// A variable-length opaque of at most `maxsz` bytes, as
+/// [`unpack_opaque_flex`] reads it, whatever its bytes; or, for one that
+/// claims more, `Err` with the length it claims: its bytes and padding
+/// are then read past and kept nowhere, so a claim of any length costs
+/// nothing, and what is claimed must still be there whole (a field cut
+/// short fails, as every field does). What the hand-written `filename3`
+/// decodes with (`super::v3::filename`), which a name over its maximum
+/// leaves a request to answer, not undecodable.
+pub fn unpack_opaque_or_length<In: Read>(
     input: &mut In,
     maxsz: usize,
-) -> Result<(std::result::Result<String, u32>, usize)> {
+) -> Result<(std::result::Result<Vec<u8>, u32>, usize)> {
     let (claimed, word) = u32::unpack(input)?;
     let length = claimed as usize;
     let padding = padding(length);
@@ -152,9 +152,9 @@ pub fn unpack_string_or_length<In: Read>(
             word.saturating_add(length).saturating_add(padding),
         ));
     }
-    let text = String::from_utf8(read_flex(input, length)?)?;
+    let bytes = read_flex(input, length)?;
     skip(input, padding)?;
-    Ok((Ok(text), word + length + padding))
+    Ok((Ok(bytes), word + length + padding))
 }
 
 #[cfg(test)]

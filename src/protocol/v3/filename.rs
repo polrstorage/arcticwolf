@@ -1,13 +1,18 @@
 //! `filename3` (RFC 1813 section 2.5), the name of an entry a request
 //! gives: written by hand, and put by build.rs in place of the type
-//! xdrgen generates from `xdr/v3/nfs.x`, which is a `String` of any
+//! xdrgen generates from `xdr/v3/nfs.x`, which is a `Vec<u8>` of any
 //! length anyone can make.
 //!
 //! A name holds at most [`MAX_NAME`] bytes, 255, or says that the one the
-//! request gave was longer and how long it claimed to be. Its decoder is
+//! request gave was longer and how long it claimed to be. Its bytes are
+//! whatever the client sent: `filename3` is an `opaque` in `nfs.x`, the
+//! same bytes on the wire as the RFC's `string` (RFC 4506 sections 4.10
+//! and 4.11), so a name that is not UTF-8 is a name, as nfsd's
+//! `svcxdr_decode_filename3` takes it (fs/nfsd/nfs3xdr.c, which looks at
+//! no byte but NUL and `/`). Its decoder is
 //! the only way to make one outside the tests: a longer name is read past
 //! and kept nowhere, so a name of a whole record costs nothing beside the
-//! record, and no handler can be given its bytes. The one way to the text
+//! record, and no handler can be given its bytes. The one way to the bytes
 //! of a name is [`filename3::name`], whose `Err` the procedure answers
 //! NFS3ERR_NAMETOOLONG (`crate::nfs::error::entry_name` and
 //! `lookup_name`, which every procedure that takes a name asks before it
@@ -52,10 +57,12 @@ use std::fmt;
 
 use xdr_codec::{Pack, Unpack};
 
+use crate::fsal::name::Escaped;
 use crate::limits::MAX_NAME;
 
-/// The name of an entry a request gives: at most [`MAX_NAME`] bytes of
-/// UTF-8, or how long a longer one claimed to be. See the module.
+/// The name of an entry a request gives: at most [`MAX_NAME`] bytes,
+/// whatever they are, or how long a longer one claimed to be. See the
+/// module.
 #[expect(
     non_camel_case_types,
     reason = "the name xdr/v3/nfs.x gives it, which the generated types use"
@@ -66,7 +73,7 @@ pub struct filename3(Sent);
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Sent {
     /// At most [`MAX_NAME`] bytes.
-    Name(String),
+    Name(Vec<u8>),
     /// Longer: the length it claimed. Its bytes were read past.
     TooLong(u32),
 }
@@ -78,7 +85,7 @@ pub struct TooLong(pub u32);
 impl filename3 {
     /// The name, or [`TooLong`] when the request's was longer than any
     /// name is.
-    pub fn name(&self) -> Result<&str, TooLong> {
+    pub fn name(&self) -> Result<&[u8], TooLong> {
         match &self.0 {
             Sent::Name(name) => Ok(name),
             Sent::TooLong(claimed) => Err(TooLong(*claimed)),
@@ -88,21 +95,23 @@ impl filename3 {
     /// `name`, for a test to send. It has to be a name: at most
     /// [`MAX_NAME`] bytes. A longer one is sent by hand.
     #[cfg(test)]
-    pub fn new(name: &str) -> Self {
+    pub fn new(name: impl AsRef<[u8]>) -> Self {
+        let name = name.as_ref();
         assert!(name.len() <= MAX_NAME, "a name of {} bytes", name.len());
-        Self(Sent::Name(name.to_string()))
+        Self(Sent::Name(name.to_vec()))
     }
 }
 
 impl fmt::Display for filename3 {
-    /// For the log: the name quoted and escaped as `{:?}` writes it, or
-    /// what a name too long claimed. Never the text of the name, so that
-    /// it cannot pass for one (a handler that took it would fail every
-    /// test of an ordinary name), and never a client's control bytes or
-    /// more than [`MAX_NAME`] bytes of what it sent.
+    /// For the log: the name quoted and escaped as the FSAL writes a name
+    /// ([`Escaped`]: what is UTF-8 as `{:?}` writes a `str`, every other
+    /// byte as `\xNN`), or what a name too long claimed. Never the name
+    /// itself, so that it cannot pass for one (a handler that took it
+    /// would fail every test of an ordinary name), and never a client's
+    /// control bytes or more than [`MAX_NAME`] bytes of what it sent.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
-            Sent::Name(name) => write!(f, "{name:?}"),
+            Sent::Name(name) => Escaped(name).fmt(f),
             Sent::TooLong(claimed) => write!(f, "<a name of {claimed} bytes>"),
         }
     }
@@ -110,7 +119,7 @@ impl fmt::Display for filename3 {
 
 impl<In: xdr_codec::Read> Unpack<In> for filename3 {
     fn unpack(input: &mut In) -> xdr_codec::Result<(Self, usize)> {
-        let (sent, read) = crate::protocol::xdr::unpack_string_or_length(input, MAX_NAME)?;
+        let (sent, read) = crate::protocol::xdr::unpack_opaque_or_length(input, MAX_NAME)?;
         let sent = match sent {
             Ok(name) => Sent::Name(name),
             Err(claimed) => Sent::TooLong(claimed),
@@ -125,7 +134,7 @@ impl<Out: xdr_codec::Write> Pack<Out> for filename3 {
     /// maximum.
     fn pack(&self, out: &mut Out) -> xdr_codec::Result<usize> {
         match &self.0 {
-            Sent::Name(name) => xdr_codec::pack_string(name, Some(MAX_NAME), out),
+            Sent::Name(name) => xdr_codec::pack_opaque_flex(name, Some(MAX_NAME), out),
             Sent::TooLong(_) => Err(xdr_codec::Error::invalidlen(MAX_NAME)),
         }
     }
@@ -161,7 +170,7 @@ mod tests {
             let name = "n".repeat(length);
             let bytes = wire(length as u32, name.as_bytes());
             let (got, read) = decoded(&bytes).unwrap();
-            assert_eq!(got.name(), Ok(name.as_str()), "{length}");
+            assert_eq!(got.name(), Ok(name.as_bytes()), "{length}");
             assert_eq!(got.to_string(), format!("\"{name}\""));
             assert_eq!(read, bytes.len() - 4, "{length}");
             let mut packed = Vec::new();
@@ -180,14 +189,28 @@ mod tests {
 
     /// A name over the bound is not looked at: bytes that are no UTF-8,
     /// a `/` or a NUL make it no less too long. Within the bound, a name
-    /// that is no UTF-8 is refused as before.
+    /// is its bytes, UTF-8 or not, every byte value of them, as nfsd's
+    /// decoder takes it; what the procedure makes of a `/` or a NUL is
+    /// the procedure's (`crate::nfs::error::entry_name`).
     #[test]
     fn a_name_too_long_is_too_long_whatever_its_bytes() {
         for byte in [0xFF, b'/', 0] {
             let bytes = wire(256, &[byte; 256]);
             assert_eq!(decoded(&bytes).unwrap().0.name(), Err(TooLong(256)));
         }
-        assert!(decoded(&wire(2, &[0xC3, 0x28])).is_err());
+        let invalid: [&[u8]; 4] = [&[0xC3, 0x28], b"caf\xe9", b"\x83e\x83X\x83g", &[0xE9; 255]];
+        for name in invalid {
+            let bytes = wire(name.len() as u32, name);
+            let (got, read) = decoded(&bytes).unwrap();
+            assert_eq!(got.name(), Ok(name));
+            let mut packed = Vec::new();
+            assert_eq!(got.pack(&mut packed).unwrap(), read);
+            assert_eq!(packed, &bytes[..read]);
+        }
+        for byte in 0..=u8::MAX {
+            let (got, _) = decoded(&wire(1, &[byte])).unwrap();
+            assert_eq!(got.name(), Ok(&[byte][..]), "{byte:#04x}");
+        }
     }
 
     /// What the log shows of a name: quoted and escaped, a client's
@@ -196,7 +219,9 @@ mod tests {
     fn a_name_is_shown_quoted_and_escaped() {
         let (got, _) = decoded(&wire(4, b"a\nb\x1b")).unwrap();
         assert_eq!(got.to_string(), r#""a\nb\u{1b}""#);
-        assert_ne!(got.to_string(), got.name().unwrap());
+        assert_ne!(got.to_string().as_bytes(), got.name().unwrap());
+        let (got, _) = decoded(&wire(5, b"\xe9\n\x1b\"\\")).unwrap();
+        assert_eq!(got.to_string(), r#""\xe9\n\u{1b}\"\\""#);
     }
 
     /// A name that is not there whole, of any length, padding included,
@@ -232,7 +257,7 @@ mod tests {
         assert!(largest < 1024, "{largest} bytes for a claim of 4 GiB");
         let longest = wire(255, &[b'n'; 255]);
         let (got, largest) = largest_allocation_in(|| decoded(&longest).map(|(name, _)| name));
-        assert_eq!(got.unwrap().name().map(str::len), Ok(255));
+        assert_eq!(got.unwrap().name().map(<[u8]>::len), Ok(255));
         assert!(largest < 1024, "{largest} bytes for a name of 255");
     }
 }

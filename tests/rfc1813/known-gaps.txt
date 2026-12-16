@@ -7,7 +7,6 @@
 # the change that adds the test.
 
 LOOKUP IO
-LOOKUP NOENT
 LOOKUP NOTDIR
 
 ACCESS IO

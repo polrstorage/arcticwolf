@@ -123,7 +123,7 @@ pub(crate) fn plus(result: &READDIRPLUS3resok) -> Vec<Plus> {
     while let Some(entry) = next {
         entries.push(Plus {
             fileid: entry.fileid,
-            name: entry.name.name().unwrap().to_string(),
+            name: String::from_utf8(entry.name.name().unwrap().to_vec()).unwrap(),
             cookie: entry.cookie,
             attributes: match entry.name_attributes {
                 post_op_attr::ATTRIBUTES_FOLLOW(attributes) => Some(attributes),
@@ -274,7 +274,7 @@ pub(crate) fn names(result: &READDIR3resok) -> Vec<(u64, String, u64)> {
     while let Some(entry) = next {
         entries.push((
             entry.fileid,
-            entry.name.name().unwrap().to_string(),
+            String::from_utf8(entry.name.name().unwrap().to_vec()).unwrap(),
             entry.cookie,
         ));
         next = &entry.nextentry;

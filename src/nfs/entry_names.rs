@@ -29,8 +29,10 @@
 mod tests {
     use crate::fsal::name::checked_lookup;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsStr;
     use std::fs;
     use std::io::Cursor;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
     use std::path::{Component, Path, PathBuf};
 
@@ -215,6 +217,12 @@ mod tests {
         /// Names that hold dots and are ordinary names all the same.
         DotsInside,
         ThreeDots,
+        /// Names that are not UTF-8, ordinary names all the same: bytes,
+        /// as nfsd takes them (`svcxdr_decode_filename3`). `caf\xe9` is
+        /// `café` in Latin-1; the other is 255 bytes of `\xe9`, the
+        /// longest name.
+        NotUtf8,
+        LongestNotUtf8,
         /// Entries of the directory that are symbolic links to a file and
         /// to a directory beside the export.
         LinkOutFile,
@@ -235,10 +243,12 @@ mod tests {
         TooLong,
     }
 
-    const NAMES: [Name; 14] = [
+    const NAMES: [Name; 16] = [
         Name::Plain,
         Name::DotsInside,
         Name::ThreeDots,
+        Name::NotUtf8,
+        Name::LongestNotUtf8,
         Name::LinkOutFile,
         Name::LinkOutDir,
         Name::Empty,
@@ -259,6 +269,8 @@ mod tests {
                 Name::Plain => "plain",
                 Name::DotsInside => "a..b",
                 Name::ThreeDots => "...",
+                Name::NotUtf8 => "caf\\xe9",
+                Name::LongestNotUtf8 => "255x\\xe9",
                 Name::LinkOutFile => "link-out-file",
                 Name::LinkOutDir => "link-out-dir",
                 Name::Empty => "empty",
@@ -275,14 +287,16 @@ mod tests {
 
         /// The name as the request carries it. `base` is the directory the
         /// export and the tree beside it are in.
-        fn text(self, base: &Path) -> String {
+        fn text(self, base: &Path) -> Vec<u8> {
             match self {
-                Name::Plain => "plain-name".to_string(),
-                Name::Absolute => base.join("abs").to_str().unwrap().to_string(),
-                Name::Nul => "a\0b".to_string(),
-                Name::TooLong => "n".repeat(256),
-                Name::Empty => String::new(),
-                _ => self.label().to_string(),
+                Name::Plain => b"plain-name".to_vec(),
+                Name::NotUtf8 => b"caf\xe9".to_vec(),
+                Name::LongestNotUtf8 => vec![0xe9; 255],
+                Name::Absolute => base.join("abs").into_os_string().into_vec(),
+                Name::Nul => b"a\0b".to_vec(),
+                Name::TooLong => vec![b'n'; 256],
+                Name::Empty => Vec::new(),
+                _ => self.label().as_bytes().to_vec(),
             }
         }
 
@@ -293,6 +307,8 @@ mod tests {
                 Name::Plain
                     | Name::DotsInside
                     | Name::ThreeDots
+                    | Name::NotUtf8
+                    | Name::LongestNotUtf8
                     | Name::LinkOutFile
                     | Name::LinkOutDir
             )
@@ -335,7 +351,7 @@ mod tests {
             return None;
         }
         let text = name.text(base);
-        let joined = base.join(under.path()).join(text);
+        let joined = base.join(under.path()).join(OsStr::from_bytes(&text));
         let mut kept: Vec<Component> = Vec::new();
         for step in joined.components() {
             match step {
@@ -426,7 +442,13 @@ mod tests {
         };
         let status = Settled::Status;
         match name {
-            Name::Plain | Name::DotsInside | Name::ThreeDots => Settled::Works,
+            // Bytes that are no UTF-8 are a name as any other (RFC 1813
+            // says of no name that it is UTF-8; nfsd takes them).
+            Name::Plain
+            | Name::DotsInside
+            | Name::ThreeDots
+            | Name::NotUtf8
+            | Name::LongestNotUtf8 => Settled::Works,
             // An entry that is a link, wherever it points, is an entry like
             // any other: found, taken away and replaced as itself; a name
             // that is taken for what makes an entry (RFC 3.3.8 GUARDED and
@@ -690,33 +712,41 @@ mod tests {
     }
 
     /// The one request of `row`, with `name` as the argument under test.
-    fn request(row: &Row, fixture: &Fixture, name: &str) -> Vec<u8> {
+    fn request(row: &Row, fixture: &Fixture, name: &[u8]) -> Vec<u8> {
         let wire = Wire::default();
         let (dir, spare) = (&fixture.under, &fixture.spare_dir);
         let wire = match (row.procedure, row.field, row.how) {
-            (Proc::Lookup | Proc::Remove | Proc::Rmdir, _, _) => wire.bytes(dir).text(name),
-            (Proc::Create, _, Unchecked) => {
-                wire.bytes(dir).text(name).put(0u32).attributes(Some(0o644))
-            }
-            (Proc::Create, _, Guarded) => {
-                wire.bytes(dir).text(name).put(1u32).attributes(Some(0o644))
-            }
+            (Proc::Lookup | Proc::Remove | Proc::Rmdir, _, _) => wire.bytes(dir).bytes(name),
+            (Proc::Create, _, Unchecked) => wire
+                .bytes(dir)
+                .bytes(name)
+                .put(0u32)
+                .attributes(Some(0o644)),
+            (Proc::Create, _, Guarded) => wire
+                .bytes(dir)
+                .bytes(name)
+                .put(1u32)
+                .attributes(Some(0o644)),
             (Proc::Create, _, Exclusive) => wire
                 .bytes(dir)
-                .text(name)
+                .bytes(name)
                 .put(2u32)
                 .put(0x0102_0304u32)
                 .put(0x0506_0708u32),
-            (Proc::Mkdir, _, _) => wire.bytes(dir).text(name).attributes(Some(0o755)),
-            (Proc::Symlink, _, _) => wire.bytes(dir).text(name).attributes(None).text("anywhere"),
+            (Proc::Mkdir, _, _) => wire.bytes(dir).bytes(name).attributes(Some(0o755)),
+            (Proc::Symlink, _, _) => wire
+                .bytes(dir)
+                .bytes(name)
+                .attributes(None)
+                .text("anywhere"),
             (Proc::Mknod, _, _) => wire
                 .bytes(dir)
-                .text(name)
+                .bytes(name)
                 .put(ftype3::NF3FIFO as i32)
                 .attributes(Some(0o644)),
-            (Proc::Rename, "from_name", _) => wire.bytes(dir).text(name).bytes(spare).text(MOVED),
-            (Proc::Rename, _, _) => wire.bytes(spare).text(SPARE_FILE).bytes(dir).text(name),
-            (Proc::Link, _, _) => wire.bytes(&fixture.linked).bytes(dir).text(name),
+            (Proc::Rename, "from_name", _) => wire.bytes(dir).bytes(name).bytes(spare).text(MOVED),
+            (Proc::Rename, _, _) => wire.bytes(spare).text(SPARE_FILE).bytes(dir).bytes(name),
+            (Proc::Link, _, _) => wire.bytes(&fixture.linked).bytes(dir).bytes(name),
         };
         wire.0
     }
@@ -1441,7 +1471,7 @@ mod tests {
             }
             let reply = dispatch(
                 &call(row.procedure),
-                &request(row, &fixture, &longest),
+                &request(row, &fixture, longest.as_bytes()),
                 &fixture.backend,
                 &Metrics::new(),
                 &fixture.credentials(Caller::Owner),
@@ -1478,7 +1508,8 @@ mod tests {
                     let fixture = runtime.block_on(Fixture::new(row, caller));
                     let base = fixture.base.path();
                     let (before, _) = Snapshot::of(base);
-                    let record = bytes::Bytes::from(request(row, &fixture, &"n".repeat(length)));
+                    let record =
+                        bytes::Bytes::from(request(row, &fixture, "n".repeat(length).as_bytes()));
                     let (reply, most) = largest_allocation_in(|| {
                         runtime.block_on(crate::nfs::dispatch_record(
                             &call(row.procedure),
@@ -1519,7 +1550,11 @@ mod tests {
         use crate::test_allocations::largest_allocation_in;
         for row in &ROWS {
             let fixture = Fixture::new(row, Caller::Owner).await;
-            let whole = request(row, &fixture, &"n".repeat(crate::limits::MAX_NAME + 1));
+            let whole = request(
+                row,
+                &fixture,
+                "n".repeat(crate::limits::MAX_NAME + 1).as_bytes(),
+            );
             for cut in [whole.len() - 1, whole.len() - 300] {
                 let refused = dispatch(
                     &call(row.procedure),
