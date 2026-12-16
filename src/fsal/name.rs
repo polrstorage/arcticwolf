@@ -10,6 +10,12 @@
 // to pass the check: a handler that skipped it would have a `&str` where
 // the backend takes a name, and would not compile; no backend ever sees a
 // name that is none.
+//
+// A name is bytes: what the client sent, stored and sent back as it is,
+// with no encoding assumed (nfsd's `svcxdr_decode_filename3`, nfs3xdr.c,
+// checks no byte but NUL and `/`; RFC 7530 section 12.8 asks a server
+// that takes any bytes not to change them). The one way a name becomes
+// text is a log line or an error's context, through [`Escaped`].
 
 use std::fmt;
 
@@ -72,49 +78,91 @@ impl fmt::Display for NameRefused {
 impl std::error::Error for NameRefused {}
 
 /// The name of an entry of a directory: not empty, no `/`, no NUL byte,
-/// neither `.` nor `..`. Any other name is one, dots and all (`a..b`,
-/// `...`, `..x`). A name of more than 255 bytes from a client never
-/// comes this far: the NFS layer refuses it from the length the request
-/// claims (`crate::protocol::v3::filename`). Within that, how long a name
-/// may be is the filesystem's to say: a name too long for it is refused
-/// by the call that uses it (`ENAMETOOLONG`, NFS3ERR_NAMETOOLONG, RFC
-/// 1813 section 3.2, item 4).
+/// neither `.` nor `..`. Any other bytes are one, dots and all (`a..b`,
+/// `...`, `..x`), UTF-8 or not. A name of more than 255 bytes from a
+/// client never comes this far: the NFS layer refuses it from the length
+/// the request claims (`crate::protocol::v3::filename`). Within that, how
+/// long a name may be is the filesystem's to say: a name too long for it
+/// is refused by the call that uses it (`ENAMETOOLONG`,
+/// NFS3ERR_NAMETOOLONG, RFC 1813 section 3.2, item 4).
 ///
 /// Being one name and never a path, it reaches no further than the
 /// directory it is looked up in, whatever that directory's path is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EntryName(String);
+///
+/// Written, with `{}` or `{:?}`, it is [`Escaped`]: a log line shows it
+/// and never runs it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EntryName(Box<[u8]>);
 
 impl EntryName {
     /// `name`, if it is the name of an entry.
-    pub fn new(name: &str) -> Result<Self, NameRefused> {
+    pub fn new(name: &[u8]) -> Result<Self, NameRefused> {
         match Self::kind(name)? {
-            Step::Entry => Ok(Self(name.to_string())),
+            Step::Entry => Ok(Self(name.into())),
             Step::Itself => Err(NameRefused(Refusal::Dot)),
             Step::Parent => Err(NameRefused(Refusal::DotDot)),
         }
     }
 
-    pub fn as_str(&self) -> &str {
+    /// The name's bytes, as the client sent them.
+    pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
     /// Where `name` leads from a directory, if anywhere: the one check
-    /// of names.
-    fn kind(name: &str) -> Result<Step, NameRefused> {
+    /// of names. Every byte but NUL and `/` is taken, as nfsd's
+    /// `svcxdr_decode_filename3` (nfs3xdr.c) takes it.
+    fn kind(name: &[u8]) -> Result<Step, NameRefused> {
         if name.is_empty() {
             Err(NameRefused(Refusal::Empty))
-        } else if name.contains('/') {
+        } else if name.contains(&b'/') {
             Err(NameRefused(Refusal::Slash))
-        } else if name.contains('\0') {
+        } else if name.contains(&0) {
             Err(NameRefused(Refusal::Nul))
-        } else if name == "." {
+        } else if name == b"." {
             Ok(Step::Itself)
-        } else if name == ".." {
+        } else if name == b".." {
             Ok(Step::Parent)
         } else {
             Ok(Step::Entry)
         }
+    }
+}
+
+impl fmt::Display for EntryName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Escaped(&self.0).fmt(f)
+    }
+}
+
+impl fmt::Debug for EntryName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EntryName({self})")
+    }
+}
+
+/// Bytes a client chose, written so that a reader sees them and nothing
+/// that reads the log runs them: in quotes, what is UTF-8 as `{:?}`
+/// writes a `str` (so the line of a UTF-8 name reads as it did when names
+/// were text), and every other byte as `\xNN`. No newline, escape or
+/// quote of the client's is ever written as it is.
+pub struct Escaped<'a>(pub &'a [u8]);
+
+impl fmt::Display for Escaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"")?;
+        for chunk in self.0.utf8_chunks() {
+            let text = format!("{:?}", chunk.valid());
+            let inside = text
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or_default();
+            f.write_str(inside)?;
+            for byte in chunk.invalid() {
+                write!(f, "\\x{byte:02x}")?;
+            }
+        }
+        f.write_str("\"")
     }
 }
 
@@ -146,11 +194,11 @@ pub enum LookupName {
 impl LookupName {
     /// What `name` asks LOOKUP for, if it is a name at all: refused as
     /// [`EntryName::new`] refuses it, but for `.` and `..`.
-    pub fn new(name: &str) -> Result<Self, NameRefused> {
+    pub fn new(name: &[u8]) -> Result<Self, NameRefused> {
         Ok(match EntryName::kind(name)? {
             Step::Itself => LookupName::Itself,
             Step::Parent => LookupName::Parent,
-            Step::Entry => LookupName::Entry(EntryName(name.to_string())),
+            Step::Entry => LookupName::Entry(EntryName(name.into())),
         })
     }
 }
@@ -158,16 +206,16 @@ impl LookupName {
 /// For tests: `name`, which has to be the name of an entry. Panics on any
 /// other, as a test that meant to send a refused name has to say so.
 #[cfg(any(test, feature = "test-util"))]
-pub fn checked_entry(name: impl AsRef<str>) -> EntryName {
+pub fn checked_entry(name: impl AsRef<[u8]>) -> EntryName {
     let name = name.as_ref();
-    EntryName::new(name).unwrap_or_else(|refused| panic!("{name:?}: {refused}"))
+    EntryName::new(name).unwrap_or_else(|refused| panic!("{}: {refused}", Escaped(name)))
 }
 
 /// For tests: what LOOKUP of `name` asks for, which has to be a name.
 #[cfg(any(test, feature = "test-util"))]
-pub fn checked_lookup(name: impl AsRef<str>) -> LookupName {
+pub fn checked_lookup(name: impl AsRef<[u8]>) -> LookupName {
     let name = name.as_ref();
-    LookupName::new(name).unwrap_or_else(|refused| panic!("{name:?}: {refused}"))
+    LookupName::new(name).unwrap_or_else(|refused| panic!("{}: {refused}", Escaped(name)))
 }
 
 #[cfg(test)]
@@ -176,11 +224,23 @@ mod tests {
 
     #[test]
     fn what_is_the_name_of_an_entry() {
-        for name in ["a", "a..b", "...", "..x", "x..", ".hidden", " ", "\u{e9}"] {
-            assert_eq!(EntryName::new(name).map(|n| n.0), Ok(name.to_string()));
+        let taken: [&[u8]; 10] = [
+            b"a",
+            b"a..b",
+            b"...",
+            b"..x",
+            b"x..",
+            b".hidden",
+            b" ",
+            "\u{e9}".as_bytes(),
+            b"caf\xe9",
+            b"\xff.",
+        ];
+        for name in taken {
+            assert_eq!(EntryName::new(name).map(|n| n.0), Ok(name.into()));
             assert_eq!(
                 LookupName::new(name),
-                Ok(LookupName::Entry(EntryName(name.to_string())))
+                Ok(LookupName::Entry(EntryName(name.into())))
             );
         }
         let refused = [
@@ -196,15 +256,115 @@ mod tests {
             ("..", Refusal::DotDot),
         ];
         for (name, refusal) in refused {
-            assert_eq!(EntryName::new(name), Err(NameRefused(refusal)), "{name:?}");
+            assert_eq!(
+                EntryName::new(name.as_bytes()),
+                Err(NameRefused(refusal)),
+                "{name:?}"
+            );
         }
-        assert_eq!(LookupName::new("."), Ok(LookupName::Itself));
-        assert_eq!(LookupName::new(".."), Ok(LookupName::Parent));
+        assert_eq!(LookupName::new(b"."), Ok(LookupName::Itself));
+        assert_eq!(LookupName::new(b".."), Ok(LookupName::Parent));
         for (name, refusal) in &refused[..7] {
             assert_eq!(
-                LookupName::new(name),
+                LookupName::new(name.as_bytes()),
                 Err(NameRefused(*refusal)),
                 "{name:?}"
+            );
+        }
+    }
+
+    /// Every byte but NUL and `/` is a name, alone and 255 times over (the
+    /// longest name a request may give), as nfsd's
+    /// `svcxdr_decode_filename3` takes it; `.` alone is the directory.
+    #[test]
+    fn every_byte_but_nul_and_slash_makes_a_name() {
+        for byte in 0..=u8::MAX {
+            for length in [1, 255] {
+                let name = vec![byte; length];
+                let wanted = match (byte, length) {
+                    (0, _) => Err(NameRefused(Refusal::Nul)),
+                    (b'/', _) => Err(NameRefused(Refusal::Slash)),
+                    (b'.', 1) => Err(NameRefused(Refusal::Dot)),
+                    _ => Ok(name.clone().into_boxed_slice()),
+                };
+                assert_eq!(
+                    EntryName::new(&name).map(|n| n.0),
+                    wanted,
+                    "{byte:#04x} x {length}"
+                );
+                let looked = LookupName::new(&name);
+                match (byte, length) {
+                    (b'.', 1) => assert_eq!(looked, Ok(LookupName::Itself)),
+                    _ => assert_eq!(
+                        looked.map(|step| match step {
+                            LookupName::Entry(entry) => Some(entry.0),
+                            _ => None,
+                        }),
+                        wanted.map(Some),
+                        "{byte:#04x} x {length}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Two names that differ in one byte are two names, whatever the byte.
+    #[test]
+    fn names_are_told_apart_by_every_byte() {
+        let (one, other) = (checked_entry(b"caf\xe9"), checked_entry(b"caf\xe8"));
+        assert_ne!(one, other);
+        assert_ne!(checked_entry(b"\x80"), checked_entry(b"\xff"));
+        assert_ne!(checked_entry(b"caf\xe9"), checked_entry("caf\u{e9}"));
+        assert_eq!(one.as_bytes(), b"caf\xe9");
+    }
+
+    /// A name is written as `{:?}` writes a `str` while it is UTF-8, so a
+    /// log line of an ordinary name reads as it did when names were text.
+    #[test]
+    fn a_utf8_name_is_written_as_its_text_is_debugged() {
+        let texts = [
+            "plain",
+            "caf\u{e9}",
+            "a\nb\u{1b}[7mc",
+            "quote\"d",
+            "back\\slash",
+            "it's",
+            "tab\there",
+            "\u{301}accent first",
+            "\u{7f}\u{80}\u{ffff}",
+            "\u{1f600}",
+        ];
+        for text in texts {
+            let name = checked_entry(text);
+            assert_eq!(name.to_string(), format!("{text:?}"));
+            assert_eq!(format!("{name:?}"), format!("EntryName({text:?})"));
+        }
+    }
+
+    /// What is not UTF-8 is written `\xNN`, byte by byte, between what is;
+    /// nothing a client sends reaches a log line as it is.
+    #[test]
+    fn a_name_that_is_not_utf8_is_written_byte_by_byte() {
+        let written: [(&[u8], &str); 7] = [
+            (b"caf\xe9", r#""caf\xe9""#),
+            (b"\xff", r#""\xff""#),
+            (b"\x80", r#""\x80""#),
+            (b"\x83e\x83X\x83g", r#""\x83e\x83X\x83g""#),
+            (b"\xe9\n\x1b\"", r#""\xe9\n\u{1b}\"""#),
+            (b"\xc3", r#""\xc3""#),
+            (b"\xc3\xa9\xc3", "\"\u{e9}\\xc3\""),
+        ];
+        for (bytes, wanted) in written {
+            assert_eq!(Escaped(bytes).to_string(), wanted);
+            assert_eq!(checked_entry(bytes).to_string(), wanted);
+        }
+        for byte in 0..=u8::MAX {
+            let said = Escaped(&[b'a', byte, b'"', b'\n', b'\r', 0x1b]).to_string();
+            let inside = said.trim_start_matches('"').trim_end_matches('"');
+            assert!(!inside.contains(['\n', '\r', '\u{1b}']), "{said}");
+            assert!(
+                !inside.replace("\\\\", "").replace("\\\"", "").contains('"'),
+                "{said}"
             );
         }
     }
