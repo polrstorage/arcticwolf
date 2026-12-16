@@ -14,7 +14,7 @@
 // a test injects into the operation).
 
 use super::access::{self, Object, Subject};
-use super::name::{EntryName, LookupName};
+use super::name::{EntryName, LinkText, LookupName};
 use super::{
     Around, Caller, Changed, Checked, CreateHow, Durable, FileAttributes, FileHandle, FileType,
     Filesystem, Gate, Made, ReadRange, SetAttributes, Stopped, Verifier, WriteAt, Written,
@@ -485,7 +485,7 @@ pub async fn symlink<F: Filesystem + ?Sized>(
     dir: &FileHandle,
     gate: Gate,
     name: &EntryName,
-    target: &str,
+    target: &LinkText,
     sent: SetAttributes,
 ) -> Result<Changed<Durable<Made>>, Stopped> {
     judged(fs, dir, &gate, true).await?;
@@ -1235,7 +1235,15 @@ mod tests {
             )
             .await,
             mkdir(&fs, &top, making(owner), &checked_entry("d"), sent).await,
-            symlink(&fs, &top, making(owner), &checked_entry("l"), "f", sent).await,
+            symlink(
+                &fs,
+                &top,
+                making(owner),
+                &checked_entry("l"),
+                &crate::fsal::name::checked_text("f"),
+                sent,
+            )
+            .await,
             mknod(
                 &fs,
                 &top,
@@ -1283,8 +1291,14 @@ mod tests {
             fs.create_checked(&top, making(stranger), &name, unchecked(None))
                 .await,
             fs.mkdir_checked(&top, making(stranger), &name, sent).await,
-            fs.symlink_checked(&top, making(stranger), &name, "x", sent)
-                .await,
+            fs.symlink_checked(
+                &top,
+                making(stranger),
+                &name,
+                &crate::fsal::name::checked_text("x"),
+                sent,
+            )
+            .await,
             fs.mknod_checked(
                 &top,
                 making(stranger),

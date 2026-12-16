@@ -360,7 +360,7 @@ mod tests {
             .symlink(
                 &root_handle,
                 &checked_entry("link"),
-                "target",
+                &crate::fsal::name::checked_text("target"),
                 &crate::fsal::Caller::DAEMON,
             )
             .await
@@ -459,7 +459,7 @@ mod tests {
             .symlink(
                 &root_handle,
                 &checked_entry("link"),
-                "target",
+                &crate::fsal::name::checked_text("target"),
                 &crate::fsal::Caller::DAEMON,
             )
             .await
@@ -842,7 +842,7 @@ mod tests {
             .symlink(
                 &fs.root_file_handle(),
                 &checked_entry("link"),
-                "file",
+                &crate::fsal::name::checked_text("file"),
                 &crate::fsal::Caller::DAEMON,
             )
             .await

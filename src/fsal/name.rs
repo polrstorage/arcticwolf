@@ -166,6 +166,70 @@ impl fmt::Display for Escaped<'_> {
     }
 }
 
+/// The text a symbolic link holds: not empty, no NUL byte, any other
+/// bytes as they are. RFC 1813 section 3.3.5: "the data in a symbolic
+/// link is not interpreted when created, but is simply stored", and READLINK
+/// sends it back as it is stored (nfsd: `nfs3svc_encode_readlinkres`,
+/// fs/nfsd/nfs3xdr.c). Empty and NUL are what no `symlink(2)` takes:
+/// nfsd answers both `nfserr_inval` (`nfsd3_proc_symlink`, and
+/// `svc_fill_symlink_pathname` in net/sunrpc/svc.c for the NUL). How long
+/// it may be is the protocol's to say (`crate::limits::MAX_PATH`) and the
+/// filesystem's.
+///
+/// Written, it is [`Escaped`], as a name is.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LinkText(Box<[u8]>);
+
+/// What makes bytes no text of a symbolic link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextRefused {
+    /// No bytes at all.
+    Empty,
+    /// A NUL byte, where the text would end for the system call.
+    Nul,
+}
+
+impl fmt::Display for TextRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TextRefused::Empty => "Refused as the text of a link: it is empty",
+            TextRefused::Nul => "Refused as the text of a link: it holds a NUL byte",
+        })
+    }
+}
+
+impl std::error::Error for TextRefused {}
+
+impl LinkText {
+    /// `text`, if a symbolic link can hold it.
+    pub fn new(text: &[u8]) -> Result<Self, TextRefused> {
+        if text.is_empty() {
+            Err(TextRefused::Empty)
+        } else if text.contains(&0) {
+            Err(TextRefused::Nul)
+        } else {
+            Ok(Self(text.into()))
+        }
+    }
+
+    /// The text's bytes, as they were sent or are stored.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Display for LinkText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Escaped(&self.0).fmt(f)
+    }
+}
+
+impl fmt::Debug for LinkText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LinkText({self})")
+    }
+}
+
 /// Where a name looked up leads from a directory, without its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -216,6 +280,13 @@ pub fn checked_entry(name: impl AsRef<[u8]>) -> EntryName {
 pub fn checked_lookup(name: impl AsRef<[u8]>) -> LookupName {
     let name = name.as_ref();
     LookupName::new(name).unwrap_or_else(|refused| panic!("{}: {refused}", Escaped(name)))
+}
+
+/// For tests: `text`, which a symbolic link has to be able to hold.
+#[cfg(any(test, feature = "test-util"))]
+pub fn checked_text(text: impl AsRef<[u8]>) -> LinkText {
+    let text = text.as_ref();
+    LinkText::new(text).unwrap_or_else(|refused| panic!("{}: {refused}", Escaped(text)))
 }
 
 #[cfg(test)]
@@ -316,6 +387,37 @@ mod tests {
         assert_ne!(checked_entry(b"\x80"), checked_entry(b"\xff"));
         assert_ne!(checked_entry(b"caf\xe9"), checked_entry("caf\u{e9}"));
         assert_eq!(one.as_bytes(), b"caf\xe9");
+    }
+
+    /// A link's text is any bytes but none and a NUL; `/`, `.` and bytes
+    /// that are not UTF-8 are taken as they are.
+    #[test]
+    fn a_link_text_is_any_bytes_but_none_and_nul() {
+        assert_eq!(LinkText::new(b""), Err(TextRefused::Empty));
+        for text in [&b"\0"[..], b"a\0", b"\0b", b"caf\xe9\0"] {
+            assert_eq!(LinkText::new(text), Err(TextRefused::Nul), "{text:?}");
+        }
+        for byte in 1..=u8::MAX {
+            let text = [b'/', byte, b'.', byte];
+            assert_eq!(LinkText::new(&text).map(|t| t.0), Ok(Box::from(&text[..])));
+        }
+        for text in [&b"."[..], b"..", b"/", b"../x/y", b"caf\xe9", &[0xe9; 4096]] {
+            assert_eq!(checked_text(text).as_bytes(), text);
+        }
+        assert_ne!(checked_text(b"caf\xe9"), checked_text(b"caf\xe8"));
+        assert_ne!(TextRefused::Empty.to_string(), TextRefused::Nul.to_string());
+    }
+
+    /// A link's text is written as a name is: one line, whatever it holds.
+    #[test]
+    fn a_link_text_is_written_on_one_line() {
+        let text = checked_text(b"a\nb\x1b[7mc\r\xe9");
+        let said = format!("SYMLINK -> {text}");
+        assert_eq!(said, r#"SYMLINK -> "a\nb\u{1b}[7mc\r\xe9""#);
+        assert_eq!(said.lines().count(), 1);
+        assert_eq!(format!("{text:?}"), r#"LinkText("a\nb\u{1b}[7mc\r\xe9")"#);
+        let plain = checked_text("some/target");
+        assert_eq!(plain.to_string(), format!("{:?}", "some/target"));
     }
 
     /// A name is written as `{:?}` writes a `str` while it is UTF-8, so a

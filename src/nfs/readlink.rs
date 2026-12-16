@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::{NfsBackend, Requires};
+use crate::fsal::{LinkText, NfsBackend, Requires};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
@@ -126,7 +126,7 @@ fn create_readlink_response(
     xid: u32,
     status: nfsstat3,
     symlink_attr: Option<crate::protocol::v3::nfs::fattr3>,
-    target: Option<String>,
+    target: Option<LinkText>,
 ) -> Result<BytesMut> {
     use xdr_codec::Pack;
 
@@ -149,7 +149,7 @@ fn create_readlink_response(
     // 3. For success case, add target path
     if status == nfsstat3::NFS3_OK {
         if let Some(target_path) = target {
-            // Pack as nfspath3 (string)
+            // Pack as nfspath3: the bytes as they are stored
             let target_bytes = target_path.as_bytes();
             (target_bytes.len() as u32).pack(&mut buf)?;
             buf.extend_from_slice(target_bytes);
@@ -210,5 +210,43 @@ mod tests {
         // The link does reach the backend, which fails as it was told to.
         let io = nfsstat3::NFS3ERR_IO as i32;
         assert_eq!(readlink_status(&backend, link).await, io);
+    }
+
+    /// A link put on the export's disk with a text that is not UTF-8 is
+    /// read back byte for byte, as nfsd sends it
+    /// (`nfs3svc_encode_readlinkres`): RFC 1813 section 3.3.5, the text
+    /// "is not interpreted". Never altered and answered OK.
+    #[tokio::test]
+    async fn a_text_that_is_not_utf8_is_read_back_as_it_is_stored() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = TempDir::new().unwrap();
+        let texts: [&[u8]; 5] = [
+            b"caf\xe9",
+            b"\x83e\x83X\x83g",
+            b"\xff",
+            &[0xe9; 255],
+            b"a\nb\x1b[7mc/\xc3",
+        ];
+        let local =
+            LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let top = local.root_file_handle();
+        for (i, text) in texts.into_iter().enumerate() {
+            let name = format!("link{i}");
+            let text_os = std::ffi::OsStr::from_bytes(text);
+            std::os::unix::fs::symlink(text_os, root.path().join(&name)).unwrap();
+            let link = local.lookup(&top, &checked_lookup(&name)).await.unwrap();
+            let mut args = Vec::new();
+            fhandle3(link).pack(&mut args).unwrap();
+            let reply = handle_readlink(1, &args, &local, &Credentials::root())
+                .await
+                .unwrap();
+            // Header (24), status, post_op_attr's flag and fattr3 (84),
+            // then the text's length and its bytes, padded.
+            assert_eq!(i32::from_be_bytes(reply[24..28].try_into().unwrap()), 0);
+            assert_eq!(&reply[28..32], &1u32.to_be_bytes());
+            let length = u32::from_be_bytes(reply[116..120].try_into().unwrap()) as usize;
+            assert_eq!(&reply[120..120 + length], text, "{name}");
+            assert_eq!(reply.len(), 120 + length.div_ceil(4) * 4, "{name}");
+        }
     }
 }

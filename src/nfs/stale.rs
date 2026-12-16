@@ -46,7 +46,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::OnceLock;
 
-use crate::fsal::name::{EntryName, LookupName};
+use crate::fsal::name::{EntryName, LinkText, LookupName};
 use crate::fsal::{
     Caller, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
     FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Linked, Listing, Made,
@@ -260,7 +260,7 @@ impl Filesystem for Watched<'_> {
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
-        target: &str,
+        target: &LinkText,
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         self.note(
@@ -271,7 +271,7 @@ impl Filesystem for Watched<'_> {
         )
     }
 
-    async fn readlink(&self, handle: &FileHandle) -> Result<String> {
+    async fn readlink(&self, handle: &FileHandle) -> Result<LinkText> {
         self.note(self.backend.readlink(handle).await, &[handle])
     }
 
@@ -428,7 +428,7 @@ impl Filesystem for Watched<'_> {
         dir_handle: &FileHandle,
         gate: Gate,
         name: &EntryName,
-        target: &str,
+        target: &LinkText,
         sent: SetAttributes,
     ) -> Result<Changed<Durable<Made>>, Stopped> {
         let answer = self

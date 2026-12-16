@@ -22,11 +22,10 @@
 // The one step up, to the parent of a directory, is the scheme's
 // (`HandleScheme::parent`).
 
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, SystemTime};
 
@@ -35,7 +34,7 @@ use rustix::fs::{AtFlags, Dev, Gid, Mode, OFlags, RawDir, SeekFrom, Timespec, Ti
 use super::sections::{Pair, Section};
 use super::{HOLD, HandleScheme, ObjectId, Pinned, Reached, as_caller, ftype_of, proc_fd};
 use crate::fsal::durable::{Canary, Synced, WriteVerifier};
-use crate::fsal::name::EntryName;
+use crate::fsal::name::{EntryName, LinkText};
 use crate::fsal::{Caller, FileType, FsStats, Requires, SetTime};
 
 pub(in crate::fsal::local) use super::proc_fd::Access;
@@ -377,7 +376,7 @@ pub(in crate::fsal::local) fn make_directory(
 pub(in crate::fsal::local) fn make_symlink(
     within: &Section<'_>,
     name: &EntryName,
-    text: &str,
+    text: &LinkText,
     made_as: &Caller,
 ) -> anyhow::Result<Reached> {
     let dir = within.object();
@@ -678,9 +677,9 @@ pub(in crate::fsal::local) fn names(dir: &Pinned) -> Vec<String> {
 
 /// The text stored in the symbolic link `link` holds: `readlinkat(2)`
 /// with an empty path reads the link the descriptor holds.
-pub(in crate::fsal::local) fn read_link(link: &Pinned) -> io::Result<OsString> {
+pub(in crate::fsal::local) fn read_link(link: &Pinned) -> io::Result<Vec<u8>> {
     let text = rustix::fs::readlinkat(link.fd(), "", Vec::new())?;
-    Ok(OsString::from_vec(text.into_bytes()))
+    Ok(text.into_bytes())
 }
 
 /// Set the owner of the object `within` is of, a link itself and never what

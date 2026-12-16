@@ -14,7 +14,7 @@ use async_trait::async_trait;
 
 use super::handle::{HandleError, Unusable};
 use super::listing::{Entry, Look, Taken};
-use super::name::{EntryName, LookupName};
+use super::name::{EntryName, LinkText, LookupName, checked_text};
 use super::{
     Caller, Changed, Checked, CreateHow, DirCookie, DirSink, Durable, ExportInfo, ExportRegistry,
     FileAttributes, FileHandle, FileType, Filesystem, FsStats, Gate, Linked, Listing, Made,
@@ -223,7 +223,7 @@ pub async fn make_as<F: Filesystem + ?Sized>(
             Making::File(mode) => fs.create(dir, name, mode, daemon).await,
             Making::Exclusive(verifier) => fs.create_exclusive(dir, name, daemon, verifier).await,
             Making::Directory(mode) => fs.mkdir(dir, name, mode, daemon).await,
-            Making::Symlink(text) => fs.symlink(dir, name, text, daemon).await,
+            Making::Symlink(text) => fs.symlink(dir, name, &checked_text(text), daemon).await,
             Making::Node(kind, mode, rdev) => fs.mknod(dir, name, kind, mode, rdev, daemon).await,
         };
     }
@@ -254,7 +254,8 @@ pub async fn make_as<F: Filesystem + ?Sized>(
         Making::Directory(mode) => fs.mkdir_checked(dir, gate, name, sent(mode)).await,
         Making::Symlink(text) => {
             let none = SetAttributes::default();
-            fs.symlink_checked(dir, gate, name, text, none).await
+            fs.symlink_checked(dir, gate, name, &checked_text(text), none)
+                .await
         }
         Making::Node(kind, mode, rdev) => {
             fs.mknod_checked(dir, gate, name, (kind, rdev), sent(mode))
@@ -753,14 +754,14 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
-        target: &str,
+        target: &LinkText,
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         self.enter(Op::Symlink).await?;
         self.inner.symlink(dir_handle, name, target, made_as).await
     }
 
-    async fn readlink(&self, handle: &FileHandle) -> Result<String> {
+    async fn readlink(&self, handle: &FileHandle) -> Result<LinkText> {
         self.enter(Op::Readlink).await?;
         self.inner.readlink(handle).await
     }
@@ -939,7 +940,7 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         dir_handle: &FileHandle,
         gate: Gate,
         name: &EntryName,
-        target: &str,
+        target: &LinkText,
         sent: SetAttributes,
     ) -> std::result::Result<Changed<Durable<Made>>, Stopped> {
         let parts = [Op::Symlink, Op::Setattr];

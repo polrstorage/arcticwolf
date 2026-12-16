@@ -30,7 +30,7 @@ use crate::metrics::{ExportMetrics, ExportMetricsSnapshot};
 use super::handle::{FileHandle, FileHandleExt, HandleError};
 use super::local::{HandleKey, LocalFilesystem, Shared};
 use super::locks::{LockObject, Locking};
-use super::name::{EntryName, LookupName};
+use super::name::{EntryName, LinkText, LookupName};
 use tracing::debug;
 
 use super::{
@@ -1273,7 +1273,7 @@ impl<R: AsRef<MultiExportFilesystem> + Send + Sync> Filesystem for ForClient<R> 
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
-        target: &str,
+        target: &LinkText,
         made_as: &super::Caller,
     ) -> Result<Durable<FileHandle>> {
         let (inner, metrics) = self.inner_for_handle(dir_handle)?;
@@ -1282,7 +1282,7 @@ impl<R: AsRef<MultiExportFilesystem> + Send + Sync> Filesystem for ForClient<R> 
         r
     }
 
-    async fn readlink(&self, handle: &FileHandle) -> Result<String> {
+    async fn readlink(&self, handle: &FileHandle) -> Result<LinkText> {
         let (inner, metrics) = self.inner_for_handle(handle)?;
         let r = inner.readlink(handle).await;
         metrics.record_result(&r);
@@ -1488,7 +1488,7 @@ impl<R: AsRef<MultiExportFilesystem> + Send + Sync> Filesystem for ForClient<R> 
         dir_handle: &FileHandle,
         gate: Gate,
         name: &EntryName,
-        target: &str,
+        target: &LinkText,
         sent: SetAttributes,
     ) -> Result<Changed<Durable<Made>>, Stopped> {
         let (inner, metrics) = self.inner_for_handle(dir_handle).map_err(Stopped::Failed)?;
@@ -2163,7 +2163,13 @@ mod tests {
                 .await,
             router.mkdir_checked(&root, writable(), &new, none).await,
             router
-                .symlink_checked(&root, writable(), &new, "f", none)
+                .symlink_checked(
+                    &root,
+                    writable(),
+                    &new,
+                    &crate::fsal::name::checked_text("f"),
+                    none,
+                )
                 .await,
             router
                 .mknod_checked(
@@ -2554,7 +2560,17 @@ mod tests {
                         router.create_checked(&dir, gate, &name, how).await
                     }
                     "mkdir" => router.mkdir_checked(&dir, gate, &name, sent).await,
-                    "symlink" => router.symlink_checked(&dir, gate, &name, "x", sent).await,
+                    "symlink" => {
+                        router
+                            .symlink_checked(
+                                &dir,
+                                gate,
+                                &name,
+                                &crate::fsal::name::checked_text("x"),
+                                sent,
+                            )
+                            .await
+                    }
                     _ => {
                         let node = (FileType::NamedPipe, (0, 0));
                         router.mknod_checked(&dir, gate, &name, node, sent).await

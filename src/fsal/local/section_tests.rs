@@ -451,7 +451,7 @@ fn no_stripe_is_held_at_any_sync(_alone) {
         at = each("CREATE EXCLUSIVE, retransmitted", at);
         fs.mkdir(&top, &new("made-dir"), 0o755, own).await.unwrap();
         at = each("MKDIR", at);
-        fs.symlink(&top, &new("made-link"), "file", own).await.unwrap();
+        fs.symlink(&top, &new("made-link"), &crate::fsal::name::checked_text("file"), own).await.unwrap();
         at = each("SYMLINK", at);
         fs.mknod(&top, &new("made-fifo"), FileType::NamedPipe, 0o644, (0, 0), own)
             .await
@@ -552,9 +552,9 @@ fn no_stripe_is_held_at_any_sync(_alone) {
         at = each("MKDIR, checked", at);
         made(fs.mkdir_checked(&top, making(), &new("dir-c2"), client_times()).await);
         at = each("MKDIR with the rest, checked", at);
-        made(fs.symlink_checked(&top, making(), &new("link-c"), "file", none).await);
+        made(fs.symlink_checked(&top, making(), &new("link-c"), &crate::fsal::name::checked_text("file"), none).await);
         at = each("SYMLINK, checked", at);
-        made(fs.symlink_checked(&top, making(), &new("link-c2"), "file", client_times()).await);
+        made(fs.symlink_checked(&top, making(), &new("link-c2"), &crate::fsal::name::checked_text("file"), client_times()).await);
         at = each("SYMLINK with the rest, checked", at);
         let node = (FileType::NamedPipe, (0, 0));
         made(fs.mknod_checked(&top, making(), &new("fifo-c"), node, none).await);
@@ -666,7 +666,10 @@ async fn make(
             fs.create_checked(dir, gate, name, how).await
         }
         Maker::Mkdir => fs.mkdir_checked(dir, gate, name, sent).await,
-        Maker::Symlink => fs.symlink_checked(dir, gate, name, "x", sent).await,
+        Maker::Symlink => {
+            fs.symlink_checked(dir, gate, name, &crate::fsal::name::checked_text("x"), sent)
+                .await
+        }
         Maker::Mknod => {
             let node = (FileType::NamedPipe, (0, 0));
             fs.mknod_checked(dir, gate, name, node, sent).await
