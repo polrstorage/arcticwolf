@@ -264,6 +264,74 @@ print(len(os.listdir(sys.argv[1])))' "${dir}")"
   echo "directories are listed whole: with . and .., in small replies, and while entries go"
 }
 
+# A name is the bytes a client sends, and a link's text the bytes it is
+# made with, stored and sent back as they are, as nfsd does
+# (fs/nfsd/nfs3xdr.c, `svcxdr_decode_filename3`: no byte checked but NUL
+# and `/`; RFC 1813 section 3.3.5: a link's text "is not interpreted").
+# Every byte value as a one-byte name (but NUL, `/` and `.`) and a name
+# of 255 bytes that is not UTF-8, each holding its own name, with a link
+# whose text is not UTF-8 and has a newline: made through the mount, then
+# put on the export's disk by the server's side; each time listed as they
+# are, stat-ed, read, READLINK-ed and removed through the mount. A name
+# that is not UTF-8 was GARBAGE_ARGS (EIO at the client), and a listing
+# sent it with U+FFFD in place of each such byte.
+verify_names() {
+  local d=/mnt/nfs_data/names put staged left
+  log "Verify names and link texts of any bytes, made through the mount and on the disk"
+  local probe='
+import os, sys
+mode, where = sys.argv[1], os.fsencode(sys.argv[2])
+names = [bytes([b]) for b in range(1, 256) if b not in b"/."] + [b"\xe9" * 255]
+link, text = b"link-\xe9", b"caf\xe9/\x83e\x83X\x83g\n\xff"
+def at(name):
+    return os.path.join(where, name)
+if mode == "make":
+    for name in names:
+        with open(at(name), "xb") as f:
+            f.write(name)
+    os.symlink(text, at(link))
+    sys.exit(0)
+listed = os.listdir(where)
+if len(listed) != len(names) + 1 or set(listed) != set(names) | {link}:
+    odd = sorted(set(listed) ^ (set(names) | {link}))[:8]
+    sys.exit(f"FAILURE: {len(listed)} entries listed for {len(names) + 1}, differing: {odd}")
+for name in names:
+    with open(at(name), "rb") as f:
+        if os.fstat(f.fileno()).st_ino != os.lstat(at(name)).st_ino or f.read() != name:
+            sys.exit(f"FAILURE: {name!r} does not read as the file it names")
+if os.readlink(at(link)) != text:
+    sys.exit(f"FAILURE: the link reads {os.readlink(at(link))!r}, made with {text!r}")
+for name in names + [link]:
+    os.unlink(at(name))
+if os.listdir(where):
+    sys.exit(f"FAILURE: left after unlink: {os.listdir(where)[:8]}")
+print(f"{len(names)} names and a link listed, read and removed as they are")
+'
+  sudo rm -rf "${d}"
+  sudo mkdir -p "${d}"
+  sudo timeout 120 python3 -c "${probe}" make "${d}"
+  sudo timeout 120 python3 -c "${probe}" check "${d}"
+  sudo rmdir "${d}"
+
+  # Put by the server's side: made here, carried into the pod by tar.
+  put=/tmp/nfs_data/names-put
+  staged="$(mktemp -d)"
+  sudo timeout 120 python3 -c "${probe}" make "${staged}"
+  sudo chmod 0755 "${staged}"
+  kc exec deploy/arcticwolf -- mkdir -p "${put}"
+  sudo tar -C "${staged}" --owner=0 --group=0 --numeric-owner -cf - . |
+    kc exec -i deploy/arcticwolf -- tar -C "${put}" -xf -
+  sudo rm -rf "${staged}"
+  sudo timeout 120 python3 -c "${probe}" check /mnt/nfs_data/names-put
+  left="$(kc exec deploy/arcticwolf -- ls -A "${put}" | wc -l)"
+  sudo rmdir /mnt/nfs_data/names-put
+  if [ "${left}" != 0 ]; then
+    echo "FAILURE: ${left} entries left on the export's disk in ${put}" >&2
+    exit 1
+  fi
+  echo "names and link texts of any bytes are made, listed and used as they are"
+}
+
 cmd_verify() {
   local ip
   ip="$(node_ip)"
@@ -1130,6 +1198,7 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   echo "root squash behaves as expected on /scratch"
 
   verify_listing "${ip}"
+  verify_names
 
   # LINK of a file the server reaches by its kernel handle alone, with
   # the host's dentry cache cold (issue #73). A file opened by handle
