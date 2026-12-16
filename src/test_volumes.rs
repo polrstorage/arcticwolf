@@ -793,6 +793,18 @@ impl Flakey {
         self.load(&table, "flakey");
     }
 
+    /// What does [`fail_writes`](Self::fail_writes) when it is called, from
+    /// another thread than the test's: for a device that dies in the
+    /// middle of an operation, from a hook of it.
+    pub(crate) fn failer(&self) -> impl Fn() + Send + Sync + 'static {
+        let name = self.name.clone();
+        let table = self.drop.replace("drop_writes", "error_writes");
+        move || {
+            Self::dmsetup(&["load", &name, "--table", &table]);
+            Self::dmsetup(&["resume", "--nolockfs", &name]);
+        }
+    }
+
     /// Writes reach the device again, after [`fail_writes`](Self::fail_writes):
     /// a failure that passed. What was failed meanwhile stays lost.
     pub(crate) fn heal(&self) {

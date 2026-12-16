@@ -414,9 +414,12 @@ mod tests {
 
     crate::test_children::alone_test! {
     crate::test_children::Setup::Plain,
-    /// A client's first lock granted is logged once: not its second, not
-    /// a first ask that was denied, and the line names its address.
-    fn a_clients_first_lock_is_logged_once(alone) {
+    /// A client is logged once when its record is written (not at its
+    /// second lock, nor at a lock after it dropped all it held) and once
+    /// when it is forgotten; each line names it by its address and its
+    /// `caller_name`, escaped, so that a newline in that name makes no
+    /// line of its own.
+    fn a_client_is_logged_when_recorded_and_when_forgotten(alone) {
         use std::io::Write;
         use std::sync::{Arc, Mutex};
 
@@ -444,28 +447,45 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .finish();
         alone.install(subscriber);
-        let firsts = || {
-            let logged = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-            logged
+        let logged = || String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let with = |words: &str| {
+            logged()
                 .lines()
-                .filter(|line| line.contains("holds its first lock"))
+                .filter(|line| line.contains(words))
                 .map(str::to_string)
                 .collect::<Vec<_>>()
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let s = Stage::new();
+            use crate::locks::Clock;
+            let dir = tempfile::TempDir::new().unwrap();
+            let s = Stage::on_state(dir.path());
             let f = s.file("f", 1000, 0o644).await;
-            let (a, b) = (A.process(0), B.process(0));
+            let odd = Host {
+                address: "192.0.2.12",
+                name: "odd\nInjected: a line of its own",
+            };
+            let (a, b) = (odd.process(0), B.process(0));
             assert_eq!(s.lock(a, &f, (0, 1), WRITE).await, NLM4_GRANTED);
-            assert_eq!(firsts().len(), 1);
-            assert!(firsts()[0].contains(A.address), "{:?}", firsts());
+            let shown = r#"NLM client 192.0.2.12 "odd\nInjected: a line of its own""#;
+            assert_eq!(with("recorded").len(), 1);
+            assert!(with("recorded")[0].contains(shown), "{:?}", with("recorded"));
             assert_eq!(s.lock(a, &f, (5, 1), WRITE).await, NLM4_GRANTED);
+            assert_eq!(s.unlock(a, &f, ALL).await, NLM4_GRANTED);
+            assert_eq!(s.lock(a, &f, (0, 1), WRITE).await, NLM4_GRANTED);
             assert_eq!(s.lock(b, &f, (0, 1), WRITE).await, NLM4_DENIED);
-            assert_eq!(firsts().len(), 1, "a second lock, a denied one");
-            assert_eq!(s.lock(b, &f, (9, 1), WRITE).await, NLM4_GRANTED);
-            assert_eq!(firsts().len(), 2);
-            assert!(firsts()[1].contains(B.address), "{:?}", firsts());
+            assert_eq!(with("recorded").len(), 2, "b's, and none more of a's");
+            assert!(with("recorded")[1].contains(B.address));
+            assert_eq!(s.unlock(a, &f, ALL).await, NLM4_GRANTED);
+            s.at(300);
+            assert_eq!(s.on().records.sweep(s.clock.now()).await, 2);
+            assert_eq!(with("forgotten").len(), 2);
+            assert!(with("forgotten").iter().any(|line| line.contains(shown)));
+            assert!(
+                !logged().lines().any(|line| line.starts_with("Injected")),
+                "{}",
+                logged()
+            );
         });
     }
     }

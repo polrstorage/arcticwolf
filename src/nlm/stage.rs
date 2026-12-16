@@ -28,9 +28,14 @@ mod tests {
     use crate::fsal::faulty::FaultyBackend;
     use crate::fsal::multi_export::InProcess;
     use crate::fsal::name::checked_lookup;
+    use crate::fsal::state::{Opened, StateDir, StateNumber};
     use crate::fsal::{ExportRegistry, FileHandle, Filesystem, MultiExportFilesystem, NfsBackend};
+    use crate::locks::grace::GraceClock;
+    use crate::locks::records::DurableRecords;
+    use crate::locks::restart::{Restarted, restart};
     use crate::locks::{Books, Bounds, ClientName, ClientRecords, Clock, Counts, Grace};
     use crate::metrics::Metrics;
+    use crate::nlm::edge;
     use crate::nlm::service::LockService;
     use crate::nlm::{Call, Locks, Procedure, handle_nlm_call};
     use crate::protocol::v3::nlm::*;
@@ -60,13 +65,13 @@ mod tests {
 
     /// Client records that remember whom they recorded.
     #[derive(Default)]
-    pub struct Recorded(pub Mutex<Vec<ClientName>>);
+    pub struct Remembered(pub Mutex<Vec<ClientName>>);
 
     #[async_trait]
-    impl ClientRecords for Recorded {
-        async fn record(&self, client: &ClientName) -> anyhow::Result<()> {
+    impl ClientRecords for Remembered {
+        async fn record(&self, client: &ClientName) -> anyhow::Result<crate::locks::Recorded> {
             self.0.lock().unwrap().push(client.clone());
-            Ok(())
+            Ok(crate::locks::Recorded::none())
         }
     }
 
@@ -177,6 +182,9 @@ mod tests {
 
     /// A server with locks on over one export, and what it is made of.
     pub struct Stage {
+        /// The state directory and what a start on it made, for a stage
+        /// on one ([`Stage::on_state`]).
+        pub state: Option<OnState>,
         pub export: TempDir,
         /// The export's backend, as a caller in the process reaches it,
         /// whose calls a test can fail or hold.
@@ -188,7 +196,73 @@ mod tests {
         pub metrics: Metrics,
     }
 
+    /// What a stage on a state directory has besides the books.
+    pub struct OnState {
+        pub dir: PathBuf,
+        pub grace: Arc<GraceClock>,
+        pub records: Arc<DurableRecords>,
+        pub number: StateNumber,
+        /// The clients recorded before the start.
+        pub clients: Vec<ClientName>,
+        /// What the start said.
+        pub said: Vec<String>,
+    }
+
     impl Stage {
+        /// As [`new`](Self::new), the books those of a server that starts
+        /// on the state directory `dir` (`crate::locks::restart`), the
+        /// clock at 0.
+        pub fn on_state(dir: &std::path::Path) -> Self {
+            let mut stage = Self::new();
+            stage.start_on(dir, StateDir::open(dir).unwrap());
+            stage
+        }
+
+        /// The books, made again as by a server that starts on the stage's
+        /// state directory, `opened` (the clock goes on).
+        pub fn start_on(&mut self, dir: &std::path::Path, opened: Opened) {
+            let Restarted {
+                books,
+                grace,
+                records,
+                clients,
+                number,
+                said,
+            } = restart(opened, Bounds::default(), self.clock.clone(), edge::shown);
+            self.locks = Locks::On(Arc::new(LockService::new(books.clone())));
+            self.books = books;
+            self.state = Some(OnState {
+                dir: dir.to_path_buf(),
+                grace,
+                records,
+                number,
+                clients,
+                said,
+            });
+        }
+
+        /// The server restarted, in this process: the books and the store
+        /// dropped (and so the directory's `flock`), the state directory
+        /// opened again and the books made from it.
+        pub fn restart(&mut self) {
+            let dir = self.stop();
+            self.start_on(&dir, StateDir::open(&dir).unwrap());
+        }
+
+        /// The books and the store dropped: the state directory, which
+        /// nothing holds any more.
+        pub fn stop(&mut self) -> PathBuf {
+            let dir = self.state.take().expect("a stage on a state directory").dir;
+            self.locks = Locks::Off;
+            self.books = Books::new(
+                Bounds::default(),
+                self.clock.clone(),
+                self.grace.clone(),
+                Arc::new(Remembered::default()),
+            );
+            dir
+        }
+
         /// An export with squash "none", writable.
         pub fn new() -> Self {
             Self::of(false, Squash::None)
@@ -220,11 +294,12 @@ mod tests {
                 bounds,
                 clock.clone(),
                 grace.clone(),
-                Arc::new(Recorded::default()),
+                Arc::new(Remembered::default()),
             );
             let service = Arc::new(LockService::new(books.clone()));
             let locks = Locks::On(service);
             Stage {
+                state: None,
                 export,
                 backend,
                 books,
@@ -241,6 +316,11 @@ mod tests {
                 Locks::On(service) => service.clone(),
                 Locks::Off => unreachable!("a stage has locks on"),
             }
+        }
+
+        /// What a start on a state directory made.
+        pub fn on(&self) -> &OnState {
+            self.state.as_ref().expect("a stage on a state directory")
         }
 
         pub fn path(&self, name: &str) -> PathBuf {

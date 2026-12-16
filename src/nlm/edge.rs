@@ -38,6 +38,7 @@
 use std::net::IpAddr;
 
 use crate::fsal::locks::{Mode, Range};
+use crate::fsal::name::Escaped;
 use crate::locks::{ClientName, Conflict, Front, Owner};
 use crate::protocol::v3::nlm::{netobj, nlm4_holder, nlm4_lock};
 
@@ -141,6 +142,29 @@ pub fn holder(conflict: &Conflict) -> nlm4_holder {
     }
 }
 
+/// How the log names `client` ([`crate::locks::records::Namer`]): an NLM
+/// client as "NLM client <address> <caller_name>", the name escaped as
+/// this tree's logs show a client's bytes ([`Escaped`]: a newline in a
+/// `caller_name` does not start a second line, and what is not UTF-8 in
+/// it is written byte by byte); a client of another front end, or bytes
+/// that are not an NLM client's, by its bytes, escaped alike.
+pub fn shown(client: &ClientName) -> String {
+    let bytes = client.bytes();
+    let address = match (client.front(), bytes.split_first()) {
+        (Front::Nlm, Some((4, rest))) => <[u8; 4]>::try_from(rest.get(..4).unwrap_or_default())
+            .ok()
+            .map(|octets| (IpAddr::from(octets), rest.get(4..).unwrap_or_default())),
+        (Front::Nlm, Some((6, rest))) => <[u8; 16]>::try_from(rest.get(..16).unwrap_or_default())
+            .ok()
+            .map(|octets| (IpAddr::from(octets), rest.get(16..).unwrap_or_default())),
+        _ => None,
+    };
+    match address {
+        Some((address, name)) => format!("NLM client {address} {}", Escaped(name)),
+        None => format!("{:?} client {}", client.front(), Escaped(bytes)),
+    }
+}
+
 /// The `svid` and `oh` an NLM owner was made of; `None` for an owner of
 /// another front end.
 fn svid_and_oh(owner: &Owner) -> Option<(i32, Vec<u8>)> {
@@ -177,6 +201,28 @@ mod tests {
 
     fn whole(start: u64, end: u64) -> Range {
         Range::new(start, end).unwrap()
+    }
+
+    /// The log names an NLM client by its address and its `caller_name`,
+    /// escaped: a newline or a quote in the name stays on one line.
+    #[test]
+    fn a_client_is_shown_on_one_line() {
+        let lock = sent("host\nInjected: line \"x\"", 1, 0, 0);
+        let owner = owner(A, &lock).unwrap();
+        let line = shown(owner.client());
+        assert_eq!(
+            line,
+            "NLM client 192.168.64.7 \"host\\nInjected: line \\\"x\\\"\""
+        );
+        assert!(!line.contains('\n'));
+        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        assert_eq!(shown(owner_named(v6, "h").client()), "NLM client ::1 \"h\"");
+        let other = ClientName::new(Front::Nfs4, b"id\n").unwrap();
+        assert_eq!(shown(&other), "Nfs4 client \"id\\n\"");
+    }
+
+    fn owner_named(peer: IpAddr, host: &str) -> Owner {
+        owner(peer, &sent(host, 1, 0, 0)).unwrap()
     }
 
     /// A length of 0 runs to the end of the file, from any offset: it is

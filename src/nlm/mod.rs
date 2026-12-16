@@ -116,6 +116,8 @@ pub mod free_all;
 pub mod granted;
 pub mod lock;
 pub mod null;
+#[cfg(test)]
+mod restart_tests;
 pub mod results;
 pub mod service;
 pub mod share;

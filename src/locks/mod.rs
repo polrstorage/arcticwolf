@@ -49,6 +49,8 @@ use crate::fsal::locks::{
 #[cfg(test)]
 mod double;
 pub mod grace;
+pub mod records;
+pub mod restart;
 #[cfg(test)]
 mod tests;
 
@@ -97,6 +99,11 @@ impl ClientName {
     /// The front end it is a client of.
     pub fn front(&self) -> Front {
         self.front
+    }
+
+    /// The name, as its front end gave it.
+    pub fn bytes(&self) -> &[u8] {
+        &self.name
     }
 }
 
@@ -247,10 +254,35 @@ pub trait Grace: Send + Sync {
 }
 
 /// Where a client is recorded before its first lock is granted (the
-/// durable form, with its loading and forgetting, is pull request 4's).
+/// server's: [`records::DurableRecords`]).
 #[async_trait]
 pub trait ClientRecords: Send + Sync {
-    async fn record(&self, client: &ClientName) -> anyhow::Result<()>;
+    /// Returns once `client` is recorded. What it returns is held by the
+    /// books until the request it was asked for is in their index (or
+    /// refused): while it is held, the record is not forgotten.
+    async fn record(&self, client: &ClientName) -> anyhow::Result<Recorded>;
+}
+
+/// What [`ClientRecords::record`] answers: held by the books until the
+/// lock asked for is in their index ([`Books::knows`]), so that a record
+/// is never forgotten between its write and the lock that rests on it.
+pub struct Recorded {
+    /// Never read: held, and dropped with this.
+    _held: Option<Box<dyn Send + Sync>>,
+}
+
+impl Recorded {
+    /// Nothing to hold: records that are never forgotten.
+    pub fn none() -> Self {
+        Self { _held: None }
+    }
+
+    /// `guard`, held until this is dropped.
+    pub fn holding(guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            _held: Some(Box::new(guard)),
+        }
+    }
 }
 
 /// The bounds of the books: over one, the answer is "no resources".
@@ -856,9 +888,10 @@ impl Books {
         if self.over_bounds(owner, None) {
             return Outcome::NoResources;
         }
-        if self.records.record(&owner.client).await.is_err() {
+        // Held to the end, past the books' note of the lock (`ask`).
+        let Ok(_recorded) = self.records.record(&owner.client).await else {
             return Outcome::NoResources;
-        }
+        };
         let visit = self.visit(object);
         let slot = &visit.slot;
         let mut record = slot.record.lock().await;
