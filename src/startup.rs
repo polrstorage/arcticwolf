@@ -418,7 +418,10 @@ fn arenas_set_by_operator(
 ///
 /// `to_come`: descriptors the exports will hold that are not open yet
 /// (a canary not made yet: `MultiExportFilesystem::descriptors_to_come`),
-/// counted as open. `open_files`: the files the exports keep open at most
+/// counted as open; with a lock service, its state directory's records
+/// being written besides (`fsal::state::StateDir::DESCRIPTORS_TO_COME`:
+/// the directory, `clients/` and its canary are open by then, and counted
+/// as such). `open_files`: the files the exports keep open at most
 /// (`MultiExportFilesystem::open_files`), counted as taken whether or not
 /// they are open yet, so that a full table never takes a descriptor a
 /// connection or a request was counted on.
@@ -746,11 +749,12 @@ pub fn blocking_threads_within(
 }
 
 /// The most memory a lock service's books and the arbiter in memory
-/// hold with `bounds`: the books' entries at their most
-/// (`Bounds::bytes`), and for each range the arbiter may hold
-/// (`MOST_RANGES`) its entry and the books' record of a split that made
-/// it. What [`connection_budget`] is told to keep, by whoever builds a
-/// lock service (pull request 4, in `main.rs`).
+/// hold with `bounds`: the books' entries at their most, the clients'
+/// records among them (`Bounds::bytes`), and for each range the arbiter
+/// may hold (`MOST_RANGES`) its entry and the books' record of a split
+/// that made it. What [`connection_budget`] is told to keep, by whoever
+/// builds a lock service (pull request 5, in `main.rs`, beside
+/// `crate::locks::restart`).
 pub fn lock_books_memory(bounds: &crate::locks::Bounds) -> u64 {
     use crate::fsal::locks::memory::{ENTRY_BYTES, MOST_RANGES};
     let per_range = ENTRY_BYTES.saturating_add(crate::locks::SPLIT_BYTES);

@@ -66,6 +66,11 @@ use crate::fsal::state::{Record, StateDir};
 /// `NLM_HOST_EXPIRE` (the module's doc).
 pub const FORGET_AFTER: Duration = Duration::from_secs(300);
 
+/// What one recorded client costs at most in memory: its name at its
+/// longest, the map's entry and the entry itself, counted for each of
+/// [`super::Bounds::clients`] (`Bounds::bytes`).
+pub const RECORD_BYTES: usize = super::MOST_NAME_BYTES + 128;
+
 /// How a front end shows its client in the log, on one line (escaped as
 /// this tree's logs show names: `{:?}`).
 pub type Namer = fn(&ClientName) -> String;

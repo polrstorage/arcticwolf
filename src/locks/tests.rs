@@ -402,7 +402,9 @@ async fn every_bound_answers_no_resources() {
 }
 
 /// What the bounds cost is the sum of their entries, each at its most,
-/// with an owner of the longest name and bytes for each lock and waiter.
+/// with an owner of the longest name and bytes for each lock and waiter,
+/// and for each client its entry and its record (a name at its longest
+/// and 128 bytes).
 #[test]
 fn the_bounds_cost_what_their_entries_do() {
     let bounds = Bounds::default();
@@ -410,9 +412,12 @@ fn the_bounds_cost_what_their_entries_do() {
     assert_eq!(OWNER_BYTES, owner);
     assert_eq!(LOCK_BYTES, std::mem::size_of::<Lock>() + owner);
     assert_eq!(WAITER_BYTES, std::mem::size_of::<Waiter>() + owner);
+    assert_eq!(records::RECORD_BYTES, 1024 + 128);
     assert_eq!(
         bounds.bytes(),
-        4096 * LOCK_BYTES + 1024 * WAITER_BYTES + 256 * std::mem::size_of::<ClientEntry>()
+        4096 * LOCK_BYTES
+            + 1024 * WAITER_BYTES
+            + 256 * (std::mem::size_of::<ClientEntry>() + 1024 + 128)
     );
     let token = Owner::new(client("ab"), b"xyz").unwrap();
     assert_eq!(token.token().as_bytes(), b"\x01\x00\x00\x02ab\x00\x03xyz");
