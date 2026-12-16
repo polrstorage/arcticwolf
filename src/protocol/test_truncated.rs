@@ -570,13 +570,13 @@ fn other_cases() -> Vec<Case> {
         case(
             "deserialize_dirpath",
             "MOUNT MNT and UMNT",
-            &dirpath("/data".to_string()),
+            &dirpath(b"/data".to_vec()),
             |d| MountMessage::deserialize_dirpath(d).map(drop),
         ),
         case(
             "deserialize_dirpath",
             "MOUNT MNT and UMNT, a path of whole words",
-            &dirpath("/exp".to_string()),
+            &dirpath(b"/exp".to_vec()),
             |d| MountMessage::deserialize_dirpath(d).map(drop),
         ),
         case(

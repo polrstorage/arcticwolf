@@ -19,8 +19,14 @@ const MOUNT_V3 = 3;
 /* File handle - used across MOUNT and NFS */
 typedef opaque fhandle3<FHSIZE3>;
 
-/* Directory path - XDR string type */
-typedef string dirpath<MNTPATHLEN>;
+/*
+ * Directory path: a `string` in RFC 1813 (Appendix I), declared opaque
+ * here, the same bytes on the wire (RFC 4506 sections 4.10 and 4.11).
+ * A path that is not UTF-8 decodes rather than being answered
+ * GARBAGE_ARGS: it names no export, an export's name being text from
+ * the configuration, and MNT answers it MNT3ERR_NOENT (src/mount/mnt.rs).
+ */
+typedef opaque dirpath<MNTPATHLEN>;
 
 /* ===== MOUNT Status Codes ===== */
 

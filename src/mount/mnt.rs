@@ -8,6 +8,7 @@ use bytes::BytesMut;
 use tracing::{debug, info, warn};
 
 use crate::clients::Refusal;
+use crate::fsal::name::Escaped;
 use crate::fsal::{ExportRegistry, Unmountable};
 use crate::protocol::v3::mount::{MNT3ERR_ACCES, MNT3ERR_NOENT, MountMessage};
 use crate::protocol::v3::rpc::{RpcMessage, rpc_call_msg};
@@ -29,7 +30,7 @@ use crate::rpc::peer::Peer;
 /// (what a client sends is any bytes): a refusal at warn, as mountd logs
 /// "refused mount request from ...".
 ///
-/// Arguments: dirpath (string)
+/// Arguments: dirpath (bytes, an `opaque` in xdr/v3/mount.x)
 /// Returns: mountres3 (file handle + auth flavors on success, or status only)
 pub async fn handle(
     call: &rpc_call_msg,
@@ -42,19 +43,29 @@ pub async fn handle(
         call.xid, call.prog, call.vers, call.proc_
     );
 
-    let dirpath = MountMessage::deserialize_dirpath(args_data)?;
+    let sent = MountMessage::deserialize_dirpath(args_data)?;
+    let dirpath = Escaped(&sent);
 
     let rpc_reply = RpcMessage::create_null_reply(call.xid);
     let rpc_header = RpcMessage::serialize_reply(&rpc_reply)?;
 
-    let mount_body = match registry.mount(&dirpath) {
+    // The path is the bytes the client sent. An export's name is text,
+    // from the configuration (a TOML string, UTF-8), so a path that is
+    // not UTF-8 names no export, and is answered as any other name no
+    // export has. (mountd answers it MNT3ERR_ACCES, as it answers every
+    // MNT it refuses; NOENT is kept here as above.)
+    let mounted = match std::str::from_utf8(&sent) {
+        Ok(path) => registry.mount(path),
+        Err(_) => Err(Unmountable::NotExported),
+    };
+    let mount_body = match mounted {
         Ok(handle) => {
-            info!("MNT of {dirpath:?} from {peer}");
+            info!("MNT of {dirpath} from {peer}");
             let mount_res = MountMessage::create_mount_ok(handle);
             MountMessage::serialize_mountres3(&mount_res)?
         }
         Err(Unmountable::NotExported) => {
-            warn!("MNT of {dirpath:?} from {peer} refused: no export has that name");
+            warn!("MNT of {dirpath} from {peer} refused: no export has that name");
             MountMessage::serialize_mount_status(MNT3ERR_NOENT)
         }
         Err(Unmountable::Refused(refusal)) => {
@@ -64,7 +75,7 @@ pub async fn handle(
                     "the export takes reserved ports only (insecure_ports = false)"
                 }
             };
-            warn!("MNT of {dirpath:?} from {peer} refused: {why}");
+            warn!("MNT of {dirpath} from {peer} refused: {why}");
             MountMessage::serialize_mount_status(MNT3ERR_ACCES)
         }
     };
@@ -139,8 +150,8 @@ mod tests {
     }
 
     /// Encode `path` as an XDR dirpath (4-byte length, bytes, zero padding).
-    fn encode_dirpath(path: &str) -> Vec<u8> {
-        let bytes = path.as_bytes();
+    fn encode_dirpath(path: impl AsRef<[u8]>) -> Vec<u8> {
+        let bytes = path.as_ref();
         let mut out = Vec::with_capacity(4 + bytes.len() + 4);
         out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
         out.extend_from_slice(bytes);
@@ -210,5 +221,29 @@ mod tests {
 
         let body = mnt_body(&response, 7);
         assert_eq!(body, &[0, 0, 0, 2]);
+    }
+
+    /// A path that is not UTF-8 names no export, an export's name being
+    /// text from the configuration: MNT3ERR_NOENT, as for any name no
+    /// export has, not GARBAGE_ARGS. `/caf\xe9` (Latin-1) is not
+    /// `/café`, nor `/data\xe9` `/data`.
+    #[tokio::test]
+    async fn mnt_path_that_is_not_utf8_returns_noent() {
+        let registry = FakeRegistry::with_exports(&[("/data", 1), ("/caf\u{e9}", 2)]);
+        let paths: [&[u8]; 4] = [b"/data\xe9", b"/caf\xe9", b"\xff", &[0xe9; 1024]];
+        for (xid, path) in (1..).zip(paths) {
+            let call = make_mnt_call(xid);
+            let response = super::handle(&call, &encode_dirpath(path), &registry, Peer::IN_PROCESS)
+                .await
+                .unwrap();
+            assert_eq!(mnt_body(&response, xid), &[0, 0, 0, 2], "{path:?}");
+        }
+        // The UTF-8 name is the export's.
+        let call = make_mnt_call(9);
+        let args = encode_dirpath("/caf\u{e9}");
+        let response = super::handle(&call, &args, &registry, Peer::IN_PROCESS)
+            .await
+            .unwrap();
+        assert_eq!(&mnt_body(&response, 9)[..4], &[0, 0, 0, 0]);
     }
 }
