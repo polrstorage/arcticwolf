@@ -36,7 +36,7 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Load dm-flakey for the crash tests
+      - name: Load dm-flakey and dm-delay for the volume tests
         run: ci/dm-flakey.sh
 
       - name: Run tests
@@ -88,7 +88,7 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Load dm-flakey for the crash tests
+      - name: Load dm-flakey and dm-delay for the volume tests
         run: ci/dm-flakey.sh
 
       - name: Run mutation testing on the changed lines, one shard

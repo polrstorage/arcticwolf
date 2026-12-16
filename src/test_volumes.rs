@@ -344,6 +344,10 @@ pub(crate) struct Flakey {
     /// them (`drop`).
     allow: String,
     drop: String,
+    /// The loop device under it (`major:minor`) and its size in sectors,
+    /// for the tables made later ([`slow_reads`](Self::slow_reads)).
+    under: String,
+    sectors: u64,
     pub(crate) at: PathBuf,
     mounted: bool,
     /// What takes its targets away should this process end without having
@@ -656,6 +660,8 @@ impl Flakey {
             node: PathBuf::new(),
             allow,
             drop,
+            under,
+            sectors,
             at,
             mounted: false,
             keeper,
@@ -672,15 +678,7 @@ impl Flakey {
         self.targets += 1;
         let name = format!("{}{}-{}", Owner::this().prefix(), self.base, self.targets);
         if let Err(said) = Self::try_dmsetup(&["create", &name, "--table", &self.allow]) {
-            let targets = Self::try_dmsetup(&["targets"]).unwrap_or_default();
-            if !targets.lines().any(|line| line.starts_with("flakey")) {
-                panic!(
-                    "the kernel has no dm-flakey target (dmsetup targets: {targets:?}; \
-                     dmsetup create: {said}). The tests run on the host's kernel: install \
-                     its module there (Ubuntu: linux-modules-extra-$(uname -r) where \
-                     linux-modules lacks it) and load it (modprobe dm-flakey)"
-                );
-            }
+            Self::missing("flakey", &said);
             panic!("dmsetup create {name}: {said}");
         }
         let numbers = Self::dmsetup(&[
@@ -718,8 +716,24 @@ impl Flakey {
         Self::try_dmsetup(&["remove", "--retry", &self.name])
     }
 
-    /// Replace the table of the device with `table`, without freezing the
-    /// filesystem (a freeze would write out what it holds).
+    /// Fails the test saying what is missing when the kernel has no
+    /// `target` (a table naming it was refused, `said`); returns when it
+    /// has one, and the refusal was something else.
+    fn missing(target: &str, said: &str) {
+        let targets = Self::try_dmsetup(&["targets"]).unwrap_or_default();
+        if !targets.lines().any(|line| line.starts_with(target)) {
+            panic!(
+                "the kernel has no dm-{target} target (dmsetup targets: {targets:?}; \
+                 dmsetup: {said}). The tests run on the host's kernel: install its \
+                 module there (Ubuntu: linux-modules-extra-$(uname -r) where \
+                 linux-modules lacks it) and load it (ci/dm-flakey.sh)"
+            );
+        }
+    }
+
+    /// Replace the table of the device with `table`, of the device-mapper
+    /// target `target`, without freezing the filesystem (a freeze would
+    /// write out what it holds).
     ///
     /// The table is staged (`load`) and put in place by one `resume`:
     /// inside that one call the kernel suspends the device, swaps the
@@ -729,9 +743,22 @@ impl Flakey {
     /// two (a test is killed with its parent). It used to be: `suspend`,
     /// `load`, `resume`, and a test killed after the first left a device
     /// that blocked its own exit for ever ([`Keeper`]).
-    fn load(&self, table: &str) {
-        Self::dmsetup(&["load", &self.name, "--table", table]);
+    fn load(&self, table: &str, target: &str) {
+        if let Err(said) = Self::try_dmsetup(&["load", &self.name, "--table", table]) {
+            Self::missing(target, &said);
+            panic!("dmsetup load {}: {said}", self.name);
+        }
         Self::dmsetup(&["resume", "--nolockfs", &self.name]);
+    }
+
+    /// From now on every read of the device waits `ms` milliseconds
+    /// before it is made (a dm-delay target), and writes go through at
+    /// once: a device that answers no read as fast as memory does. Until
+    /// another table is loaded ([`heal`](Self::heal)).
+    pub(crate) fn slow_reads(&self, ms: u32) {
+        let (sectors, under) = (self.sectors, &self.under);
+        let table = format!("0 {sectors} delay {under} 0 {ms} {under} 0 0");
+        self.load(&table, "delay");
     }
 
     fn mount(&mut self) {
@@ -749,7 +776,7 @@ impl Flakey {
     /// (see [`Flakey`]). Whatever holds the filesystem open (an export) has
     /// to be gone, or the unmount fails.
     pub(crate) fn crash(&mut self) {
-        self.load(&self.drop);
+        self.load(&self.drop, "flakey");
         Volume::run(Command::new("umount").arg(&self.at));
         self.mounted = false;
         if let Err(said) = self.untarget() {
@@ -763,13 +790,13 @@ impl Flakey {
     /// `error_writes`), as a device that has died: until [`crash`](Self::crash).
     pub(crate) fn fail_writes(&self) {
         let table = self.drop.replace("drop_writes", "error_writes");
-        self.load(&table);
+        self.load(&table, "flakey");
     }
 
     /// Writes reach the device again, after [`fail_writes`](Self::fail_writes):
     /// a failure that passed. What was failed meanwhile stays lost.
     pub(crate) fn heal(&self) {
-        self.load(&self.allow);
+        self.load(&self.allow, "flakey");
     }
 
     /// Write out everything the filesystem holds: what a test sets up
