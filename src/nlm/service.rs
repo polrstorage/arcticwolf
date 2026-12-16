@@ -3,12 +3,16 @@
 //!
 //! A [`LockService`] is built around books, and books need a place that
 //! records a client before its first lock (`crate::locks::ClientRecords`)
-//! and a grace period (`crate::locks::Grace`). This pull request has
-//! neither in a durable form (pull request 4), so no server builds a
-//! service: `main.rs` gives every listener `super::Locks::Off`, and a
-//! service is built by tests only (`crate::rpc::server::RpcServer::with_locks`).
+//! and a grace period (`crate::locks::Grace`); their durable forms are
+//! `crate::locks::restart`'s, on a state directory. Until SM_NOTIFY tells
+//! a client of a restart (pull request 5), no server builds a service:
+//! `main.rs` gives every listener `super::Locks::Off`, and a service is
+//! built by tests only (`crate::rpc::server::RpcServer::with_locks`).
 //! "No half NLM": a server that grants locks and forgets them at a
 //! restart without telling anyone is worse than one that refuses.
+//!
+//! A client is named in the log when its record is written and when it
+//! is forgotten (`crate::locks::records`, through [`super::edge::shown`]).
 //!
 //! # Each call, in nfsd's order
 //!
@@ -245,16 +249,9 @@ impl On<'_> {
         epoch
     }
 
-    /// LOCK: `request` decided by the books. A client's first lock is
-    /// logged, once.
+    /// LOCK: `request` decided by the books.
     pub async fn lock(&self, request: Request) -> Outcome {
-        let books = &self.service.books;
-        let first = !books.knows(request.owner.client());
-        let peer = self.peer;
-        let outcome = books.lock(request).await;
-        if first && outcome == Outcome::Granted {
-            info!("NLM client at {} holds its first lock", peer.address());
-        }
+        let outcome = self.service.books.lock(request).await;
         self.counted(&outcome);
         outcome
     }

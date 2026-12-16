@@ -31,13 +31,13 @@ impl Grace for GraceUntil {
 }
 
 #[derive(Default)]
-struct Recorded(Mutex<Vec<ClientName>>);
+struct Remembered(Mutex<Vec<ClientName>>);
 
 #[async_trait]
-impl ClientRecords for Recorded {
-    async fn record(&self, client: &ClientName) -> anyhow::Result<()> {
+impl ClientRecords for Remembered {
+    async fn record(&self, client: &ClientName) -> anyhow::Result<Recorded> {
         self.0.lock().unwrap().push(client.clone());
-        Ok(())
+        Ok(Recorded::none())
     }
 }
 
@@ -57,7 +57,7 @@ fn world(bounds: Bounds) -> World {
         bounds,
         clock.clone(),
         grace.clone(),
-        Arc::new(Recorded::default()),
+        Arc::new(Remembered::default()),
     );
     World {
         books,
