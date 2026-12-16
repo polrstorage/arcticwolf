@@ -507,41 +507,45 @@ mod tests {
         assert_eq!(std::fs::read_dir(&emptied).unwrap().count(), 0);
     }
 
-    /// A name that is not UTF-8 is listed with what is not replaced; one
-    /// that would be longer than 255 bytes so is left out; the entries
-    /// around them are listed, and the listing does not fail.
+    /// A name that is not UTF-8 is listed as it is, byte for byte, as
+    /// nfsd lists it, and each such name is its own (128 names of one
+    /// byte from 0x80 up are 128 names, not one); the longest, 255 bytes,
+    /// too. The listing does not fail, and every name it gives is one a
+    /// LOOKUP finds.
     #[tokio::test]
-    async fn a_name_that_is_not_utf8_does_not_fail_the_listing() {
+    async fn a_name_that_is_not_utf8_is_listed_as_it_is() {
         let tree = TempDir::new().unwrap();
         let t = tree.path();
         touch(t, "plain");
         let odd = |bytes: &[u8]| t.join(std::ffi::OsStr::from_bytes(bytes));
-        std::fs::write(odd(b"caf\xe9"), b"").unwrap();
-        // 85 bytes that are not UTF-8 become 255 as U+FFFD; 86 would be
-        // 258.
-        std::fs::write(odd(&[0xff; 85]), b"").unwrap();
-        std::fs::write(odd(&[0xfe; 86]), b"").unwrap();
+        let mut made: Vec<Vec<u8>> = vec![b"caf\xe9".to_vec(), vec![0xff; 85], vec![0xfe; 255]];
+        made.extend((0x80..=0xff).map(|byte: u8| vec![byte]));
+        for name in &made {
+            std::fs::write(odd(name), b"").unwrap();
+        }
         let fs = export(t);
         let root = fs.root_file_handle();
-        let (result, _) = listed(&fs, &root, 0, 1 << 20).await;
-        assert!(result.reply.eof);
-        let mut names: Vec<String> = check::names(&result)
-            .into_iter()
-            .map(|(_, name, _)| name)
-            .collect();
+        let sent = reply(&fs, &root, 0, 1 << 20).await;
+        // Held to the generated decoder all the same.
+        check::readdir_ok(7, &sent);
+        let (entries, eof) = check::raw_names(7, &sent);
+        assert!(eof);
+        let mut names: Vec<Vec<u8>> = entries.into_iter().map(|entry| entry.name).collect();
         names.sort();
-        assert_eq!(
-            names,
-            [
-                ".".to_string(),
-                "..".to_string(),
-                "caf\u{fffd}".to_string(),
-                "plain".to_string(),
-                "\u{fffd}".repeat(85),
-            ]
-        );
-        // Left out, it takes no room either: a count the others fill.
-        let fitting = EMPTY + names.iter().map(|name| entry_size(name)).sum::<usize>();
+        let mut wanted = made.clone();
+        wanted.extend([b".".to_vec(), b"..".to_vec(), b"plain".to_vec()]);
+        wanted.sort();
+        assert_eq!(names, wanted);
+        for name in &made {
+            let found = fs.lookup(&root, &checked_lookup(name)).await.unwrap();
+            assert_eq!(fs.getattr(&found).await.unwrap().fileid, ino(&odd(name)));
+        }
+        // A count the entries fill exactly holds them all.
+        let fitting = EMPTY
+            + names
+                .iter()
+                .map(|name| 4 + 8 + (4 + name.len().next_multiple_of(4)) + 8)
+                .sum::<usize>();
         let (result, length) = listed(&fs, &root, 0, fitting as u32).await;
         assert_eq!(length, fitting);
         assert!(result.reply.eof);

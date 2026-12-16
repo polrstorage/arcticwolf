@@ -572,41 +572,51 @@ mod tests {
         assert_eq!(named(&entries, ".").handle.as_ref(), Some(&handle));
     }
 
-    /// A name that is not UTF-8 is listed with what is not replaced, and
-    /// with neither handle nor attributes; one that would be longer than
-    /// 255 bytes so is left out; the listing does not fail.
+    /// A name that is not UTF-8 is listed as it is, byte for byte, with
+    /// the handle and the attributes of the entry it names, as nfsd lists
+    /// it; the longest, 255 bytes, too. The listing does not fail.
     #[tokio::test]
-    async fn a_name_that_is_not_utf8_does_not_fail_the_listing() {
+    async fn a_name_that_is_not_utf8_is_listed_as_it_is() {
         let tree = TempDir::new().unwrap();
         let t = tree.path();
         touch(t, "plain");
         let odd = |bytes: &[u8]| t.join(std::ffi::OsStr::from_bytes(bytes));
-        std::fs::write(odd(b"caf\xe9"), b"").unwrap();
-        std::fs::write(odd(&[0xff; 85]), b"").unwrap();
-        std::fs::write(odd(&[0xfe; 86]), b"").unwrap();
+        let made: [&[u8]; 4] = [b"caf\xe9", &[0xff; 85], &[0xfe; 255], b"\x80"];
+        for name in made {
+            std::fs::write(odd(name), b"").unwrap();
+        }
         let fs = export(t);
         let root = fs.root_file_handle();
-        let (result, _) = listed(&fs, &root, 0, 1 << 20).await;
-        assert!(result.reply.eof);
-        let entries = check::plus(&result);
-        let mut names: Vec<(&str, bool)> = entries
+        let counts = (1 << 20, 1 << 20);
+        let sent = reply_to(&fs, &Credentials::root(), &root, 0, counts).await;
+        // Held to the generated decoder all the same.
+        check::readdirplus_ok(7, &sent);
+        let (entries, eof) = check::raw(7, &sent, true);
+        assert!(eof);
+        let mut names: Vec<(&[u8], bool)> = entries
             .iter()
-            .map(|entry| (entry.name.as_str(), entry.handle.is_some()))
+            .map(|entry| (&entry.name[..], entry.handle.is_some()))
             .collect();
         names.sort();
-        let long = "\u{fffd}".repeat(85);
-        assert_eq!(
-            names,
-            [
-                (".", true),
-                ("..", false),
-                ("caf\u{fffd}", false),
-                ("plain", true),
-                (long.as_str(), false),
-            ]
-        );
+        let mut wanted: Vec<(&[u8], bool)> = made.iter().map(|name| (*name, true)).collect();
+        wanted.extend([
+            (&b"."[..], true),
+            (&b".."[..], false),
+            (&b"plain"[..], true),
+        ]);
+        wanted.sort();
+        assert_eq!(names, wanted);
         for entry in &entries {
             assert_eq!(entry.attributes.is_some(), entry.handle.is_some());
+            if made.contains(&&entry.name[..]) {
+                let attributes = entry.attributes.as_ref().unwrap();
+                assert_eq!(attributes.fileid, ino(&odd(&entry.name)));
+                let found = fs
+                    .lookup(&root, &checked_lookup(&entry.name))
+                    .await
+                    .unwrap();
+                assert_eq!(entry.handle.as_ref(), Some(&found));
+            }
         }
     }
 
