@@ -566,7 +566,7 @@ mod tests {
                             .symlink(
                                 &root,
                                 &checked_entry(kind.name()),
-                                &text,
+                                &crate::fsal::name::checked_text(&text),
                                 &crate::fsal::Caller::DAEMON,
                             )
                             .await
@@ -1465,7 +1465,8 @@ mod tests {
                 continue;
             };
             let text = fixture.backend.readlink(handle).await.unwrap();
-            assert_eq!(Some(text), link_text(kind, fixture.outside.path()));
+            let made = link_text(kind, fixture.outside.path()).map(crate::fsal::name::checked_text);
+            assert_eq!(Some(text), made);
             let inside = target.starts_with(fixture.export.path());
             match kind {
                 Kind::LinkToDirectoryInside => assert!(target.is_dir() && inside),

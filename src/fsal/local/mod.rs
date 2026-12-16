@@ -52,7 +52,7 @@ use rustix::fs::AtFlags;
 use super::handle::FileHandle;
 use super::locks::memory::MemoryArbiter;
 use super::locks::{LockKey, LockObject, Locking};
-use super::name::{EntryName, LookupName};
+use super::name::{EntryName, LinkText, LookupName};
 use super::{
     Applied, Around, Before, Boundary, Caller, Changed, Checked, CreateHow, Durable,
     FileAttributes, FileTime, FileType, Filesystem, FsStats, Fsid, Gate, Identity, Linked, Made,
@@ -906,7 +906,7 @@ impl Filesystem for LocalFilesystem {
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
-        target: &str,
+        target: &LinkText,
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>> {
         let canary = self.canary();
@@ -915,7 +915,7 @@ impl Filesystem for LocalFilesystem {
         // A name that is taken, by a dangling link too, fails with
         // `AlreadyExists` and is left as it is. The text is stored as it
         // is given: it is no name, and nothing here follows it.
-        let text = target.to_string();
+        let text = target.clone();
         let made_as = made_as.clone();
         self.on_pool(move |pool| {
             let dir = pool.open(&dir_handle, Requires::Directory)?;
@@ -943,7 +943,7 @@ impl Filesystem for LocalFilesystem {
         .await?
     }
 
-    async fn readlink(&self, handle: &FileHandle) -> Result<String> {
+    async fn readlink(&self, handle: &FileHandle) -> Result<LinkText> {
         let handle = handle.clone();
 
         // Anything but a symbolic link is `InvalidInput`, which is also
@@ -960,11 +960,16 @@ impl Filesystem for LocalFilesystem {
             })
             .await??;
 
-        let target_str = target.to_string_lossy().to_string();
+        // The text as it is stored, byte for byte, as nfsd sends it
+        // (`nfs3svc_encode_readlinkres`, fs/nfsd/nfs3xdr.c): RFC 1813
+        // section 3.3.5, the data "is not interpreted". A link holds no
+        // empty text and no NUL, which `readlink(2)` could not give.
+        let text = LinkText::new(&target)
+            .with_context(|| format!("Symlink {id} holds no text a link can"))?;
 
-        debug!("READLINK: {} -> {}", id, target_str);
+        debug!("READLINK: {} -> {}", id, text);
 
-        Ok(target_str)
+        Ok(text)
     }
 
     async fn link(
@@ -1273,11 +1278,11 @@ impl Filesystem for LocalFilesystem {
         dir_handle: &FileHandle,
         gate: Gate,
         name: &EntryName,
-        target: &str,
+        target: &LinkText,
         sent: SetAttributes,
     ) -> Result<Changed<Durable<Made>>, Stopped> {
         let (canary, root) = (self.canary(), self.handles.root());
-        let (dir_handle, name, text) = (dir_handle.clone(), name.clone(), target.to_string());
+        let (dir_handle, name, text) = (dir_handle.clone(), name.clone(), target.clone());
         let trip = self.on_pool(move |pool| {
             let made_as = Caller::of(&gate.who);
             let (dir, made, ends) = make_checked(pool, &dir_handle, &gate, |section, _| {
@@ -3808,7 +3813,7 @@ mod tests {
             .symlink(
                 &root,
                 &checked_entry("link"),
-                "owned",
+                &crate::fsal::name::checked_text("owned"),
                 &crate::fsal::Caller::DAEMON,
             )
             .await
@@ -5113,7 +5118,7 @@ mod tests {
             fs.mkdir(&root, &checked_entry("d"), 0o2750, made_as)
                 .await
                 .unwrap();
-            fs.symlink(&root, &checked_entry("l"), "f", made_as)
+            fs.symlink(&root, &checked_entry("l"), &crate::fsal::name::checked_text("f"), made_as)
                 .await
                 .unwrap();
             let fifo = FileType::NamedPipe;
@@ -5180,7 +5185,13 @@ mod tests {
             fs.create_exclusive(&root, &name("x"), made_as, [3; 8])
                 .await,
             fs.mkdir(&root, &name("d"), 0o755, made_as).await,
-            fs.symlink(&root, &name("l"), "f", made_as).await,
+            fs.symlink(
+                &root,
+                &name("l"),
+                &crate::fsal::name::checked_text("f"),
+                made_as,
+            )
+            .await,
             fs.mknod(&root, &name("p"), fifo, 0o600, (0, 0), made_as)
                 .await,
         ];
@@ -5205,9 +5216,14 @@ mod tests {
         fs.mkdir(&blind_h, &name("d"), 0o755, made_as)
             .await
             .unwrap();
-        fs.symlink(&blind_h, &name("l"), "f", made_as)
-            .await
-            .unwrap();
+        fs.symlink(
+            &blind_h,
+            &name("l"),
+            &crate::fsal::name::checked_text("f"),
+            made_as,
+        )
+        .await
+        .unwrap();
         fs.mknod(&blind_h, &name("p"), fifo, 0o600, (0, 0), made_as)
             .await
             .unwrap();
@@ -5364,7 +5380,7 @@ mod tests {
                 .symlink(
                     &self.root,
                     &checked_entry(name),
-                    text,
+                    &crate::fsal::name::checked_text(text),
                     &crate::fsal::Caller::DAEMON,
                 )
                 .await
@@ -5477,7 +5493,7 @@ mod tests {
                     fs.symlink(
                         handle,
                         &checked_entry("new"),
-                        "anywhere",
+                        &crate::fsal::name::checked_text("anywhere"),
                         &crate::fsal::Caller::DAEMON,
                     )
                     .await
@@ -5843,7 +5859,11 @@ mod tests {
         ];
         for (name, text) in &texts {
             let link = trees.link(name, text).await;
-            assert_eq!(&fs.readlink(&link).await.unwrap(), text, "{name}");
+            assert_eq!(
+                fs.readlink(&link).await.unwrap(),
+                crate::fsal::name::checked_text(text),
+                "{name}"
+            );
         }
 
         for name in ["file", "dir"] {
@@ -5887,7 +5907,7 @@ mod tests {
                 .symlink(
                     &trees.root,
                     &checked_entry(taken),
-                    "elsewhere",
+                    &crate::fsal::name::checked_text("elsewhere"),
                     &crate::fsal::Caller::DAEMON,
                 )
                 .await
@@ -5998,9 +6018,14 @@ mod tests {
                 seen.push(("MKDIR", path, mode_of(path), gives));
             }
 
-            fs.symlink(&root, &checked_entry("link"), "file", nobody)
-                .await
-                .unwrap();
+            fs.symlink(
+                &root,
+                &checked_entry("link"),
+                &crate::fsal::name::checked_text("file"),
+                nobody,
+            )
+            .await
+            .unwrap();
             // A symbolic link's own mode is always 0777 on Linux.
             seen.push(("SYMLINK", "link", mode_of("link"), 0o777));
 
@@ -6623,7 +6648,7 @@ mod tests {
                     )
                     .await,
                 ),
-                Op::Readlink => said(fs.readlink(&self.link).await),
+                Op::Readlink => said(fs.readlink(&self.link).await.map(|text| text.to_string())),
                 Op::Link | Op::LinkChecked if second => made(
                     crate::fsal::faulty::link_as(op, fs, &self.spare, dir, &checked_entry("new"))
                         .await,
@@ -7229,8 +7254,13 @@ pub(crate) mod descriptors_per_request {
                     crate::fsal::faulty::rename_as(op, fs, (&self.root, &taken), (dir, &f)).await?;
                 }
                 Op::Symlink => {
-                    fs.symlink(dir, &entry("sym"), "f", &crate::fsal::Caller::DAEMON)
-                        .await?;
+                    fs.symlink(
+                        dir,
+                        &entry("sym"),
+                        &crate::fsal::name::checked_text("f"),
+                        &crate::fsal::Caller::DAEMON,
+                    )
+                    .await?;
                 }
                 Op::Readlink => {
                     fs.readlink(&self.link).await?;
@@ -7317,8 +7347,14 @@ pub(crate) mod descriptors_per_request {
                 Op::SymlinkChecked => {
                     let (name, sent) = (entry("sym-c"), client_times());
                     made(
-                        fs.symlink_checked(dir, daemon_making(), &name, "f", sent)
-                            .await,
+                        fs.symlink_checked(
+                            dir,
+                            daemon_making(),
+                            &name,
+                            &crate::fsal::name::checked_text("f"),
+                            sent,
+                        )
+                        .await,
                     )?;
                 }
                 Op::MknodChecked => {
@@ -7750,7 +7786,13 @@ mod trips {
                     crate::fsal::faulty::rename_as(op, fs, from, (dir, &new)).await?;
                 }
                 Op::Symlink => {
-                    fs.symlink(dir, &entry("sym"), "f", daemon).await?;
+                    fs.symlink(
+                        dir,
+                        &entry("sym"),
+                        &crate::fsal::name::checked_text("f"),
+                        daemon,
+                    )
+                    .await?;
                 }
                 Op::Readlink => {
                     fs.readlink(&self.link).await?;
@@ -7812,8 +7854,14 @@ mod trips {
                 Op::SymlinkChecked => {
                     let (name, sent) = (entry("sym-c"), client_times());
                     made(
-                        fs.symlink_checked(dir, daemon_making(), &name, "f", sent)
-                            .await,
+                        fs.symlink_checked(
+                            dir,
+                            daemon_making(),
+                            &name,
+                            &crate::fsal::name::checked_text("f"),
+                            sent,
+                        )
+                        .await,
                     )?;
                 }
                 Op::MknodChecked => {
@@ -8002,7 +8050,14 @@ mod trips {
             ),
             failed(
                 "SYMLINK",
-                fs.symlink(&doomed, &e("n"), "t", daemon).await.map(drop),
+                fs.symlink(
+                    &doomed,
+                    &e("n"),
+                    &crate::fsal::name::checked_text("t"),
+                    daemon,
+                )
+                .await
+                .map(drop),
             ),
             failed("REMOVE", fs.remove(&doomed, &e("n")).await.map(drop)),
             failed("RMDIR", fs.rmdir(&doomed, &e("n")).await.map(drop)),
@@ -8041,7 +8096,9 @@ mod trips {
             ),
             (
                 "Failed to create symlink in ",
-                fs.symlink(dir, &taken, "t", daemon).await.map(drop),
+                fs.symlink(dir, &taken, &crate::fsal::name::checked_text("t"), daemon)
+                    .await
+                    .map(drop),
             ),
             (
                 "Failed to rename an entry of ",

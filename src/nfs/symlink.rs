@@ -6,7 +6,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::fsal::{NfsBackend, Requires, Want};
+use crate::fsal::{LinkText, NfsBackend, Requires, Want};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::reply::{MadeReply, WccData, to_rpc_reply};
 use crate::rpc::auth::Credentials;
@@ -92,6 +92,19 @@ pub async fn handle_symlink(
         }
     };
 
+    // Then the text, as bytes: one with a NUL byte in it is
+    // NFS3ERR_INVAL, before the handle is looked at, as nfsd answers the
+    // `-EINVAL` of `svc_fill_symlink_pathname` (net/sunrpc/svc.c) before
+    // `nfsd_symlink` verifies the handle (`nfsd3_proc_symlink`). RFC 1813
+    // section 3.3.10 is silent; INVAL is what an empty text gets above.
+    let text = match LinkText::new(args.symlink.symlink_data.0.as_bytes()) {
+        Ok(text) => text,
+        Err(refused_text) => {
+            debug!("SYMLINK refused the text: {refused_text}");
+            return refused(xid, nfsstat3::NFS3ERR_INVAL);
+        }
+    };
+
     // Creating an entry needs a directory, in an export that is not
     // read-only, and write + search permission on it: asked in that
     // order.
@@ -114,13 +127,7 @@ pub async fn handle_symlink(
     // tell the client that change is on stable storage, which it is not
     // known to be (nfsd answers success there, not looking).
     let answer = filesystem
-        .symlink_checked(
-            &args.where_dir.0,
-            gate,
-            &name,
-            &args.symlink.symlink_data.0,
-            sent,
-        )
+        .symlink_checked(&args.where_dir.0, gate, &name, &text, sent)
         .await;
     // The OS error decides, not what the message says: the message holds
     // the name and the link text, which are the client's to choose. What
@@ -476,5 +483,34 @@ mod tests {
                 .unwrap();
             assert_eq!(status_of(&reply), expected, "{set:?}");
         }
+    }
+
+    /// A text with a NUL byte in it is NFS3ERR_INVAL from the handler, as
+    /// nfsd answers it before it looks at the handle: the backend, which
+    /// would fail (NFS3ERR_IO), is not asked, a handle that is none is not
+    /// looked at, and nothing is made.
+    #[tokio::test]
+    async fn a_text_with_a_nul_is_inval_before_the_handle_is_looked_at() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+
+        let root = TempDir::new().unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let top = fs.root_file_handle();
+        let fs = FaultyBackend::new(fs);
+        fs.fail(Op::Symlink, std::io::ErrorKind::Other);
+        fs.fail(Op::Getattr, std::io::ErrorKind::Other);
+        let no_handle = [0u8; 8];
+        for dir in [&top[..], &no_handle[..]] {
+            for text in ["\0", "a\0", "\0b", "some/\0/where"] {
+                let args = symlink_args(dir, "link", text);
+                let reply = handle_symlink(1, &args, &fs, &Credentials::root()).await;
+                assert_eq!(
+                    status_of(&reply.unwrap()),
+                    nfsstat3::NFS3ERR_INVAL as i32,
+                    "{text:?}"
+                );
+            }
+        }
+        assert!(std::fs::symlink_metadata(root.path().join("link")).is_err());
     }
 }

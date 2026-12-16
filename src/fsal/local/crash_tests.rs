@@ -436,12 +436,22 @@ impl Step {
                 fs.mkdir(root, &entry("made-dir"), 0o750, owner).await?;
             }
             Step::Symlink => {
-                fs.symlink(root, &entry("made-link"), "some/target", owner)
-                    .await?;
+                fs.symlink(
+                    root,
+                    &entry("made-link"),
+                    &crate::fsal::name::checked_text("some/target"),
+                    owner,
+                )
+                .await?;
             }
             Step::SymlinkLong => {
-                fs.symlink(root, &entry("made-long-link"), &long_text(), owner)
-                    .await?;
+                fs.symlink(
+                    root,
+                    &entry("made-long-link"),
+                    &crate::fsal::name::checked_text(long_text()),
+                    owner,
+                )
+                .await?;
             }
             Step::MknodFifo => {
                 fs.mknod(root, &entry("made-fifo"), fifo, 0o604, (0, 0), owner)
@@ -510,7 +520,13 @@ impl Step {
             Step::SymlinkChecked => {
                 let name = entry("made-link-checked");
                 let made = fs
-                    .symlink_checked(root, making(), &name, "some/target", mode(0o777))
+                    .symlink_checked(
+                        root,
+                        making(),
+                        &name,
+                        &crate::fsal::name::checked_text("some/target"),
+                        mode(0o777),
+                    )
                     .await;
                 made_checked(made)?;
             }

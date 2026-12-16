@@ -436,7 +436,8 @@ async fn every_change_is_synced_before_it_is_answered() {
                 holds(s, "MKDIR", &[("new-dir", Fsync), ("", Fsync)], made).await;
             }
             Op::Symlink => {
-                let made = fs.symlink(root, &new_link, "file", &crate::fsal::Caller::DAEMON);
+                let text = crate::fsal::name::checked_text("file");
+                let made = fs.symlink(root, &new_link, &text, &crate::fsal::Caller::DAEMON);
                 holds(s, "SYMLINK", &[("", Fsync)], made).await;
             }
             Op::Mknod => {
@@ -556,14 +557,15 @@ async fn every_change_is_synced_before_it_is_answered() {
             }
             Op::SymlinkChecked => {
                 let none = SetAttributes::default();
-                let made = fs.symlink_checked(root, making(), &new_link, "file", none);
+                let text = crate::fsal::name::checked_text("file");
+                let made = fs.symlink_checked(root, making(), &new_link, &text, none);
                 holds(s, "SYMLINK, checked", &[("", Fsync)], async {
                     made_of(made.await)
                 })
                 .await;
                 // The rest set on a link: its filesystem synced, as a
                 // SETATTR of a link syncs it.
-                let made = fs.symlink_checked(root, making(), &new, "file", times());
+                let made = fs.symlink_checked(root, making(), &new, &text, times());
                 let (first, second) = ([("", Fsync)], [("", Syncfs)]);
                 let what = "SYMLINK with times, checked";
                 holds_in_two_turns(s, what, &first, &second, async { made_of(made.await) }).await;
@@ -731,7 +733,8 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
             }
             Op::Symlink => {
                 let _failing = failing("");
-                let made = fs.symlink(root, &new_link, "file", &crate::fsal::Caller::DAEMON);
+                let text = crate::fsal::name::checked_text("file");
+                let made = fs.symlink(root, &new_link, &text, &crate::fsal::Caller::DAEMON);
                 eio(made.await.unwrap_err());
                 assert!(there("new-link"));
             }
@@ -802,8 +805,14 @@ async fn a_change_whose_sync_fails_is_an_error_and_stays_made() {
                     ),
                     Op::SymlinkChecked => (
                         "new-link",
-                        fs.symlink_checked(root, making(), &new_link, "file", none)
-                            .await,
+                        fs.symlink_checked(
+                            root,
+                            making(),
+                            &new_link,
+                            &crate::fsal::name::checked_text("file"),
+                            none,
+                        )
+                        .await,
                     ),
                     _ => {
                         let node = (FileType::NamedPipe, (0, 0));

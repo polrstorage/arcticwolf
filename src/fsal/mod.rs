@@ -36,7 +36,7 @@ pub use handle::{FileHandle, FileHandleExt, Format, HandleError, Unusable};
 pub use listing::{CookieRefused, DirCookie, DirSink, Listing};
 pub use local::{HandleKey, LocalFilesystem};
 pub use multi_export::MultiExportFilesystem;
-pub use name::{EntryName, LookupName, NameRefused, Refusal};
+pub use name::{EntryName, LinkText, LookupName, NameRefused, Refusal, TextRefused};
 pub use transfer::{PastMaxFileSize, ReadRange, WriteAt};
 
 /// A boundary of the export that a request met, as a value a front end
@@ -1155,7 +1155,7 @@ pub trait Filesystem: Send + Sync {
         &self,
         dir_handle: &FileHandle,
         name: &EntryName,
-        target: &str,
+        target: &LinkText,
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>>;
 
@@ -1166,7 +1166,7 @@ pub trait Filesystem: Send + Sync {
     ///
     /// # Returns
     /// Target path the symlink points to
-    async fn readlink(&self, handle: &FileHandle) -> Result<String>;
+    async fn readlink(&self, handle: &FileHandle) -> Result<LinkText>;
 
     /// Create a hard link
     ///
@@ -1384,7 +1384,7 @@ pub trait Filesystem: Send + Sync {
         dir_handle: &FileHandle,
         gate: Gate,
         name: &EntryName,
-        target: &str,
+        target: &LinkText,
         sent: SetAttributes,
     ) -> Result<Changed<Durable<Made>>, Stopped> {
         by_parts::symlink(self, dir_handle, gate, name, target, sent).await
