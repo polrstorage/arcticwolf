@@ -48,6 +48,7 @@ use crate::fsal::locks::{
 
 #[cfg(test)]
 mod double;
+pub mod grace;
 #[cfg(test)]
 mod tests;
 
@@ -240,7 +241,7 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Duration;
 }
 
-/// Whether the grace period is on (its durable form is pull request 4's).
+/// Whether the grace period is on (the server's: [`grace::GraceClock`]).
 pub trait Grace: Send + Sync {
     fn in_grace(&self, now: Duration) -> bool;
 }
