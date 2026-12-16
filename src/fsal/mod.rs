@@ -14,6 +14,7 @@ pub mod local;
 pub mod locks;
 pub mod multi_export;
 pub mod name;
+pub mod state;
 pub mod transfer;
 
 // Future backends (uncomment when implemented)

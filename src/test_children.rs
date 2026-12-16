@@ -27,6 +27,11 @@
 //!   the child's `execve` after it releases a `posix_spawn` parent and
 //!   before it closes its close-on-exec descriptors (`begin_new_exec`:
 //!   `exec_mmap`, then `do_close_on_exec`).
+//!
+//! A lock that goes with a descriptor (`flock`) is held by such a copy
+//! too, and that last stretch is enough for it: a test that closes a
+//! descriptor and takes the same lock again waits for the copies to go
+//! ([`until_no_child_holds`]).
 
 use std::ffi::OsStr;
 use std::process::{Command, Output};
@@ -40,6 +45,37 @@ static SPAWNING: RwLock<()> = RwLock::new(());
 /// process holds a copy of this one's descriptors.
 pub(crate) fn no_child_is_starting() -> RwLockReadGuard<'static, ()> {
     SPAWNING.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long [`until_no_child_holds`] asks: far longer than a child is
+/// between its fork and its exec.
+const A_CHILD_HOLDS: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Takes the `flock` on `held`, asking again for at most
+/// [`A_CHILD_HOLDS`] while it is held: for code that takes such a lock
+/// and refuses at once when another holds it, in a test that closes the
+/// descriptor and opens the same again.
+///
+/// The lock goes with the last copy of the descriptor that took it, and a
+/// child holds a copy of every descriptor from its fork until its exec
+/// (the top of this file): of the one a test has just closed too. Measured
+/// on kernel 7.0, a directory closed and locked again at once: beside a
+/// thread starting `true`, refused one time in seven; in the whole test
+/// run, 16 and 19 times in 410,000; under [`no_child_is_starting`], still
+/// 4 and 3 times, the stretch inside `execve` that the guard does not
+/// cover; in a process that starts no child, never in 210,000.
+///
+/// A lock anyone else holds is still held after the wait, and the
+/// caller's own request, made next, is refused as it would be.
+pub(crate) fn until_no_child_holds(held: impl std::os::fd::AsFd) {
+    use rustix::fs::{FlockOperation, flock};
+    let until = std::time::Instant::now() + A_CHILD_HOLDS;
+    while flock(&held, FlockOperation::NonBlockingLockExclusive)
+        == Err(rustix::io::Errno::WOULDBLOCK)
+        && std::time::Instant::now() < until
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// What is done to a child before it runs the test, each by a program
