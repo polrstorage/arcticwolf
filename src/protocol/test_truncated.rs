@@ -376,7 +376,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: name(),
                 symlink: symlinkdata3 {
                     symlink_attributes: every_attribute(),
-                    symlink_data: nfspath3("../dir/target/xy".to_string()),
+                    symlink_data: nfspath3(b"../dir/target/xy".to_vec()),
                 },
             },
             |d| NfsMessage::deserialize_symlink3args(d).map(drop),
@@ -389,7 +389,7 @@ fn nfs_cases() -> Vec<Case> {
                 name: padded_name(),
                 symlink: symlinkdata3 {
                     symlink_attributes: no_attribute(),
-                    symlink_data: nfspath3("target".to_string()),
+                    symlink_data: nfspath3(b"target".to_vec()),
                 },
             },
             |d| NfsMessage::deserialize_symlink3args(d).map(drop),

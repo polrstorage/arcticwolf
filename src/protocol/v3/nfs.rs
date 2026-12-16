@@ -888,7 +888,7 @@ mod tests {
             let target = "t".repeat([1, 2, 3, 4, 255, 4095, 4096][shape % 7]);
             let args = packed(handle, name, attributes, &target);
             let decoded = NfsMessage::deserialize_symlink3args(&args).unwrap();
-            assert_eq!(decoded.symlink.symlink_data.0, target);
+            assert_eq!(decoded.symlink.symlink_data.0, target.as_bytes());
             assert_eq!(
                 NfsMessage::symlink3_target_length(&args),
                 Some(target.len() as u32),

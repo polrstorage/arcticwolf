@@ -460,7 +460,7 @@ pub(crate) enum NameIn {
 /// refused here: the call that uses it fails with `ENAMETOOLONG`, and
 /// [`too_long`] answers that.
 pub(crate) fn entry_name(name: &filename3, procedure: NameIn) -> Result<EntryName, nfsstat3> {
-    EntryName::new(too_long_name(name)?.as_bytes()).map_err(|NameRefused(refusal)| {
+    EntryName::new(too_long_name(name)?).map_err(|NameRefused(refusal)| {
         match (refusal, procedure) {
             (Refusal::Empty | Refusal::Slash | Refusal::Nul, _) => nfsstat3::NFS3ERR_ACCES,
             (_, NameIn::Create | NameIn::Mkdir | NameIn::Symlink | NameIn::Mknod) => {
@@ -479,13 +479,13 @@ pub(crate) fn entry_name(name: &filename3, procedure: NameIn) -> Result<EntryNam
 /// `NFS3ERR_ACCES` for one that is empty or holds a `/` or a NUL byte.
 /// LOOKUP takes `.` and `..` (RFC 1813 sections 3.2 and 3.3.3).
 pub(crate) fn lookup_name(name: &filename3) -> Result<LookupName, nfsstat3> {
-    LookupName::new(too_long_name(name)?.as_bytes()).map_err(|_| nfsstat3::NFS3ERR_ACCES)
+    LookupName::new(too_long_name(name)?).map_err(|_| nfsstat3::NFS3ERR_ACCES)
 }
 
-/// The text of `name`; `NFS3ERR_NAMETOOLONG` for a name the request gave
+/// The bytes of `name`; `NFS3ERR_NAMETOOLONG` for a name the request gave
 /// longer than `crate::limits::MAX_NAME`, which has none: the one way
-/// from a request's name to its text.
-fn too_long_name(name: &filename3) -> Result<&str, nfsstat3> {
+/// from a request's name to its bytes.
+fn too_long_name(name: &filename3) -> Result<&[u8], nfsstat3> {
     name.name().map_err(|_| nfsstat3::NFS3ERR_NAMETOOLONG)
 }
 

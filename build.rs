@@ -151,14 +151,14 @@ fn generate_xdr_types() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// What xdrgen generates for `typedef string filename3<NFS3_MAXNAMLEN>`
-/// (xdr/v3/nfs.x): the type, a `String` anyone can make of any length,
+/// What xdrgen generates for `typedef opaque filename3<NFS3_MAXNAMLEN>`
+/// (xdr/v3/nfs.x): the type, a `Vec<u8>` anyone can make of any length,
 /// its encoder and its decoder, which refuses a name over the maximum as
 /// it refuses a name cut short, GARBAGE_ARGS.
 const GENERATED_FILENAME3: [&str; 3] = [
-    "#[derive( Clone , Debug , Eq , PartialEq )] pub struct filename3 ( pub String ) ;",
-    "impl < Out : xdr_codec :: Write > xdr_codec :: Pack < Out > for filename3 { fn pack ( & self , out : & mut Out ) -> xdr_codec :: Result < usize > { Ok ( xdr_codec :: pack_string ( & self . 0 , Some ( NFS3_MAXNAMLEN as usize ) , out ) ? ) } }",
-    "impl < In : xdr_codec :: Read > xdr_codec :: Unpack < In > for filename3 { fn unpack ( input : & mut In ) -> xdr_codec :: Result < ( filename3 , usize ) > { let mut sz = 0 ; Ok ( ( { let ( v , usz ) = xdr_codec :: unpack_string ( input , Some ( NFS3_MAXNAMLEN as usize ) ) ? ; sz = usz ; filename3 ( v ) } , sz ) ) } }",
+    "#[derive( Clone , Debug , Eq , PartialEq )] pub struct filename3 ( pub Vec < u8 > ) ;",
+    "impl < Out : xdr_codec :: Write > xdr_codec :: Pack < Out > for filename3 { fn pack ( & self , out : & mut Out ) -> xdr_codec :: Result < usize > { Ok ( xdr_codec :: pack_opaque_flex ( & self . 0 , Some ( NFS3_MAXNAMLEN as usize ) , out ) ? ) } }",
+    "impl < In : xdr_codec :: Read > xdr_codec :: Unpack < In > for filename3 { fn unpack ( input : & mut In ) -> xdr_codec :: Result < ( filename3 , usize ) > { let mut sz = 0 ; Ok ( ( { let ( v , usz ) = xdr_codec :: unpack_opaque_flex ( input , Some ( NFS3_MAXNAMLEN as usize ) ) ? ; sz = usz ; filename3 ( v ) } , sz ) ) } }",
 ];
 
 /// `code`, with the generated `filename3` taken out and the hand-written

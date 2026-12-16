@@ -90,7 +90,7 @@ pub async fn handle_symlink(
     // `-EINVAL` of `svc_fill_symlink_pathname` (net/sunrpc/svc.c) before
     // `nfsd_symlink` verifies the handle (`nfsd3_proc_symlink`). RFC 1813
     // section 3.3.10 is silent; INVAL is what an empty text gets above.
-    let text = match LinkText::new(args.symlink.symlink_data.0.as_bytes()) {
+    let text = match LinkText::new(&args.symlink.symlink_data.0) {
         Ok(text) => text,
         Err(refused_text) => {
             debug!("SYMLINK refused the text: {refused_text}");
@@ -552,6 +552,55 @@ mod tests {
             assert!(!line.contains('\u{1b}') && !line.contains('\r'), "{line:?}");
         }
     }
+    }
+
+    /// A link's text that is not UTF-8 is stored as it is sent, and READLINK
+    /// sends it back byte for byte, as nfsd does: RFC 1813 section 3.3.5,
+    /// it "is not interpreted when created, but is simply stored". So is
+    /// a link whose name is not UTF-8.
+    #[tokio::test]
+    async fn a_text_that_is_not_utf8_is_stored_and_read_back_as_sent() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = TempDir::new().unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let top = fs.root_file_handle();
+        let texts: [(&[u8], &[u8]); 4] = [
+            (b"latin", b"caf\xe9"),
+            (b"sjis", b"\x83e\x83X\x83g/\xff"),
+            (b"caf\xe9-link", &[0xe9; 4095]),
+            (b"\xff", b"a\nb\x1b[7mc\xc3"),
+        ];
+        for (name, text) in texts {
+            let mut args = Vec::new();
+            xdr_codec::pack_opaque_flex(&top, None, &mut args).unwrap();
+            xdr_codec::pack_opaque_flex(name, None, &mut args).unwrap();
+            for _ in 0..6 {
+                0u32.pack(&mut args).unwrap();
+            }
+            xdr_codec::pack_opaque_flex(text, None, &mut args).unwrap();
+            let reply = handle_symlink(1, &args, &fs, &Credentials::root())
+                .await
+                .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32, "{name:?}");
+            let on_disk = root.path().join(std::ffi::OsStr::from_bytes(name));
+            let stored = std::fs::read_link(&on_disk).unwrap();
+            assert_eq!(stored.as_os_str().as_bytes(), text);
+
+            let link = fs.lookup(&top, &checked_lookup(name)).await.unwrap();
+            let mut args = Vec::new();
+            crate::protocol::v3::nfs::fhandle3(link)
+                .pack(&mut args)
+                .unwrap();
+            let reply =
+                super::super::readlink::handle_readlink(1, &args, &fs, &Credentials::root())
+                    .await
+                    .unwrap();
+            assert_eq!(status_of(&reply), nfsstat3::NFS3_OK as i32);
+            // The text follows the header, the status and the link's
+            // attributes (flag and fattr3): its length, its bytes.
+            let length = u32::from_be_bytes(reply[116..120].try_into().unwrap()) as usize;
+            assert_eq!(&reply[120..120 + length], text, "{name:?}");
+        }
     }
 
     /// A text with a NUL byte in it is NFS3ERR_INVAL from the handler, as
