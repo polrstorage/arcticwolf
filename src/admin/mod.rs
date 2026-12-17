@@ -1,11 +1,12 @@
 //! Admin server (issue #25).
 //!
-//! Phase 1 introduced the transport scaffolding: a length-prefixed JSON
-//! codec over a Unix domain socket, the request/response schema, and a
-//! dispatcher. Phase 2 wires the first two read-only commands — `status`
-//! and `version` — end to end, including the operator-facing
-//! `arcticwolfctl` client (see [`client`]). Later phases add the remaining
-//! commands (log-level, exports/config, metrics, shutdown).
+//! A length-prefixed JSON codec over a Unix domain socket, the
+//! request/response schema, and a dispatcher, driven by the operator's
+//! `arcticwolfctl` (see [`client`]). The commands are those of
+//! [`AdminRequest`]: `status`, `version`, `log-level` get and set,
+//! `exports` list, add, remove and update, `config show` and `metrics`.
+//! There is no command to stop the server: it stops on a signal
+//! (`crate::shutdown`).
 
 pub mod audit;
 pub mod client;
