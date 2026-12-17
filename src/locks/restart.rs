@@ -12,8 +12,8 @@
 use std::sync::Arc;
 
 use super::grace::{GraceClock, Kind, LONGEST};
-use super::records::{DurableRecords, Namer, client_of};
-use super::{Books, Bounds, ClientName, Clock};
+use super::records::{DurableRecords, Namer, client_of, contacts_of};
+use super::{Books, Bounds, ClientName, Clock, Contact, Probe};
 use crate::fsal::state::{Number, Opened, StateNumber};
 
 /// What a start on a state directory made.
@@ -21,13 +21,20 @@ pub struct Restarted {
     pub books: Arc<Books>,
     pub grace: Arc<GraceClock>,
     pub records: Arc<DurableRecords>,
-    /// The clients recorded before this start: whom pull request 5
-    /// notifies.
-    pub clients: Vec<ClientName>,
+    /// The clients recorded before this start: whom the notifier tells
+    /// (`crate::nlm::notify`), with the contacts each record names.
+    pub clients: Vec<Recalled>,
     /// The server's state number for this start, on stable storage.
     pub number: StateNumber,
     /// What to say at startup, one line each.
     pub said: Vec<String>,
+}
+
+/// A client recorded before this start, and where it reached the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recalled {
+    pub client: ClientName,
+    pub contacts: Vec<Contact>,
 }
 
 /// The grace period a start has, from what its directory held: the
@@ -89,8 +96,14 @@ pub fn grace_kind(found: &Number, recorded: usize, damaged: usize) -> (Kind, Opt
 
 /// The books of a start on `opened`: its records loaded, the grace
 /// period they give (from the books' `clock` now), and the books with
-/// `bounds`, their records' `namer` the front end's.
-pub fn restart(opened: Opened, bounds: Bounds, clock: Arc<dyn Clock>, namer: Namer) -> Restarted {
+/// `bounds`, their records' `namer` and `probe` the front end's.
+pub fn restart(
+    opened: Opened,
+    bounds: Bounds,
+    clock: Arc<dyn Clock>,
+    namer: Namer,
+    probe: Arc<dyn Probe>,
+) -> Restarted {
     let Opened {
         dir,
         number,
@@ -101,9 +114,13 @@ pub fn restart(opened: Opened, bounds: Bounds, clock: Arc<dyn Clock>, namer: Nam
     } = opened;
     let mut clients = Vec::new();
     for record in &records {
-        match client_of(record) {
-            Some(client) => clients.push(client),
-            None => damaged.push(format!(
+        match (client_of(record), contacts_of(record)) {
+            (Some(client), Some(contacts)) => clients.push(Recalled { client, contacts }),
+            (Some(_), None) => damaged.push(format!(
+                "{}: its server addresses do not read back",
+                record.file_name()
+            )),
+            (None, _) => damaged.push(format!(
                 "{}: a record of a kind this server does not know ({})",
                 record.file_name(),
                 record.kind
@@ -112,12 +129,17 @@ pub fn restart(opened: Opened, bounds: Bounds, clock: Arc<dyn Clock>, namer: Nam
     }
     let (kind, line) = grace_kind(&found, clients.len(), damaged.len());
     let grace = Arc::new(GraceClock::started(kind, clock.now()));
+    let loaded: Vec<(ClientName, Vec<Contact>)> = clients
+        .iter()
+        .map(|recalled| (recalled.client.clone(), recalled.contacts.clone()))
+        .collect();
     let records = Arc::new(DurableRecords::new(
         dir,
-        &clients,
+        &loaded,
         Arc::clone(&clock),
         namer,
         bounds.clients,
+        probe,
     ));
     let books = Books::new(bounds, clock, grace.clone(), records.clone());
     records.serve(&books);
@@ -133,7 +155,7 @@ pub fn restart(opened: Opened, bounds: Bounds, clock: Arc<dyn Clock>, namer: Nam
     said.extend(
         clients
             .iter()
-            .map(|client| format!("Locks: recorded: {}", namer(client))),
+            .map(|recalled| format!("Locks: recorded: {}", namer(&recalled.client))),
     );
     said.extend(line);
     said.push(format!(
@@ -194,7 +216,13 @@ mod tests {
         std::fs::write(base.path().join("clients").join(stray), b"x").unwrap();
         let opened = crate::fsal::state::StateDir::open(base.path()).unwrap();
         let namer: Namer = |_| String::new();
-        let started = restart(opened, Bounds::default(), Arc::new(At0), namer);
+        let started = restart(
+            opened,
+            Bounds::default(),
+            Arc::new(At0),
+            namer,
+            Arc::new(crate::locks::Reachable),
+        );
         assert_eq!(started.grace.kind(), Kind::Full);
         assert!(started.books.in_grace());
         assert!(

@@ -20,29 +20,50 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-/// The address and port a call came from.
+/// The address and port a call came from, and the server's address it
+/// came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Peer {
     address: IpAddr,
     port: u16,
+    reached: IpAddr,
 }
 
 impl Peer {
     /// What a call made in the process itself, over no connection, is
     /// given as its peer (the tests, `crate::measure`): the loopback
-    /// address, port 0.
+    /// address, port 0, having reached the loopback address.
     pub const IN_PROCESS: Peer = Peer {
         address: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port: 0,
+        reached: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
 
     /// The peer at `address`, an IPv4-mapped IPv6 address held as the
-    /// IPv4 address it maps.
+    /// IPv4 address it maps. Where it reached the server is not known
+    /// (the unspecified address) until [`Peer::reached_at`] says.
     pub fn new(address: SocketAddr) -> Self {
         Self {
             address: address.ip().to_canonical(),
             port: address.port(),
+            reached: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         }
+    }
+
+    /// The same peer, having reached the server at `local`, the local
+    /// address of its connection: the address a callback to it goes out
+    /// from, and the one its lock manager knows the server by
+    /// (`crate::nlm::reach`).
+    pub fn reached_at(self, local: IpAddr) -> Self {
+        Self {
+            reached: local.to_canonical(),
+            ..self
+        }
+    }
+
+    /// The server's address the call came to.
+    pub fn reached(&self) -> IpAddr {
+        self.reached
     }
 
     /// Its address; an IPv4 one always in its IPv4 form.

@@ -15,12 +15,24 @@
 //! (NLM4_DENIED_NOLOCKS: ENOLCK to the application), and the next lock
 //! of that client writes it anew.
 //!
-//! D1's probe (pull request 5: the client's portmapper and status
-//! monitor asked before its first lock is recorded) goes inside
-//! [`DurableRecords`]' `record`, before the write, under the same client
-//! lock and with the same guard held, so that the trait does not change
-//! again: a client that does not answer is an error there, like a write
-//! that failed.
+//! # Each server address, probed and recorded
+//!
+//! A record keeps, in its `extra`, the [`Contact`]s the client reached
+//! the server at: at most [`MOST_CONTACTS`], each a length byte and its
+//! bytes. A Linux client's lockd has a host of its own for each server
+//! address it mounted (fs/lockd/host.c, `nlmclnt_lookup_host`), and its
+//! statd matches a restart's notice against the address it monitors for
+//! that host (nfs-utils utils/statd/callback.c, `sm_notify_1_svc`): only a
+//! notice at that address makes it reclaim that host's locks. So the rule
+//! of a first lock holds for each address: a lock that reaches the server
+//! at a contact its client's record does not name is granted only once
+//! the [`Probe`] (design D1: the client's portmapper and status monitor
+//! asked, from that address) has answered and the record naming it is
+//! on stable storage, inside `record`, under the client's lock and with
+//! its guard held. A client that does not answer is an error there, like
+//! a write that failed, and nothing is written. A fifth contact is
+//! refused, never one dropped for it: a dropped address is a host the
+//! client would never be told of.
 //!
 //! # Forgetting, and the race with the same client's next lock
 //!
@@ -59,7 +71,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tracing::{info, warn};
 
-use super::{Books, ClientName, ClientRecords, Clock, Front, Recorded, unpoisoned};
+use super::{
+    Books, ClientName, ClientRecords, Clock, Contact, Front, MOST_CONTACTS, Probe, Recorded,
+    unpoisoned,
+};
 use crate::fsal::state::{Record, StateDir};
 
 /// How long a client that holds nothing is kept recorded: lockd's
@@ -83,13 +98,39 @@ fn kind_of(front: Front) -> u8 {
     }
 }
 
-/// The record of `client`.
+/// The record of `client` with no contact: its file is the same as with
+/// any (the store names a file by kind and name).
 pub fn record_of(client: &ClientName) -> Record {
+    record_with(client, &[])
+}
+
+/// The record of `client` reached at `contacts` (the module's doc).
+pub fn record_with(client: &ClientName, contacts: &[Contact]) -> Record {
+    let mut extra = Vec::new();
+    for contact in contacts {
+        // A contact is at most `MOST_CONTACT_BYTES` (32), so its length
+        // is one byte.
+        extra.push(u8::try_from(contact.bytes().len()).unwrap_or(u8::MAX));
+        extra.extend_from_slice(contact.bytes());
+    }
     Record {
         kind: kind_of(client.front()),
         name: client.bytes().to_vec(),
-        extra: Vec::new(),
+        extra,
     }
+}
+
+/// The contacts `record` keeps; `None` when its `extra` is not a list of
+/// at most [`MOST_CONTACTS`] contacts.
+pub fn contacts_of(record: &Record) -> Option<Vec<Contact>> {
+    let mut contacts = Vec::new();
+    let mut rest = record.extra.as_slice();
+    while let Some((length, after)) = rest.split_first() {
+        let (bytes, next) = after.split_at_checked(usize::from(*length))?;
+        contacts.push(Contact::new(bytes)?);
+        rest = next;
+    }
+    (contacts.len() <= MOST_CONTACTS).then_some(contacts)
 }
 
 /// The client `record` is of; `None` for a kind this server does not
@@ -110,6 +151,8 @@ struct Entry {
 struct State {
     /// The record is on stable storage.
     recorded: bool,
+    /// The contacts the record on stable storage names.
+    contacts: Vec<Contact>,
     /// When the client last asked, on the books' clock.
     last_use: Duration,
 }
@@ -139,6 +182,7 @@ pub struct DurableRecords {
     store: StateDir,
     clock: Arc<dyn Clock>,
     namer: Namer,
+    probe: Arc<dyn Probe>,
     /// The most clients recorded, past which a new one is refused once a
     /// sweep has made no room (records loaded at startup are kept past
     /// it).
@@ -156,21 +200,24 @@ pub struct DurableRecords {
 }
 
 impl DurableRecords {
-    /// Records kept in `store`, `loaded` at startup at `clock`'s now, at
-    /// most `bound` clients besides those.
+    /// Records kept in `store`, `loaded` at startup at `clock`'s now with
+    /// their contacts, at most `bound` clients besides those; a contact
+    /// new to a client is asked of `probe` first.
     pub fn new(
         store: StateDir,
-        loaded: &[ClientName],
+        loaded: &[(ClientName, Vec<Contact>)],
         clock: Arc<dyn Clock>,
         namer: Namer,
         bound: usize,
+        probe: Arc<dyn Probe>,
     ) -> Self {
         let now = clock.now();
         let clients = loaded
             .iter()
-            .map(|client| {
+            .map(|(client, contacts)| {
                 let state = State {
                     recorded: true,
+                    contacts: contacts.clone(),
                     last_use: now,
                 };
                 let entry = Entry {
@@ -184,6 +231,7 @@ impl DurableRecords {
             store,
             clock,
             namer,
+            probe,
             bound,
             books: OnceLock::new(),
             clients: Mutex::new(clients),
@@ -226,6 +274,7 @@ impl DurableRecords {
             guards: AtomicUsize::new(0),
             state: tokio::sync::Mutex::new(State {
                 recorded: false,
+                contacts: Vec::new(),
                 last_use: self.clock.now(),
             }),
         });
@@ -289,6 +338,7 @@ impl DurableRecords {
                 continue;
             }
             state.recorded = false;
+            state.contacts.clear();
             unpoisoned(&self.clients).remove(&client);
             forgotten += 1;
             info!(
@@ -331,7 +381,7 @@ impl DurableRecords {
 
 #[async_trait]
 impl ClientRecords for DurableRecords {
-    async fn record(&self, client: &ClientName) -> anyhow::Result<Recorded> {
+    async fn record(&self, client: &ClientName, contact: &Contact) -> anyhow::Result<Recorded> {
         loop {
             let entry = match self.entry(client) {
                 Some(entry) => entry,
@@ -354,18 +404,46 @@ impl ClientRecords for DurableRecords {
                 continue;
             }
             state.last_use = self.clock.now();
-            if !state.recorded {
-                if let Err(error) = self.store.record(&record_of(client)).await {
-                    warn!(
-                        "{}: could not be recorded, and its lock is refused: {error}",
-                        (self.namer)(client)
-                    );
-                    return Err(error.into());
-                }
-                state.recorded = true;
+            if state.recorded && state.contacts.contains(contact) {
+                return Ok(Recorded::holding(guard));
+            }
+            if state.contacts.len() >= MOST_CONTACTS {
+                warn!(
+                    "{}: reached the server at a {}th address, and its lock is refused: a \
+                     record keeps {MOST_CONTACTS}, and one dropped is an address it would \
+                     never be told of a restart at",
+                    (self.namer)(client),
+                    MOST_CONTACTS + 1
+                );
+                anyhow::bail!("{MOST_CONTACTS} server addresses recorded already");
+            }
+            // The probe logs its own refusal (once a while per client).
+            self.probe
+                .probe(client, contact)
+                .await
+                .map_err(|why| anyhow::anyhow!("not reachable: {why}"))?;
+            let mut contacts = state.contacts.clone();
+            contacts.push(contact.clone());
+            if let Err(error) = self.store.record(&record_with(client, &contacts)).await {
+                warn!(
+                    "{}: could not be recorded, and its lock is refused: {error}",
+                    (self.namer)(client)
+                );
+                return Err(error.into());
+            }
+            let first = !state.recorded;
+            state.recorded = true;
+            state.contacts = contacts;
+            if first {
                 info!(
                     "{}: recorded, so that its locks can be reclaimed after a restart",
                     (self.namer)(client)
+                );
+            } else {
+                info!(
+                    "{}: recorded at a server address more ({} now)",
+                    (self.namer)(client),
+                    state.contacts.len()
                 );
             }
             return Ok(Recorded::holding(guard));

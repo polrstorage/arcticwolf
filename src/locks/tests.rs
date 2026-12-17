@@ -35,7 +35,7 @@ struct Remembered(Mutex<Vec<ClientName>>);
 
 #[async_trait]
 impl ClientRecords for Remembered {
-    async fn record(&self, client: &ClientName) -> anyhow::Result<Recorded> {
+    async fn record(&self, client: &ClientName, _contact: &Contact) -> anyhow::Result<Recorded> {
         self.0.lock().unwrap().push(client.clone());
         Ok(Recorded::none())
     }
@@ -107,6 +107,7 @@ impl World {
             mode,
             blocking,
             reclaim: false,
+            contact: Contact::empty(),
         }
     }
 

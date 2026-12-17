@@ -69,7 +69,11 @@ mod tests {
 
     #[async_trait]
     impl ClientRecords for Remembered {
-        async fn record(&self, client: &ClientName) -> anyhow::Result<crate::locks::Recorded> {
+        async fn record(
+            &self,
+            client: &ClientName,
+            _contact: &crate::locks::Contact,
+        ) -> anyhow::Result<crate::locks::Recorded> {
             self.0.lock().unwrap().push(client.clone());
             Ok(crate::locks::Recorded::none())
         }
@@ -93,6 +97,14 @@ mod tests {
         address: "192.0.2.11",
         name: "client-b",
     };
+
+    /// The server's address every host's calls reach.
+    pub const SERVER: &str = "192.0.2.1";
+
+    /// The contact a record of a stage's host names: [`SERVER`].
+    pub fn server_contact() -> crate::locks::Contact {
+        edge::contact(A.process(1).peer())
+    }
 
     /// A lock owner of a host: a process, as Linux numbers them (`svid`).
     #[derive(Clone, Copy)]
@@ -120,6 +132,7 @@ mod tests {
 
         fn peer(self) -> Peer {
             Peer::new(SocketAddr::new(self.host.address.parse().unwrap(), 801))
+                .reached_at(SERVER.parse().unwrap())
         }
 
         fn cred(self) -> Credentials {
@@ -228,7 +241,13 @@ mod tests {
                 clients,
                 number,
                 said,
-            } = restart(opened, Bounds::default(), self.clock.clone(), edge::shown);
+            } = restart(
+                opened,
+                Bounds::default(),
+                self.clock.clone(),
+                edge::shown,
+                Arc::new(crate::locks::Reachable),
+            );
             self.locks = Locks::On(Arc::new(LockService::new(books.clone())));
             self.books = books;
             self.state = Some(OnState {
@@ -236,7 +255,10 @@ mod tests {
                 grace,
                 records,
                 number,
-                clients,
+                clients: clients
+                    .into_iter()
+                    .map(|recalled| recalled.client)
+                    .collect(),
                 said,
             });
         }

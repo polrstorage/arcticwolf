@@ -171,6 +171,41 @@ pub struct Request {
     pub blocking: bool,
     /// A lock the owner held before the server restarted.
     pub reclaim: bool,
+    /// Where the client reached the server, for its record
+    /// ([`ClientRecords::record`]).
+    pub contact: Contact,
+}
+
+/// Where a client reached the server, as its front end names it: opaque
+/// bytes here (NLM: the server address its call came to,
+/// `crate::nlm::edge::contact`). Not part of who the client is (a
+/// [`ClientName`]): kept in the client's record, at most
+/// [`MOST_CONTACTS`] of them, so that a restart can tell the client at
+/// each address it reached (design 4.1; `records`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Contact(Arc<[u8]>);
+
+/// The most bytes of a [`Contact`]: an IPv6 address and a byte before it.
+pub const MOST_CONTACT_BYTES: usize = 32;
+
+/// The most server addresses one client's record keeps; a lock of that
+/// client by a fifth is refused (`records`).
+pub const MOST_CONTACTS: usize = 4;
+
+impl Contact {
+    /// The contact `bytes`; `None` past [`MOST_CONTACT_BYTES`].
+    pub fn new(bytes: &[u8]) -> Option<Self> {
+        (bytes.len() <= MOST_CONTACT_BYTES).then(|| Self(Arc::from(bytes)))
+    }
+
+    /// No contact: a front end that has none to give.
+    pub fn empty() -> Self {
+        Self(Arc::from(&[][..]))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// What is in the way, as a front end answers it.
@@ -257,10 +292,35 @@ pub trait Grace: Send + Sync {
 /// server's: [`records::DurableRecords`]).
 #[async_trait]
 pub trait ClientRecords: Send + Sync {
-    /// Returns once `client` is recorded. What it returns is held by the
-    /// books until the request it was asked for is in their index (or
-    /// refused): while it is held, the record is not forgotten.
-    async fn record(&self, client: &ClientName) -> anyhow::Result<Recorded>;
+    /// Returns once `client` is recorded with `contact` among its
+    /// contacts. What it returns is held by the books until the request
+    /// it was asked for is in their index (or refused): while it is held,
+    /// the record is not forgotten.
+    async fn record(&self, client: &ClientName, contact: &Contact) -> anyhow::Result<Recorded>;
+}
+
+/// Whether a client can be told of a restart at a contact: asked before
+/// a record names that contact for that client (design D1; the server's:
+/// `crate::nlm::reach`). Given to [`records::DurableRecords`] when it is
+/// built, so that no protocol is named here.
+#[async_trait]
+pub trait Probe: Send + Sync {
+    /// `Ok` when `client` answered at `contact`; `Err`, in words, when it
+    /// did not, and its lock is then refused. Returns within the
+    /// implementation's own bound.
+    async fn probe(&self, client: &ClientName, contact: &Contact) -> Result<(), String>;
+}
+
+/// A probe every client passes: for tests of what is not the probe.
+#[cfg(test)]
+pub struct Reachable;
+
+#[cfg(test)]
+#[async_trait]
+impl Probe for Reachable {
+    async fn probe(&self, _client: &ClientName, _contact: &Contact) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// What [`ClientRecords::record`] answers: held by the books until the
@@ -894,7 +954,7 @@ impl Books {
             return Outcome::NoResources;
         }
         // Held to the end, past the books' note of the lock (`ask`).
-        let Ok(_recorded) = self.records.record(&owner.client).await else {
+        let Ok(_recorded) = self.records.record(&owner.client, &request.contact).await else {
             return Outcome::NoResources;
         };
         let visit = self.visit(object);
@@ -931,6 +991,7 @@ impl Books {
             mode,
             blocking,
             reclaim,
+            contact: _,
         } = request;
         let now = self.clock.now();
         let same = |w: &Waiter| w.owner == *owner && w.range == *range && w.mode == *mode;
