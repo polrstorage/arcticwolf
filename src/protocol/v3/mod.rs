@@ -9,6 +9,7 @@ pub mod filename;
 pub mod mount;
 pub mod nfs;
 pub mod nlm;
+pub mod nsm;
 pub mod portmap;
 pub mod reply;
 pub mod rpc;

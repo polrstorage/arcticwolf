@@ -207,6 +207,10 @@ mod tests {
         pub grace: Arc<TestGrace>,
         pub locks: Locks,
         pub metrics: Metrics,
+        /// The probe the books of a start on a state directory are given
+        /// (`crate::nlm::reach`): every client answers, unless a test
+        /// gives another ([`Stage::probed_by`]).
+        pub probe: Arc<dyn crate::locks::Probe>,
     }
 
     /// What a stage on a state directory has besides the books.
@@ -231,6 +235,14 @@ mod tests {
             stage
         }
 
+        /// As [`on_state`](Self::on_state), clients probed by `probe`.
+        pub fn probed_by(dir: &std::path::Path, probe: Arc<dyn crate::locks::Probe>) -> Self {
+            let mut stage = Self::new();
+            stage.probe = probe;
+            stage.start_on(dir, StateDir::open(dir).unwrap());
+            stage
+        }
+
         /// The books, made again as by a server that starts on the stage's
         /// state directory, `opened` (the clock goes on).
         pub fn start_on(&mut self, dir: &std::path::Path, opened: Opened) {
@@ -246,7 +258,7 @@ mod tests {
                 Bounds::default(),
                 self.clock.clone(),
                 edge::shown,
-                Arc::new(crate::locks::Reachable),
+                self.probe.clone(),
             );
             self.locks = Locks::On(Arc::new(LockService::new(books.clone())));
             self.books = books;
@@ -329,6 +341,7 @@ mod tests {
                 grace,
                 locks,
                 metrics: Metrics::new(),
+                probe: Arc::new(crate::locks::Reachable),
             }
         }
 
@@ -338,6 +351,13 @@ mod tests {
                 Locks::On(service) => service.clone(),
                 Locks::Off => unreachable!("a stage has locks on"),
             }
+        }
+
+        /// How many client records the state directory holds.
+        pub fn records_on_disk(&self) -> usize {
+            std::fs::read_dir(self.on().dir.join("clients"))
+                .unwrap()
+                .count()
         }
 
         /// What a start on a state directory made.

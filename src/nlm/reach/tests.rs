@@ -1,0 +1,307 @@
+//! The probe and the calls to a client's status monitor: over the
+//! loopback against the outbound client's stand-ins, and with a stand-in
+//! status monitor whose answers the test sets, on the test's clocks
+//! (tokio's, paused, for deadlines; the books' for what is remembered).
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::locks::Front;
+use crate::nlm::stage::*;
+use crate::protocol::v3::nlm::nlm4_stats::*;
+use crate::protocol::v3::nlm::{lm_name, netobj, nlm4_lock, nlm4_testrply};
+use crate::rpc::outbound::tests::{Answer, Stand, portmapper};
+use crate::rpc::peer::Peer;
+
+/// What a stand-in status monitor does with a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Says {
+    Answers,
+    Refuses,
+    /// Never answers: the call waits for its deadline.
+    Silent,
+}
+
+/// A status monitor that answers as told, and remembers what it was
+/// asked: `(target, procedure, mon_name, state)`.
+pub(crate) struct Monitor {
+    pub says: Mutex<HashMap<IpAddr, Says>>,
+    pub otherwise: Mutex<Says>,
+    pub asked: Mutex<Vec<(Target, u32, Vec<u8>, u32)>>,
+    /// When each call was made, on tokio's clock, from `epoch`.
+    pub at: Mutex<Vec<(IpAddr, Duration)>>,
+    pub epoch: Instant,
+}
+
+impl Monitor {
+    pub fn new(otherwise: Says) -> Arc<Self> {
+        Arc::new(Self {
+            says: Mutex::default(),
+            otherwise: Mutex::new(otherwise),
+            asked: Mutex::default(),
+            at: Mutex::default(),
+            epoch: Instant::now(),
+        })
+    }
+
+    pub fn set(&self, client: IpAddr, says: Says) {
+        self.says.lock().unwrap().insert(client, says);
+    }
+
+    pub fn asked(&self) -> Vec<(Target, u32, Vec<u8>, u32)> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    async fn answer(&self, target: Target, deadline: Instant) -> Result<(), String> {
+        self.at
+            .lock()
+            .unwrap()
+            .push((target.client, self.epoch.elapsed()));
+        let says = self
+            .says
+            .lock()
+            .unwrap()
+            .get(&target.client)
+            .copied()
+            .unwrap_or(*self.otherwise.lock().unwrap());
+        match says {
+            Says::Answers => Ok(()),
+            Says::Refuses => Err("refused".into()),
+            Says::Silent => {
+                tokio::time::sleep_until(deadline).await;
+                Err("silent".into())
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Statd for Monitor {
+    async fn null(&self, target: Target, deadline: Instant) -> Result<(), String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((target, SM_NULL, Vec::new(), 0));
+        self.answer(target, deadline).await
+    }
+
+    async fn notify(
+        &self,
+        target: Target,
+        mon_name: &[u8],
+        state: u32,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((target, SM_NOTIFY, mon_name.to_vec(), state));
+        self.answer(target, deadline).await
+    }
+}
+
+/// The books' clock, in seconds the test sets.
+#[derive(Default)]
+struct Seconds(AtomicU64);
+
+impl Clock for Seconds {
+    fn now(&self) -> Duration {
+        Duration::from_secs(self.0.load(Ordering::SeqCst))
+    }
+}
+
+fn shown(client: &ClientName) -> String {
+    edge::shown(client)
+}
+
+const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+const SERVER_AT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+/// The books' client of a lock from `CLIENT` naming itself `caller_name`.
+fn client_named(caller_name: &str) -> ClientName {
+    let lock = nlm4_lock {
+        caller_name: lm_name(caller_name.as_bytes().to_vec()),
+        fh: netobj(vec![0; 8]),
+        oh: netobj(b"1@x".to_vec()),
+        svid: 1,
+        l_offset: 0,
+        l_len: 0,
+    };
+    edge::owner(CLIENT, &lock).unwrap().client().clone()
+}
+
+fn contact() -> Contact {
+    edge::contact(Peer::new(SocketAddr::new(CLIENT, 801)).reached_at(SERVER_AT))
+}
+
+/// NULL and SM_NOTIFY go to the client's status monitor at the port its
+/// portmapper answers, from the server address given, with the notice's
+/// name and number as the wire has them.
+#[tokio::test]
+async fn the_network_calls_the_monitor_from_the_address_reached() {
+    let statd = Stand::new(|_| Answer::Results(Vec::new())).await;
+    let pmap = portmapper(statd.port).await;
+    let network = Network {
+        portmapper: Some(pmap.port),
+    };
+    let target = Target {
+        client: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        from: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    network.null(target, deadline).await.unwrap();
+    network
+        .notify(target, b"192.0.2.1", 0x1_0003, deadline)
+        .await
+        .unwrap();
+    let asked = statd.received();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].called, (100_024, 1, 0));
+    assert_eq!(asked[1].called, (100_024, 1, 6));
+    assert_eq!(
+        asked[1].args,
+        NsmMessage::serialize_notify(b"192.0.2.1", 0x1_0003).unwrap()
+    );
+    assert!(asked.iter().all(|call| call.from == target.from));
+    // GETPORT of (100024, 1, TCP) each time.
+    let getports = pmap.received();
+    assert_eq!(getports.len(), 2);
+    assert!(
+        getports
+            .iter()
+            .all(|call| call.args[..12] == [0, 1, 0x86, 0xb8, 0, 0, 0, 1, 0, 0, 0, 6])
+    );
+}
+
+/// A client whose monitor does not answer is refused, and refused again
+/// without a probe for 60 s on the books' clock; at 60 s it is probed
+/// again, and once it answers it passes.
+#[tokio::test]
+async fn an_unreachable_client_is_refused_and_remembered_for_60_s() {
+    let monitor = Monitor::new(Says::Refuses);
+    let clock = Arc::new(Seconds::default());
+    let prober = Prober::new(monitor.clone(), clock.clone(), shown);
+    let client = client_named("host-a");
+    assert!(prober.probe(&client, &contact()).await.is_err());
+    clock.0.store(59, Ordering::SeqCst);
+    let again = prober.probe(&client, &contact()).await;
+    assert!(again.unwrap_err().contains("a moment ago"));
+    assert_eq!(monitor.asked().len(), 1, "remembered, not probed");
+    clock.0.store(60, Ordering::SeqCst);
+    assert!(prober.probe(&client, &contact()).await.is_err());
+    assert_eq!(monitor.asked().len(), 2);
+    monitor.set(CLIENT, Says::Answers);
+    clock.0.store(120, Ordering::SeqCst);
+    assert_eq!(prober.probe(&client, &contact()).await, Ok(()));
+    assert!(prober.remembered().is_empty());
+}
+
+/// What is remembered of unreachable clients: one remembered later does
+/// not drop one still within its 60 s; one whose 60 s are over is dropped
+/// at the next; never more than `MOST_REMEMBERED`.
+#[test]
+fn remembered_clients_stay_their_60_s_and_are_bounded() {
+    let prober = Prober::new(
+        Monitor::new(Says::Answers),
+        Arc::new(Seconds::default()),
+        shown,
+    );
+    let at = |n: u32| Target {
+        client: IpAddr::V4(Ipv4Addr::from(n)),
+        from: SERVER_AT,
+    };
+    prober.remember(at(1), Duration::ZERO);
+    prober.remember(at(2), Duration::from_secs(10));
+    assert!(prober.remembered().contains_key(&at(1)), "within its 60 s");
+    prober.remember(at(3), Duration::from_secs(60));
+    assert!(
+        !prober.remembered().contains_key(&at(1)),
+        "its 60 s are over"
+    );
+    assert!(prober.remembered().contains_key(&at(2)));
+    let most = u32::try_from(MOST_REMEMBERED).unwrap();
+    for n in 4..most + 10 {
+        prober.remember(at(n), Duration::from_secs(60));
+    }
+    assert_eq!(prober.remembered().len(), MOST_REMEMBERED);
+}
+
+/// The probe calls the address the client's calls came from, from the
+/// server address they reached: never the address a `caller_name` names.
+#[tokio::test]
+async fn a_caller_name_address_is_never_called() {
+    let monitor = Monitor::new(Says::Answers);
+    let prober = Prober::new(monitor.clone(), Arc::new(Seconds::default()), shown);
+    let client = client_named("198.51.100.7");
+    prober.probe(&client, &contact()).await.unwrap();
+    let target = Target {
+        client: CLIENT,
+        from: SERVER_AT,
+    };
+    assert_eq!(monitor.asked(), [(target, SM_NULL, Vec::new(), 0)]);
+    let other = ClientName::new(Front::Nfs4, b"id").unwrap();
+    assert!(prober.probe(&other, &contact()).await.is_err());
+    assert!(prober.probe(&client, &Contact::empty()).await.is_err());
+    assert_eq!(monitor.asked().len(), 1);
+}
+
+/// A monitor that never answers costs the probe 5 s, never more.
+#[tokio::test(start_paused = true)]
+async fn the_probe_ends_within_5_s() {
+    let monitor = Monitor::new(Says::Silent);
+    let prober = Prober::new(monitor.clone(), Arc::new(Seconds::default()), shown);
+    let started = Instant::now();
+    let refused = prober.probe(&client_named("a"), &contact()).await;
+    assert!(refused.is_err());
+    assert_eq!(started.elapsed(), PROBE_WITHIN);
+}
+
+/// With every place taken, a probe waits its 5 s for one, is refused, and
+/// nothing is remembered of the client.
+#[tokio::test(start_paused = true)]
+async fn a_busy_server_refuses_and_remembers_nothing() {
+    let monitor = Monitor::new(Says::Answers);
+    let prober = Prober::new(monitor.clone(), Arc::new(Seconds::default()), shown);
+    let held = prober
+        .places
+        .acquire_many(PROBES_AT_ONCE as u32)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let refused = prober.probe(&client_named("a"), &contact()).await;
+    assert!(refused.unwrap_err().contains("probing others"));
+    assert_eq!(started.elapsed(), PROBE_WITHIN);
+    assert!(monitor.asked().is_empty() && prober.remembered().is_empty());
+    drop(held);
+    assert_eq!(prober.probe(&client_named("a"), &contact()).await, Ok(()));
+}
+
+/// Through the dispatcher, on a state directory: a client whose monitor
+/// does not answer gets NLM4_DENIED_NOLOCKS at its LOCK and no record;
+/// TEST, UNLOCK and CANCEL probe nothing; once it answers, its lock is
+/// granted and recorded.
+#[tokio::test]
+async fn an_unreachable_client_gets_nolocks_and_no_record() {
+    let dir = TempDir::new().unwrap();
+    let monitor = Monitor::new(Says::Refuses);
+    let clock = Arc::new(Seconds::default());
+    let prober = Arc::new(Prober::new(monitor.clone(), clock.clone(), shown));
+    let s = Stage::probed_by(dir.path(), prober);
+    let f = s.file("f", 1000, 0o644).await;
+    let a = A.process(1);
+    assert_eq!(s.lock(a, &f, ALL, WRITE).await, NLM4_DENIED_NOLOCKS);
+    assert_eq!(s.records_on_disk(), 0);
+    assert_eq!(s.test(a, &f, ALL, true).await, nlm4_testrply::NLM4_GRANTED);
+    assert_eq!(s.unlock(a, &f, ALL).await, NLM4_GRANTED);
+    assert_eq!(s.cancel(a, &f, ALL, true).await, NLM4_GRANTED);
+    assert_eq!(monitor.asked().len(), 1, "only the LOCK probed");
+    monitor.set(A.address.parse().unwrap(), Says::Answers);
+    clock.0.store(60, Ordering::SeqCst);
+    assert_eq!(s.lock(a, &f, ALL, WRITE).await, NLM4_GRANTED);
+    assert_eq!(s.records_on_disk(), 1);
+    let target = monitor.asked()[1].0;
+    assert_eq!(target.from, SERVER.parse::<IpAddr>().unwrap());
+}
