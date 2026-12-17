@@ -88,8 +88,15 @@ fn production_lines(source: &str) -> Vec<(usize, &str)> {
     while let Some((index, line)) = lines.next() {
         let code = line.trim_start();
         if code == "#[cfg(test)]" {
+            let module = |next: &str| {
+                let next = next.trim_start();
+                let next = next.strip_prefix("pub(crate) ").unwrap_or(next);
+                next.strip_prefix("pub ")
+                    .unwrap_or(next)
+                    .starts_with("mod ")
+            };
             match lines.peek() {
-                Some((_, next)) if next.trim_start().starts_with("mod ") => break,
+                Some((_, next)) if module(next) => break,
                 _ => {
                     lines.next();
                     continue;
@@ -230,6 +237,8 @@ mod tests {
             (6, ""),
         ]
     );
+    let visible = "fn f() {}\n#[cfg(test)]\npub(crate) mod tests {\n    use std::fs;\n}\n";
+    assert_eq!(production_lines(visible), vec![(1, "fn f() {}")]);
 }
 
 /// The process umask is set in one place, `startup::clear_umask`, which
@@ -711,6 +720,60 @@ fn the_daemon_runs_on_the_runtime_made_in_one_place() {
     assert_eq!(
         builds, 1,
         "src/main.rs builds its runtime with `daemon_runtime(`"
+    );
+}
+
+/// The server connects out from one place, src/rpc/outbound.rs, which
+/// calls a host only on an address a connection or a record gave
+/// (its doc): no other shipping code opens a socket towards another host
+/// (`TcpStream::connect`, a `TcpSocket`'s `.connect(`, `UdpSocket`, a
+/// `connect` of rustix or socket2), and a host to call (`Callee::new(`) is made only
+/// in src/nlm/reach.rs, from a client's own address and the server
+/// address it reached, never from a request's body.
+#[test]
+fn only_the_outbound_client_connects_out() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let test_files = test_files(&files);
+    // `.connect(` is a `TcpSocket`'s (the listeners' sockets are made
+    // with `TcpSocket` too, and never connect); a Unix socket's is
+    // `UnixStream::connect(`, the admin client's, which is no host.
+    let connects = [
+        "TcpStream::connect",
+        ".connect(",
+        "UdpSocket",
+        "socket2",
+        "net::connect",
+    ];
+    let mut wrong = Vec::new();
+    for file in files.iter().filter(|file| !test_files.contains(file)) {
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        let code = code_of(&fs::read_to_string(file).unwrap());
+        for (number, line) in production_lines(&code) {
+            let connecting = connects.iter().find(|word| line.contains(*word));
+            if let Some(word) = connecting
+                && shown != "src/rpc/outbound.rs"
+            {
+                wrong.push(format!("{shown}:{number}: `{word}`"));
+            }
+            if line.contains("Callee::new(") && shown != "src/nlm/reach.rs" {
+                wrong.push(format!("{shown}:{number}: `Callee::new(`"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "\nconnecting out, or a host to call made, outside src/rpc/outbound.rs and \
+         src/nlm/reach.rs:\n{}\n",
+        wrong.join("\n")
+    );
+    let outbound = code_of(&fs::read_to_string(root.join("src/rpc/outbound.rs")).unwrap());
+    assert!(
+        production_lines(&outbound)
+            .iter()
+            .any(|(_, line)| line.contains(".connect(")),
+        "src/rpc/outbound.rs no longer connects with `.connect(`: update this test"
     );
 }
 

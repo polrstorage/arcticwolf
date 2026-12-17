@@ -31,7 +31,8 @@ use super::v3::nlm::{
 };
 use super::v3::portmap::{PortmapMessage, mapping};
 use super::v3::rpc::{
-    GarbageArgs, RpcMessage, auth_flavor, auth_sys_params, msg_type, opaque_auth, rpc_call_msg,
+    GarbageArgs, RpcMessage, auth_flavor, auth_sys_params, deserialize_reply, msg_type,
+    opaque_auth, rpc_call_msg,
 };
 
 /// How long one decode may take before it is taken to hang: far longer
@@ -589,6 +590,18 @@ fn other_cases() -> Vec<Case> {
                 port: 2049,
             },
             |d| PortmapMessage::deserialize_mapping(d).map(drop),
+        ),
+        case(
+            "deserialize_port",
+            "PORTMAP GETPORT's result, in a reply to the server's own call",
+            &111u32,
+            |d| PortmapMessage::deserialize_port(d).map(drop),
+        ),
+        case(
+            "deserialize_reply",
+            "the header of a reply to the server's own call",
+            &RpcMessage::create_null_reply(0x1234_5678),
+            |d| deserialize_reply(d).map(drop),
         ),
         case(
             "deserialize_call",

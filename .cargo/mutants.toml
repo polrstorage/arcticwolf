@@ -100,4 +100,10 @@ exclude_re = [
     # (`make test`, 2026-12-15).
     'src/bin/arcticwolfctl\.rs:\d+:\d+: replace run_exports_update -> ExitCode with Default::default\(\)$',
     'src/admin/client\.rs:\d+:\d+: replace exports_update -> Result<Value> with Ok\(Default::default\(\)\)$',
+    # An outbound call's record: its length is kept under the last
+    # fragment's bit, 2^31. `<=` differs only for a call of exactly 2 GiB,
+    # and the calls made are a header and at most a notice's 1 KiB name;
+    # with the length under 2^31, `|` and `^` with that bit are the same.
+    'src/rpc/outbound\.rs:\d+:\d+: replace < with <= in call$',
+    'src/rpc/outbound\.rs:\d+:\d+: replace \| with \^ in call$',
 ]

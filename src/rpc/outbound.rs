@@ -1,0 +1,293 @@
+//! The server's calls out: the one place in the server that opens a
+//! socket towards another host (`tests/test_architecture.rs`,
+//! `only_the_outbound_client_connects_out`). Its callers are the lock
+//! manager's: the probe of a client before its first lock (design D1) and
+//! the notices of a restart (`crate::nlm::reach`, `crate::nlm::notify`).
+//!
+//! # Whom it calls
+//!
+//! A [`Callee`] is a host's address and the server address to call it
+//! from. Both come from a connection the host made to this server, or
+//! from the record kept of one (`crate::nlm::reach` makes them, and
+//! nowhere else does: the architecture test names it): never from a name
+//! resolved, never from bytes in a request's body (`caller_name` is the
+//! client's to choose). The port is asked of the host's own portmapper
+//! (PMAP version 2 GETPORT, RFC 1833 section 3.2, whose answer is a port
+//! and nothing else) and called on the same address: a host chooses its
+//! ports, on its own address only. rpcbind's versions 3 and 4, whose
+//! GETADDR answers a universal address that could name another host, are
+//! never used.
+//!
+//! # How
+//!
+//! TCP only. A Linux client's rpcbind and rpc.statd answer over TCP
+//! (design 1.3, measured: GETPORT over TCP, SM_NOTIFY over TCP). nfs-utils'
+//! own `sm-notify` uses UDP (utils/statd/sm-notify.c, `smn_create_socket`:
+//! a datagram socket), which this server would need a second socket kind,
+//! retransmission of its own, and no quick refusal from a closed port for.
+//!
+//! - From the address the host reached: the socket is bound to it, port 0
+//!   (an unprivileged port), before it connects. Neither the client's
+//!   statd nor its rpcbind asks for a reserved port of these calls
+//!   (`sm_notify_1_svc`, nfs-utils utils/statd/callback.c, looks at no
+//!   port; measured, design 1.3: SM_NOTIFY and GRANTED taken from an
+//!   unprivileged one), and statd matches a notice by its sender's address
+//!   as well as by its `mon_name`. An address that is no longer the
+//!   server's (a pod's, after it was started again) cannot be bound: the
+//!   call goes out from the address the kernel picks, said once in the
+//!   log.
+//! - One call to a connection, closed after its reply: one descriptor at
+//!   a time for each call in flight, and nothing kept between calls. How
+//!   many calls are in flight at once is the callers' (their bounds are
+//!   counted in `crate::nlm::reach::DESCRIPTORS`).
+//! - Within a deadline the caller gives, for the whole of it (GETPORT and
+//!   the call, connects included).
+//! - A reply record of at most [`MOST_REPLY_BYTES`]: RFC 5531's verifier
+//!   is at most 400 bytes, and the replies asked for here are a header of
+//!   six words and a result of one at most. A longer record is refused
+//!   once its length is read, and nothing more of it is read.
+//! - AUTH_NONE, as `sm-notify` calls.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
+use tokio::time::Instant;
+use tracing::warn;
+
+use crate::protocol::v3::portmap::{IPPROTO_TCP, PMAP_PORT, PortmapMessage, mapping};
+use crate::protocol::v3::rpc::{
+    deserialize_reply, msg_type, reply_body, reply_data, serialize_call,
+};
+
+/// The most bytes of a reply record read (the module's doc).
+pub const MOST_REPLY_BYTES: usize = 1024;
+
+/// The portmapper's program, version and GETPORT procedure (RFC 1833).
+const PMAP_PROGRAM: u32 = 100_000;
+const PMAP_VERSION: u32 = 2;
+const PMAPPROC_GETPORT: u32 = 3;
+
+/// The last fragment's bit of a record mark (RFC 5531 section 11).
+const LAST_FRAGMENT: u32 = 0x8000_0000;
+
+/// A host to call, and the server address to call it from. See the
+/// module's doc for who may make one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Callee {
+    address: IpAddr,
+    from: Option<IpAddr>,
+    /// Where its portmapper listens: port 111, but in tests.
+    portmapper: u16,
+}
+
+impl Callee {
+    /// The host at `address`, called from `from` when that is an address
+    /// of the same family and not the unspecified one.
+    pub fn new(address: IpAddr, from: IpAddr) -> Self {
+        let address = address.to_canonical();
+        let from = from.to_canonical();
+        let usable = !from.is_unspecified() && from.is_ipv4() == address.is_ipv4();
+        Self {
+            address,
+            from: usable.then_some(from),
+            portmapper: u16::try_from(PMAP_PORT).unwrap_or(111),
+        }
+    }
+
+    /// The same host, its portmapper at `port`: for tests, whose stand-ins
+    /// cannot listen on 111.
+    #[cfg(test)]
+    pub fn with_portmapper(self, port: u16) -> Self {
+        Self {
+            portmapper: port,
+            ..self
+        }
+    }
+
+    pub fn address(&self) -> IpAddr {
+        self.address
+    }
+}
+
+/// Why a call came to nothing.
+#[derive(Debug)]
+pub enum CallError {
+    /// No connection: refused, or no route.
+    Unreachable(io::Error),
+    /// The deadline passed.
+    Timeout,
+    /// The host's portmapper has no port for the program (GETPORT
+    /// answered 0).
+    NotRegistered,
+    /// Connected, and the answer was not one: the connection failed
+    /// after it was made, the reply was too long, of another xid, did not
+    /// decode, or was not an accepted SUCCESS.
+    Refused(String),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Unreachable(error) => write!(f, "could not connect: {error}"),
+            CallError::Timeout => write!(f, "no answer in time"),
+            CallError::NotRegistered => write!(f, "its portmapper has no port for the program"),
+            CallError::Refused(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+/// The xid of the next call: each call has a connection of its own, so
+/// this only has to differ from the last one on it.
+static NEXT_XID: AtomicU32 = AtomicU32::new(1);
+
+/// Whether a source address that could not be bound has been said.
+static UNBOUND_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Procedure `procedure` of `program` `version` on `callee`, with `args`
+/// encoded: the port asked of its portmapper, then the call, all before
+/// `deadline`. The result's bytes on SUCCESS.
+pub async fn call_registered(
+    callee: &Callee,
+    (program, version, procedure): (u32, u32, u32),
+    args: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>, CallError> {
+    let called = async {
+        let asked = PortmapMessage::serialize_mapping(&mapping {
+            prog: program,
+            vers: version,
+            prot: IPPROTO_TCP as u32,
+            port: 0,
+        })
+        .map_err(|error| CallError::Refused(error.to_string()))?;
+        let getport = (PMAP_PROGRAM, PMAP_VERSION, PMAPPROC_GETPORT);
+        let answer = call(callee, callee.portmapper, getport, &asked).await?;
+        let port = PortmapMessage::deserialize_port(&answer)
+            .map_err(|error| CallError::Refused(format!("GETPORT's answer: {error}")))?;
+        let port = match u16::try_from(port) {
+            Ok(0) => return Err(CallError::NotRegistered),
+            Ok(port) => port,
+            Err(_) => return Err(CallError::Refused(format!("GETPORT answered {port}"))),
+        };
+        call(callee, port, (program, version, procedure), args).await
+    };
+    tokio::time::timeout_at(deadline, called)
+        .await
+        .unwrap_or(Err(CallError::Timeout))
+}
+
+/// One call on a connection of its own to `callee` at `port`.
+async fn call(
+    callee: &Callee,
+    port: u16,
+    (program, version, procedure): (u32, u32, u32),
+    args: &[u8],
+) -> Result<Vec<u8>, CallError> {
+    let mut stream = connected(callee, port).await?;
+    let xid = NEXT_XID.fetch_add(1, Ordering::Relaxed);
+    let mut body = serialize_call(xid, program, version, procedure)
+        .map_err(|error| CallError::Refused(error.to_string()))?;
+    body.extend_from_slice(args);
+    let length = u32::try_from(body.len())
+        .ok()
+        .filter(|length| *length < LAST_FRAGMENT)
+        .ok_or_else(|| CallError::Refused("a call too long".into()))?;
+    let mut record = Vec::with_capacity(body.len() + 4);
+    record.extend_from_slice(&(LAST_FRAGMENT | length).to_be_bytes());
+    record.extend_from_slice(&body);
+    let lost = |error: io::Error| CallError::Refused(format!("the connection failed: {error}"));
+    stream.write_all(&record).await.map_err(lost)?;
+    let reply = read_reply(&mut stream).await?;
+    results_of(&reply, xid)
+}
+
+/// A connection to `callee` at `port`, from its source address when that
+/// can be bound (the module's doc).
+async fn connected(callee: &Callee, port: u16) -> Result<TcpStream, CallError> {
+    let to = SocketAddr::new(callee.address, port);
+    let unreachable = CallError::Unreachable;
+    let mut socket = unbound(to).map_err(unreachable)?;
+    if let Some(from) = callee.from
+        && let Err(error) = socket.bind(SocketAddr::new(from, 0))
+    {
+        if !UNBOUND_SAID.swap(true, Ordering::Relaxed) {
+            warn!(
+                "a call to {} could not go out from {from} ({error}): it goes from the \
+                 address the kernel picks, and so may every later one whose address is \
+                 gone (said once)",
+                callee.address
+            );
+        }
+        socket = unbound(to).map_err(unreachable)?;
+    }
+    socket.connect(to).await.map_err(unreachable)
+}
+
+/// A new socket for `to`, unbound.
+fn unbound(to: SocketAddr) -> io::Result<TcpSocket> {
+    match to {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+}
+
+/// The reply record on `stream`, its fragments joined; refused once its
+/// length passes [`MOST_REPLY_BYTES`], before more of it is read.
+async fn read_reply(stream: &mut TcpStream) -> Result<Vec<u8>, CallError> {
+    let lost = |error: io::Error| CallError::Refused(format!("the reply did not come: {error}"));
+    let mut record = Vec::new();
+    loop {
+        let mark = stream.read_u32().await.map_err(lost)?;
+        let length = usize::try_from(mark & !LAST_FRAGMENT).unwrap_or(usize::MAX);
+        let total = record.len().saturating_add(length);
+        if total > MOST_REPLY_BYTES {
+            return Err(CallError::Refused(format!(
+                "a reply of more than {MOST_REPLY_BYTES} bytes ({total} said)"
+            )));
+        }
+        let start = record.len();
+        record.resize(total, 0);
+        let fragment = record.get_mut(start..).unwrap_or_default();
+        stream.read_exact(fragment).await.map_err(lost)?;
+        if mark & LAST_FRAGMENT != 0 {
+            return Ok(record);
+        }
+    }
+}
+
+/// The results in `reply` to the call `xid`: refused unless it is a reply
+/// to that call, accepted, SUCCESS.
+fn results_of(reply: &[u8], xid: u32) -> Result<Vec<u8>, CallError> {
+    let reply = deserialize_reply(reply).map_err(|error| CallError::Refused(error.to_string()))?;
+    if reply.header.xid != xid || reply.header.mtype != msg_type::REPLY {
+        return Err(CallError::Refused(format!(
+            "a reply to xid {} where {xid} was asked",
+            reply.header.xid
+        )));
+    }
+    match reply.header.body {
+        reply_body::MSG_ACCEPTED(accepted) => match accepted.reply_data {
+            reply_data::SUCCESS => Ok(reply.results),
+            other => Err(CallError::Refused(format!("answered {}", stat_of(&other)))),
+        },
+        reply_body::MSG_DENIED(_) => Err(CallError::Refused("the call was denied".into())),
+    }
+}
+
+/// The name of an accepted reply's `accept_stat`.
+fn stat_of(data: &reply_data) -> &'static str {
+    match data {
+        reply_data::SUCCESS => "SUCCESS",
+        reply_data::PROG_UNAVAIL => "PROG_UNAVAIL",
+        reply_data::PROG_MISMATCH(_) => "PROG_MISMATCH",
+        reply_data::PROC_UNAVAIL => "PROC_UNAVAIL",
+        reply_data::GARBAGE_ARGS => "GARBAGE_ARGS",
+        reply_data::SYSTEM_ERR => "SYSTEM_ERR",
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
