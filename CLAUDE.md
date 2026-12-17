@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Arctic Wolf is a Rust-based NFSv3 server implementing RFC 1813 (NFSv3), RFC 5531 (RPC), and RFC 1833 (PORTMAP). It provides a clean, layered architecture with a Filesystem Abstraction Layer (FSAL) for different storage backends.
+Arctic Wolf is a Rust-based NFSv3 server implementing RFC 1813 (NFSv3 and, in its appendices, MOUNT v3 and NLM v4), RFC 5531 (RPC), and RFC 1833 (PORTMAP). It provides a clean, layered architecture with a Filesystem Abstraction Layer (FSAL) for different storage backends.
 
 ## Direction: NFSv4
 
@@ -94,7 +94,7 @@ Protocol Middleware (src/protocol/v3/)
     ↓ (wraps XDR with serialization helpers)
 RPC Server (src/rpc/server.rs)
     ↓ (TCP listener, RFC 5531 record marking)
-Protocol Dispatchers (src/{portmap,mount,nfs}/dispatcher.rs)
+Protocol Dispatchers (src/nfs/dispatcher.rs; src/portmap, src/mount, src/nlm: mod.rs)
     ↓ (routes by program/procedure number)
 Protocol Handlers (individual operation files)
     ↓ (business logic per NFS operation)
@@ -213,7 +213,7 @@ a generation of 0 for any inode, so no guessing would be needed; and a
 Kubernetes `emptyDir`, `hostPath` or `subPath` is a directory of the node's
 shared filesystem, not a volume of its own. Linux nfsd and NFS-Ganesha do not
 sign by default; they rely on restricting which hosts may mount, which this
-server does not have yet. (Linux mainline documents an opt-in `sign_fh`
+server has too (`clients`), and signs besides. (Linux mainline documents an opt-in `sign_fh`
 export option for nfsd, after v6.19: `Documentation/filesystems/nfs/exporting.rst`,
 "Signed Filehandles"; it is not in v6.19 itself.)
 
@@ -550,9 +550,10 @@ caller's from the moment it exists, nobody is given it after, and the
 filesystem decides for the caller what it decides for any process:
 
 - who may add an entry to the directory, POSIX ACLs included: an ACL that
-  denies the caller is obeyed. (The handlers' own check reads the mode
-  only, and comes first, so an ACL that grants more than the mode does is
-  still refused.) A mode changed between that check and the call is seen;
+  denies the caller is obeyed. (The handlers' own check comes first, and
+  reads the directory's access ACL as the kernel does,
+  `src/fsal/access.rs`, so an ACL that grants more than the mode does is
+  granted.) A mode changed between that check and the call is seen;
 - the group: the caller's, or the directory's where the directory is
   set-gid or the filesystem is mounted `grpid`; the set-gid bit of a
   directory made in a set-gid directory;
@@ -676,11 +677,10 @@ What follows for an operator:
   its clients write again what they had not committed.
 - A WRITE of a file that cannot be kept (every place in a request's hands)
   is synced and answered FILE_SYNC whatever was asked.
-- A WRITE still runs as the server, through a descriptor the server
-  opened: the set-user-ID and set-group-ID bits of a file stay when
-  someone who is not its owner writes to it, where the kernel clears them
-  for such a writer of its own. Not changed here: it is tracked as
-  polrstorage/arcticwolf#55, the next change to the write path.
+- A WRITE runs as the server, through a descriptor the server opened,
+  but for a file with the set-user-ID or set-group-ID bit, whose `pwrite`
+  is made as the caller, so that the kernel clears those bits as for a
+  writer of its own (`as_caller::pwrite`; polrstorage/arcticwolf#55).
 
 Measured through the handlers (`make measure`; Linux 6.8 Lima VM, 4
 processors, nothing else running in it or in the host's other VM; no
@@ -804,7 +804,8 @@ with one, `src/test_children.rs`).
 procedure (`tests/rfc1813/errors.txt`) against that handler's own tests. A
 status with no test is either owed (`known-gaps.txt`) or exempt with a reason
 (`exempt.txt`); a new handler test for a listed gap removes its line. The
-file formats are in `tests/rfc1813/README.md`.
+file formats are in `tests/rfc1813/README.md`. `tests/test_nlm4_coverage.rs`
+does the same for NLM v4's lock procedures (`tests/nlm4/`).
 
 `tests/test_xdr_bounds.rs` fails when a variable-length field in any
 `xdr/**/*.x` has no maximum or one above `RPC_MAXRECORD`, or when the code
