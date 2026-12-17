@@ -164,6 +164,7 @@ refuses what cannot be served, saying why.
 | `tests/test_rfc1813_coverage.rs`, `tests/rfc1813/` | every status RFC 1813 lists for a procedure, against that handler's tests |
 | `tests/test_nlm4_coverage.rs`, `tests/nlm4/` | the same for NLM v4's lock procedures |
 | `tests/test_xdr_bounds.rs` | every variable-length XDR field has a maximum |
+| `tests/test_docs.rs` | the paths and tests the documents name exist, this one names every module, the ports and suites they name are the real ones |
 | `tests/test_server_binary.rs`, `tests/test_admin_*.rs`, `tests/test_graceful_shutdown.rs` | the daemon itself, its admin socket, its shutdown |
 | `make mutants` (`ci/mutants.sh`, `.cargo/mutants.toml`) | each changed line is noticed by a unit test |
 | `make guards` (`ci/guards.sh`) | what a change does to the checks themselves |
