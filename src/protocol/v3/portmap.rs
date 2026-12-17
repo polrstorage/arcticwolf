@@ -34,6 +34,19 @@ impl PortmapMessage {
         decode_args(data)
     }
 
+    /// GETPORT's arguments, for a call this server makes
+    /// (`crate::rpc::outbound`).
+    pub fn serialize_mapping(asked: &mapping) -> Result<Vec<u8>> {
+        let mut wire = Vec::new();
+        asked.pack(&mut wire)?;
+        Ok(wire)
+    }
+
+    /// GETPORT's result: the port, 0 when nothing is registered.
+    pub fn deserialize_port(data: &[u8]) -> Result<u32> {
+        decode_args(data)
+    }
+
     /// Serialize boolean result
     pub fn serialize_bool(result: bool) -> Result<BytesMut> {
         let mut buf = Vec::new();

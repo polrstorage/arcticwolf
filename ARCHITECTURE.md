@@ -17,7 +17,7 @@ the arrows that are not allowed are checked, not trusted.
 | Layer | Where | May not name |
 |---|---|---|
 | XDR specifications | `xdr/v3/*.x` (`build.rs` generates Rust from them) | |
-| RPC: connections, records, credentials, programs | `src/rpc/` | the OS (`std::fs`, `libc`, paths) |
+| RPC: connections, records, credentials, programs, calls out | `src/rpc/` | the OS (`std::fs`, `libc`, paths) |
 | Protocol middleware: decoding and encoding | `src/protocol/` (`src/protocol/v3/`) | the OS |
 | Front ends: one module per procedure | `src/portmap/`, `src/mount/`, `src/nfs/`, `src/nlm/` | the OS; NLM may not name NFS |
 | Who a caller is, inside an export | `src/squash.rs`, `src/clients.rs` | |
@@ -146,6 +146,11 @@ filesystem's identity and the export root's own handle.
   each with the server addresses it reached (four at most, each asked
   of a `Probe` before it is recorded), the grace period that follows
   from them, and a start from them.
+- `src/rpc/outbound.rs`: the server's calls out to a client, over TCP,
+  to the port the client's own portmapper answers, within a deadline.
+  The one place that connects to another host
+  (`only_the_outbound_client_connects_out`). No running server calls
+  it yet: it is the lock service's, which none builds.
 - `src/fsal/locks.rs`: the arbiter, the backend's answer to whether a
   range is free; `src/fsal/state.rs`: the server's state directory,
   where the books keep what lasts a restart. No configuration key names
@@ -184,7 +189,9 @@ What is written here is intended, not built.
 - Shared as they are: the FSAL's types (`EntryName`, `Caller`,
   `DirCookie`, the write verifier, `Durable`), the permission decision of
   `src/fsal/access.rs`, the lock books of `src/locks/` (their records
-  already have a kind for an NFSv4 client) and the state directory.
+  already have a kind for an NFSv4 client), the state directory, and
+  `src/rpc/outbound.rs` for NFSv4.0's callbacks (4.1's go back on the
+  client's own connection).
 - To change: `src/nfs/stale.rs` rewrites NFSv3 statuses by place, which
   NFSv4's results do not allow; `src/rpc/duplicates.rs` is no reply
   cache, which NFSv4.0 needs and NFSv4.1's sessions replace.

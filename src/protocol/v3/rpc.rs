@@ -238,9 +238,66 @@ pub fn success_header(xid: u32) -> BytesMut {
     words.iter().flat_map(|word| word.to_be_bytes()).collect()
 }
 
+/// The header of a call this server makes (`crate::rpc::outbound`):
+/// `xid`, CALL, RPC version 2, `prog`, `vers`, `proc`, and AUTH_NONE for
+/// credential and verifier, which is what `sm-notify` sends (nfs-utils
+/// support/nsm/rpc.c, `nsm_xmit_notify`: `authnone_create`).
+pub fn serialize_call(xid: u32, prog: u32, vers: u32, proc: u32) -> Result<Vec<u8>> {
+    let none = || opaque_auth {
+        flavor: auth_flavor::AUTH_NONE as u32,
+        body: Vec::new(),
+    };
+    let call = rpc_call_msg {
+        xid,
+        mtype: msg_type::CALL,
+        rpcvers: RPC_VERSION_SERVED,
+        prog,
+        vers,
+        proc_: proc,
+        cred: none(),
+        verf: none(),
+    };
+    let mut wire = Vec::new();
+    call.pack(&mut wire)?;
+    Ok(wire)
+}
+
+/// A reply to a call this server made: its header, and the bytes after
+/// it (a procedure's results when the header says SUCCESS).
+#[derive(Debug)]
+pub struct Reply {
+    pub header: rpc_reply_msg,
+    pub results: Vec<u8>,
+}
+
+/// The reply in `data`; [`GarbageArgs`] when its header does not decode.
+pub fn deserialize_reply(data: &[u8]) -> Result<Reply> {
+    let mut cursor = Cursor::new(data);
+    let (header, used) = rpc_reply_msg::unpack(&mut cursor).map_err(GarbageArgs::new)?;
+    let results = data.get(used..).unwrap_or_default().to_vec();
+    Ok(Reply { header, results })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call's header decodes as the call it is; a reply's results are
+    /// what follows its header.
+    #[test]
+    fn a_call_and_a_reply_round_trip() {
+        let call = RpcMessage::deserialize_call(&serialize_call(5, 100024, 1, 6).unwrap()).unwrap();
+        assert_eq!(
+            (call.xid, call.rpcvers, call.prog, call.vers, call.proc_),
+            (5, 2, 100024, 1, 6)
+        );
+        assert_eq!((call.cred.flavor, call.verf.flavor), (0, 0));
+        let mut wire = success_header(5).to_vec();
+        wire.extend_from_slice(&[0, 0, 3, 0x2b]);
+        let reply = deserialize_reply(&wire).unwrap();
+        assert_eq!(reply.header.xid, 5);
+        assert_eq!(reply.results, [0, 0, 3, 0x2b]);
+    }
 
     /// The words of `bytes`.
     fn words(bytes: &[u8]) -> Vec<u32> {
