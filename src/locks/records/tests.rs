@@ -42,12 +42,50 @@ mod cases {
         ClientName::new(Front::Nlm, name.as_bytes()).unwrap()
     }
 
+    /// The contact `name`: a server address, as the front end gives it.
+    fn at(name: &str) -> Contact {
+        Contact::new(name.as_bytes()).unwrap()
+    }
+
+    /// A probe that remembers what it was asked, and fails for the
+    /// contacts it is told to.
+    #[derive(Default)]
+    struct Probed {
+        asked: Mutex<Vec<(ClientName, Contact)>>,
+        silent: Mutex<HashSet<Contact>>,
+    }
+
+    impl Probed {
+        fn asked(&self) -> Vec<Contact> {
+            unpoisoned(&self.asked)
+                .iter()
+                .map(|(_, contact)| contact.clone())
+                .collect()
+        }
+
+        fn silence(&self, contact: &Contact) {
+            unpoisoned(&self.silent).insert(contact.clone());
+        }
+    }
+
+    #[async_trait]
+    impl Probe for Probed {
+        async fn probe(&self, client: &ClientName, contact: &Contact) -> Result<(), String> {
+            unpoisoned(&self.asked).push((client.clone(), contact.clone()));
+            if unpoisoned(&self.silent).contains(contact) {
+                return Err("silent".into());
+            }
+            Ok(())
+        }
+    }
+
     struct World {
         _dir: tempfile::TempDir,
         path: std::path::PathBuf,
         clock: Arc<TestClock>,
         started: Restarted,
         arbiter: Arc<MemoryArbiter>,
+        probed: Arc<Probed>,
     }
 
     impl World {
@@ -56,14 +94,29 @@ mod cases {
             let path = dir.path().to_path_buf();
             let clock = Arc::new(TestClock::default());
             let opened = StateDir::open(&path).unwrap();
-            let started = restart(opened, bounds, clock.clone(), shown);
+            let probed = Arc::new(Probed::default());
+            let started = restart(opened, bounds, clock.clone(), shown, probed.clone());
             Self {
                 _dir: dir,
                 path,
                 clock,
                 started,
                 arbiter: Arc::new(MemoryArbiter::default()),
+                probed,
             }
+        }
+
+        /// The clients a start on this directory would find now, and their
+        /// contacts, read from stable storage.
+        fn read_back(&self) -> Vec<(ClientName, Vec<Contact>)> {
+            std::fs::read_dir(self.path.join("clients"))
+                .unwrap()
+                .map(|entry| {
+                    let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+                    let record = Record::decoded(&bytes).unwrap();
+                    (client_of(&record).unwrap(), contacts_of(&record).unwrap())
+                })
+                .collect()
         }
 
         fn records(&self) -> &Arc<DurableRecords> {
@@ -82,8 +135,14 @@ mod cases {
             record_of(&client(name)).file_name()
         }
 
-        /// A lock of the whole of object `n` by `name`'s owner 1.
+        /// A lock of the whole of object `n` by `name`'s owner 1, reaching
+        /// the server at "s1".
         async fn lock(&self, name: &str, n: u8, reclaim: bool) -> Outcome {
+            self.lock_at(name, n, reclaim, "s1").await
+        }
+
+        /// [`World::lock`], reaching the server at `contact`.
+        async fn lock_at(&self, name: &str, n: u8, reclaim: bool, contact: &str) -> Outcome {
             let request = Request {
                 object: LockObject {
                     key: LockKey::new("test", &[n]),
@@ -95,6 +154,7 @@ mod cases {
                 mode: Mode::Exclusive,
                 blocking: false,
                 reclaim,
+                contact: at(contact),
             };
             within(self.started.books.lock(request)).await
         }
@@ -177,7 +237,7 @@ mod cases {
         let w = World::new(Bounds::default());
         let records = Arc::clone(w.records());
         let a = client("a");
-        within(records.record(&a)).await.unwrap();
+        within(records.record(&a, &at("s1"))).await.unwrap();
         w.at(FORGET_AFTER.as_secs());
         let late: Arc<Mutex<Option<tokio::task::JoinHandle<anyhow::Result<Recorded>>>>> =
             Arc::default();
@@ -186,7 +246,8 @@ mod cases {
         records.between(Box::new(move || {
             Box::pin(async move {
                 let late_client = a.clone();
-                let task = tokio::spawn(async move { asking.record(&late_client).await });
+                let task =
+                    tokio::spawn(async move { asking.record(&late_client, &at("s1")).await });
                 // On until the late ask waits on the entry, or has ended.
                 within(async {
                     while !(task.is_finished() || old.guards.load(Ordering::SeqCst) == 1) {
@@ -228,6 +289,7 @@ mod cases {
             mode: Mode::Exclusive,
             blocking: false,
             reclaim: false,
+            contact: at("s1"),
         };
         let books = Arc::clone(&w.started.books);
         let asked = tokio::spawn(async move { books.lock(request).await });
@@ -262,6 +324,7 @@ mod cases {
             mode: Mode::Exclusive,
             blocking: false,
             reclaim: false,
+            contact: at("s1"),
         };
         let books = Arc::clone(&w.started.books);
         let asked = tokio::spawn(async move { books.lock(request).await });
@@ -295,12 +358,15 @@ mod cases {
     #[tokio::test]
     async fn loaded_clients_are_kept_through_the_grace() {
         let w = World::new(Bounds::default());
-        within(w.records().record(&client("a"))).await.unwrap();
+        within(w.records().record(&client("a"), &at("s1")))
+            .await
+            .unwrap();
         let World {
             _dir,
             path,
             clock,
             started,
+            probed,
             ..
         } = w;
         drop(started);
@@ -309,19 +375,25 @@ mod cases {
             ..Bounds::default()
         };
         let opened = StateDir::open(&path).unwrap();
-        let started = restart(opened, bounds, clock.clone(), shown);
+        let started = restart(opened, bounds, clock.clone(), shown, probed);
         let w = Later { path, clock };
-        assert_eq!(started.clients, vec![client("a")]);
+        let recalled = crate::locks::restart::Recalled {
+            client: client("a"),
+            contacts: vec![at("s1")],
+        };
+        assert_eq!(started.clients, vec![recalled]);
         assert!(started.books.in_grace());
         let records = &started.records;
-        let refused = within(records.record(&client("b"))).await;
+        let refused = within(records.record(&client("b"), &at("s1"))).await;
         assert!(refused.is_err(), "the table is full and a is kept");
         w.at(100);
         assert!(!started.books.in_grace());
         assert_eq!(within(records.sweep(w.clock.now())).await, 0, "100 s");
         w.at(300);
         assert_eq!(within(records.sweep(w.clock.now())).await, 1);
-        within(records.record(&client("b"))).await.unwrap();
+        within(records.record(&client("b"), &at("s1")))
+            .await
+            .unwrap();
         assert_eq!(w.on_disk(), HashSet::from([World::file_of("b")]));
         drop(_dir);
     }
@@ -398,5 +470,154 @@ mod cases {
             extra: Vec::new(),
         };
         assert_eq!(client_of(&unknown), None);
+        let four = [at("s1"), at(""), at(&"x".repeat(32)), at("s4")];
+        let record = record_with(&client("a"), &four);
+        assert_eq!(record.file_name(), record_of(&client("a")).file_name());
+        assert_eq!(contacts_of(&record), Some(four.to_vec()));
+        let five = [four.as_slice(), &[at("s5")]].concat();
+        assert_eq!(contacts_of(&record_with(&client("a"), &five)), None);
+        for extra in [vec![2, b'x'], vec![33; 34]] {
+            let torn = Record {
+                extra,
+                ..record.clone()
+            };
+            assert_eq!(contacts_of(&torn), None, "{:?}", torn.extra);
+        }
+    }
+
+    /// A client's first lock is probed at its contact, and refused with
+    /// nothing written when the probe fails (D1); answered, the record is
+    /// written once, and the client's later locks there probe nothing.
+    #[tokio::test]
+    async fn a_first_lock_is_probed_and_an_unreachable_one_writes_nothing() {
+        let w = World::new(Bounds::default());
+        let writes = w.count_writes();
+        w.probed.silence(&at("s1"));
+        assert_eq!(w.lock("a", 0, false).await, Outcome::NoResources);
+        assert_eq!(w.lock("a", 0, false).await, Outcome::NoResources);
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        assert!(w.on_disk().is_empty());
+        assert!(!w.started.books.knows(&client("a")));
+        unpoisoned(&w.probed.silent).clear();
+        assert_eq!(w.lock("a", 0, false).await, Outcome::Granted);
+        assert_eq!(w.lock("a", 1, false).await, Outcome::Granted);
+        assert_eq!(w.probed.asked(), vec![at("s1"); 3]);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(w.read_back(), vec![(client("a"), vec![at("s1")])]);
+    }
+
+    /// Change C: a known client that reaches the server at a new address
+    /// is probed there and its record rewritten, naming both, before that
+    /// lock is granted; one that does not answer there is refused and its
+    /// record left as it was, its locks at the first address untouched.
+    #[tokio::test]
+    async fn a_new_address_is_probed_and_recorded_before_its_lock() {
+        let w = World::new(Bounds::default());
+        assert_eq!(w.lock_at("a", 0, false, "s1").await, Outcome::Granted);
+        w.probed.silence(&at("s2"));
+        assert_eq!(w.lock_at("a", 1, false, "s2").await, Outcome::NoResources);
+        assert_eq!(w.read_back(), vec![(client("a"), vec![at("s1")])]);
+        assert_eq!(w.lock_at("a", 2, false, "s1").await, Outcome::Granted);
+        unpoisoned(&w.probed.silent).clear();
+        let writes = w.count_writes();
+        assert_eq!(w.lock_at("a", 1, false, "s2").await, Outcome::Granted);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(w.read_back(), vec![(client("a"), vec![at("s1"), at("s2")])]);
+        assert_eq!(w.lock_at("a", 3, false, "s2").await, Outcome::Granted);
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "known at s2 now");
+        assert_eq!(w.probed.asked(), [at("s1"), at("s2"), at("s2")]);
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// The log says a client's first record once, then each address more.
+    fn the_log_says_a_first_record_and_an_address_more(alone) {
+        let logged = alone.capture();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let w = World::new(Bounds::default());
+            assert_eq!(w.lock_at("a", 0, false, "s1").await, Outcome::Granted);
+            assert_eq!(w.lock_at("a", 1, false, "s2").await, Outcome::Granted);
+        });
+        let first = "recorded, so that its locks can be reclaimed";
+        assert_eq!(logged.lines(first).len(), 1);
+        let more = "recorded at a server address more (2 now)";
+        assert_eq!(logged.lines(more).len(), 1);
+    }
+    }
+
+    /// Change C: a record whose rewrite fails is left as it was, and the
+    /// lock at the new address is refused; the next one writes it.
+    #[tokio::test]
+    async fn a_failed_rewrite_refuses_the_new_address() {
+        let w = World::new(Bounds::default());
+        assert_eq!(w.lock_at("a", 0, false, "s1").await, Outcome::Granted);
+        w.records().store.hook(Some(Box::new(|step| match step {
+            Step::DirSynced => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            _ => Ok(()),
+        })));
+        assert_eq!(w.lock_at("a", 1, false, "s2").await, Outcome::NoResources);
+        w.records().store.hook(None);
+        assert_eq!(w.lock_at("a", 1, false, "s2").await, Outcome::Granted);
+        assert_eq!(w.read_back(), vec![(client("a"), vec![at("s1"), at("s2")])]);
+    }
+
+    /// Change C: four addresses are kept; a lock at a fifth is refused,
+    /// unprobed, and none of the four is dropped for it.
+    #[tokio::test]
+    async fn a_fifth_address_is_refused_never_dropped() {
+        let w = World::new(Bounds::default());
+        let four = ["s1", "s2", "s3", "s4"];
+        for (n, contact) in (0..).zip(four) {
+            assert_eq!(w.lock_at("a", n, false, contact).await, Outcome::Granted);
+        }
+        assert_eq!(w.lock_at("a", 9, false, "s5").await, Outcome::NoResources);
+        assert_eq!(w.probed.asked().len(), 4, "the fifth is not probed");
+        let kept: Vec<Contact> = four.iter().map(|contact| at(contact)).collect();
+        assert_eq!(w.read_back(), vec![(client("a"), kept)]);
+        assert_eq!(w.lock_at("a", 9, false, "s4").await, Outcome::Granted);
+    }
+
+    /// A restart finds each client with the contacts its record names, and
+    /// a record whose contacts do not read back is a damaged one.
+    #[test]
+    fn a_restart_finds_the_contacts_and_a_torn_list_is_damaged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        drop(StateDir::open(dir.path()).unwrap());
+        let good = record_with(&client("a"), &[at("s1"), at("s2")]);
+        let torn = Record {
+            extra: vec![9, 1],
+            ..record_of(&client("b"))
+        };
+        for record in [&good, &torn] {
+            let path = dir.path().join("clients").join(record.file_name());
+            std::fs::write(path, record.encoded().unwrap()).unwrap();
+        }
+        let opened = StateDir::open(dir.path()).unwrap();
+        let clock = Arc::new(TestClock::default());
+        let started = restart(
+            opened,
+            Bounds::default(),
+            clock,
+            shown,
+            Arc::new(Probed::default()),
+        );
+        let recalled = crate::locks::restart::Recalled {
+            client: client("a"),
+            contacts: vec![at("s1"), at("s2")],
+        };
+        assert_eq!(started.clients, vec![recalled]);
+        assert_eq!(started.grace.kind(), crate::locks::grace::Kind::Full);
+        assert!(
+            started
+                .said
+                .iter()
+                .any(|line| line.contains("server addresses")),
+            "{:?}",
+            started.said
+        );
     }
 }

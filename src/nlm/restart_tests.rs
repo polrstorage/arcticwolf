@@ -15,7 +15,7 @@ mod tests {
 
     use crate::fsal::durable::record as events;
     use crate::fsal::state::{StateDir, Step};
-    use crate::locks::records::record_of;
+    use crate::locks::records::{record_of, record_with};
     use crate::locks::{ClientName, Clock};
     use crate::nlm::edge;
     use crate::nlm::stage::*;
@@ -264,7 +264,7 @@ mod tests {
             if !opened.damaged.is_empty() {
                 wrong.push(format!("{cut:?}: damaged {:?}", opened.damaged));
             }
-            let record = record_of(&client_of(who));
+            let record = record_with(&client_of(who), &[server_contact()]);
             if told && answer == NLM4_GRANTED && !opened.records.contains(&record) {
                 wrong.push(format!("{cut:?}: granted, and not recorded after the cut"));
             }

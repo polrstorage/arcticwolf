@@ -54,6 +54,7 @@ async fn decide(on: &On<'_>, args: &nlm4_lockargs) -> Result<Answer, NotGranted>
         mode,
         blocking: args.block,
         reclaim: args.reclaim,
+        contact: edge::contact(on.peer),
     };
     Ok(answer(on.lock(request).await))
 }

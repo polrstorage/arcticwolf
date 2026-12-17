@@ -787,12 +787,22 @@ fn nlm_shows_access(request: &[u8], reply: &[u8]) -> bool {
 pub(crate) trait Listener: Send {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
     fn accept(&mut self) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send;
+
+    /// The server's address `stream` was reached at; `None` where a
+    /// stream has none (the tests' streams).
+    fn reached(_stream: &Self::Stream) -> Option<std::net::IpAddr> {
+        None
+    }
 }
 
 impl Listener for &TcpListener {
     type Stream = TcpStream;
     fn accept(&mut self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send {
         TcpListener::accept(self)
+    }
+
+    fn reached(stream: &TcpStream) -> Option<std::net::IpAddr> {
+        stream.local_addr().ok().map(|local| local.ip())
     }
 }
 
@@ -883,7 +893,10 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
             permits: budget.permits(),
             most_in_flight: limits.most_in_flight,
             in_flight: Arc::clone(in_flight),
-            peer: Peer::new(peer),
+            peer: match L::reached(&stream) {
+                Some(local) => Peer::new(peer).reached_at(local),
+                None => Peer::new(peer),
+            },
             refusal_logged: Arc::default(),
         };
         let (close, proven) = (connection.close.clone(), connection.proven.clone());
@@ -1165,6 +1178,20 @@ pub(crate) mod tests {
     pub(crate) fn emfile() -> io::Error {
         // EMFILE has no ErrorKind of its own: it is "uncategorized".
         io::Error::from_raw_os_error(24)
+    }
+
+    /// A TCP connection says the server address it reached: the address
+    /// its NLM calls' records keep, and their callbacks go out from
+    /// (`crate::nlm::reach`).
+    #[tokio::test]
+    async fn a_connection_says_the_address_it_reached() {
+        let at = IpAddr::from([127, 0, 0, 2]);
+        let listener = TcpListener::bind((at, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = tokio::spawn(TcpStream::connect((at, port)));
+        let (stream, _) = listener.accept().await.unwrap();
+        assert_eq!(<&TcpListener as Listener>::reached(&stream), Some(at));
+        drop(client.await.unwrap().unwrap());
     }
 
     /// A line about a record too long goes out at most once in five

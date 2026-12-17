@@ -39,8 +39,9 @@ use std::net::IpAddr;
 
 use crate::fsal::locks::{Mode, Range};
 use crate::fsal::name::Escaped;
-use crate::locks::{ClientName, Conflict, Front, Owner};
+use crate::locks::{ClientName, Conflict, Contact, Front, Owner};
 use crate::protocol::v3::nlm::{netobj, nlm4_holder, nlm4_lock};
+use crate::rpc::peer::Peer;
 
 use super::arbiter::NotGranted;
 
@@ -82,7 +83,14 @@ pub fn mode(exclusive: bool) -> Mode {
 /// through.
 fn client_bytes(peer: IpAddr, caller_name: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(17 + caller_name.len());
-    match peer.to_canonical() {
+    address_bytes(peer, &mut bytes);
+    bytes.extend_from_slice(caller_name);
+    bytes
+}
+
+/// The bytes of an address: its family (4 or 6), then its 4 or 16 bytes.
+fn address_bytes(address: IpAddr, bytes: &mut Vec<u8>) {
+    match address.to_canonical() {
         IpAddr::V4(v4) => {
             bytes.push(4);
             bytes.extend_from_slice(&v4.octets());
@@ -92,8 +100,48 @@ fn client_bytes(peer: IpAddr, caller_name: &[u8]) -> Vec<u8> {
             bytes.extend_from_slice(&v6.octets());
         }
     }
-    bytes.extend_from_slice(caller_name);
-    bytes
+}
+
+/// The address `bytes` begin with ([`address_bytes`]), and what follows.
+fn address_from(bytes: &[u8]) -> Option<(IpAddr, &[u8])> {
+    match bytes.split_first()? {
+        (4, rest) => {
+            let (octets, after) = rest.split_first_chunk::<4>()?;
+            Some((IpAddr::from(*octets), after))
+        }
+        (6, rest) => {
+            let (octets, after) = rest.split_first_chunk::<16>()?;
+            Some((IpAddr::from(*octets), after))
+        }
+        _ => None,
+    }
+}
+
+/// The contact of a call from `peer`: the server address it reached
+/// (`crate::locks::Contact`), five or seventeen bytes.
+pub fn contact(peer: Peer) -> Contact {
+    let mut bytes = Vec::with_capacity(17);
+    address_bytes(peer.reached(), &mut bytes);
+    // At most 17 bytes, under `MOST_CONTACT_BYTES`: never empty.
+    Contact::new(&bytes).unwrap_or_else(Contact::empty)
+}
+
+/// The server address a contact names; `None` for bytes that are not an
+/// NLM contact.
+pub fn reached_of(contact: &Contact) -> Option<IpAddr> {
+    match address_from(contact.bytes())? {
+        (address, []) => Some(address),
+        _ => None,
+    }
+}
+
+/// The address an NLM client called from, out of its name; `None` for a
+/// client of another front end, or bytes that are not an NLM client's.
+pub fn address_of(client: &ClientName) -> Option<IpAddr> {
+    if client.front() != Front::Nlm {
+        return None;
+    }
+    address_from(client.bytes()).map(|(address, _)| address)
 }
 
 /// The bytes of an NLM owner: `svid`, four bytes big-endian, then `oh`.
@@ -150,14 +198,9 @@ pub fn holder(conflict: &Conflict) -> nlm4_holder {
 /// that are not an NLM client's, by its bytes, escaped alike.
 pub fn shown(client: &ClientName) -> String {
     let bytes = client.bytes();
-    let address = match (client.front(), bytes.split_first()) {
-        (Front::Nlm, Some((4, rest))) => <[u8; 4]>::try_from(rest.get(..4).unwrap_or_default())
-            .ok()
-            .map(|octets| (IpAddr::from(octets), rest.get(4..).unwrap_or_default())),
-        (Front::Nlm, Some((6, rest))) => <[u8; 16]>::try_from(rest.get(..16).unwrap_or_default())
-            .ok()
-            .map(|octets| (IpAddr::from(octets), rest.get(16..).unwrap_or_default())),
-        _ => None,
+    let address = match client.front() {
+        Front::Nlm => address_from(bytes),
+        Front::Nfs4 => None,
     };
     match address {
         Some((address, name)) => format!("NLM client {address} {}", Escaped(name)),

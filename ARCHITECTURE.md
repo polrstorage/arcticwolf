@@ -52,7 +52,8 @@ Beside the layers:
 
 1. `src/rpc/server.rs` accepts the connection, within the budget of
    `src/rpc/connections.rs` (how many connections, requests in flight,
-   idle close), and knows the peer (`src/rpc/peer.rs`).
+   idle close), and knows the peer and the server address it reached
+   (`src/rpc/peer.rs`).
 2. `src/rpc/record.rs` reads one record, bounded by `src/limits.rs`.
 3. The call's header and credential are decoded
    (`src/protocol/v3/rpc.rs`, `src/rpc/auth.rs`); `src/rpc/programs.rs`
@@ -142,7 +143,9 @@ filesystem's identity and the export root's own handle.
 - `src/locks/`: the lock books, who holds and who waits, for NLM and
   for NFSv4, with no protocol type and no system call. `records.rs`,
   `grace.rs` and `restart.rs`: the clients recorded on stable storage,
-  the grace period that follows from them, and a start from them.
+  each with the server addresses it reached (four at most, each asked
+  of a `Probe` before it is recorded), the grace period that follows
+  from them, and a start from them.
 - `src/fsal/locks.rs`: the arbiter, the backend's answer to whether a
   range is free; `src/fsal/state.rs`: the server's state directory,
   where the books keep what lasts a restart. No configuration key names
