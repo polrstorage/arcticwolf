@@ -965,11 +965,12 @@ fn every_arm_has_a_case() {
 /// The modules of `src/protocol/v3/`, by name, and their source. A
 /// module `v3/mod.rs` declares that is not here fails
 /// [`every_decoder_has_a_case`].
-const V3: [(&str, &str); 7] = [
+const V3: [(&str, &str); 8] = [
     ("filename", include_str!("v3/filename.rs")),
     ("mount", include_str!("v3/mount.rs")),
     ("nfs", include_str!("v3/nfs.rs")),
     ("nlm", include_str!("v3/nlm.rs")),
+    ("nsm", include_str!("v3/nsm.rs")),
     ("portmap", include_str!("v3/portmap.rs")),
     ("reply", include_str!("v3/reply.rs")),
     ("rpc", include_str!("v3/rpc.rs")),

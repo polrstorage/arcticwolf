@@ -4,8 +4,9 @@
 //! A [`LockService`] is built around books, and books need a place that
 //! records a client before its first lock (`crate::locks::ClientRecords`)
 //! and a grace period (`crate::locks::Grace`); their durable forms are
-//! `crate::locks::restart`'s, on a state directory. Until SM_NOTIFY tells
-//! a client of a restart (pull request 5), no server builds a service:
+//! `crate::locks::restart`'s, on a state directory, with the probe of
+//! `super::reach`. Until a configuration turns locks on (with the
+//! notices of `super::notify` at startup), no server builds a service:
 //! `main.rs` gives every listener `super::Locks::Off`, and a service is
 //! built by tests only (`crate::rpc::server::RpcServer::with_locks`).
 //! "No half NLM": a server that grants locks and forgets them at a
@@ -70,7 +71,8 @@
 //! - A client that restarts while it holds only reclaimed locks keeps
 //!   them until it locks twice with a higher state, the server restarts,
 //!   or an operator clears them: SM_NOTIFY from its `sm-notify` closes
-//!   that, in pull request 5.
+//!   that in phase 2 (design D5), which needs the server's first UDP
+//!   listener (`sm-notify` sends over UDP only, design 1.3).
 //! - From pull request 2, carried as it is: an arbiter that loses every
 //!   lock (`Revoked::All`) races a grant made meanwhile
 //!   (`crate::fsal::locks::Revoked::All`), and an arbiter whose locks

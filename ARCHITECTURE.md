@@ -151,6 +151,11 @@ filesystem's identity and the export root's own handle.
   The one place that connects to another host
   (`only_the_outbound_client_connects_out`). No running server calls
   it yet: it is the lock service's, which none builds.
+- `src/nlm/reach.rs`: the probe: before a client is recorded at a
+  server address, its status monitor is asked for from that address,
+  and a client that does not answer gets no lock. The calls are NSM's
+  (`xdr/v3/nsm.x`, `src/protocol/v3/nsm.rs`: only what the server
+  sends; it serves no NSM).
 - `src/fsal/locks.rs`: the arbiter, the backend's answer to whether a
   range is free; `src/fsal/state.rs`: the server's state directory,
   where the books keep what lasts a restart. No configuration key names
