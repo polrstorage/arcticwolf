@@ -3,7 +3,7 @@
 //!
 //! Who decides a lock is the backend's [`LockArbiter`]: whether a range is
 //! free for an owner, and holding it once it is granted. Everything else
-//! is the server's books (`crate::locks`, to come): which client and owner
+//! is the server's books (`crate::locks`): which client and owner
 //! holds what, who waits and in which order, deadlock, bounds, release by
 //! client, the grace period. Three things hold the split:
 //!
