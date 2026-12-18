@@ -276,12 +276,29 @@ fn a_filesystem_is_named_and_a_handle_too_long_says_so() {
         (0x9123_683e, "btrfs", true),
         (0x794c_7630, "overlayfs", false),
         (0x9fa0, "proc", false),
+        (0x8584_58f6, "ramfs", false),
     ] {
         assert_eq!(startup::filesystem_named(magic), (name.to_string(), works));
     }
     assert_eq!(
         startup::filesystem_named(0x1234),
         ("a filesystem with magic 0x1234".to_string(), false)
+    );
+    // Those a restart loses, which a state directory may not be on.
+    let lost: Vec<Option<String>> = [0x0102_1994, 0x8584_58f6, 0x794c_7630, 0xef53, 0x1234]
+        .into_iter()
+        .map(startup::lost_named)
+        .collect();
+    let named = |name: &str| Some(name.to_string());
+    assert_eq!(
+        lost,
+        [
+            named("tmpfs"),
+            named("ramfs"),
+            named("overlayfs"),
+            None,
+            None
+        ]
     );
     let temp = TempDir::new().unwrap();
     let dir = fs::File::open(temp.path()).unwrap();

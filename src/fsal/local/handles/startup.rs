@@ -51,18 +51,43 @@ pub(in crate::fsal::local) fn filesystem_of(fd: BorrowedFd<'_>) -> (String, bool
 /// The filesystem of the magic number `magic` (`statfs(2)`), and whether
 /// it is one known to give out and decode kernel handles.
 pub(in crate::fsal::local) fn filesystem_named(magic: i64) -> (String, bool) {
-    let known: [(i64, &str, bool); 6] = [
-        (0x0102_1994, "tmpfs", true),
+    let known: [(i64, &str, bool); 7] = [
+        (TMPFS, "tmpfs", true),
         (0xef53, "ext4", true),
         (0x5846_5342, "xfs", true),
         (0x9123_683e, "btrfs", true),
-        (0x794c_7630, "overlayfs", false),
+        (OVERLAYFS, "overlayfs", false),
         (0x9fa0, "proc", false),
+        (RAMFS, "ramfs", false),
     ];
     match known.iter().find(|(m, _, _)| *m == magic) {
         Some((_, name, works)) => ((*name).to_string(), *works),
         None => (format!("a filesystem with magic {magic:#x}"), false),
     }
+}
+
+/// The magic numbers (`statfs(2)`, linux/magic.h) of the filesystems
+/// whose files a restart loses: tmpfs and ramfs, in memory, at the
+/// machine's; overlayfs, a container's own layer, at the container's.
+const TMPFS: i64 = 0x0102_1994;
+const RAMFS: i64 = 0x8584_58f6;
+const OVERLAYFS: i64 = 0x794c_7630;
+
+/// The filesystem `fd` is on, named, when it is one whose files a restart
+/// loses (by [`filesystem_named`]'s table); `Err` with why when it cannot
+/// be told.
+pub(in crate::fsal::local) fn lost_at_restart(
+    fd: BorrowedFd<'_>,
+) -> Result<Option<String>, String> {
+    let stat = rustix::fs::fstatfs(fd).map_err(|error| io::Error::from(error).to_string())?;
+    Ok(lost_named(stat.f_type))
+}
+
+/// [`lost_at_restart`] of the magic number `magic`.
+pub(in crate::fsal::local) fn lost_named(magic: i64) -> Option<String> {
+    [TMPFS, RAMFS, OVERLAYFS]
+        .contains(&magic)
+        .then(|| filesystem_named(magic).0)
 }
 
 /// Whether this process holds `CAP_DAC_READ_SEARCH` in its effective set,

@@ -105,6 +105,30 @@ pub(in crate::fsal) fn journal_required(
     handles::journal::required(held, &filesystem)
 }
 
+/// Whether the filesystem the directory `held` is on keeps its files
+/// across a restart, in the form of [`journal_required`]: `Err`, in
+/// words, for tmpfs, ramfs and overlayfs (`handles::startup::
+/// lost_at_restart`, by the table the exports are named with); `Ok` with a
+/// warning where it could not be told. The check the server's state
+/// directory gets (`crate::fsal::state::StateDir::open_kept`).
+pub(in crate::fsal) fn kept_across_restart(
+    held: std::os::fd::BorrowedFd<'_>,
+) -> Result<Option<String>, String> {
+    match handles::startup::lost_at_restart(held) {
+        Ok(None) => Ok(None),
+        Ok(Some(filesystem)) => Err(format!(
+            "it is on {filesystem}, whose files are gone at a restart (tmpfs and ramfs at the \
+             machine's, overlayfs, a container's own layer, at the container's): every start \
+             would be taken for a first one, and the locks clients held lost without a word. \
+             Give it a directory on a disk (a PersistentVolumeClaim, or a hostPath)"
+        )),
+        Err(why) => Ok(Some(format!(
+            "its filesystem could not be told (statfs: {why}): if a restart loses its files, \
+             the locks clients held are lost without a word"
+        ))),
+    }
+}
+
 /// The words the backend says a malformed handle, or one that is not the
 /// scheme's, in, whatever words the scheme used: the type says why
 /// ([`HandleError`]), and the eighteen NFS handlers that still choose a
