@@ -607,6 +607,25 @@ cmd_verify() {
   fi
   echo "unknown dirpath correctly rejected"
 
+  # Only an export itself can be mounted (README, "Mounting"): a
+  # subdirectory of one is refused. What the client prints, with vers=3
+  # and with none, is shown (the README quotes it); the server's line
+  # names the export the path lies under.
+  log "Verify a subdirectory of an export is refused, and said so"
+  local options said
+  for options in nfsvers=3,tcp,nolock tcp,nolock; do
+    if said=$(sudo timeout 150 mount -t nfs -o "${options}" "${ip}:/data/sub" /mnt/nfs_missing 2>&1); then
+      sudo umount /mnt/nfs_missing || true
+      echo "FAILURE: a subdirectory of an export was mounted (-o ${options})" >&2
+      exit 1
+    fi
+    echo "-o ${options}: ${said}"
+  done
+  if ! kc logs deploy/arcticwolf | grep -F 'MNT of "/data/sub" from' | grep -F 'lies under the export "/data",'; then
+    echo "FAILURE: the server's line for /data/sub does not name its export" >&2
+    exit 1
+  fi
+
   # Which clients may use an export (crate::clients). Every export here
   # takes calls from reserved ports only, as nfsd's `secure`: a root
   # mount sends from one, a `noresvport` mount does not and is refused
