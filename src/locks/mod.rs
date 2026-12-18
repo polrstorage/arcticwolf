@@ -463,6 +463,28 @@ impl Record {
     }
 }
 
+/// Whether the ranges `held`, in the order of their first bytes, together
+/// hold every byte of `range`: no byte of it before the first, between
+/// two, or after the last.
+fn covered(range: Range, held: &[Range]) -> bool {
+    // The first byte of `range` not yet seen to be held.
+    let mut next = range.start();
+    for part in held {
+        if part.start() > next {
+            return false;
+        }
+        match part.end().checked_add(1) {
+            // To the end of the file: nothing is after it.
+            None => return true,
+            Some(after) => next = next.max(after),
+        }
+        if next > range.end() {
+            return true;
+        }
+    }
+    false
+}
+
 struct Slot {
     arbiter: Arc<dyn LockArbiter>,
     record: tokio::sync::Mutex<Record>,
@@ -934,10 +956,14 @@ impl Books {
 
     /// LOCK: what the request comes to. The arbiter is asked unless the
     /// books refuse first: grace (only a reclaim is taken in it, and none
-    /// after it, lockd's `nlmsvc_lock`), a bound, a waiter ahead in the
-    /// way of a blocking request, or a deadlock.
+    /// after it but [`Books::late_reclaim`]'s), a bound, a waiter ahead in
+    /// the way of a blocking request, or a deadlock.
     pub async fn lock(self: &Arc<Self>, request: Request) -> Outcome {
-        if self.in_grace() != request.reclaim {
+        let in_grace = self.in_grace();
+        if request.reclaim && !in_grace {
+            return self.late_reclaim(&request).await;
+        }
+        if in_grace && !request.reclaim {
             return Outcome::GracePeriod;
         }
         if Books::admit(request.object.arbiter.as_ref()).is_err() {
@@ -946,6 +972,68 @@ impl Books {
         let answers = (Outcome::NoResources, Outcome::Failed);
         self.in_task(answers, |books| async move { books.locked(request).await })
             .await
+    }
+
+    /// A reclaim after the grace period: GRANTED, changing nothing, when
+    /// its owner's locks of that mode together hold every byte of the
+    /// range; refused as "grace period" otherwise, as every reclaim then
+    /// is.
+    ///
+    /// A deviation from lockd, which refuses every reclaim outside the
+    /// grace period (fs/lockd/svclock.c, `nlmsvc_lock`: `reclaim &&
+    /// !locks_in_grace`, v7.0). Why: the notices go on after the grace
+    /// period (`crate::nlm::notify`, 15 minutes), and a notice makes the
+    /// Linux client reclaim every lock it holds of this server
+    /// (fs/lockd/clntlock.c, `reclaimer`: `h_granted` spliced into
+    /// `h_reclaim`), those it took after the restart too. A reclaim that
+    /// fails is logged ("failed to reclaim lock", clntproc.c,
+    /// `nlmclnt_reclaim`) and the lock is not put back on `h_granted`, so
+    /// it would never be reclaimed at the next restart: lost then, without
+    /// a word. Answered here, a lock the books hold for that owner stays on
+    /// the client's list, and only what was lost in the restart is logged
+    /// as such. A second LOCK of a held range by its owner changes nothing
+    /// (design 3), so the answer grants nothing new.
+    ///
+    /// Together, not one by one: what the client reclaims is one of its
+    /// own locks, and its locks are not the books'. Each lock on
+    /// `h_granted` is a `file_lock` of the inode (clntproc.c,
+    /// `nlmclnt_locks_copy_lock`, called when the VFS copies a granted
+    /// request into the inode's list; `nlmclnt_locks_release_private`
+    /// takes it off when the VFS frees one), and the VFS makes one lock of
+    /// two of an owner and type that touch or overlap (fs/locks.c,
+    /// `posix_lock_inode`: "Make one lock yielding from the lower start
+    /// address of both locks to the higher end address"; v7.0). The books
+    /// keep each grant as a record of its own (`ask`: `take_out`, then a
+    /// push). So two adjacent ranges taken by two LOCKs are two records
+    /// here and one reclaim there, of their union.
+    ///
+    /// The limit that stays: a lock of the client of which the books hold
+    /// only a part (one range taken before the restart and lost, an
+    /// adjacent one taken after it and merged with it there) is refused
+    /// whole, since NLM grants no part of a range; the part still held
+    /// here is then off the client's list, and lost at the next restart.
+    async fn late_reclaim(&self, request: &Request) -> Outcome {
+        let Request {
+            object,
+            owner,
+            range,
+            mode,
+            ..
+        } = request;
+        let visit = self.visit(object);
+        let record = visit.slot.record.lock().await;
+        let mut held: Vec<Range> = record
+            .locks
+            .iter()
+            .filter(|l| l.owner == *owner && l.mode == *mode)
+            .map(|l| l.range)
+            .collect();
+        held.sort();
+        if covered(*range, &held) {
+            Outcome::Granted
+        } else {
+            Outcome::GracePeriod
+        }
     }
 
     async fn locked(&self, request: Request) -> Outcome {
