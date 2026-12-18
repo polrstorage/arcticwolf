@@ -74,6 +74,40 @@ mod tests {
         assert_eq!(s.lock(b, &f, ALL, WRITE).await, NLM4_GRANTED);
     }
 
+    /// Change A: a notice after the grace period makes a Linux client
+    /// reclaim every lock it holds (fs/lockd/clntlock.c, `reclaimer`):
+    /// the one it took after the restart is answered GRANTED, so it stays
+    /// on the client's list; the one lost in the restart is refused.
+    #[tokio::test]
+    async fn a_late_notice_keeps_the_locks_taken_after_the_restart() {
+        let dir = TempDir::new().unwrap();
+        let mut s = Stage::on_state(dir.path());
+        let (f, g) = (
+            s.file("f", 1000, 0o644).await,
+            s.file("g", 1000, 0o644).await,
+        );
+        let (a, b) = (A.process(0), B.process(0));
+        assert_eq!(s.lock(a, &f, ALL, WRITE).await, NLM4_GRANTED);
+        s.restart();
+        s.at(60);
+        assert!(!s.books.in_grace());
+        assert_eq!(s.lock(a, &g, ALL, WRITE).await, NLM4_GRANTED);
+        assert_eq!(s.lock(a, &g, ALL, RECLAIM).await, NLM4_GRANTED);
+        assert_eq!(s.lock(a, &f, ALL, RECLAIM).await, NLM4_DENIED_GRACE_PERIOD);
+        assert_eq!(s.lock(b, &g, ALL, WRITE).await, NLM4_DENIED);
+        // Two adjacent ranges taken one after the other are one lock in
+        // the client (fs/locks.c, `posix_lock_inode`), reclaimed as one.
+        let h = s.file("h", 1000, 0o644).await;
+        assert_eq!(s.lock(a, &h, (0, 100), WRITE).await, NLM4_GRANTED);
+        assert_eq!(s.lock(a, &h, (100, 100), WRITE).await, NLM4_GRANTED);
+        assert_eq!(s.lock(a, &h, (0, 200), RECLAIM).await, NLM4_GRANTED);
+        assert_eq!(
+            s.lock(a, &h, (0, 201), RECLAIM).await,
+            NLM4_DENIED_GRACE_PERIOD
+        );
+        assert_eq!(s.lock(b, &h, (199, 1), WRITE).await, NLM4_DENIED);
+    }
+
     /// No client recorded at the start, the number kept: no grace period.
     /// A client forgotten before the restart is no client recorded.
     #[tokio::test]

@@ -91,6 +91,13 @@ impl World {
         within(self.books.lock(request)).await
     }
 
+    /// A reclaim of `range` of object 0 by `who`, in `mode`.
+    async fn reclaim(&self, who: &Owner, range: (u64, u64), mode: Mode) -> Outcome {
+        let mut request = self.request(0, who, range, mode, false);
+        request.reclaim = true;
+        within(self.books.lock(request)).await
+    }
+
     fn request(
         &self,
         object: u8,
@@ -658,6 +665,124 @@ async fn in_grace_only_a_reclaim_is_granted_and_after_it_none() {
     reclaim.object = w.object(1);
     assert_eq!(within(w.books.lock(reclaim)).await, Outcome::GracePeriod);
     assert_eq!(w.lock(1, &a, (0, 0), X, false).await, Outcome::Granted);
+}
+
+/// Change A: after the grace period a reclaim of a range its owner holds
+/// in that mode is granted and changes nothing; one of a range it holds
+/// only in part, in the other mode, or another owner's, is refused.
+#[tokio::test]
+async fn a_late_reclaim_of_what_its_owner_holds_is_granted() {
+    let w = world(Bounds::default());
+    let (a, b) = (owner("a", 1), owner("b", 1));
+    assert_eq!(w.lock(0, &a, (0, 9), X, false).await, Outcome::Granted);
+    let reclaim = |who: &Owner, range: (u64, u64), mode: Mode| {
+        let mut request = w.request(0, who, range, mode, false);
+        request.reclaim = true;
+        request
+    };
+    let calls = w.arbiter.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        within(w.books.lock(reclaim(&a, (0, 9), X))).await,
+        Outcome::Granted
+    );
+    assert_eq!(
+        within(w.books.lock(reclaim(&a, (2, 3), X))).await,
+        Outcome::Granted
+    );
+    assert_eq!(
+        w.arbiter.calls.load(Ordering::SeqCst),
+        calls,
+        "nothing asked of the arbiter"
+    );
+    for (who, range, mode) in [(&a, (0, 10), X), (&a, (0, 9), S), (&b, (0, 9), X)] {
+        assert_eq!(
+            within(w.books.lock(reclaim(who, range, mode))).await,
+            Outcome::GracePeriod,
+            "{range:?} {mode:?}"
+        );
+    }
+    assert_eq!(w.books.counts().locks, 1);
+}
+
+/// Change A: two adjacent ranges taken by two LOCKs are two records in
+/// the books and one lock in a Linux client, which reclaims their union
+/// (fs/locks.c, `posix_lock_inode`): granted, and any part of it, with
+/// nothing asked of the arbiter and nothing changed.
+#[tokio::test]
+async fn a_late_reclaim_of_two_adjacent_locks_is_granted() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    assert_eq!(w.lock(0, &a, (0, 99), X, false).await, Outcome::Granted);
+    assert_eq!(w.lock(0, &a, (100, 199), X, false).await, Outcome::Granted);
+    assert_eq!(w.books.counts().locks, 2, "two records, not merged");
+    let calls = w.arbiter.calls.load(Ordering::SeqCst);
+    for range in [(0, 199), (50, 149), (99, 100), (0, 99), (100, 199)] {
+        assert_eq!(w.reclaim(&a, range, X).await, Outcome::Granted, "{range:?}");
+    }
+    assert_eq!(w.arbiter.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(w.books.counts().locks, 2);
+    // Up to the end of the file, in two records and in one.
+    assert_eq!(
+        w.lock(0, &a, (200, u64::MAX), X, false).await,
+        Outcome::Granted
+    );
+    assert_eq!(w.reclaim(&a, ALL, X).await, Outcome::Granted);
+    assert_eq!(w.reclaim(&a, (150, u64::MAX), X).await, Outcome::Granted);
+    assert_eq!(
+        w.reclaim(&owner("b", 1), ALL, X).await,
+        Outcome::GracePeriod
+    );
+}
+
+/// Change A: three ranges with a byte between the first two that the
+/// owner does not hold: a reclaim across the gap is refused, one of the
+/// two that touch is granted.
+#[tokio::test]
+async fn a_late_reclaim_over_a_gap_is_refused() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    for range in [(0, 99), (101, 199), (200, 299)] {
+        assert_eq!(w.lock(0, &a, range, X, false).await, Outcome::Granted);
+    }
+    for range in [(0, 299), (0, 199), (99, 101), (100, 100)] {
+        let refused = w.reclaim(&a, range, X).await;
+        assert_eq!(refused, Outcome::GracePeriod, "{range:?}");
+    }
+    assert_eq!(w.reclaim(&a, (101, 299), X).await, Outcome::Granted);
+    // The byte between them held by another owner does not close the gap.
+    let b = owner("b", 1);
+    assert_eq!(w.lock(0, &b, (100, 100), X, false).await, Outcome::Granted);
+    assert_eq!(w.reclaim(&a, (0, 299), X).await, Outcome::GracePeriod);
+}
+
+/// Change A: a union the owner holds partly in the other mode is refused
+/// in either mode; each part is granted in its own.
+#[tokio::test]
+async fn a_late_reclaim_held_partly_in_the_other_mode_is_refused() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    assert_eq!(w.lock(0, &a, (0, 99), X, false).await, Outcome::Granted);
+    assert_eq!(w.lock(0, &a, (100, 199), S, false).await, Outcome::Granted);
+    assert_eq!(w.reclaim(&a, (0, 199), X).await, Outcome::GracePeriod);
+    assert_eq!(w.reclaim(&a, (0, 199), S).await, Outcome::GracePeriod);
+    assert_eq!(w.reclaim(&a, (0, 99), X).await, Outcome::Granted);
+    assert_eq!(w.reclaim(&a, (100, 199), S).await, Outcome::Granted);
+}
+
+/// Change A: a range one byte past what the owner holds, at either end,
+/// is refused; with no lock at all, every reclaim is.
+#[tokio::test]
+async fn a_late_reclaim_one_byte_past_what_is_held_is_refused() {
+    let w = world(Bounds::default());
+    let a = owner("a", 1);
+    assert_eq!(w.reclaim(&a, (10, 199), X).await, Outcome::GracePeriod);
+    assert_eq!(w.lock(0, &a, (10, 99), X, false).await, Outcome::Granted);
+    assert_eq!(w.lock(0, &a, (100, 199), X, false).await, Outcome::Granted);
+    assert_eq!(w.reclaim(&a, (10, 199), X).await, Outcome::Granted);
+    assert_eq!(w.reclaim(&a, (10, 200), X).await, Outcome::GracePeriod);
+    assert_eq!(w.reclaim(&a, (9, 199), X).await, Outcome::GracePeriod);
+    assert_eq!(w.reclaim(&a, (200, 200), X).await, Outcome::GracePeriod);
+    assert_eq!(w.reclaim(&a, (10, u64::MAX), X).await, Outcome::GracePeriod);
 }
 
 /// A lock the arbiter loses by itself is logged, counted and taken off
