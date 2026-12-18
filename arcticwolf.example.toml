@@ -262,8 +262,9 @@ level = "info"
 # At shutdown every connection closes as soon as it waits on its client,
 # the admin socket's too; one executing a request finishes it first, and
 # writes the reply of one that succeeded unless its client takes none of
-# it for five seconds (an admin command's response is written whole). So
-# a quiet client does not hold the exit: what the ceiling still bounds is
-# a request or an admin command that does not end, and the sync of
-# unsynced writes after them.
+# it for five seconds (an admin command's response, unless its client
+# has not taken all of it within five seconds). So a quiet client does
+# not hold the exit: what the ceiling still bounds is a request or an
+# admin command that does not end, and the sync of unsynced writes after
+# them.
 drain_timeout_seconds = 30
