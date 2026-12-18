@@ -94,12 +94,12 @@ enum ConfigAction {
     Show,
 }
 
-/// FSAL backend kind accepted by `exports add`. v1 only ships `local`;
+/// Storage backend accepted by `exports add`. v1 only ships `local`;
 /// `clap::ValueEnum` rejects anything else at parse-time with
 /// `possible values: local`, so the daemon never sees an unknown variant.
 #[derive(Clone, Debug, ValueEnum)]
 #[clap(rename_all = "lowercase")]
-enum FsalKind {
+enum BackendKind {
     Local,
 }
 
@@ -111,10 +111,13 @@ struct ExportsAddArgs {
     /// Non-zero export uid (encoded in every file handle for this export).
     #[arg(long)]
     uid: u32,
-    /// FSAL backend kind. v1 only supports `local`; clap rejects others.
-    #[arg(long, value_enum)]
-    fsal: FsalKind,
-    /// For `--fsal local`: absolute path on the server's filesystem.
+    /// Storage backend, as the configuration's `backend`. v1 only
+    /// supports `local`; clap rejects others.
+    // `--fsal`, the flag's former name, is still taken so that no script
+    // breaks; `alias` keeps it out of the help.
+    #[arg(long, value_enum, alias = "fsal")]
+    backend: BackendKind,
+    /// For `--backend local`: absolute path on the server's filesystem.
     #[arg(long)]
     path: Option<PathBuf>,
     /// Mark the new export read-only.
@@ -382,16 +385,16 @@ fn selector_from(name: Option<&str>, uid: Option<u32>) -> Option<ExportSelector>
 
 /// Build the wire-level [`ExportConfig`] from the CLI's `exports add` args.
 ///
-/// `--fsal` is validated by clap as a `ValueEnum`, so this function only
-/// handles the dispatch from `FsalKind` to `BackendConfig` and the
+/// `--backend` is validated by clap as a `ValueEnum`, so this function only
+/// handles the dispatch from `BackendKind` to `BackendConfig` and the
 /// per-backend required-flag check (`--path` is mandatory for `local`).
 fn export_config_from(args: &ExportsAddArgs) -> Result<ExportConfig, String> {
-    match args.fsal {
-        FsalKind::Local => {
+    match args.backend {
+        BackendKind::Local => {
             let path = args
                 .path
                 .clone()
-                .ok_or_else(|| "exports add --fsal local requires --path".to_string())?;
+                .ok_or_else(|| "exports add --backend local requires --path".to_string())?;
             Ok(ExportConfig {
                 name: args.name.clone(),
                 uid: args.uid,
@@ -811,7 +814,7 @@ mod tests {
         let args = ExportsAddArgs {
             name: "/extra".to_string(),
             uid: 7,
-            fsal: FsalKind::Local,
+            backend: BackendKind::Local,
             path: Some(PathBuf::from("/srv/extra")),
             read_only: false,
             squash: SquashKind::Root,
@@ -828,7 +831,7 @@ mod tests {
                     action: ExportsAction::Add(ExportsAddArgs {
                         name: args.name.clone(),
                         uid: args.uid,
-                        fsal: args.fsal.clone(),
+                        backend: args.backend.clone(),
                         path: args.path.clone(),
                         read_only: args.read_only,
                         squash: args.squash,
@@ -847,13 +850,13 @@ mod tests {
         server.abort();
     }
 
-    /// Reject `--fsal s3` at clap parse time: with `FsalKind` as a
+    /// Reject `--backend s3` at clap parse time: with `BackendKind` as a
     /// `ValueEnum`, the rejection moves from `export_config_from`'s
     /// `String` match to clap's "possible values" validation, and the
     /// failure surfaces as a non-zero exit code (whatever message clap
     /// renders, which we don't pin further to keep the test robust).
     #[test]
-    fn run_exports_add_rejects_unsupported_fsal_before_dialing_socket() {
+    fn run_exports_add_rejects_unsupported_backend_before_dialing_socket() {
         let result = Cli::try_parse_from([
             "arcticwolfctl",
             "exports",
@@ -862,14 +865,14 @@ mod tests {
             "/extra",
             "--uid",
             "7",
-            "--fsal",
+            "--backend",
             "s3",
             "--path",
             "/srv/extra",
             "--clients",
             "*",
         ]);
-        let err = result.expect_err("unsupported --fsal must fail at parse time");
+        let err = result.expect_err("unsupported --backend must fail at parse time");
         // Don't pin the exact wording — only that clap is the source and
         // that it mentioned the one supported value.
         let rendered = err.to_string();
@@ -978,7 +981,7 @@ mod tests {
         let args = ExportsAddArgs {
             name: "/extra".to_string(),
             uid: 7,
-            fsal: FsalKind::Local,
+            backend: BackendKind::Local,
             path: Some(PathBuf::from("/srv/extra")),
             read_only: false,
             squash: SquashKind::Root,
@@ -995,7 +998,7 @@ mod tests {
                     action: ExportsAction::Add(ExportsAddArgs {
                         name: args.name.clone(),
                         uid: args.uid,
-                        fsal: args.fsal.clone(),
+                        backend: args.backend.clone(),
                         path: args.path.clone(),
                         read_only: args.read_only,
                         squash: args.squash,
@@ -1245,9 +1248,9 @@ mod tests {
         .expect("update --read-only=false must parse");
     }
 
-    #[test]
-    fn cli_parse_exports_add_accepts_local_fsal() {
-        Cli::try_parse_from([
+    /// `exports add` with the backend given as `flag`.
+    fn parse_exports_add(flag: &str, clients: bool) -> Result<Cli, clap::Error> {
+        let mut words = vec![
             "arcticwolfctl",
             "exports",
             "add",
@@ -1255,30 +1258,48 @@ mod tests {
             "/extra",
             "--uid",
             "9",
-            "--fsal",
+            flag,
             "local",
             "--path",
             "/srv/extra",
-            "--clients",
-            "*",
-        ])
-        .expect("typical exports add must parse");
+        ];
+        if clients {
+            words.extend(["--clients", "*"]);
+        }
+        Cli::try_parse_from(words)
+    }
+
+    #[test]
+    fn cli_parse_exports_add_accepts_local_backend() {
+        let cli = parse_exports_add("--backend", true).expect("typical exports add must parse");
+        let Command::Exports {
+            action: ExportsAction::Add(args),
+        } = cli.command
+        else {
+            panic!("not exports add: {:?}", cli.command);
+        };
+        assert!(matches!(args.backend, BackendKind::Local));
         // An export added without its clients is refused, as at startup.
-        assert!(
-            Cli::try_parse_from([
-                "arcticwolfctl",
-                "exports",
-                "add",
-                "--name",
-                "/extra",
-                "--uid",
-                "9",
-                "--fsal",
-                "local",
-                "--path",
-                "/srv/extra",
-            ])
-            .is_err()
-        );
+        assert!(parse_exports_add("--backend", false).is_err());
+    }
+
+    /// `--fsal`, the flag's former name, still works, so that no script
+    /// breaks; the help shows `--backend` only.
+    #[test]
+    fn cli_parse_exports_add_takes_the_former_fsal_flag_unshown() {
+        let cli = parse_exports_add("--fsal", true).expect("--fsal must still parse");
+        let Command::Exports {
+            action: ExportsAction::Add(args),
+        } = cli.command
+        else {
+            panic!("not exports add: {:?}", cli.command);
+        };
+        assert!(matches!(args.backend, BackendKind::Local));
+
+        let help = Cli::try_parse_from(["arcticwolfctl", "exports", "add", "--help"])
+            .expect_err("--help ends the parse")
+            .to_string();
+        assert!(help.contains("--backend <BACKEND>"), "{help}");
+        assert!(!help.contains("fsal"), "{help}");
     }
 }
