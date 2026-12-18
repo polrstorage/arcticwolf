@@ -332,6 +332,62 @@ print(f"{len(names)} names and a link listed, read and removed as they are")
   echo "names and link texts of any bytes are made, listed and used as they are"
 }
 
+# A reply lost with its connection (issue #66). ci/reply-relay.py stands
+# between a mount of /data and the server; told to, it swallows the
+# reply to one call and resets both connections. The client connects
+# again from the port it had and sends the call again, with its xid, and
+# the server answers that copy with the reply it kept, unexecuted
+# (src/rpc/reply_cache.rs). Without the cache the copy was executed
+# again: REMOVE answered NOENT and MKDIR EXIST, and unlink(2) and
+# mkdir(2) failed (measured, Linux 6.8 and 7.0). Each call is made by
+# python, so that the system call's own result decides: the `mkdir` of
+# uutils coreutils 0.10.0, Ubuntu 26.04's, exits 0 when mkdir(2) failed
+# and the directory is there (src/uu/mkdir/src/mkdir.rs,
+# `create_single_dir`; measured). Every wait has an end: the relay has
+# 5 s to listen, and whatever goes through the mount 60 s.
+verify_reply_cache() {
+  local ip="$1" mnt=/mnt/nfs_relay port=20490 dir answered call tries=50
+  local within=(sudo timeout -s KILL 60)
+  log "Verify a call sent again after a reconnect is answered with the reply kept"
+  dir="$(mktemp -d)"
+  sudo python3 "${REPO_ROOT}/ci/reply-relay.py" "${port}" "${ip}" 2049 "${dir}" \
+    >"${dir}/log" 2>&1 &
+  until grep -q ' relay: ' "${dir}/log" || [ "$((tries -= 1))" -eq 0 ]; do sleep 0.1; done
+  if ! grep -q ' relay: ' "${dir}/log"; then
+    cat "${dir}/log"
+    echo "FAILURE: ci/reply-relay.py was not listening within 5 s" >&2
+    exit 1
+  fi
+  sudo mkdir -p "${mnt}"
+  "${within[@]}" mount -t nfs -o "nfsvers=3,tcp,nolock,nosharecache,port=${port}" \
+    "${ip}:/data" "${mnt}"
+  "${within[@]}" touch "${mnt}/relay-file"
+  answered="$(server_metric reply_cache_answered_total)"
+  # The procedure whose reply is lost, and the call that sends it.
+  for call in "12 unlink('${mnt}/relay-file')" "9 mkdir('${mnt}/relay-dir')"; do
+    echo "${call%% *}" >"${dir}/arm"
+    if ! "${within[@]}" python3 -c "import os; os.${call#* }"; then
+      cat "${dir}/log"
+      echo "FAILURE: ${call#* } failed, or had not returned in 60 s, when the reply to its call was lost" >&2
+      exit 1
+    fi
+  done
+  "${within[@]}" rmdir "${mnt}/relay-dir"
+  "${within[@]}" umount "${mnt}"
+  sudo rmdir "${mnt}"
+  sudo pkill -f 'reply-rela[y].py' || true
+  cat "${dir}/log"
+  answered="$(($(server_metric reply_cache_answered_total) - answered))"
+  if [ "$(grep -cE ' LOST [A-Z]+ xid=0x[0-9a-f]+ status=0 ' "${dir}/log")" -ne 2 ] ||
+    [ "$(grep -cE ' COPY [A-Z]+ xid=0x[0-9a-f]+ status=0 ' "${dir}/log")" -ne 2 ] ||
+    [ "${answered}" -lt 2 ]; then
+    echo "FAILURE: the relay did not see two replies lost and two copies answered NFS3_OK, or the server answered ${answered} from its cache, not 2" >&2
+    exit 1
+  fi
+  rm -rf "${dir}"
+  echo "a REMOVE and a MKDIR sent again after a reconnect were answered with the replies kept"
+}
+
 cmd_verify() {
   local ip
   ip="$(node_ip)"
@@ -1199,6 +1255,7 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
 
   verify_listing "${ip}"
   verify_names
+  verify_reply_cache "${ip}"
 
   # LINK of a file the server reaches by its kernel handle alone, with
   # the host's dentry cache cold (issue #73). A file opened by handle
@@ -1717,6 +1774,9 @@ cmd_cleanup() {
   sudo rmdir /mnt/nfs_mk 2>/dev/null || true
   sudo umount /mnt/nfs_ch 2>/dev/null || true
   sudo rmdir /mnt/nfs_ch 2>/dev/null || true
+  sudo umount /mnt/nfs_relay 2>/dev/null || true
+  sudo rmdir /mnt/nfs_relay 2>/dev/null || true
+  sudo pkill -f 'reply-rela[y].py' 2>/dev/null || true
   # Only this run's namespace goes, PVC included; anything deployed from
   # the manifest elsewhere on the cluster is not ours to touch.
   kc_cluster delete namespace "${NS}" --ignore-not-found --wait --timeout=120s || true
