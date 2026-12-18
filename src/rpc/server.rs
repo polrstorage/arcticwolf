@@ -4237,6 +4237,31 @@ mod tests {
             assert_eq!(start.elapsed(), Duration::ZERO);
         }
 
+        /// Shutdown closes at once a connection that has sent nothing and
+        /// one in the middle of its record, as it does one that was
+        /// answered (polrstorage/arcticwolf#30). The answered connection,
+        /// accepted after them, shows that both were accepted first.
+        #[tokio::test(start_paused = true)]
+        async fn shutdown_closes_a_silent_connection_and_one_mid_record() {
+            let limits = ConnectionLimits {
+                max_unproven: 8,
+                ..LIMITS
+            };
+            let server = served(limits).await;
+            let mut silent = server.connect();
+            let mut begun = server.connect();
+            let call = null_call(1);
+            begun.write_all(&call[..12]).await.unwrap();
+            let mut answered = server.connect();
+            answered.write_all(&null_call(2)).await.unwrap();
+            assert_eq!(reply_xid(&mut answered).await, Some(2));
+            let start = tokio::time::Instant::now();
+            server.stop().await;
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert!(closed(&mut silent).await, "the silent connection");
+            assert!(closed(&mut begun).await, "the one mid-record");
+        }
+
         /// A failed accept does not stop the listener.
         #[tokio::test(start_paused = true)]
         async fn a_failed_accept_does_not_stop_the_listener() {
