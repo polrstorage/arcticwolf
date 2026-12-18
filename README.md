@@ -204,8 +204,10 @@ by default), and on a new connection after the old one broke. The server
 keeps the reply to each SETATTR, WRITE, CREATE, MKDIR, SYMLINK, MKNOD,
 REMOVE, RMDIR, RENAME and LINK for 120 s, and answers a copy with it
 instead of executing the call again, on whichever connection of the
-client the copy comes (`src/rpc/reply_cache.rs`). A copy of a call still
-being executed is dropped: the reply to the first answers it.
+client the copy comes (`src/rpc/reply_cache.rs`; checked with a Linux
+client: `ci/nfstest.sh verify` loses the reply to a REMOVE and to a
+MKDIR with `ci/reply-relay.py`, and both calls succeed). A copy of a
+call still being executed is dropped: the reply to the first answers it.
 
 Where no reply is kept the copy is executed again, and when the first
 one had succeeded the application is told that it failed (measured on
