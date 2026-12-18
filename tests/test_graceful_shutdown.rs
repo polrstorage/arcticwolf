@@ -3,11 +3,11 @@
 //! These exercise the admin server's cancellation + drain path end to end
 //! over a real Unix socket, plus the whole-daemon drain-timeout helper:
 //!
-//! - `graceful_drain_completes_inflight_and_removes_socket` proves that a
-//!   request in flight when the shutdown token is cancelled still completes,
-//!   that new connections after shutdown are refused, that the socket file
-//!   is unlinked once the drain finishes, and that the in-flight requests
-//!   reached the audit log.
+//! - `graceful_drain_closes_a_quiet_connection_and_removes_socket` proves that a
+//!   connection quiet after its answer is closed at the cancel and does not
+//!   hold the drain (polrstorage/arcticwolf#30), that new connections after
+//!   shutdown are refused, that the socket file is unlinked once the drain
+//!   finishes, and that the request answered reached the audit log.
 //!
 //! That the whole-daemon drain ceiling fires, and logs a `warn` carrying the
 //! aggregate in-flight count, is `shutdown::tests::
@@ -76,7 +76,7 @@ async fn round_trip(
 }
 
 #[tokio::test]
-async fn graceful_drain_completes_inflight_and_removes_socket() {
+async fn graceful_drain_closes_a_quiet_connection_and_removes_socket() {
     let socket_dir = tempfile::tempdir().expect("socket tempdir");
     let socket_path = socket_dir.path().join("admin.sock");
     let audit_dir = tempfile::tempdir().expect("audit tempdir");
@@ -108,28 +108,26 @@ async fn graceful_drain_completes_inflight_and_removes_socket() {
         AdminResponse::Err { error } => panic!("first status must succeed; got: {error}"),
     }
 
-    // Begin shutdown: the accept loop stops taking new connections.
+    // Begin shutdown: the accept loop stops taking new connections, and the
+    // connection, quiet since its answer, is closed without waiting for the
+    // client (polrstorage/arcticwolf#30). A command in flight at the cancel
+    // is still answered whole: `admin::server`'s
+    // `a_command_in_flight_at_shutdown_is_answered_whole`.
     token.cancel();
 
-    // The already-accepted connection must STILL be serviced after cancel —
-    // this is the core "drain in-flight, don't abort" guarantee.
-    match round_trip(&mut client, &AdminRequest::Status).await {
-        AdminResponse::Ok { .. } => {}
-        AdminResponse::Err { error } => {
-            panic!("in-flight connection must complete after cancel; got: {error}")
-        }
-    }
-
-    // Close the connection so its handler task ends and the drain finishes.
-    drop(client);
-
-    // The serve task drains and returns within the bound; assert it returned
-    // Ok rather than panicking or hanging.
-    tokio::time::timeout(Duration::from_secs(5), server)
+    // The serve task drains and returns at once, with the client still
+    // connected; assert it returned Ok rather than panicking or hanging.
+    tokio::time::timeout(Duration::from_secs(1), server)
         .await
-        .expect("serve must drain and return within 5s")
+        .expect("serve must drain and return within 1s")
         .expect("serve task joins cleanly")
         .expect("serve returns Ok");
+
+    // The client reads the end of the connection, no answer.
+    let after = tokio::time::timeout(Duration::from_secs(1), client.next())
+        .await
+        .expect("the connection is closed");
+    assert!(after.is_none(), "{after:?}");
 
     // The socket file is unlinked once the drain completes.
     assert!(
@@ -143,7 +141,7 @@ async fn graceful_drain_completes_inflight_and_removes_socket() {
         "a connection attempt after shutdown must be refused",
     );
 
-    // Flush the audit writer and confirm both in-flight requests were logged.
+    // Flush the audit writer and confirm the request was logged.
     audit.shutdown().await;
     let contents = std::fs::read_to_string(&audit_path).expect("read audit log");
     let status_lines = contents
@@ -152,8 +150,8 @@ async fn graceful_drain_completes_inflight_and_removes_socket() {
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter(|v| v["command"] == "status")
         .count();
-    assert!(
-        status_lines >= 2,
-        "audit log must contain the in-flight status requests; found {status_lines} in:\n{contents}",
+    assert_eq!(
+        status_lines, 1,
+        "audit log must contain the one status request; found {status_lines} in:\n{contents}",
     );
 }

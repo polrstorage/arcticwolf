@@ -146,12 +146,11 @@ impl Drop for SocketCleanup<'_> {
 /// than being cut off. The whole-daemon drain timeout lives in `main.rs`, so
 /// this await is intentionally unbounded here.
 ///
-/// Known limitation (follow-up to #25): a per-connection handler parked in
-/// [`StreamExt::next`] waiting for the client's next frame does not race the
-/// cancellation token, so a *connected but idle* admin client blocks the drain
-/// until the whole-daemon timeout ceiling. Active connections drain promptly;
-/// only silent-idle ones hit the ceiling. Nudging idle connections on cancel
-/// is tracked as a follow-up.
+/// Each handler is given `shutdown` too ([`handle_connection`]): one that
+/// waits for its client's next frame, or has part of one, closes its
+/// connection as soon as the shutdown is asked, so a connected but quiet
+/// client does not hold the drain (polrstorage/arcticwolf#30). What can
+/// still hold it until the drain timeout is a command that does not end.
 ///
 /// On any exit the socket file is unlinked by the [`SocketCleanup`] guard.
 /// `main.rs` also unlinks it as a fallback for the timeout path (both use a
@@ -199,6 +198,7 @@ pub async fn serve_with_shutdown(
                 let peer = peer_creds(&socket);
 
                 let context = context.clone();
+                let shutdown = shutdown.clone();
                 // Count this handler in the shared in-flight gauge; the guard
                 // moves into the task and decrements on completion (including
                 // panic), so the gauge always settles. (Fix 9)
@@ -206,7 +206,7 @@ pub async fn serve_with_shutdown(
                 tasks.spawn(async move {
                     let _in_flight = guard;
                     let _place = place;
-                    if let Err(err) = handle_connection(socket, context, peer).await {
+                    if let Err(err) = handle_connection(socket, context, peer, &shutdown).await {
                         warn!("admin connection error: {err:#}");
                     }
                 });
@@ -231,18 +231,44 @@ pub async fn serve_with_shutdown(
     Ok(())
 }
 
+/// Serves one admin connection: each frame read is executed, audited,
+/// counted and answered, one after another, until the client closes, a
+/// frame is malformed, or `shutdown` is cancelled.
+///
+/// The shutdown is looked at only while the handler waits for a frame,
+/// before the first and after each answer: a command read whole is
+/// executed and its response sent whole whatever happens to the token
+/// meanwhile, and the handler then returns without reading another. Once
+/// the token is cancelled, a frame not yet taken (none begun, part of one,
+/// or one whole and not yet begun) is not executed and nothing is
+/// answered: the connection
+/// closes, and the client reads the end of the stream, never part of a
+/// response. Dropping the wait for the frame loses nothing: what the
+/// codec holds of a partial frame is in `framed`, which goes with the
+/// connection: `next()` only borrows it, and the buffer and the decoder's
+/// state live in it (tokio-util 0.7.18, codec/framed_impl.rs,
+/// `FramedImpl::poll_next`, `ReadFrame`).
 async fn handle_connection(
     socket: UnixStream,
     context: Arc<AdminContext>,
     peer: Option<PeerCreds>,
+    shutdown: &CancellationToken,
 ) -> Result<()> {
     let mut framed = framed(socket);
 
-    // TODO(follow-up to #25): nudge idle connections on cancel. This loop
-    // parks in `framed.next()` waiting for the client's next frame and does
-    // not race the shutdown token, so an idle admin client holds its handler
-    // (and the drain) open until the whole-daemon timeout ceiling.
-    while let Some(frame) = framed.next().await {
+    loop {
+        // `biased`: when the shutdown has been asked and a frame is also
+        // ready, the frame is not begun, as on the RPC listeners
+        // (`rpc::connections`, "Closing").
+        let frame = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                debug!("admin connection closed for the shutdown");
+                break;
+            }
+            frame = framed.next() => frame,
+        };
+        let Some(frame) = frame else { break };
         let bytes = match frame {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -934,6 +960,207 @@ mod tests {
             .expect("serve drains within 5s")
             .expect("serve task joins")
             .expect("serve returns Ok");
+    }
+
+    /// How long a shutdown may take in the tests below: far under the
+    /// drain timeout (30 s), so that a handler that does not see the
+    /// shutdown fails the test instead of waiting for the ceiling.
+    const PROMPT: Duration = Duration::from_secs(1);
+
+    /// An admin server on a socket of its own, for the shutdown tests.
+    struct Serving {
+        socket_path: PathBuf,
+        context: Arc<AdminContext>,
+        token: CancellationToken,
+        in_flight: Arc<InFlight>,
+        server: tokio::task::JoinHandle<Result<()>>,
+        _dir: tempfile::TempDir,
+        _export: tempfile::TempDir,
+        _log_guard: crate::admin::context::TestLogFilterGuard,
+    }
+
+    impl Serving {
+        fn new(audit: Arc<dyn crate::admin::audit::AuditWriter>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket_path = dir.path().join("admin.sock");
+            let listener = bind_admin_socket(&socket_path, 0o600).unwrap();
+            let (context, export, log_guard) = AdminContext::for_test_with_audit(audit);
+            let token = CancellationToken::new();
+            let in_flight = Arc::new(InFlight::new());
+            let server = tokio::spawn(serve_with_shutdown(
+                listener,
+                socket_path.clone(),
+                context.clone(),
+                token.clone(),
+                in_flight.clone(),
+            ));
+            Self {
+                socket_path,
+                context,
+                token,
+                in_flight,
+                server,
+                _dir: dir,
+                _export: export,
+                _log_guard: log_guard,
+            }
+        }
+
+        /// Waits until `count` connections have a handler.
+        async fn accepted(&self, count: usize) {
+            let deadline = Instant::now() + PROMPT;
+            while self.in_flight.load() != count {
+                assert!(Instant::now() < deadline, "{count} connections accepted");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        /// Asks the shutdown: the server returns within [`PROMPT`] and its
+        /// socket file is gone.
+        async fn stopped_promptly(self) {
+            self.token.cancel();
+            tokio::time::timeout(PROMPT, self.server)
+                .await
+                .expect("the server returns within a second of the shutdown")
+                .unwrap()
+                .unwrap();
+            assert!(!self.socket_path.exists(), "the socket file is removed");
+        }
+    }
+
+    /// Everything the server sends `stream` until it closes it. A close
+    /// with bytes of the client's still unread is a reset
+    /// (net/unix/af_unix.c, `unix_release_sock`), which ends it the same.
+    async fn the_rest(stream: &mut UnixStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(PROMPT, stream.read_to_end(&mut rest))
+            .await
+            .expect("the connection is closed");
+        if let Err(error) = read {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        rest
+    }
+
+    /// A client that connected and sent nothing does not hold the
+    /// shutdown: its connection is closed at once (#30).
+    #[tokio::test]
+    async fn shutdown_closes_a_connection_that_sent_nothing() {
+        let serving = Serving::new(Arc::new(crate::admin::audit::NoopAuditWriter));
+        let mut client = UnixStream::connect(&serving.socket_path).await.unwrap();
+        serving.accepted(1).await;
+        serving.stopped_promptly().await;
+        assert!(the_rest(&mut client).await.is_empty());
+    }
+
+    /// A client quiet after one command answered does not hold the
+    /// shutdown either.
+    #[tokio::test]
+    async fn shutdown_closes_a_connection_quiet_after_an_answer() {
+        let serving = Serving::new(Arc::new(crate::admin::audit::NoopAuditWriter));
+        let stream = UnixStream::connect(&serving.socket_path).await.unwrap();
+        let mut framed = Framed::new(stream, client_codec());
+        let payload = serde_json::to_vec(&AdminRequest::Status).unwrap();
+        framed.send(Bytes::from(payload)).await.unwrap();
+        let answer = tokio::time::timeout(PROMPT, framed.next()).await.unwrap();
+        assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+        serving.stopped_promptly().await;
+        let after = tokio::time::timeout(PROMPT, framed.next()).await.unwrap();
+        assert!(after.is_none(), "{after:?}");
+    }
+
+    /// A frame begun and not finished at the shutdown is not executed and
+    /// not answered: the connection closes, and the client reads its end
+    /// and no byte of a response.
+    #[tokio::test]
+    async fn shutdown_closes_a_connection_mid_frame_unanswered() {
+        use tokio::io::AsyncWriteExt;
+        let serving = Serving::new(Arc::new(crate::admin::audit::NoopAuditWriter));
+        let metrics = serving.context.metrics.clone();
+        let mut client = UnixStream::connect(&serving.socket_path).await.unwrap();
+        let payload = serde_json::to_vec(&AdminRequest::Status).unwrap();
+        let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+        client.write_all(&length).await.unwrap();
+        client
+            .write_all(&payload[..payload.len() / 2])
+            .await
+            .unwrap();
+        serving.accepted(1).await;
+        serving.stopped_promptly().await;
+        assert!(the_rest(&mut client).await.is_empty());
+        let counted = metrics
+            .admin
+            .commands_total
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(counted, 0, "nothing was executed");
+    }
+
+    /// An audit writer that holds the handler in `record` until the test
+    /// lets it go: a command executed and not yet answered. It keeps the
+    /// tags of the events it was given.
+    struct Holding {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        recorded: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::admin::audit::AuditWriter for Holding {
+        fn record(&self, event: AuditEvent) {
+            self.entered.send(()).unwrap();
+            let release = self.release.lock().unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+            self.recorded.lock().unwrap().push(event.command);
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    /// A command being executed when the shutdown is asked completes: its
+    /// response is sent whole, it is audited and counted, and the server
+    /// then returns without waiting for another frame from the client,
+    /// which stays connected and quiet. (Two workers: the handler holds
+    /// one in `record` while the accept loop sees the shutdown on the
+    /// other.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_in_flight_at_shutdown_is_answered_whole() {
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        let holding = Arc::new(Holding {
+            entered,
+            release: std::sync::Mutex::new(release),
+            recorded: std::sync::Mutex::new(Vec::new()),
+        });
+        let serving = Serving::new(holding.clone());
+        let metrics = serving.context.metrics.clone();
+        let stream = UnixStream::connect(&serving.socket_path).await.unwrap();
+        let mut framed = Framed::new(stream, client_codec());
+        let payload = serde_json::to_vec(&AdminRequest::Status).unwrap();
+        framed.send(Bytes::from(payload)).await.unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the command is executed");
+
+        serving.token.cancel();
+        release_tx.send(()).unwrap();
+        let answer = tokio::time::timeout(PROMPT, framed.next())
+            .await
+            .expect("answered")
+            .expect("a frame, not the end")
+            .expect("a whole frame");
+        let answer: AdminResponse = serde_json::from_slice(&answer).unwrap();
+        assert!(matches!(answer, AdminResponse::Ok { .. }), "{answer:?}");
+        serving.stopped_promptly().await;
+
+        assert_eq!(*holding.recorded.lock().unwrap(), vec!["status"]);
+        let counted = metrics
+            .admin
+            .commands_total
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(counted, 1);
+        let after = tokio::time::timeout(PROMPT, framed.next()).await.unwrap();
+        assert!(after.is_none(), "{after:?}");
     }
 
     /// Poll `path` until at least `min_lines` non-empty lines are present.

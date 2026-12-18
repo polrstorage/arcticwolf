@@ -259,7 +259,11 @@ level = "info"
 # in 5ms. Hitting the ceiling logs a warning but still exits 0 (a slow
 # drain is not a failure). Default: 30.
 #
-# At shutdown every connection closes as soon as it waits on its client;
-# one executing a request finishes it first, and writes the reply of one
-# that succeeded unless its client takes none of it for five seconds.
+# At shutdown every connection closes as soon as it waits on its client,
+# the admin socket's too; one executing a request finishes it first, and
+# writes the reply of one that succeeded unless its client takes none of
+# it for five seconds (an admin command's response is written whole). So
+# a quiet client does not hold the exit: what the ceiling still bounds is
+# a request or an admin command that does not end, and the sync of
+# unsynced writes after them.
 drain_timeout_seconds = 30
