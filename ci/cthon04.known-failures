@@ -41,3 +41,7 @@ ran special/telldir
 ran special/freesp
 ran special/bigfile
 ran special/bigfile2
+# The lock group, on a mount without nolock (ci/nfstest.sh cthon04): the
+# server's locks, between a process and its child.
+ran lock/tlocklfs
+ran lock/tlock64

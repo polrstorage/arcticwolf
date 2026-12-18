@@ -238,8 +238,8 @@ def run_test(testcase="read,write"):
     remove_container(CLIENT_CONTAINER)
 
     # nfstest_posix handles mount/unmount itself; it just needs the server
-    # address, the export, and a mount point. nolock: the server grants no locks (we mount
-    # nolock). No noresvport: the export takes calls from reserved ports only
+    # address, the export, and a mount point. nolock: the POSIX suite's locks
+    # stay in the client, as CI runs it. No noresvport: the export takes calls from reserved ports only
     # (config/arcticwolf.test.toml), and the client mounts as root.
     nfstest_cmd = (
         "nfstest_posix "

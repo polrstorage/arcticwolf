@@ -34,7 +34,8 @@ manager (NLM, on port 4045 unless `nlm_port` says otherwise), and keeps
 them across a restart of its own. The client runs `rpcbind` and
 `rpc.statd` (Debian and Ubuntu: `nfs-common`); without `rpc.statd`,
 `mount.nfs` refuses a mount without `nolock` and says so. What a Linux
-client sees (measured with Linux 6.8 and 7.0 clients):
+client sees (measured with Linux 6.8 and 7.0 clients, and checked by
+`ci/nfstest.sh verify`):
 
 - A lock another client holds: `F_SETLK` and `flock(LOCK_NB)` fail
   with EAGAIN; `F_SETLKW` and `flock` wait, and return once it is free.
@@ -368,9 +369,10 @@ why).
   Windows, FreeBSD and other clients: not known.
 - What CI runs through a real client (`.github/workflows/nfstest-factory.yml`):
   `ci/nfstest.sh verify`, then nfstest_posix, Connectathon cthon04
-  (basic, general and special; not its lock tests) and pjdfstest, each
-  held to its list of known failures in `ci/`, which says what fails
-  and why. xfstests' `auto` group runs nightly
+  (basic, general, special and lock, on a mount without `nolock`) and
+  pjdfstest, each held to its list of known failures in `ci/`, which
+  says what fails and why. `verify` checks locks between two clients,
+  across a SIGKILL of the server, and with locks off. xfstests' `auto` group runs nightly
   (`.github/workflows/xfstests-nightly.yml`), held to
   `ci/xfstests.known-failures`.
 

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run Connectathon cthon04's basic, general and special tests in <dir> (a
-# directory on an NFS mount) and print one result line per program:
+# directory on an NFS mount), and its lock tests when `lock` follows, and
+# print one result line per program:
 #
 #   CTHON04 PASS basic/test1
 #   CTHON04 FAIL basic/test6
@@ -15,12 +16,13 @@
 # failure. `DONE` is printed only when every program has had its turn: a
 # run without it did not finish.
 #
-# Usage: cthon04-run.sh <dir>     (run as root, from anywhere)
+# Usage: cthon04-run.sh <dir> [lock]     (run as root, from anywhere)
 
 set -u
 
 CTHON=/opt/cthon04
 TOP="$1"
+LOCK="${2:-}"
 DONE=0
 
 # What tests.init sets for Linux (its `CFLAGS+=` line is not sh, so dash
@@ -183,5 +185,21 @@ special freesp ./freesp
 special bigfile ./bigfile -s 30 "bigfile$$"
 special bigfile2 ./bigfile2 "bigfile$$"
 
-cd / && rm -rf "${TOP:?}/basic" "${TOP}/general" "${TOP}/special"
+# lock/runtests, when asked for (`lock` after <dir>: a mount without
+# nolock, whose locks are the server's): each program of tests.init's
+# LOCKTESTS for Linux run from the build directory against $NFSTESTDIR,
+# with runtests' arguments for no option (none).
+if [ "${LOCK}" = lock ]; then
+  NFSTESTDIR="${TOP}/lock"
+  export NFSTESTDIR
+  fresh "${NFSTESTDIR}"
+  cd "${CTHON}/lock" || exit 1
+  for t in tlocklfs tlock64; do
+    echo ""
+    ./"${t}" "${NFSTESTDIR}"
+    result "lock/${t}" $?
+  done
+fi
+
+cd / && rm -rf "${TOP:?}/basic" "${TOP}/general" "${TOP}/special" "${TOP}/lock"
 echo "CTHON04 DONE ${DONE}"

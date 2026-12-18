@@ -32,7 +32,7 @@ FROM debian:bookworm-slim AS runtime
 
 # Export roots must exist before startup: LocalFilesystem::new canonicalizes
 # and stat()s each export path and fails fast if it is missing.
-RUN mkdir -p /srv/nfs/data /srv/nfs/backup /etc/arcticwolf \
+RUN mkdir -p /srv/nfs/data /srv/nfs/backup /etc/arcticwolf /var/lib/arcticwolf \
     && chmod 0777 /srv/nfs/data /srv/nfs/backup
 
 COPY --from=build /src/target/release/arcticwolf /usr/local/bin/arcticwolf
