@@ -312,6 +312,7 @@ fn a_host_no_export_lists_holds_no_proven_connection() {
         allowed_programs: vec![100003],
         metrics: Arc::new(Metrics::new()),
         locks: Locks::Off,
+        replies: crate::rpc::reply_cache::ReplyCache::new(Arc::new(Metrics::new())),
     };
     let connection = |address: &str| {
         let budget = crate::rpc::connections::ConnectionBudget::new(4);

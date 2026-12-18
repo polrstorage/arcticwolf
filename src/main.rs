@@ -546,6 +546,7 @@ async fn serve(
         eprintln!("Warning: {warning}");
     }
     println!("Connections: {budget}");
+    println!("Reply cache: {}", arcticwolf::startup::reply_cache());
     // What the kernel may hold in the connections' socket buffers is not
     // in the budget: said beside it, and warned of when the two together
     // are more than the memory (`startup::Budget::sockets_warning`).

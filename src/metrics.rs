@@ -121,8 +121,12 @@ impl Metrics {
                 "requests_in_flight": self.server.requests_in_flight.load(Ordering::Relaxed),
                 "requests_in_flight_most": self.server.requests_in_flight_most.load(Ordering::Relaxed),
                 "connection_requests_in_flight_most": self.server.connection_requests_in_flight_most.load(Ordering::Relaxed),
-                "duplicates_dropped_in_flight_total": self.server.duplicates_dropped_in_flight_total.load(Ordering::Relaxed),
-                "duplicates_dropped_answered_total": self.server.duplicates_dropped_answered_total.load(Ordering::Relaxed),
+                "reply_cache_answered_total": self.server.reply_cache_answered_total.load(Ordering::Relaxed),
+                "reply_cache_dropped_in_flight_total": self.server.reply_cache_dropped_in_flight_total.load(Ordering::Relaxed),
+                "reply_cache_entries": self.server.reply_cache_entries.load(Ordering::Relaxed),
+                "reply_cache_evicted_early_total": self.server.reply_cache_evicted_early_total.load(Ordering::Relaxed),
+                "reply_cache_payload_mismatches_total": self.server.reply_cache_payload_mismatches_total.load(Ordering::Relaxed),
+                "reply_cache_not_kept_total": self.server.reply_cache_not_kept_total.load(Ordering::Relaxed),
                 "connections_refused_total": self.server.connections_refused_total.load(Ordering::Relaxed),
                 "calls_from_unlisted_hosts_total": self.server.calls_from_unlisted_hosts_total.load(Ordering::Relaxed),
                 "connections_refused_per_address_total": self.server.connections_refused_per_address_total.load(Ordering::Relaxed),
@@ -198,18 +202,31 @@ pub struct ServerMetrics {
     /// since the server started: 1 while each is served one request at a
     /// time, and up to `rpc::connections::MOST_IN_FLIGHT`.
     pub connection_requests_in_flight_most: AtomicU64,
+    /// Retransmissions answered with the reply kept for their original,
+    /// unexecuted (`crate::rpc::reply_cache`): on its connection, or on
+    /// the one a client made after the last broke.
+    pub reply_cache_answered_total: AtomicU64,
     /// Records dropped, unexecuted and unanswered, as the retransmission
-    /// of a request their connection had in flight
-    /// (`crate::rpc::duplicates`): the original's reply, which came
-    /// after, answered them.
-    pub duplicates_dropped_in_flight_total: AtomicU64,
-    /// Records dropped, unexecuted and unanswered, as the retransmission
-    /// of a request their connection had answered in the last minute.
-    /// Nothing more was sent for them, where nfsd would have sent the
-    /// reply again: a client that had lost the reply waited for its next
-    /// retransmission (`crate::rpc::duplicates`, "What a copy dropped
-    /// costs"). The number to watch of the two.
-    pub duplicates_dropped_answered_total: AtomicU64,
+    /// of a request in flight (`crate::rpc::reply_cache`): the original's
+    /// reply answers them, unless its connection has died; the client
+    /// then sends the call again, and is answered from the cache.
+    pub reply_cache_dropped_in_flight_total: AtomicU64,
+    /// Replies kept now (`crate::rpc::reply_cache`), up to
+    /// `reply_cache::ENTRIES`, those past their 120 seconds among them
+    /// until their slot is taken again. A gauge, not a counter.
+    pub reply_cache_entries: AtomicU64,
+    /// Replies forgotten before their 120 seconds, their slot taken for a
+    /// newer one: under this load a retransmission as late as they were
+    /// old is executed again. The number to watch.
+    pub reply_cache_evicted_early_total: AtomicU64,
+    /// Calls of the client, xid and procedure of one in flight or kept,
+    /// carrying something else (length, or first 256 bytes of arguments):
+    /// executed, as nfsd executes them (its "payload misses").
+    pub reply_cache_payload_mismatches_total: AtomicU64,
+    /// Replies not kept because they did not fit a slot
+    /// (`reply_cache::REPLY_ROOM`): none of the ten procedures makes
+    /// one, so anything here is a fault to report.
+    pub reply_cache_not_kept_total: AtomicU64,
     /// Connections closed at once on accept because the server held as
     /// many as its descriptor budget allows (`crate::rpc::connections`).
     pub connections_refused_total: AtomicU64,
@@ -903,14 +920,39 @@ mod tests {
         assert_eq!(read(), (1, 3, 2));
         server.request_begins(1);
         assert_eq!(read(), (2, 3, 2));
-        // The copies dropped are counted by kind, each under its name.
-        let dropped = &server.duplicates_dropped_in_flight_total;
-        dropped.fetch_add(4, Ordering::Relaxed);
-        let dropped = &server.duplicates_dropped_answered_total;
-        dropped.fetch_add(3, Ordering::Relaxed);
+    }
+
+    /// The reply cache's counters, each under its own key: six different
+    /// values, each where it belongs.
+    #[test]
+    fn the_reply_cache_counters_each_have_their_key() {
+        let metrics = Metrics::new();
+        let of = &metrics.server;
+        let counters = [
+            (&of.reply_cache_answered_total, "answered_total"),
+            (
+                &of.reply_cache_dropped_in_flight_total,
+                "dropped_in_flight_total",
+            ),
+            (&of.reply_cache_entries, "entries"),
+            (&of.reply_cache_evicted_early_total, "evicted_early_total"),
+            (
+                &of.reply_cache_payload_mismatches_total,
+                "payload_mismatches_total",
+            ),
+            (&of.reply_cache_not_kept_total, "not_kept_total"),
+        ];
+        for (value, (counter, _)) in (3u64..).zip(counters) {
+            counter.store(value, Ordering::Relaxed);
+        }
         let snap = metrics.snapshot_json(0, Vec::new());
-        assert_eq!(snap["server"]["duplicates_dropped_in_flight_total"], 4);
-        assert_eq!(snap["server"]["duplicates_dropped_answered_total"], 3);
+        for (value, (_, name)) in (3u64..).zip(counters) {
+            assert_eq!(
+                snap["server"][format!("reply_cache_{name}")],
+                value,
+                "{name}"
+            );
+        }
     }
 
     /// The counters of the calls on workers, each under its own key: three
@@ -947,8 +989,12 @@ mod tests {
                     "requests_in_flight": 0,
                     "requests_in_flight_most": 0,
                     "connection_requests_in_flight_most": 0,
-                    "duplicates_dropped_in_flight_total": 0,
-                    "duplicates_dropped_answered_total": 0,
+                    "reply_cache_answered_total": 0,
+                    "reply_cache_dropped_in_flight_total": 0,
+                    "reply_cache_entries": 0,
+                    "reply_cache_evicted_early_total": 0,
+                    "reply_cache_payload_mismatches_total": 0,
+                    "reply_cache_not_kept_total": 0,
                     "connections_refused_total": 0,
                     "calls_from_unlisted_hosts_total": 0,
                     "connections_refused_per_address_total": 0,

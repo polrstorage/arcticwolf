@@ -49,9 +49,11 @@
 //!   executed (it waited for a permit): nothing of that is executed. The
 //!   requests it has begun to execute run to their end. If one
 //!   succeeded (an NFS call, not NULL, answered NFS3_OK: [`shows_access`]),
-//!   its reply is written: it may have changed something, and with no
-//!   cache of replies a retransmitted REMOVE, RENAME or MKDIR would then
-//!   be answered NOENT or EXIST; only a write the peer does not take for
+//!   its reply is written: it may have changed something, and a
+//!   retransmitted REMOVE, RENAME or MKDIR whose reply is no longer kept
+//!   (`reply_cache`: the server has restarted, as it does when it closes
+//!   its connections to stop) would then be answered NOENT or EXIST; only
+//!   a write the peer does not take for
 //!   [`CLOSE_GRACE`] after the close loses to it, and the replies still
 //!   to come with it. Any other reply is not written: NULL, a call
 //!   refused or failed (it changed nothing a retransmission would be
@@ -67,9 +69,11 @@
 //!   a reply on a transport marked to close (net/sunrpc/svcsock.c,
 //!   `svc_tcp_sendto`: `svc_xprt_is_dead`, which is true for `XPT_CLOSE`
 //!   as for `XPT_DEAD`, include/linux/sunrpc/svc_xprt.h, master
-//!   693c2e0): nfsd has a duplicate reply cache (fs/nfsd/nfscache.c) that
-//!   answers the retransmission from the reply it kept; this server has
-//!   none, so it must not lose the reply. A reply written may
+//!   693c2e0): nfsd answers the retransmission from the reply its cache
+//!   kept (fs/nfsd/nfscache.c). This server keeps its replies too
+//!   (`reply_cache`), in memory, and still writes this one: a client
+//!   that has it sends no copy to a server that may have forgotten it
+//!   by then. A reply written may
 //!   still not arrive: a socket closed with bytes of the peer's unread is
 //!   reset (`tcp_close`, nfsd's close too). A reply the connection
 //!   takes no more of for [`REPLY_STALL`] closes it, and the replies
@@ -349,8 +353,9 @@ pub const REQUEST_MEMORY: usize = crate::limits::MAX_RECORD + 256 * 1024;
 
 /// What the memory budget counts for one connection, in bytes: one
 /// record, being read or read whole and waiting for a permit; the one
-/// request it may always have in flight ([`REQUEST_MEMORY`]); and what
-/// its filter of retransmissions holds (`duplicates::MEMORY`).
+/// request it may always have in flight ([`REQUEST_MEMORY`]). The replies
+/// kept against retransmissions are the server's, not a connection's, and
+/// counted once (`reply_cache::MEMORY`, `crate::startup::connection_budget`).
 /// `rpc::server`'s test `what_one_connection_holds_at_most` measures a
 /// record of the longest begun and a reply of the most waiting on its
 /// peer, and holds each to one record and 256 KiB. A connection with
@@ -362,8 +367,7 @@ pub const REQUEST_MEMORY: usize = crate::limits::MAX_RECORD + 256 * 1024;
 /// is not in it, and the server sets them no size: `crate::limits`,
 /// "What the budget does not count", says what they can come to, what
 /// the kernel does about it, and why no size is set.
-pub const CONNECTION_MEMORY: usize =
-    crate::limits::MAX_RECORD + REQUEST_MEMORY + super::duplicates::MEMORY;
+pub const CONNECTION_MEMORY: usize = crate::limits::MAX_RECORD + REQUEST_MEMORY;
 
 /// What became of a connection that asked for a place.
 enum Admission {

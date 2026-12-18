@@ -218,8 +218,8 @@ pub struct Budget {
     /// The connections the descriptors allow, with their shared requests.
     pub by_descriptors: usize,
     /// The memory the process may use, in bytes, when known; less what
-    /// the lock books are kept, when a lock service is built
-    /// ([`memory_for_connections`]).
+    /// the reply cache holds, and the lock books, when a lock service is
+    /// built ([`memory_for_connections`]).
     pub memory: Option<u64>,
     /// The connections the memory allows, with their shared requests.
     pub by_memory: usize,
@@ -429,7 +429,9 @@ fn arenas_set_by_operator(
 /// `kept_for_locks`: the bytes the lock books and their arbiter may
 /// hold at most ([`lock_books_memory`]), taken from the connections'
 /// share of the memory ([`memory_for_connections`]); 0 while no lock
-/// service is built.
+/// service is built. What the reply cache holds at most
+/// (`rpc::reply_cache::MEMORY`) is taken from it the same way, always:
+/// one cache for all connections.
 ///
 /// Also the warnings to print where startup warnings go: the limit that
 /// could not be raised, and a `max_connections` above what the memory
@@ -448,7 +450,7 @@ pub fn connection_budget(
         .count()
         .saturating_sub(1)
         .saturating_add(to_come);
-    let memory = memory_for_connections(memory_limit(), kept_for_locks);
+    let memory = memory_for_connections(memory_limit(), kept_beside(kept_for_locks));
     let budget = budget_keeping(limit, open, open_files, memory, configured)?;
     warnings.extend(budget.memory_warning());
     Ok((budget, warnings))
@@ -764,6 +766,25 @@ pub fn lock_books_memory(bounds: &crate::locks::Bounds) -> u64 {
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
+/// What is held beside the connections, out of their share of the
+/// memory: the reply cache at its most (`rpc::reply_cache::MEMORY`), and
+/// `kept_for_locks`.
+pub fn kept_beside(kept_for_locks: u64) -> u64 {
+    kept_for_locks.saturating_add(crate::rpc::reply_cache::MEMORY as u64)
+}
+
+/// What startup says of the reply cache, after the budget: the memory
+/// the budget's line names is already less what this holds, twice, so
+/// that half of it is the connections'.
+pub fn reply_cache() -> String {
+    use crate::rpc::reply_cache::{ENTRIES, KEPT_FOR, MEMORY};
+    format!(
+        "at most {ENTRIES} replies kept {} s against retransmissions, {MEMORY} bytes, taken \
+         from the connections' half of the memory before the budget above",
+        KEPT_FOR.as_secs()
+    )
+}
+
 /// The memory the connections' budget is worked out from, `kept` bytes
 /// being held by the lock books: `kept` comes out of the connections'
 /// share (`memory / MEMORY_SHARE_DIVISOR`), so the memory is told
@@ -942,16 +963,52 @@ mod tests {
 
     /// What 512 MiB, a small pod's limit, allows: half of it, less the
     /// spare connections, at `CONNECTION_MEMORY` a connection and
-    /// `REQUEST_MEMORY` for the shared request there is for each.
-    const SMALL_POD_ALLOWS: usize = 62;
+    /// `REQUEST_MEMORY` for the shared request there is for each. Startup
+    /// takes the reply cache from it first, which leaves fewer
+    /// ([`the_pods_limits_names_allow_what_it_says`]).
+    const SMALL_POD_ALLOWS: usize = 67;
 
     /// The same with no shared requests: at `CONNECTION_MEMORY` a
     /// connection.
-    const SMALL_POD_ALLOWS_ALONE: usize = 92;
+    const SMALL_POD_ALLOWS_ALONE: usize = 105;
 
-    /// What a pod limited to 2 GiB allows, as the small one: `limits`
-    /// says this number of the pod the manifest deploys.
-    const LARGER_POD_ALLOWS: usize = 264;
+    /// What a pod limited to 2 GiB allows, as the small one.
+    const LARGER_POD_ALLOWS: usize = 286;
+
+    /// What startup works out for the two pods `limits` and the example
+    /// configuration name, 512 MiB and the deployment's 2 GiB with
+    /// 1,048,576 descriptors, the reply cache's share taken from the
+    /// memory first ([`kept_beside`]): the budget, the budget with no
+    /// shared requests, and the most connections startup does not warn
+    /// of with every socket at the most Linux 6.8 and 7.0 let it grow to
+    /// (6 MiB and 32 MiB to receive, 4 MiB to send).
+    #[test]
+    fn the_pods_the_documents_name_allow_what_they_say() {
+        let pod = |memory: u64, configured: Configured| {
+            let left = memory_for_connections(Some(memory), kept_beside(0));
+            budget_keeping(Some(1_048_576), 20, 0, left, configured).unwrap()
+        };
+        let budget = |memory: u64| pod(memory, DEFAULT).connections;
+        assert_eq!(pod(512 << 20, DEFAULT).shared, 58);
+        assert_eq!((budget(512 << 20), budget(2 << 30)), (58, 277));
+        assert_eq!(pod(512 << 20, ALONE).connections, 91);
+        let unwarned = |memory: u64, receive: u64| {
+            let send = 4 << 20;
+            let buffers = Some(SocketBuffers { receive, send });
+            let quiet = |most: &usize| pod(memory, set(*most, None)).sockets_warning(buffers);
+            (3..400).rev().find(|most| quiet(most).is_none())
+        };
+        let (small, large) = (512 << 20, 2 << 30);
+        assert_eq!(unwarned(small, 6 << 20), Some(25));
+        assert_eq!(unwarned(small, 32 << 20), Some(3));
+        assert_eq!(unwarned(large, 6 << 20), Some(139));
+        assert_eq!(unwarned(large, 32 << 20), Some(42));
+        assert_eq!(
+            reply_cache(),
+            "at most 65536 replies kept 120 s against retransmissions, 33554432 bytes, taken \
+             from the connections' half of the memory before the budget above"
+        );
+    }
 
     /// No shared requests, `[server] max_shared_requests = 0`: every
     /// connection has its one request, and the descriptors' arithmetic is
@@ -1011,6 +1068,16 @@ mod tests {
         assert!(fewer >= kept / per && fewer <= kept / per + 1, "{fewer}");
     }
 
+    /// The reply cache, one for the whole server, is kept out of the
+    /// connections' share as the lock books are: always, beside them.
+    #[test]
+    fn the_reply_cache_is_kept_out_of_the_connections_share() {
+        let cache = crate::rpc::reply_cache::MEMORY as u64;
+        assert_eq!(kept_beside(0), cache);
+        assert_eq!(kept_beside(1000), cache + 1000);
+        assert_eq!(kept_beside(u64::MAX), u64::MAX);
+    }
+
     /// The runtime may have a thread for every request that can be in
     /// flight at once, and eight more: one for each connection, the
     /// spare ones with them, and one for each shared request. It is
@@ -1039,7 +1106,7 @@ mod tests {
         let (pod, descriptors) = (Some(512 << 20), Some(1_048_576));
         let threads = blocking_threads_within(descriptors, pod, DEFAULT);
         assert_eq!(threads, 2 * SMALL_POD_ALLOWS + 16);
-        assert_eq!(threads, 140);
+        assert_eq!(threads, 150);
         let later = budget_from(descriptors, 20, pod, DEFAULT).unwrap();
         assert_eq!(blocking_threads(later.connections, later.shared), threads);
         // 1024 descriptors: (1024 - 8 - 40) / 9 of each with nothing
@@ -1057,7 +1124,7 @@ mod tests {
         );
         // With much memory, more than tokio's own 512.
         let host = blocking_threads_within(descriptors, Some(12 << 30), DEFAULT);
-        assert_eq!(host, 2 * 1614 + 16);
+        assert_eq!(host, 2 * 1744 + 16);
         // No budget at all: startup stops where it is worked out.
         assert_eq!(blocking_threads_within(Some(50), plenty, DEFAULT), 16);
     }
