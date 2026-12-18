@@ -444,12 +444,13 @@ pub struct AuditConfig {
 /// waits for in-flight requests to finish before exiting. The wait is
 /// bounded by `drain_timeout_seconds`: it is a *ceiling*, not a target —
 /// a server that drains in 5ms exits in 5ms. A connection waiting on its
-/// client, RPC or admin, closes at once (polrstorage/arcticwolf#30): only
-/// a request or an admin command that does not end, or the sync of
-/// unsynced writes after them, makes the daemon wait the full window.
-/// When the ceiling is hit the daemon logs a warning and exits anyway
-/// (with status 0 — a slow drain is not a failure). The section is optional; an absent `[shutdown]` block uses
-/// the 30-second default.
+/// client, RPC or admin, closes at once (polrstorage/arcticwolf#30), and
+/// one whose client does not take its reply or response closes within
+/// five seconds: only a request or an admin command that does not end, or
+/// the sync of unsynced writes after them, makes the daemon wait the full
+/// window. When the ceiling is hit the daemon logs a warning and exits
+/// anyway (with status 0 — a slow drain is not a failure). The section is
+/// optional; an absent `[shutdown]` block uses the 30-second default.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShutdownConfig {

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -26,11 +26,19 @@ use super::request::AdminRequest;
 use super::response::AdminResponse;
 use crate::shutdown::{InFlight, InFlightGuard};
 
-/// Upper bound for the post-codec-error courtesy response. After a frame
-/// decode failure the socket is in an unknown state (e.g. oversize payload
-/// left half-read), and the client may not be draining its read half — we
-/// MUST not let a blocked `send` keep the connection task alive forever.
-const ERROR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the whole of one response may take to send, an answer or the
+/// error after a malformed frame: a client that does not read it holds
+/// its handler, and at shutdown the daemon's exit, no longer than this.
+///
+/// The socket takes about 214 KiB unread (`net.core.wmem_default`,
+/// 212,992, measured on 6.8 and 7.0: 219,264 bytes of one write), and a
+/// response may be up to `protocol::MAX_FRAME_BYTES`; the reader,
+/// `arcticwolfctl`, takes a megabyte in milliseconds. The whole send is
+/// bounded, not each step of it as the RPC replies are
+/// (`rpc::connections::REPLY_STALL`): there a reply of the most may be
+/// read slowly across a network, here a peer that trickles would hold
+/// the handler a bound for each quarter of the buffer it takes.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bind the admin Unix domain socket at `socket_path` with the mode
 /// `socket_mode`. Fails fast if the parent directory does not exist, so
@@ -149,8 +157,10 @@ impl Drop for SocketCleanup<'_> {
 /// Each handler is given `shutdown` too ([`handle_connection`]): one that
 /// waits for its client's next frame, or has part of one, closes its
 /// connection as soon as the shutdown is asked, so a connected but quiet
-/// client does not hold the drain (polrstorage/arcticwolf#30). What can
-/// still hold it until the drain timeout is a command that does not end.
+/// client does not hold the drain (polrstorage/arcticwolf#30). A response
+/// its client does not read holds it for [`RESPONSE_TIMEOUT`] at most;
+/// what can still hold it until the drain timeout is a command that does
+/// not end.
 ///
 /// On any exit the socket file is unlinked by the [`SocketCleanup`] guard.
 /// `main.rs` also unlinks it as a fallback for the timeout path (both use a
@@ -237,8 +247,11 @@ pub async fn serve_with_shutdown(
 ///
 /// The shutdown is looked at only while the handler waits for a frame,
 /// before the first and after each answer: a command read whole is
-/// executed and its response sent whole whatever happens to the token
-/// meanwhile, and the handler then returns without reading another. Once
+/// executed and its response sent whatever happens to the token
+/// meanwhile, and the handler then returns without reading another.
+/// A response not sent whole within [`RESPONSE_TIMEOUT`] closes the
+/// connection, with one warning that names its command; the command was
+/// executed, and stays audited and counted. Once
 /// the token is cancelled, a frame not yet taken (none begun, part of one,
 /// or one whole and not yet begun) is not executed and nothing is
 /// answered: the connection
@@ -248,12 +261,15 @@ pub async fn serve_with_shutdown(
 /// connection: `next()` only borrows it, and the buffer and the decoder's
 /// state live in it (tokio-util 0.7.18, codec/framed_impl.rs,
 /// `FramedImpl::poll_next`, `ReadFrame`).
-async fn handle_connection(
-    socket: UnixStream,
+async fn handle_connection<S>(
+    socket: S,
     context: Arc<AdminContext>,
     peer: Option<PeerCreds>,
     shutdown: &CancellationToken,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let mut framed = framed(socket);
 
     loop {
@@ -293,26 +309,19 @@ async fn handle_connection(
                 // tag the audit uses so the two surfaces agree.
                 context.metrics.admin.record("<frame-error>");
 
-                // Try to send a structured error back, then close. The write
-                // half may be wedged if the client isn't reading (e.g. it
-                // sent an oversize frame and then walked away), so bound
-                // the courtesy send by `ERROR_RESPONSE_TIMEOUT` rather
-                // than letting the spawned connection task hang forever.
+                // Try to send a structured error back, then close. The
+                // client may not be reading (it sent an oversize frame and
+                // walked away): `send_response` bounds the send.
                 let response = AdminResponse::error(format!("frame error: {err}"));
-                match tokio::time::timeout(
-                    ERROR_RESPONSE_TIMEOUT,
-                    send_response(&mut framed, &response),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(send_err)) => {
+                match send_response(&mut framed, &response).await {
+                    Ok(()) => {}
+                    Err(Unsent::Failed(send_err)) => {
                         debug!("admin: failed to deliver frame-error response: {send_err:#}");
                     }
-                    Err(_) => {
+                    Err(Unsent::NotTaken) => {
                         warn!(
                             "admin: timed out after {:?} sending frame-error response; closing connection",
-                            ERROR_RESPONSE_TIMEOUT,
+                            RESPONSE_TIMEOUT,
                         );
                     }
                 }
@@ -331,7 +340,7 @@ async fn handle_connection(
         let response = dispatch(&context, &bytes);
         let duration = start.elapsed();
         let event = build_audit_event(
-            command_tag,
+            command_tag.clone(),
             request_payload,
             &response,
             peer,
@@ -339,9 +348,26 @@ async fn handle_connection(
         );
         context.audit.record(event);
 
-        send_response(&mut framed, &response).await?;
+        match send_response(&mut framed, &response).await {
+            Ok(()) => {}
+            Err(Unsent::Failed(err)) => return Err(err),
+            // Part of it may be on the socket: nothing can follow it.
+            Err(Unsent::NotTaken) => {
+                warn!(
+                    "admin: the response to {command_tag:?} was not taken within {RESPONSE_TIMEOUT:?}; connection closed",
+                );
+                break;
+            }
+        }
     }
     Ok(())
+}
+
+/// Why a response was not sent whole.
+enum Unsent {
+    Failed(anyhow::Error),
+    /// The client did not take it within [`RESPONSE_TIMEOUT`].
+    NotTaken,
 }
 
 /// Peel the `command` discriminator out of the wire frame and return both
@@ -391,15 +417,23 @@ fn build_audit_event(
     }
 }
 
+/// Sends `response` whole within [`RESPONSE_TIMEOUT`], or says why not.
 async fn send_response<S>(
     framed: &mut tokio_util::codec::Framed<S, tokio_util::codec::LengthDelimitedCodec>,
     response: &AdminResponse,
-) -> Result<()>
+) -> Result<(), Unsent>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let encoded: Bytes = encode_response(response).context("encoding admin response")?;
-    framed.send(encoded).await.context("sending admin response")
+    let encoded: Bytes = encode_response(response)
+        .context("encoding admin response")
+        .map_err(Unsent::Failed)?;
+    match tokio::time::timeout(RESPONSE_TIMEOUT, framed.send(encoded)).await {
+        Ok(sent) => sent
+            .context("sending admin response")
+            .map_err(Unsent::Failed),
+        Err(_) => Err(Unsent::NotTaken),
+    }
 }
 
 /// Decode an admin request frame and route it to its handler.
@@ -439,6 +473,7 @@ fn dispatch(context: &AdminContext, frame: &[u8]) -> AdminResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UnixStream;
     use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
     fn check_dispatch(frame: &[u8]) -> AdminResponse {
@@ -1161,6 +1196,166 @@ mod tests {
         assert_eq!(counted, 1);
         let after = tokio::time::timeout(PROMPT, framed.next()).await.unwrap();
         assert!(after.is_none(), "{after:?}");
+    }
+
+    /// An audit writer that keeps the tag of each event it is given.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<String>>);
+
+    impl Recording {
+        fn tags(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::admin::audit::AuditWriter for Recording {
+        fn record(&self, event: AuditEvent) {
+            self.0.lock().unwrap().push(event.command);
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    /// A `log-level set` refused with its directive in the error twice: a
+    /// response of about 600 KB, more than the socket takes unread (about
+    /// 214 KiB, [`RESPONSE_TIMEOUT`]) and less than a frame's most.
+    fn large_request() -> Bytes {
+        let level = format!("a={}", "x".repeat(300_000));
+        Bytes::from(serde_json::to_vec(&AdminRequest::LogLevelSet { level }).unwrap())
+    }
+
+    /// Connects to `serving` and sends [`large_request`]; reads nothing.
+    async fn ask_and_read_nothing(serving: &Serving) -> Framed<UnixStream, LengthDelimitedCodec> {
+        let stream = UnixStream::connect(&serving.socket_path).await.unwrap();
+        let mut framed = Framed::new(stream, client_codec());
+        framed.send(large_request()).await.unwrap();
+        serving.accepted(1).await;
+        framed
+    }
+
+    crate::test_children::alone_test! {
+    crate::test_children::Setup::Plain,
+    /// A command whose response the socket cannot hold, from a client that
+    /// reads none of it: the handler returns at [`RESPONSE_TIMEOUT`] (on the
+    /// test's clock), one warning names the command, and the command stays
+    /// audited and counted. The client reads part of a frame and the end.
+    fn a_response_not_taken_closes_its_connection_at_the_bound(alone) {
+        let logged = alone.capture();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let recording = Arc::new(Recording::default());
+            let serving = Serving::new(recording.clone());
+            let mut framed = ask_and_read_nothing(&serving).await;
+            let started = tokio::time::Instant::now();
+            tokio::time::timeout(RESPONSE_TIMEOUT + PROMPT, async {
+                while serving.in_flight.load() != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the handler returns at the bound");
+            let took = started.elapsed();
+            assert!(took >= RESPONSE_TIMEOUT, "{took:?}");
+
+            assert_eq!(recording.tags(), vec!["log-level-set"]);
+            let counted = serving
+                .context
+                .metrics
+                .admin
+                .commands_total
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(counted, 1);
+            let lines = logged.lines("was not taken");
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains("WARN") && lines[0].contains("\"log-level-set\""),
+                "{lines:?}"
+            );
+            let read = tokio::time::timeout(PROMPT, framed.next())
+                .await
+                .expect("the connection is closed");
+            assert!(!matches!(read, Some(Ok(_))), "{read:?}");
+            serving.stopped_promptly().await;
+        });
+    }
+    }
+
+    /// The same at the shutdown: the server returns at the bound, not at
+    /// the drain timeout (which `serve_with_shutdown` does not have).
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_a_response_not_taken_only_until_the_bound() {
+        let recording = Arc::new(Recording::default());
+        let serving = Serving::new(recording.clone());
+        let _framed = ask_and_read_nothing(&serving).await;
+        tokio::time::timeout(PROMPT, async {
+            while recording.tags().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the command is executed");
+
+        serving.token.cancel();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(RESPONSE_TIMEOUT + PROMPT, serving.server)
+            .await
+            .expect("the server returns at the bound")
+            .unwrap()
+            .unwrap();
+        let took = started.elapsed();
+        assert!(took <= RESPONSE_TIMEOUT, "{took:?}");
+        assert!(!serving.socket_path.exists(), "the socket file is removed");
+    }
+
+    /// A client that reads takes the whole of a response far larger than
+    /// the socket holds, and the connection serves its next command.
+    #[tokio::test]
+    async fn a_client_that_reads_takes_a_large_response_whole() {
+        let serving = Serving::new(Arc::new(crate::admin::audit::NoopAuditWriter));
+        let stream = UnixStream::connect(&serving.socket_path).await.unwrap();
+        let mut framed = Framed::new(stream, client_codec());
+        for _ in 0..2 {
+            framed.send(large_request()).await.unwrap();
+            let frame = tokio::time::timeout(PROMPT, framed.next())
+                .await
+                .expect("answered")
+                .expect("a frame, not the end")
+                .expect("a whole frame");
+            match serde_json::from_slice(&frame).unwrap() {
+                AdminResponse::Err { error } => assert!(error.len() > 600_000, "{}", error.len()),
+                AdminResponse::Ok { data } => panic!("{data}"),
+            }
+        }
+        serving.stopped_promptly().await;
+    }
+
+    /// The error after a malformed frame is bounded as before: over a
+    /// transport that holds 16 bytes, from a client that reads nothing, the
+    /// handler returns at [`RESPONSE_TIMEOUT`], the frame error audited.
+    #[tokio::test(start_paused = true)]
+    async fn the_error_after_a_malformed_frame_is_bounded_too() {
+        use tokio::io::AsyncWriteExt;
+        let recording = Arc::new(Recording::default());
+        let (context, _export, _log_guard) = AdminContext::for_test_with_audit(recording.clone());
+        let (mut client, server) = tokio::io::duplex(16);
+        client.write_all(&[0xFF; 4]).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let shutdown = CancellationToken::new();
+        let handled = tokio::time::timeout(
+            RESPONSE_TIMEOUT + PROMPT,
+            handle_connection(server, context, None, &shutdown),
+        )
+        .await
+        .expect("the handler returns at the bound");
+        assert!(handled.is_err(), "{handled:?}");
+        let took = started.elapsed();
+        assert!(took >= RESPONSE_TIMEOUT, "{took:?}");
+        assert_eq!(recording.tags(), vec!["<frame-error>"]);
     }
 
     /// Poll `path` until at least `min_lines` non-empty lines are present.
