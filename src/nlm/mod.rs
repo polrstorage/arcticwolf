@@ -115,6 +115,7 @@ pub mod edge;
 pub mod free_all;
 pub mod granted;
 pub mod lock;
+pub mod notify;
 pub mod null;
 pub mod reach;
 #[cfg(test)]
