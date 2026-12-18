@@ -483,7 +483,33 @@ fn a_state_directory_on_ext4_needs_a_journal() {
     let with = Volume::make_with("ext4", base.path(), "with", &[]);
     let opened = StateDir::open(&with.at).unwrap();
     assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+    drop(opened);
+    // A server's directory there too: a disk keeps it.
+    let kept = StateDir::open_kept(&with.at).unwrap();
+    assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
 }
+}
+
+/// A server's state directory on a tmpfs (the test's own, TEST_RUN_NOTE
+/// in the Earthfile) is refused, saying on what and why, and nothing is
+/// made in it; the tests' `open` takes it.
+#[test]
+fn a_state_dir_on_tmpfs_or_overlay_is_refused() {
+    let base = tempfile::TempDir::new().unwrap();
+    let held = fs::File::open(base.path()).unwrap();
+    let magic = rustix::fs::fstatfs(&held).unwrap().f_type;
+    assert_eq!(magic, 0x0102_1994, "the test's directory is not on a tmpfs");
+    let refused = StateDir::open_kept(base.path())
+        .err()
+        .expect("a tmpfs taken");
+    let said = format!("{refused:#}");
+    assert!(
+        said.contains("cannot be used")
+            && said.contains("it is on tmpfs, whose files are gone at a restart"),
+        "{said}"
+    );
+    assert!(!base.path().join("state").exists());
+    assert!(StateDir::open(base.path()).is_ok());
 }
 
 crate::test_volumes::volume_test! {

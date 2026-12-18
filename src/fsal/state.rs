@@ -40,14 +40,15 @@
 //!   what they are made for.
 //! - The directory is held under `flock(LOCK_EX | LOCK_NB)` for as long as
 //!   the `StateDir` lives: a second server on it is refused at `open`.
-//! - Not refused here: a directory on tmpfs or on a container's own
-//!   layer, which is lost at every restart (the tests' directories are
-//!   such). A server on one would take every start as a first start and
-//!   give the locks of its clients away without a word. Pull request 5,
-//!   which adds the configuration key that turns locks on, owes that
-//!   refusal or a warning; and the manifest then needs a strategy that
-//!   never runs two pods on the directory at once (a `Recreate`
-//!   deployment: the `flock` refuses the second, which then never starts).
+//! - A server's directory ([`StateDir::open_kept`]) on tmpfs, ramfs or
+//!   overlayfs (a container's own layer) is refused, saying why
+//!   (`super::local::kept_across_restart`, by the table the exports'
+//!   filesystems are named with): its files are lost at a restart, and a
+//!   server on one would take every start for a first one and give the
+//!   locks of its clients away without a word. [`StateDir::open`] does
+//!   not ask: the tests' directories are on a tmpfs. What `statfs` cannot
+//!   tell apart is not refused: an `emptyDir` on the node's disk is the
+//!   node's filesystem, and goes with the pod (README.md says so).
 //!
 //! # Descriptors
 //!
@@ -242,6 +243,15 @@ pub enum Number {
     Unreadable(String),
 }
 
+/// Whether `open` asks that the directory's files outlive a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// A server's directory ([`StateDir::open_kept`]).
+    Required,
+    /// The tests', on a tmpfs ([`StateDir::open`]).
+    Unasked,
+}
+
 /// The steps of a write, which the tests hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -375,6 +385,19 @@ impl StateDir {
     pub fn open(path: &Path) -> anyhow::Result<Opened> {
         Self::opening(
             path,
+            Kept::Unasked,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    /// [`open`](Self::open) for a server: a directory on a filesystem
+    /// whose files a restart loses (tmpfs, ramfs, overlayfs) is refused
+    /// first, saying why (the top of this file, "What it stands on").
+    pub fn open_kept(path: &Path) -> anyhow::Result<Opened> {
+        Self::opening(
+            path,
+            Kept::Required,
             #[cfg(test)]
             None,
         )
@@ -384,10 +407,10 @@ impl StateDir {
     /// write and of every record's write after.
     #[cfg(test)]
     pub(crate) fn open_hooked(path: &Path, hook: Hook) -> anyhow::Result<Opened> {
-        Self::opening(path, Some(hook))
+        Self::opening(path, Kept::Unasked, Some(hook))
     }
 
-    fn opening(path: &Path, #[cfg(test)] hook: Option<Hook>) -> anyhow::Result<Opened> {
+    fn opening(path: &Path, kept: Kept, #[cfg(test)] hook: Option<Hook>) -> anyhow::Result<Opened> {
         use anyhow::Context;
         let shown = path.display();
         durable::waiting(|| {
@@ -411,12 +434,15 @@ impl StateDir {
                          directory serves one server at a time"
                     )
                 })?;
-            let warnings = super::local::journal_required(dir.as_fd())
-                .map_err(|why| {
-                    anyhow::anyhow!("The state directory {shown} cannot be used: {why}")
-                })?
-                .into_iter()
-                .collect();
+            let cannot = |why| anyhow::anyhow!("The state directory {shown} cannot be used: {why}");
+            let mut warnings: Vec<String> = match kept {
+                Kept::Required => super::local::kept_across_restart(dir.as_fd())
+                    .map_err(cannot)?
+                    .into_iter()
+                    .collect(),
+                Kept::Unasked => Vec::new(),
+            };
+            warnings.extend(super::local::journal_required(dir.as_fd()).map_err(cannot)?);
             let dir = Arc::new(dir);
             let verifier = Arc::new(WriteVerifier::drawn()?);
             let canary = Canary::in_dir(Arc::clone(&dir), verifier);
