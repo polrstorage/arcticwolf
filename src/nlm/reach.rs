@@ -92,6 +92,12 @@ pub const PROBES_AT_ONCE: usize = 8;
 /// is refused and not remembered.
 const MOST_REMEMBERED: usize = 4096;
 
+/// The descriptors the server's calls out hold at most at once: one for
+/// each probe and each notice in flight (each call holds one socket at a
+/// time, `crate::rpc::outbound`). What the connection budget is to keep
+/// for them in a server that turns locks on.
+pub const DESCRIPTORS: usize = PROBES_AT_ONCE + super::notify::AT_ONCE;
+
 /// A client's status monitor, as a probe or a notice reaches it: its
 /// address and the server address to call it from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -262,4 +268,4 @@ impl Probe for Prober {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

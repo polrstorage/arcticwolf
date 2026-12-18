@@ -156,6 +156,10 @@ filesystem's identity and the export root's own handle.
   and a client that does not answer gets no lock. The calls are NSM's
   (`xdr/v3/nsm.x`, `src/protocol/v3/nsm.rs`: only what the server
   sends; it serves no NSM).
+- `src/nlm/notify.rs`: the notices of a restart, SM_NOTIFY to each
+  recorded client at each address it reached, on `sm-notify`'s
+  schedule; once all are told the grace period ends early. Started by
+  no server yet.
 - `src/fsal/locks.rs`: the arbiter, the backend's answer to whether a
   range is free; `src/fsal/state.rs`: the server's state directory,
   where the books keep what lasts a restart. No configuration key names
