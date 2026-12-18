@@ -42,9 +42,9 @@
 //! has statd forget it: `nsm_unmonitor`). A client that waits for a lock
 //! asks again every 30 s (`NLMCLNT_POLL_TIMEOUT`), and each ask, as each
 //! lock call, refreshes it; a client recorded at startup is not forgotten
-//! in the grace period, nor within 300 s of the start. Pull request 5
-//! calls the sweep every minute; a full table calls it first, for any
-//! client that holds nothing.
+//! in the grace period, nor within 300 s of the start. A server calls
+//! the sweep every minute (`crate::startup::locks`); a full table calls
+//! it first, for any client that holds nothing.
 //!
 //! What keeps a forget from losing a record a lock rests on:
 //! - the books hold what `record` returned ([`Recorded`]) until the lock

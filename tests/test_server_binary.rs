@@ -347,3 +347,48 @@ fn a_server_started_under_a_umask_runs_with_none() {
     let (status, stderr) = server.exit();
     assert!(status.success(), "{status:?}\n{stderr}");
 }
+
+/// Without `[server] state_dir` the server serves with locks off, and
+/// says so once, as it starts.
+#[test]
+fn a_server_without_a_state_dir_says_its_locks_are_off() {
+    let setup = Setup::new().with_key();
+    let server = Server::start(&setup.config());
+    let said = server.until("NFS v3 (TCP) on port").join("\n");
+    assert_eq!(
+        said.lines()
+            .filter(|line| line.contains("no locks available"))
+            .count(),
+        1,
+        "{said}"
+    );
+    assert!(
+        said.lines()
+            .any(|line| line == arcticwolf::startup::locks::OFF),
+        "{said}"
+    );
+    server.terminate();
+    let (status, stderr) = server.exit();
+    assert!(status.success(), "{status:?}\n{stderr}");
+}
+
+/// A `state_dir` that does not exist, or that a restart loses (the test's
+/// own directory, on a tmpfs), stops the server before it serves, saying
+/// why; nothing is made there.
+#[test]
+fn a_state_dir_missing_or_on_tmpfs_stops_the_server() {
+    let setup = Setup::new().with_key();
+    let missing = setup.dir.path().join("missing");
+    let config = setup.config_with(&format!("state_dir = \"{}\"", missing.display()));
+    let (status, said) = Server::start(&config).exit();
+    assert!(!status.success(), "{status:?}\n{said}");
+    assert!(said.contains("it must exist, and is never made"), "{said}");
+    assert!(!missing.exists());
+    let state = setup.dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let config = setup.config_with(&format!("state_dir = \"{}\"", state.display()));
+    let (status, said) = Server::start(&config).exit();
+    assert!(!status.success(), "{status:?}\n{said}");
+    assert!(said.contains("it is on tmpfs"), "{said}");
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+}

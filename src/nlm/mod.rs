@@ -8,8 +8,10 @@
 //! UNLOCK are decided by the lock books (`crate::locks`), as
 //! `service`'s doc says; SHARE, UNSHARE and NM_LOCK are answered as with
 //! locks off (NM_LOCK is a lock nobody would be told of at a restart).
-//! No server builds a service yet (`service`, "No half NLM"), so every
-//! listener has locks off, which this doc goes on to describe.
+//! A server builds a service only on a state directory (`[server]
+//! state_dir`, `crate::startup::locks`; `service`, "No half NLM"); every
+//! listener of one without has locks off, which this doc goes on to
+//! describe.
 //!
 //! With locks off, every lock call is decoded in full and decided by
 //! [`arbiter::NoLocks`]: a call that asks for a lock or a share is

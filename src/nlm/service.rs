@@ -5,12 +5,12 @@
 //! records a client before its first lock (`crate::locks::ClientRecords`)
 //! and a grace period (`crate::locks::Grace`); their durable forms are
 //! `crate::locks::restart`'s, on a state directory, with the probe of
-//! `super::reach`. Until a configuration turns locks on (with the
-//! notices of `super::notify` at startup), no server builds a service:
-//! `main.rs` gives every listener `super::Locks::Off`, and a service is
-//! built by tests only (`crate::rpc::server::RpcServer::with_locks`).
-//! "No half NLM": a server that grants locks and forgets them at a
-//! restart without telling anyone is worse than one that refuses.
+//! `super::reach`. A server builds one only on a state directory, with
+//! the notices of `super::notify` at startup (`crate::startup::locks`,
+//! `[server] state_dir`); without one every listener has
+//! `super::Locks::Off`. "No half NLM": a server that grants locks and
+//! forgets them at a restart without telling anyone is worse than one
+//! that refuses.
 //!
 //! A client is named in the log when its record is written and when it
 //! is forgotten (`crate::locks::records`, through [`super::edge::shown`]).

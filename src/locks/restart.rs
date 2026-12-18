@@ -1,8 +1,8 @@
 //! The lock books of a server that starts on its state directory: the
 //! records loaded, the grace period that follows from them, and the
 //! server's state number, all made before anything is served. The one
-//! place a server that turns locks on calls (pull request 5, in
-//! `main.rs`): `crate::fsal::state::StateDir::open`, then [`restart`].
+//! place a server that turns locks on calls (`crate::startup::locks`):
+//! `crate::fsal::state::StateDir::open_kept`, then [`restart`].
 //! The budget it then keeps is `crate::startup::lock_books_memory`, and
 //! the descriptors still to come `StateDir::DESCRIPTORS_TO_COME`.
 //!
