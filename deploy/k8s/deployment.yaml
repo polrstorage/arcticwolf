@@ -10,9 +10,10 @@ data:
     bind_address = "0.0.0.0"
     nfs_port = 2049
     mount_port = 0
-    # The lock manager answers every request for a lock "no locks available"
-    # (ENOLCK at once); clients mount with nolock (README.md).
+    # The lock manager, its locks kept across a restart in state_dir, the
+    # volume `state` below (README.md, "Locks").
     nlm_port = 4045
+    state_dir = "/var/lib/arcticwolf"
     # Every file handle is signed with the key in this file, which the
     # Secret `arcticwolf-handle-key` provides (see the Deployment below).
     handle_key_file = "/run/secrets/arcticwolf/handle.key"
@@ -70,6 +71,12 @@ metadata:
     app: arcticwolf
 spec:
   replicas: 1
+  # One server on the state directory at a time: a rollout stops the old
+  # pod before it starts the new one. (The server holds the directory with
+  # flock(2) and refuses to start beside another; under RollingUpdate the
+  # new pod would wait for the old one, its ports and its volumes.)
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: arcticwolf
@@ -78,6 +85,19 @@ spec:
       labels:
         app: arcticwolf
     spec:
+      # On the node's own network, the server sees each client's address
+      # and calls it back from the address the client mounted, which is
+      # what a Linux client's rpc.statd matches a notice of a restart by:
+      # locks need no [locks] notify_name here. Behind a Service they do
+      # (README.md, "Locks", has what was measured). What must reach what:
+      # - each client to the node: TCP 111 (the portmapper), 2049 (NFS),
+      #   the MOUNT port (mount_port; 0 is one the kernel picks: fix it to
+      #   write a rule for it) and 4045 (the lock manager);
+      # - the node to each client that locks: TCP 111 (its rpcbind) and the
+      #   port of its rpc.statd, which is random unless pinned on the
+      #   client ([statd] port= in /etc/nfs.conf). A client the server
+      #   cannot reach gets ENOLCK at its first lock, and the server logs
+      #   why. A client behind NAT is seen as the NAT host: README.md.
       hostNetwork: true
       # What the server needs for its file handles, which are the kernel's
       # (name_to_handle_at(2) / open_by_handle_at(2)):
@@ -175,6 +195,12 @@ spec:
             - name: handle-key
               mountPath: /run/secrets/arcticwolf
               readOnly: true
+            # The state directory: who holds locks, and the server's state
+            # number, kept across a restart. A volume of its own that
+            # outlives the pod; an emptyDir would lose the locks of every
+            # client at each new pod, without a word.
+            - name: state
+              mountPath: /var/lib/arcticwolf
           # The memory limit stays, for two reasons: the server sizes the
           # connections it accepts from it (src/startup.rs reads the
           # cgroup's memory.max), and the page cache of the files it serves
@@ -204,6 +230,22 @@ spec:
           secret:
             secretName: arcticwolf-handle-key
             defaultMode: 0400
+        - name: state
+          persistentVolumeClaim:
+            claimName: arcticwolf-state
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: arcticwolf-state
+  labels:
+    app: arcticwolf
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 64Mi
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

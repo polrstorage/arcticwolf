@@ -13,7 +13,7 @@ with the local image) on stdin and prints it with four changes:
 - /scratch does not squash root: xfstests acts as root on SCRATCH_DEV;
 - the server logs at info, not debug: debug for the whole group would be
   gigabytes;
-- no PersistentVolumeClaim.
+- no PersistentVolumeClaim for /data (the state directory's stays).
 
 Each change replaces exactly one piece of the manifest, and fails, naming
 it, when the manifest no longer has that piece.
@@ -45,7 +45,9 @@ change(
     f"        - name: nfs-scratch\n          hostPath:\n            path: {scratch}\n            type: Directory\n",
 )
 documents = manifest.split("\n---\n")
-kept = [d for d in documents if "kind: PersistentVolumeClaim" not in d]
+kept = [
+    d for d in documents if not ("kind: PersistentVolumeClaim" in d and "name: nfs-exports" in d)
+]
 if len(kept) != len(documents) - 1:
-    sys.exit("xfstests-manifest.py: expected exactly one PersistentVolumeClaim in the manifest")
+    sys.exit("xfstests-manifest.py: expected exactly one PersistentVolumeClaim nfs-exports in the manifest")
 print("\n---\n".join(kept))

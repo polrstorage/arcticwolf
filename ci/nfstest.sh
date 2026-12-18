@@ -439,11 +439,13 @@ cmd_verify() {
   echo "rpcinfo lists and reaches every service; showmount -a and -d answer"
 
   # Mounts that name no version, as a user types them: README.md's
-  # command (tcp,nolock) and the barest one (nolock). mount.nfs tries
+  # command (tcp) and the barest one, each with nolock. mount.nfs tries
   # NFSv4 first, and steps down to v3 when the server answers
   # PROG_MISMATCH (nfs-utils utils/mount/stropts.c, `nfs_autonegotiate`:
   # EPROTONOSUPPORT); PROG_UNAVAIL made it give up ("Protocol family not
-  # supported"). nolock: the server grants no locks (README.md).
+  # supported"). nolock: this host's port 111 is the server's, so it runs
+  # no rpcbind of its own, nor rpc.statd, which a mount without nolock
+  # needs; the lock checks run their clients in containers (verify_locks).
   # Without tcp, MOUNT is looked up over UDP first (utils/mount/network.c,
   # `nfs_probe_mntport`: `probe_udp_first`), which this host refuses at
   # once (dropped, it costs 3 s a mount); the time each mount takes is
@@ -1339,70 +1341,8 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   sudo rm -r /mnt/nfs_data/restart
   echo "handles outlive a server restart and a rename"
 
-  # The server serves NLM version 4 and answers every request for a
-  # lock NLM4_DENIED_NOLOCKS (src/nlm/mod.rs), so clients still mount with
-  # nolock to lock (README.md, "Mounting from a Linux client"). This pins
-  # what README.md says a client sees without nolock: a client with its
-  # own rpcbind and rpc.statd mounts, and every kind of lock call fails
-  # with ENOLCK at once (`nlm_stat_to_errno`, fs/lockd/clntproc.c). Before
-  # NLM was served, each never returned: the client's lockd asked the
-  # portmapper again every 3 seconds (fs/lockd/host.c, `nlm_bind_host`),
-  # and every call it gave up on left a task retrying in the client's
-  # kernel. lockd reports one left when the client's last mount of the
-  # server goes ("lockd: couldn't shutdown host module for net <n>",
-  # fs/lockd/host.c, `nlm_complain_hosts`). None may be left now: the
-  # kernel log of the run must not say so, nor "not responding". (The
-  # same words without "for net" count every network namespace, so they
-  # also count what runs before this one left: not checked.) And the
-  # same calls on a mount with nolock succeed: the client locks for
-  # itself.
-  # The client runs in a container of its own, so it has its own network
-  # namespace and its own port 111; the server's portmapper holds port 111
-  # on this host. If this fails, locking changed: update README.md.
-  log "Verify a lock through a mount without nolock fails at once with ENOLCK"
-  build_client
-  rpcinfo -t "${ip}" 100021 4 | grep -x 'program 100021 version 4 ready and waiting'
-  local lock_result lock_started
-  lock_started="$(date +%s)"
-  lock_result=$(docker run --rm --privileged -v "${REPO_ROOT}/ci:/ci:ro" \
-    "${NFSTEST_CLIENT_IMAGE}" \
-    "rpcbind -w && rpc.statd && mkdir -p /mnt/lock /mnt/nolock \
-      && mount -t nfs -o nfsvers=3,tcp ${ip}:/data /mnt/lock \
-      && grep ' /mnt/lock ' /proc/mounts \
-      && : > /mnt/lock/nlm-check \
-      && { python3 /ci/nlm-check.py enolck /mnt/lock/nlm-check; echo \"without nolock rc=\$?\"; \
-           rm -f /mnt/lock/nlm-check; umount /mnt/lock; } \
-      && mount -t nfs -o nfsvers=3,tcp,nolock ${ip}:/data /mnt/nolock \
-      && grep ' /mnt/nolock ' /proc/mounts \
-      && : > /mnt/nolock/nlm-check \
-      && { python3 /ci/nlm-check.py granted /mnt/nolock/nlm-check; echo \"with nolock rc=\$?\"; \
-           rm -f /mnt/nolock/nlm-check; umount /mnt/nolock; }" 2>&1) || true
-  echo "${lock_result}"
-  # The client's network namespace is taken down after the container
-  # ends, and lockd's complaint, if any, comes then.
-  sleep 3
-  # A kernel log that cannot be read says nothing: that fails, rather
-  # than passing as a log without complaints.
-  local kernel_log kernel_said
-  if ! kernel_log="$(sudo journalctl -k --no-pager --since "@${lock_started}")"; then
-    echo "FAILURE: the kernel log could not be read, so what lockd left is unknown" >&2
-    exit 1
-  fi
-  kernel_said="$(grep -E 'lockd: (couldn.t shutdown host module for net|server .* not responding)' \
-    <<<"${kernel_log}" || true)"
-  echo "kernel log since the lock check, lockd's complaints: ${kernel_said:-none}"
-  case "${lock_result}" in
-    *local_lock=none*"without nolock rc=0"*local_lock=all*"with nolock rc=0"*) ;;
-    *)
-      echo "FAILURE: a lock without nolock did not fail at once with ENOLCK, or one with nolock failed, as README.md says; if locking changed, update README.md" >&2
-      exit 1
-      ;;
-  esac
-  if [ -n "${kernel_said}" ]; then
-    echo "FAILURE: a lock call left lockd retrying in the client's kernel" >&2
-    exit 1
-  fi
-  echo "a lock without nolock fails at once with ENOLCK and leaves nothing behind, as README.md says"
+  verify_locks "${ip}"
+  verify_locks_off
 
   # The shipped binary runs its read-only backend calls on the runtime
   # worker that asks (src/fsal/local/pool.rs, the door): after the checks
@@ -1450,6 +1390,321 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   esac
 }
 
+# What the server under test counts of its locks: `<section> <key>` of its
+# counters (`nlm_restart <key>`, `nlm_locks outcomes <kind>`).
+server_locks() {
+  kc exec deploy/arcticwolf -- ./target/release/arcticwolfctl \
+      --socket "${ADMIN_SOCKET}" --json metrics |
+    python3 -c 'import json, sys
+v = json.load(sys.stdin)
+for key in sys.argv[1:]:
+    v = v[key]
+print(v)' "$@"
+}
+
+# The containers and the firewall rule the lock checks make, all named
+# arcticwolf-lock-*: gone, whatever became of the checks (cmd_cleanup
+# calls this too). A client's mount is let go first.
+lock_checks_gone() {
+  local name rule
+  for name in $(docker ps -aq --filter 'name=^arcticwolf-lock'); do
+    docker exec "${name}" umount -l /mnt/lock >/dev/null 2>&1 || true
+    docker rm -f "${name}" >/dev/null 2>&1 || true
+  done
+  local rules
+  rules="$(sudo iptables -S INPUT 2>/dev/null | grep -F 'arcticwolf-lock-check' || true)"
+  while read -r rule; do
+    # shellcheck disable=SC2086 # the rule's words, as iptables -S prints them
+    [ -z "${rule}" ] || sudo iptables ${rule/-A /-D } || true
+  done <<<"${rules}"
+}
+
+# A lock client: a container of the client image on docker's bridge, with
+# a network namespace, an rpcbind and an rpc.statd of its own (this host's
+# port 111 is the server's), <server>:/data mounted without nolock at
+# /mnt/lock, left running. Waits for the mount, 60 s at most.
+lock_client() {
+  local name="$1" server="$2" i
+  docker run -d --privileged --name "${name}" -v "${REPO_ROOT}/ci:/ci:ro" \
+    "${NFSTEST_CLIENT_IMAGE}" \
+    "rpcbind -w && rpc.statd && mkdir -p /mnt/lock \
+      && mount -t nfs -o nfsvers=3,tcp ${server}:/data /mnt/lock && : > /tmp/mounted \
+      && exec sleep 1800" >/dev/null
+  for i in $(seq 60); do
+    docker exec "${name}" test -e /tmp/mounted 2>/dev/null && break
+    sleep 1
+  done
+  local options
+  options="$(docker exec "${name}" awk '$2 == "/mnt/lock" { print $4 }' /proc/mounts)" || true
+  echo "${name} mounted ${server}:/data: ${options:-nothing}"
+  case ",${options}," in
+    *,local_lock=none,*) ;;
+    *)
+      docker logs "${name}" >&2 || true
+      echo "FAILURE: the lock client ${name} has no mount of ${server}:/data without nolock in 60 s" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# ci/nlm-locks.py <arguments> in the lock client <name>.
+locks_in() {
+  local name="$1"
+  shift
+  docker exec "${name}" python3 /ci/nlm-locks.py "$@"
+}
+
+# The lock client <name> holds an exclusive lock of /mnt/lock/<file> in a
+# process of its own, until `locks_let_go <name>`: started, and waited for
+# (30 s at most).
+locks_hold() {
+  local name="$1" file="$2" i
+  docker exec "${name}" rm -f /tmp/held
+  docker exec -d "${name}" python3 /ci/nlm-locks.py hold "/mnt/lock/${file}" /tmp/held
+  for i in $(seq 30); do
+    docker exec "${name}" test -e /tmp/held && return 0
+    sleep 1
+  done
+  echo "FAILURE: ${name} could not take the lock of ${file} in 30 s" >&2
+  exit 1
+}
+locks_let_go() { docker exec "${1}" pkill "${2:--TERM}" -f 'nlm-locks.py hold'; }
+
+# What `try` or `wait` said (`<command> <said> after <seconds> s`) is
+# <said>, in at most <seconds>; fails, saying <what>, otherwise.
+locks_said() {
+  local out="$1" said="$2" most="$3" what="$4" took
+  echo "${what}: ${out}"
+  took="$(awk '{ print $4 }' <<<"${out}")"
+  if [ "$(awk '{ print $2 }' <<<"${out}")" != "${said}" ] ||
+    ! awk -v t="${took}" -v m="${most}" 'BEGIN { exit !(t + 0 <= m + 0) }'; then
+    echo "FAILURE: ${what}: expected ${said} within ${most} s (README.md, \"Locks\")" >&2
+    exit 1
+  fi
+}
+
+# Locks between Linux clients, on the server's state directory
+# (README.md, "Locks"; deploy/k8s/deployment.yaml): two lock clients, A and
+# B, each a lock manager and a status monitor of its own. Every wait is
+# bounded (ci/nlm-locks.py, and the loops here).
+# - Two clients contend: B's F_SETLK is EAGAIN while A holds the lock;
+#   B's F_SETLKW returns once A lets go, within the client's poll of 30 s
+#   (the server does not call back); 300 increments of one counter from
+#   each at once, under the lock, end at 600 (below 600 with nolock).
+# - The server is killed (SIGKILL) under A's lock, A's status monitor
+#   frozen (docker pause) so that A cannot reclaim at once. B, which asks
+#   while the grace period lasts, is answered "grace" (counted) and asks
+#   again by itself every 5 s; once A is let go, told and has reclaimed, B
+#   is EAGAIN, then again at once after the grace period. A's kernel logs
+#   no "failed to reclaim", and the server counts one reclaim granted. A
+#   server that kept no grace period would grant B the lock before A
+#   reclaims; one that told nobody would let A's lock go at the grace
+#   period's end: each fails here.
+# - A client gone silent while it holds a lock (phase 1's limit): the
+#   process holding it is killed while A's packets to the lock manager are
+#   dropped, so its UNLOCK does not arrive, and the server keeps the lock:
+#   B is EAGAIN. Once A reaches the server again, its kernel sends the
+#   UNLOCK again and B gets the lock.
+verify_locks() {
+  local ip="$1" a="arcticwolf-lock-a-$$" b="arcticwolf-lock-b-$$"
+  local started a_ip kernel_log counted
+  build_client
+  lock_checks_gone
+  log "Verify locks between two clients, and across a restart of the server"
+  rpcinfo -t "${ip}" 100021 4 | grep -x 'program 100021 version 4 ready and waiting'
+  started="${SECONDS}"
+  lock_client "${a}" "${ip}"
+  lock_client "${b}" "${ip}"
+  docker exec "${a}" sh -c 'mkdir -p /mnt/lock/locks && : > /mnt/lock/locks/f \
+    && : > /mnt/lock/locks/counter'
+
+  locks_hold "${a}" locks/f
+  locks_said "$(locks_in "${b}" try /mnt/lock/locks/f 30)" EAGAIN 5 "B's F_SETLK while A holds"
+  docker exec "${b}" sh -c 'python3 /ci/nlm-locks.py wait /mnt/lock/locks/f 45 > /tmp/waited' &
+  local waiter=$!
+  sleep 2
+  locks_let_go "${a}"
+  wait "${waiter}" || true
+  locks_said "$(docker exec "${b}" cat /tmp/waited)" OK 40 "B's F_SETLKW, A letting go 2 s in"
+  docker exec "${a}" python3 /ci/nlm-locks.py count /mnt/lock/locks/counter 300 120 &
+  local count_a=$!
+  docker exec "${b}" python3 /ci/nlm-locks.py count /mnt/lock/locks/counter 300 120 &
+  local count_b=$!
+  if ! wait "${count_a}" || ! wait "${count_b}"; then
+    echo "FAILURE: the counter's increments did not end in 120 s" >&2
+    exit 1
+  fi
+  counted="$(docker exec "${a}" cat /mnt/lock/locks/counter)"
+  echo "300 increments from each client under the lock: ${counted}"
+  if [ "${counted}" != 600 ]; then
+    echo "FAILURE: two clients counting under the lock ended at ${counted}, not 600" >&2
+    exit 1
+  fi
+  echo "two clients contend for a lock as two processes do: TIME $((SECONDS - started))s"
+
+  log "Verify a lock survives a SIGKILL of the server"
+  started="${SECONDS}"
+  locks_hold "${a}" locks/f
+  local since
+  since="$(date +%s)"
+  docker pause "${a}" >/dev/null
+  # The server's process in the pod, by its whole command line (the
+  # image's entrypoint, no argument): the kubelet starts it again.
+  sudo pkill -KILL -x -f './target/release/arcticwolf'
+  for _ in $(seq 120); do
+    rpcinfo -t "${ip}" 100021 4 >/dev/null 2>&1 && break
+    sleep 1
+  done
+  rpcinfo -t "${ip}" 100021 4 | grep -x 'program 100021 version 4 ready and waiting'
+  echo "the server serves again $((SECONDS - started)) s after it was killed"
+  docker exec "${b}" sh -c 'python3 /ci/nlm-locks.py try /mnt/lock/locks/f 120 > /tmp/tried' &
+  local trier=$!
+  sleep 10
+  docker unpause "${a}" >/dev/null
+  wait "${trier}" || true
+  locks_said "$(docker exec "${b}" cat /tmp/tried)" EAGAIN 120 \
+    "B's F_SETLK in the grace period, A frozen for its first 10 s"
+  locks_said "$(locks_in "${b}" try /mnt/lock/locks/f 30)" EAGAIN 5 \
+    "B's F_SETLK after the grace period"
+  if ! kernel_log="$(sudo journalctl -k --no-pager --since "@${since}")"; then
+    echo "FAILURE: the kernel log could not be read, so whether A reclaimed is unknown" >&2
+    exit 1
+  fi
+  grep -E 'lockd' <<<"${kernel_log}" || echo "no lockd line in the kernel log"
+  if grep -q 'failed to reclaim' <<<"${kernel_log}"; then
+    echo "FAILURE: a client's kernel failed to reclaim its lock after the restart" >&2
+    exit 1
+  fi
+  kc logs deploy/arcticwolf | grep -E 'Locks:|told of the restart|reclaim' || true
+  local reclaims grace notified
+  reclaims="$(server_locks nlm_restart reclaims_granted)"
+  notified="$(server_locks nlm_restart notified)"
+  grace="$(server_locks nlm_locks outcomes grace_period)"
+  echo "reclaims granted: ${reclaims}; clients told: ${notified}; answered grace: ${grace}"
+  if [ "${reclaims}" != 1 ] || [ "${notified}" != 2 ] || ! [ "${grace}" -ge 1 ]; then
+    echo "FAILURE: after the restart the server counts ${reclaims} reclaim(s) granted (1 expected), ${notified} client(s) told (2) and ${grace} answer(s) of grace (1 or more)" >&2
+    exit 1
+  fi
+  locks_let_go "${a}"
+  locks_said "$(locks_in "${b}" wait /mnt/lock/locks/f 45)" OK 40 "B's F_SETLKW once A lets go"
+  echo "a lock is kept across a SIGKILL of the server: TIME $((SECONDS - started))s"
+
+  log "Verify a client gone silent keeps its lock (phase 1)"
+  started="${SECONDS}"
+  locks_hold "${a}" locks/f
+  a_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${a}")"
+  sudo iptables -I INPUT -s "${a_ip}" -p tcp --dport 4045 \
+    -m comment --comment arcticwolf-lock-check -j DROP
+  locks_let_go "${a}" -KILL
+  sleep 3
+  locks_said "$(locks_in "${b}" try /mnt/lock/locks/f 30)" EAGAIN 5 \
+    "B's F_SETLK, A's holder dead and A silent"
+  lock_checks_rule_gone "${a_ip}"
+  # B asks each second (a blocking lock would wait for its 30 s poll).
+  local heard="${SECONDS}" out=""
+  while [ $((SECONDS - heard)) -lt 150 ]; do
+    out="$(locks_in "${b}" try /mnt/lock/locks/f 10)"
+    case "${out}" in "try OK "*) break ;; esac
+    sleep 1
+  done
+  locks_said "${out}" OK 10 "B's F_SETLK $((SECONDS - heard)) s after A reaches the server again"
+  echo "a client gone silent keeps its lock until it is heard: TIME $((SECONDS - started))s"
+  lock_checks_gone
+  # A client's network namespace is taken down after its container, and
+  # lockd's complaints, if any, come then: before the next check reads the
+  # kernel log.
+  sleep 5
+}
+
+# The firewall rule of the silent client <address>, lifted.
+lock_checks_rule_gone() {
+  sudo iptables -D INPUT -s "$1" -p tcp --dport 4045 \
+    -m comment --comment arcticwolf-lock-check -j DROP
+}
+
+# A server with no state directory, locks off: what README.md says a
+# client sees without nolock. A second server, in a container of its own
+# on docker's bridge (the first holds this host's ports), its export on a
+# tmpfs. A client with its own rpcbind and rpc.statd mounts it, and every
+# kind of lock call fails with ENOLCK at once (`nlm_stat_to_errno`,
+# fs/lockd/clntproc.c). Before NLM was served, each never returned: the
+# client's lockd asked the portmapper again every 3 seconds
+# (fs/lockd/host.c, `nlm_bind_host`), and every call it gave up on left a
+# task retrying in the client's kernel. lockd reports one left when the
+# client's last mount of the server goes ("lockd: couldn't shutdown host
+# module for net <n>", fs/lockd/host.c, `nlm_complain_hosts`). None may be
+# left now: the kernel log of this check must not say so, nor that this
+# server is "not responding". (The same words without "for net" count
+# every network namespace, so they also count what ran before: not
+# checked.) And the same calls on a mount with nolock succeed: the client
+# locks for itself. If this fails, locking changed: update README.md.
+verify_locks_off() {
+  local name="arcticwolf-lock-server-off-$$" config server
+  log "Verify a lock through a mount without nolock fails at once with ENOLCK, locks off"
+  config="$(mktemp -d)"
+  head -c 32 /dev/urandom > "${config}/handle.key"
+  chmod 0400 "${config}/handle.key"
+  printf '%s\n' '[server]' 'handle_key_file = "/cfg/handle.key"' '' '[[exports]]' \
+    'name = "/data"' 'clients = ["*"]' 'uid = 1' 'squash = "none"' 'backend = "local"' \
+    'path = "/export"' 'handles = "kernel"' > "${config}/config.toml"
+  docker run -d --name "${name}" --cap-add DAC_READ_SEARCH --tmpfs /export:mode=0777 \
+    -v "${config}:/cfg:ro" "${IMAGE}" --config /cfg/config.toml >/dev/null
+  server="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${name}")"
+  for _ in $(seq 60); do
+    rpcinfo -t "${server}" 100021 4 >/dev/null 2>&1 && break
+    sleep 1
+  done
+  rpcinfo -t "${server}" 100021 4 | grep -x 'program 100021 version 4 ready and waiting'
+  if ! docker logs "${name}" 2>&1 | grep -F 'Locks: off (no [server] state_dir)'; then
+    docker logs "${name}" >&2 || true
+    echo "FAILURE: the server without a state directory does not say its locks are off" >&2
+    exit 1
+  fi
+  local lock_result lock_started
+  lock_started="$(date +%s)"
+  lock_result=$(docker run --rm --privileged -v "${REPO_ROOT}/ci:/ci:ro" \
+    "${NFSTEST_CLIENT_IMAGE}" \
+    "rpcbind -w && rpc.statd && mkdir -p /mnt/lock /mnt/nolock \
+      && mount -t nfs -o nfsvers=3,tcp ${server}:/data /mnt/lock \
+      && grep ' /mnt/lock ' /proc/mounts \
+      && : > /mnt/lock/nlm-check \
+      && { python3 /ci/nlm-check.py enolck /mnt/lock/nlm-check; echo \"without nolock rc=\$?\"; \
+           rm -f /mnt/lock/nlm-check; umount /mnt/lock; } \
+      && mount -t nfs -o nfsvers=3,tcp,nolock ${server}:/data /mnt/nolock \
+      && grep ' /mnt/nolock ' /proc/mounts \
+      && : > /mnt/nolock/nlm-check \
+      && { python3 /ci/nlm-check.py granted /mnt/nolock/nlm-check; echo \"with nolock rc=\$?\"; \
+           rm -f /mnt/nolock/nlm-check; umount /mnt/nolock; }" 2>&1) || true
+  echo "${lock_result}"
+  docker rm -f "${name}" >/dev/null
+  rm -rf "${config}"
+  # The client's network namespace is taken down after the container
+  # ends, and lockd's complaint, if any, comes then.
+  sleep 3
+  # A kernel log that cannot be read says nothing: that fails, rather
+  # than passing as a log without complaints.
+  local kernel_log kernel_said
+  if ! kernel_log="$(sudo journalctl -k --no-pager --since "@${lock_started}")"; then
+    echo "FAILURE: the kernel log could not be read, so what lockd left is unknown" >&2
+    exit 1
+  fi
+  kernel_said="$(grep -E "lockd: (couldn.t shutdown host module for net|server ${server} not responding)" \
+    <<<"${kernel_log}" || true)"
+  echo "kernel log since the lock check, lockd's complaints: ${kernel_said:-none}"
+  case "${lock_result}" in
+    *local_lock=none*"without nolock rc=0"*local_lock=all*"with nolock rc=0"*) ;;
+    *)
+      echo "FAILURE: a lock without nolock did not fail at once with ENOLCK, or one with nolock failed, as README.md says; if locking changed, update README.md" >&2
+      exit 1
+      ;;
+  esac
+  if [ -n "${kernel_said}" ]; then
+    echo "FAILURE: a lock call left lockd retrying in the client's kernel" >&2
+    exit 1
+  fi
+  echo "with locks off, a lock without nolock fails at once with ENOLCK and leaves nothing behind, as README.md says"
+}
+
 # The client image is built here instead of pulled: its recipe is in this
 # repository, so it cannot go missing or change underneath CI. Each suite
 # asks for it; after the first, docker's cache answers.
@@ -1479,8 +1734,9 @@ PJDFSTEST_MINUTES="${NFSTEST_PJDFSTEST_MINUTES:-30}"
 # also fails a log that does not show a whole run; a suite stopped by its
 # time limit says so in its log (`SUITE TIMED OUT`), which the checker
 # reads as BROKEN. The image's entrypoint is `sh -c`: the command is one
-# argument. SUITE_IMAGE names another image than the client's, and
-# SUITE_RESULTS a host directory the container sees as /results.
+# argument. SUITE_IMAGE names another image than the client's,
+# SUITE_RESULTS a host directory the container sees as /results, and
+# SUITE_NETWORK the container's network (default: host's).
 run_suite() {
   local suite="$1" known="$2" minutes="$3" command="$4" out rc=0 status
   local start="${SECONDS}" name="arcticwolf-suite-${suite//_/-}-$$"
@@ -1495,7 +1751,7 @@ run_suite() {
   # reaches it and the docker client, and this script's EXIT trap then
   # kills the container (kill_suites).
   { timeout --foreground --kill-after=30s "${minutes}m" docker run --sig-proxy=false \
-      --name "${name}" --network host --privileged --rm \
+      --name "${name}" --network "${SUITE_NETWORK:-host}" --privileged --rm \
       "${volumes[@]}" "${image}" "${command}"
     echo "$?" >"${out}.status"
   } 2>&1 | tee "${out}" || true
@@ -1562,14 +1818,24 @@ cmd_selftest() {
   "${REPO_ROOT}/ci/known-failures-tests/run.py"
 }
 
-# Connectathon basic, general and special (not lock: the server grants no
-# locks, and clients mount nolock), one result per program
-# (nfstest/client/cthon04-run.sh).
+# Connectathon basic, general, special and lock, one result per program
+# (nfstest/client/cthon04-run.sh). The lock tests' locks are the server's:
+# the client mounts without nolock, so it runs on docker's bridge, with a
+# network namespace, an rpcbind and an rpc.statd of its own (this host's
+# port 111 is the server's), and mounts the node's address.
 cmd_cthon04() {
   build_client || return 1
-  log "Run cthon04 basic, general and special against /data"
-  run_suite cthon04 "${REPO_ROOT}/ci/cthon04.known-failures" "${CTHON04_MINUTES}" \
-    "$(on_data cthon04.run "cthon04-run.sh /mnt/suite/cthon04.run")"
+  log "Run cthon04 basic, general, special and lock against /data, without nolock"
+  local ip
+  ip="$(node_ip)"
+  SUITE_NETWORK=bridge run_suite cthon04 "${REPO_ROOT}/ci/cthon04.known-failures" \
+    "${CTHON04_MINUTES}" \
+    "rpcbind -w && rpc.statd && mkdir -p /mnt/suite \
+      && mount -t nfs -o nfsvers=3,tcp ${ip}:/data /mnt/suite \
+      && grep ' /mnt/suite .*local_lock=none' /proc/mounts \
+      && mkdir -p /mnt/suite/cthon04.run && cd /mnt/suite/cthon04.run \
+      && { cthon04-run.sh /mnt/suite/cthon04.run lock; cd /; rm -rf /mnt/suite/cthon04.run; \
+           umount /mnt/suite; }"
 }
 
 # pjdfstest, as root on the client, every test file: one result per
@@ -1759,6 +2025,7 @@ cmd_logs() {
 
 cmd_cleanup() {
   log "Cleanup"
+  lock_checks_gone
   sudo umount /mnt/nfs_data 2>/dev/null || true
   sudo umount /mnt/nfs_data2 2>/dev/null || true
   sudo umount /mnt/nfs_data3 2>/dev/null || true

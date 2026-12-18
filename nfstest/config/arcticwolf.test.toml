@@ -17,6 +17,10 @@ bind_address = "0.0.0.0"
 nfs_port = 2049
 mount_port = 0
 handle_key_file = "/run/arcticwolf/handle.key"
+# Locks on: a state directory the server image makes, on the container's
+# own disk (Apple `container` gives each container a VM whose root is an
+# ext4 image, not an overlayfs). The suite still mounts nolock.
+state_dir = "/var/lib/arcticwolf"
 
 # The client container is on Apple `container`'s default bridge,
 # 192.168.64.0/24, as the server is; it mounts as root, from a reserved
