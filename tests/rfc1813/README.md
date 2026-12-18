@@ -76,7 +76,7 @@ A cell belongs here only when there is no situation that could be tested.
 
 | Message | What to do |
 |---------|------------|
-| `X Y: no test in src/nfs/x.rs asserts NFS3ERR_Y` | Add the test. If it has to wait, add `X Y` to `known-gaps.txt`. |
+| `X Y: no test in src/nfs/<procedure>.rs asserts NFS3ERR_Y` | Add the test. If it has to wait, add `X Y` to `known-gaps.txt`. |
 | `X Y: tested now, delete its line from tests/rfc1813/known-gaps.txt` | Delete that line: the gap is closed. |
 | `X Y: the table ... has no request of X` | Add X's arguments to `arguments` in `handle_table`. |
 | `X Y: no reply in some handle place, so not proven` | X's request in `arguments` has no handle: give it its handles. |

@@ -125,7 +125,7 @@ Using structs for optional fields causes "failed to fill whole buffer" errors wi
 ## Adding a New NFS Operation
 
 1. Update `xdr/v3/nfs.x` if new types needed
-2. Create `src/nfs/operation_name.rs` with handler
+2. Create `src/nfs/<procedure>.rs` with handler
 3. Register in `src/nfs/dispatcher.rs` (match proc number)
 4. Add FSAL method to `src/fsal/mod.rs` trait if needed. A method that
    changes something answers a `Durable` (`src/fsal/durable.rs`), and the
