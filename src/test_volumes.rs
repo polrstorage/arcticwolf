@@ -36,6 +36,8 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// A test whose body runs in a child of its own mount namespace (see the
 /// top of this file): `volume_test! { /// docs  fn name() { body } }`,
@@ -348,8 +350,16 @@ pub(crate) struct Flakey {
     /// for the tables made later ([`slow_reads`](Self::slow_reads)).
     under: String,
     sectors: u64,
+    /// The kernel's name of the target now (`dm-<minor>`), by which its
+    /// journal's counters and the kernel's lines about it are found.
+    dm: String,
     pub(crate) at: PathBuf,
     mounted: bool,
+    /// When the filesystem was last mounted.
+    mounted_when: Option<Instant>,
+    /// The failure of the device's writes now or last healed
+    /// ([`fail_writes`](Self::fail_writes), [`heal`](Self::heal)).
+    window: Mutex<Option<Window>>,
     /// What takes its targets away should this process end without having
     /// done so.
     keeper: Keeper,
@@ -662,8 +672,11 @@ impl Flakey {
             drop,
             under,
             sectors,
+            dm: String::new(),
             at,
             mounted: false,
+            mounted_when: None,
+            window: Mutex::new(None),
             keeper,
             _device: device,
         };
@@ -706,6 +719,7 @@ impl Flakey {
         .unwrap_or_else(|e| panic!("mknod {}: {e}", node.display()));
         let held = fs::File::open(&node).unwrap_or_else(|e| panic!("{}: {e}", node.display()));
         let held = self.keeper.above(held);
+        self.dm = format!("dm-{minor}");
         (self.name, self.node, self.held) = (name, node, Some(held));
     }
 
@@ -769,13 +783,23 @@ impl Flakey {
                 .arg(&self.at),
         );
         self.mounted = true;
+        self.mounted_when = Some(Instant::now());
     }
 
     /// The power cut: what has not reached the device by now is lost, and
     /// the filesystem is mounted again as after a crash, from a new target
     /// (see [`Flakey`]). Whatever holds the filesystem open (an export) has
-    /// to be gone, or the unmount fails.
+    /// to be gone, or the unmount fails. The kernel's lines about the
+    /// device since its writes last failed are kept first, for
+    /// [`healed`](Self::healed): the next target may take its name.
     pub(crate) fn crash(&mut self) {
+        if let Some(window) = self
+            .window
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            window.keep_the_kernels_lines();
+        }
         self.load(&self.drop, "flakey");
         Volume::run(Command::new("umount").arg(&self.at));
         self.mounted = false;
@@ -787,8 +811,14 @@ impl Flakey {
     }
 
     /// From now on every write to the device fails (dm-flakey
-    /// `error_writes`), as a device that has died: until [`crash`](Self::crash).
+    /// `error_writes`), as a device that has died: until [`crash`](Self::crash),
+    /// or [`heal`](Self::heal). The journal's count of its writes is read
+    /// first, and the kernel's lines from now on are kept for, so that a
+    /// test that heals the device can tell whether its journal wrote in
+    /// between ([`quiet_journal`]).
     pub(crate) fn fail_writes(&self) {
+        let window = Window::open(self.kind, &self.dm, self.mounted_when);
+        *self.window.lock().unwrap_or_else(PoisonError::into_inner) = Some(window);
         let table = self.drop.replace("drop_writes", "error_writes");
         self.load(&table, "flakey");
     }
@@ -809,6 +839,25 @@ impl Flakey {
     /// a failure that passed. What was failed meanwhile stays lost.
     pub(crate) fn heal(&self) {
         self.load(&self.allow, "flakey");
+        // Right after: what the journal wrote in the window, and nothing
+        // the test does once the device works again.
+        if let Some(window) = self
+            .window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            window.close();
+        }
+    }
+
+    /// What the last failure of the device's writes, healed, was made in
+    /// ([`quiet_journal`]): `None` when none was healed.
+    pub(crate) fn healed(&self) -> Option<Healed> {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut taken = window.take()?;
+        taken.keep_the_kernels_lines();
+        taken.healed()
     }
 
     /// Write out everything the filesystem holds: what a test sets up
@@ -828,6 +877,307 @@ impl Drop for Flakey {
             eprintln!("dmsetup remove {}: {said}", self.name);
         }
     }
+}
+
+/// How many times [`quiet_journal`] makes an attempt whose journal wrote
+/// while the device failed.
+const ATTEMPTS: usize = 3;
+
+/// The count of the writes of a filesystem's journal on the device-mapper
+/// device `dm` (`dm-<minor>`), as the kernel keeps it for that filesystem
+/// alone; or why it could not be read, with where it was looked for.
+///
+/// - ext4: the commits of its jbd2 journal, `/proc/fs/jbd2/<dm>-<journal
+///   inode>/info`, "N transactions" (`jbd2_seq_info_show`,
+///   fs/jbd2/journal.c, counted at the end of a commit:
+///   `jbd2_journal_commit_transaction`, fs/jbd2/commit.c; v6.8 and v7.0).
+/// - XFS: the writes of its log, `/sys/fs/xfs/<dm>/stats/stats`, line
+///   `log`, its first number (`xs_log_writes`, counted as each write of
+///   the log is sent to the device: `xlog_sync`, fs/xfs/xfs_log.c).
+/// - btrfs: its generation, `/sys/fs/btrfs/<fsid>/generation`, the
+///   directory whose `devices/` has `dm` (`btrfs_generation_show`,
+///   fs/btrfs/sysfs.c), which moves as each transaction starts.
+pub(crate) fn journal_count(kind: &str, dm: &str) -> Result<u64, String> {
+    let read =
+        |path: &Path| fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    let number = |path: &Path, text: Option<&str>| {
+        text.and_then(|n| n.trim().parse::<u64>().ok())
+            .ok_or_else(|| format!("{}: no count in {text:?}", path.display()))
+    };
+    match kind {
+        "ext4" => {
+            let dir = Path::new("/proc/fs/jbd2");
+            let prefix = format!("{dm}-");
+            let journal = fs::read_dir(dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?
+                .flatten()
+                .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+                .ok_or_else(|| format!("{}: no journal of {dm}", dir.display()))?;
+            let path = journal.path().join("info");
+            let info = read(&path)?;
+            number(&path, info.split_whitespace().next())
+        }
+        "xfs" => {
+            let path = PathBuf::from(format!("/sys/fs/xfs/{dm}/stats/stats"));
+            let stats = read(&path)?;
+            let log = stats.lines().find_map(|line| line.strip_prefix("log "));
+            number(&path, log.and_then(|log| log.split_whitespace().next()))
+        }
+        "btrfs" => {
+            let dir = Path::new("/sys/fs/btrfs");
+            let fs = fs::read_dir(dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?
+                .flatten()
+                .find(|entry| entry.path().join("devices").join(dm).exists())
+                .ok_or_else(|| format!("{}: no filesystem on {dm}", dir.display()))?;
+            let path = fs.path().join("generation");
+            let generation = read(&path)?;
+            number(&path, Some(&generation))
+        }
+        _ => Err(format!("no journal counter for {kind}")),
+    }
+}
+
+/// A failure of a device's writes, from [`Flakey::fail_writes`] to
+/// [`Flakey::heal`].
+struct Window {
+    kind: &'static str,
+    dm: String,
+    failed: Instant,
+    since_mount: Option<Duration>,
+    before: Result<u64, String>,
+    /// Once healed: when, and the count then.
+    after: Option<(Instant, Result<u64, String>)>,
+    /// The kernel's log, read from where it stood as the writes failed.
+    kmsg: Result<fs::File, String>,
+    lines: Option<Result<Vec<String>, String>>,
+}
+
+impl Window {
+    fn open(kind: &'static str, dm: &str, mounted: Option<Instant>) -> Self {
+        let kmsg = kmsg_from_now();
+        Self {
+            kind,
+            dm: dm.to_string(),
+            before: journal_count(kind, dm),
+            failed: Instant::now(),
+            since_mount: mounted.map(|mounted| mounted.elapsed()),
+            after: None,
+            kmsg,
+            lines: None,
+        }
+    }
+
+    fn close(&mut self) {
+        if self.after.is_none() {
+            self.after = Some((Instant::now(), journal_count(self.kind, &self.dm)));
+        }
+    }
+
+    fn keep_the_kernels_lines(&mut self) {
+        if self.lines.is_none() {
+            let lines = match &mut self.kmsg {
+                Ok(kmsg) => kernel_lines(kmsg, &self.dm),
+                Err(said) => Err(said.clone()),
+            };
+            self.lines = Some(lines);
+        }
+    }
+
+    fn healed(self) -> Option<Healed> {
+        let (healed, after) = self.after?;
+        Some(Healed {
+            dm: self.dm,
+            length: healed.duration_since(self.failed),
+            since_mount: self.since_mount,
+            before: self.before,
+            after,
+            lines: self.lines.unwrap_or_else(|| Err("not read".to_string())),
+        })
+    }
+}
+
+/// `/dev/kmsg`, opened so that its reads start at the next line the
+/// kernel logs.
+fn kmsg_from_now() -> Result<fs::File, String> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut kmsg = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/kmsg")
+        .map_err(|e| format!("/dev/kmsg: {e}"))?;
+    kmsg.seek(SeekFrom::End(0))
+        .map_err(|e| format!("/dev/kmsg: {e}"))?;
+    Ok(kmsg)
+}
+
+/// The lines the kernel logged about `dm` since `kmsg` was opened
+/// (one record per read: Documentation/ABI/testing/dev-kmsg).
+fn kernel_lines(kmsg: &mut fs::File, dm: &str) -> Result<Vec<String>, String> {
+    use std::io::Read;
+    let mut lines = Vec::new();
+    let mut record = vec![0u8; 8192];
+    loop {
+        match kmsg.read(&mut record) {
+            Ok(0) => break,
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&record[..n]);
+                let first = text.lines().next().unwrap_or("");
+                let Some((head, message)) = first.split_once(';') else {
+                    continue;
+                };
+                if names(message, dm) {
+                    let micros = head.split(',').nth(2).unwrap_or("?");
+                    lines.push(format!("[{micros} us] {message}"));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            // Overwritten before it was read: the next read goes on.
+            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => {
+                lines.push("(lines lost: the kernel's log wrapped)".to_string());
+            }
+            Err(e) => return Err(format!("/dev/kmsg: {e}")),
+        }
+    }
+    Ok(lines)
+}
+
+/// Whether `message` names the device `dm`, not one whose number starts
+/// with its own (`dm-1` is not `dm-12`).
+fn names(message: &str, dm: &str) -> bool {
+    message.match_indices(dm).any(|(at, _)| {
+        !message[at + dm.len()..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_digit())
+    })
+}
+
+/// What a test was told of the window in which its device's writes
+/// failed, once healed: [`Flakey::healed`].
+pub(crate) struct Healed {
+    dm: String,
+    length: Duration,
+    since_mount: Option<Duration>,
+    before: Result<u64, String>,
+    after: Result<u64, String>,
+    lines: Result<Vec<String>, String>,
+}
+
+/// What a journal that failed to write says in the kernel's log: ext4's
+/// jbd2 (`jbd2_journal_abort`), XFS (`xlog_ioend_work`), btrfs
+/// (`btrfs_abort_transaction`).
+const JOURNAL_FAILED: [&str; 4] = [
+    "Aborting journal",
+    "log I/O error",
+    "Transaction aborted",
+    "forced readonly",
+];
+
+impl Healed {
+    /// Whether the journal wrote while the device failed: its count moved.
+    /// A count that could not be read is an error, never "it did not".
+    fn journal_wrote(&self) -> Result<bool, String> {
+        match (&self.before, &self.after) {
+            (Ok(before), Ok(after)) => Ok(before != after),
+            (Err(said), _) | (_, Err(said)) => Err(format!("the journal's count: {said}")),
+        }
+    }
+
+    /// Whether the kernel said a journal of this device failed to write.
+    fn kernel_saw_the_journal_fail(&self) -> bool {
+        self.lines.as_ref().is_ok_and(|lines| {
+            lines
+                .iter()
+                .any(|line| JOURNAL_FAILED.iter().any(|said| line.contains(said)))
+        })
+    }
+
+    /// The window, for a message.
+    fn told(&self) -> String {
+        let count = |count: &Result<u64, String>| match count {
+            Ok(n) => n.to_string(),
+            Err(said) => said.clone(),
+        };
+        let lines = match &self.lines {
+            Ok(lines) if lines.is_empty() => "none".to_string(),
+            Ok(lines) => lines.join(" / "),
+            Err(said) => format!("not read: {said}"),
+        };
+        format!(
+            "{}: writes failed for {:?}, from {:?} after the mount; journal count {} \
+             before, {} after; the kernel's lines about it: {lines}",
+            self.dm,
+            self.length,
+            self.since_mount,
+            count(&self.before),
+            count(&self.after),
+        )
+    }
+}
+
+/// An attempt of a test that fails its device's writes and heals it
+/// ([`Flakey::fail_writes`], [`Flakey::heal`]), made until its journal wrote
+/// nothing in between, at most [`ATTEMPTS`] times: what was wrong in the
+/// one that counts.
+///
+/// Such a test holds what the kernel and the server answer once the
+/// device works again, with the filesystem still able to commit. A write
+/// of the filesystem's journal that falls while the device fails ends
+/// that: ext4 aborts its journal, XFS shuts down (every call then
+/// answers EIO, the open of a file too: `xfs_file_open`), btrfs aborts its
+/// transaction. Its timers write it (ext4 five seconds after a
+/// transaction opens, `jbd2_get_transaction` in fs/jbd2/transaction.c; XFS
+/// thirty seconds after the mount and every thirty after,
+/// `xfs_log_work_queue` in fs/xfs/xfs_log.c), and so does a `sync(2)` of
+/// anyone on the host. Measured on kernel 7.0: a window held open 31
+/// seconds, and a `sync` loop beside windows of a few milliseconds, gave
+/// those failures; the test stage itself calls no `sync(2)`.
+///
+/// So an attempt counts only when the journal's own count
+/// ([`journal_count`]) did not move between the failure and the healing,
+/// whatever the attempt found: one that passed is thrown out as well as
+/// one that failed. A count that cannot be read fails the test. What is
+/// wrong in the attempt that counts comes with its window, and the
+/// kernel's lines about the device in it; and should those say its journal
+/// failed although the count did not move, it says the guard missed it.
+pub(crate) fn quiet_journal(
+    mut attempt: impl FnMut() -> (Vec<String>, Option<Healed>),
+) -> Vec<String> {
+    let mut thrown = Vec::new();
+    for _ in 0..ATTEMPTS {
+        let (mut wrong, healed) = attempt();
+        let Some(healed) = healed else {
+            wrong.push("the device was never healed".to_string());
+            return wrong;
+        };
+        match healed.journal_wrote() {
+            Err(said) => {
+                wrong.push(format!("{said} ({})", healed.told()));
+                return wrong;
+            }
+            Ok(true) => thrown.push(healed.told()),
+            Ok(false) => {
+                if !wrong.is_empty() {
+                    if healed.kernel_saw_the_journal_fail() {
+                        wrong.push(
+                            "the guard missed a write of the journal: the kernel says it \
+                             failed, and its count did not move"
+                                .to_string(),
+                        );
+                    }
+                    wrong.push(format!("in {}", healed.told()));
+                }
+                return wrong;
+            }
+        }
+    }
+    vec![format!(
+        "{ATTEMPTS} attempts, each with a write of the journal while the device \
+         failed: {}",
+        thrown.join("; ")
+    )]
 }
 
 /// A directory held as the scheme holds an export root
@@ -905,6 +1255,147 @@ mod tests {
         let made = std::panic::catch_unwind(|| Volume::make("ext4", dir.path(), "refused"));
         made.err()
             .map(|panic| panic.downcast_ref::<String>().cloned().unwrap_or_default())
+    }
+
+    /// A window whose journal count went from `before` to `after`, in
+    /// which the kernel said `lines`.
+    fn window(before: Result<u64, String>, after: Result<u64, String>, lines: &[&str]) -> Healed {
+        Healed {
+            dm: "dm-7".to_string(),
+            length: Duration::from_millis(9),
+            since_mount: Some(Duration::from_millis(300)),
+            before,
+            after,
+            lines: Ok(lines.iter().map(ToString::to_string).collect()),
+        }
+    }
+
+    /// Runs [`quiet_journal`] over `attempts` in turn: what it answered,
+    /// and how many it made.
+    fn guarded(attempts: Vec<(Vec<String>, Option<Healed>)>) -> (Vec<String>, usize) {
+        let mut attempts = attempts.into_iter();
+        let mut made = 0;
+        let wrong = quiet_journal(|| {
+            made += 1;
+            attempts.next().expect("more attempts made than given")
+        });
+        (wrong, made)
+    }
+
+    fn failed() -> Vec<String> {
+        vec!["the late open: EIO".to_string()]
+    }
+
+    /// An attempt whose journal wrote is thrown out whatever it found, and
+    /// the next one counts; three such fail the test, saying each window.
+    #[test]
+    fn an_attempt_whose_journal_wrote_is_thrown_out_whatever_it_found() {
+        let (wrong, made) = guarded(vec![
+            (failed(), Some(window(Ok(1), Ok(2), &[]))),
+            (Vec::new(), Some(window(Ok(2), Ok(3), &[]))),
+            (Vec::new(), Some(window(Ok(3), Ok(3), &[]))),
+        ]);
+        assert_eq!((wrong, made), (Vec::<String>::new(), 3));
+
+        let (wrong, made) = guarded(vec![
+            (failed(), Some(window(Ok(1), Ok(2), &[]))),
+            (Vec::new(), Some(window(Ok(2), Ok(3), &[]))),
+            (Vec::new(), Some(window(Ok(3), Ok(4), &[]))),
+        ]);
+        assert_eq!(made, 3);
+        assert_eq!(wrong.len(), 1, "{wrong:?}");
+        assert!(wrong[0].starts_with("3 attempts"), "{wrong:?}");
+        for count in [
+            "count 1 before, 2 after",
+            "count 2 before, 3 after",
+            "count 3 before, 4 after",
+        ] {
+            assert!(wrong[0].contains(count), "{count}: {wrong:?}");
+        }
+    }
+
+    /// An attempt whose journal did not write counts, passed or failed: a
+    /// failure is never made again, and says its window.
+    #[test]
+    fn an_attempt_whose_journal_did_not_write_counts() {
+        let (wrong, made) = guarded(vec![(Vec::new(), Some(window(Ok(5), Ok(5), &[])))]);
+        assert_eq!((wrong, made), (Vec::<String>::new(), 1));
+
+        let (wrong, made) = guarded(vec![
+            (
+                failed(),
+                Some(window(Ok(5), Ok(5), &["EXT4-fs (dm-7): mounted"])),
+            ),
+            (Vec::new(), Some(window(Ok(5), Ok(5), &[]))),
+        ]);
+        assert_eq!(made, 1);
+        assert_eq!(wrong.len(), 2, "{wrong:?}");
+        assert_eq!(wrong[0], failed()[0]);
+        for said in [
+            "dm-7",
+            "9ms",
+            "300ms",
+            "count 5 before, 5 after",
+            "EXT4-fs (dm-7): mounted",
+        ] {
+            assert!(wrong[1].contains(said), "{said}: {wrong:?}");
+        }
+    }
+
+    /// A count that cannot be read fails the test: never taken for one
+    /// that did not move.
+    #[test]
+    fn a_count_that_cannot_be_read_fails_the_test() {
+        for (before, after) in [
+            (Err("/sys/fs/xfs/dm-7/stats/stats: gone".to_string()), Ok(1)),
+            (Ok(1), Err("/sys/fs/xfs/dm-7/stats/stats: gone".to_string())),
+        ] {
+            let (wrong, made) = guarded(vec![
+                (Vec::new(), Some(window(before, after, &[]))),
+                (Vec::new(), Some(window(Ok(1), Ok(1), &[]))),
+            ]);
+            assert_eq!(made, 1);
+            assert_eq!(wrong.len(), 1, "{wrong:?}");
+            assert!(wrong[0].contains("stats: gone"), "{wrong:?}");
+        }
+    }
+
+    /// A failure in whose window the kernel says the journal failed,
+    /// although its count did not move, says the guard missed it.
+    #[test]
+    fn a_journal_failure_the_count_did_not_see_is_said() {
+        for said in JOURNAL_FAILED {
+            let line = format!("XFS (dm-7): {said}");
+            let (wrong, made) = guarded(vec![(failed(), Some(window(Ok(1), Ok(1), &[&line])))]);
+            assert_eq!(made, 1);
+            assert!(
+                wrong.iter().any(|w| w.contains("the guard missed")),
+                "{wrong:?}"
+            );
+        }
+        let (wrong, _) = guarded(vec![(failed(), Some(window(Ok(1), Ok(1), &[])))]);
+        assert!(
+            !wrong.iter().any(|w| w.contains("the guard missed")),
+            "{wrong:?}"
+        );
+    }
+
+    /// A device never healed is no attempt of this kind.
+    #[test]
+    fn a_device_never_healed_fails_the_test() {
+        let (wrong, made) = guarded(vec![(Vec::new(), None), (Vec::new(), None)]);
+        assert_eq!(made, 1);
+        assert_eq!(wrong, vec!["the device was never healed".to_string()]);
+    }
+
+    /// The kernel's lines about `dm-1` are not those about `dm-12`.
+    #[test]
+    fn a_device_is_named_and_not_its_neighbours() {
+        assert!(names("Aborting journal on device dm-1-8.", "dm-1"));
+        assert!(names("XFS (dm-1): log I/O error -5", "dm-1"));
+        assert!(names("at the end: dm-1", "dm-1"));
+        assert!(!names("XFS (dm-12): log I/O error -5", "dm-1"));
+        assert!(!names("loop1: detected capacity change", "dm-1"));
     }
 
     /// In the process all the tests share, no volume is made.

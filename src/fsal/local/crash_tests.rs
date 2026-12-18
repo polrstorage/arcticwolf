@@ -54,7 +54,7 @@ use crate::fsal::{
     Caller, FileAttributes, FileHandle, FileTime, FileType, Filesystem, HandleKey, LocalFilesystem,
     SetAttributes, SetTime, Stability, WriteAt,
 };
-use crate::test_volumes::{Flakey, volume_test};
+use crate::test_volumes::{Flakey, Healed, quiet_journal, volume_test};
 
 use super::handles::calls::between;
 
@@ -1284,8 +1284,10 @@ fn a_restart_answers_another_verifier_than_an_uncommitted_write_was() {
 /// The tests of a failed writeback have the device fail from before the
 /// data goes in until this has answered, so that the data cannot reach
 /// the device whenever the kernel writes it out, and with nothing else
-/// waiting to be written (`Flakey::settle` first), so that no commit of
-/// the journal meets the failure.
+/// waiting to be written (`Flakey::settle` first). That keeps no commit
+/// of the journal out of the failure: a timer or anyone's `sync(2)` may
+/// write it then; an attempt in which it did is not counted
+/// (`crate::test_volumes::quiet_journal`).
 fn write_out(path: &Path) -> io::Result<()> {
     let outside = fs::File::open(path)?;
     let how = libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
@@ -1312,8 +1314,8 @@ const MEGABYTE: usize = 1 << 20;
 /// descriptor that was open then is told once, at its own next `fsync`,
 /// and answered 0 by the one after; a descriptor opened once the failure
 /// has been told to someone is told nothing, twice; and the data is not on
-/// the device. What is not so.
-fn told_of_a_failed_writeback(kind: &'static str) -> Vec<String> {
+/// the device. What is not so, and the window the device failed in.
+fn told_of_a_failed_writeback(kind: &'static str) -> (Vec<String>, Option<Healed>) {
     let base = tempfile::TempDir::with_prefix("crash-").unwrap();
     let mut volume = Flakey::make(kind, base.path(), kind);
     let path = volume.at.join("file");
@@ -1323,9 +1325,12 @@ fn told_of_a_failed_writeback(kind: &'static str) -> Vec<String> {
     let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
     let reader = fs::File::open(&path).unwrap();
     volume.fail_writes();
-    writer.write_all_at(&vec![b'n'; MEGABYTE], 0).unwrap();
+    let written = writer.write_all_at(&vec![b'n'; MEGABYTE], 0);
     let written_out = write_out(&path);
     volume.heal();
+    if let Err(error) = written {
+        wrong.push(format!("the write: {error}"));
+    }
     if written_out.is_ok() {
         wrong.push("the writeback did not fail".to_string());
     }
@@ -1336,10 +1341,17 @@ fn told_of_a_failed_writeback(kind: &'static str) -> Vec<String> {
             wrong.push(format!("{name} descriptor, open at the failure: {told:?}"));
         }
     }
-    let late = fs::File::open(&path).unwrap();
-    let told = (errno(late.sync_all()), errno(late.sync_all()));
-    if told != (None, None) {
-        wrong.push(format!("a descriptor opened after it was told: {told:?}"));
+    // Not unwrapped: a filesystem shut down answers the open itself EIO,
+    // and the attempt is then for the guard to judge.
+    let late = fs::File::open(&path);
+    match &late {
+        Ok(late) => {
+            let told = (errno(late.sync_all()), errno(late.sync_all()));
+            if told != (None, None) {
+                wrong.push(format!("a descriptor opened after it was told: {told:?}"));
+            }
+        }
+        Err(error) => wrong.push(format!("a descriptor opened after it was told: {error}")),
     }
     // The filesystem can still commit.
     let after = fs::write(volume.at.join("after"), b"after").and_then(|()| {
@@ -1350,20 +1362,22 @@ fn told_of_a_failed_writeback(kind: &'static str) -> Vec<String> {
         wrong.push(format!("a file made after: {error}"));
     }
     drop((writer, reader, late));
+    let healed = volume.healed();
     volume.crash();
     let there = bytes_of(&path, b'n');
     if there == MEGABYTE {
         wrong.push("the data whose writeback failed is on the device".to_string());
     }
-    wrong
+    (wrong, healed)
 }
 
 volume_test! {
-/// [`told_of_a_failed_writeback`], on ext4, XFS and btrfs.
+/// [`told_of_a_failed_writeback`], on ext4, XFS and btrfs, in a window
+/// the journal did not write in ([`quiet_journal`]).
 fn a_failed_writeback_is_told_once_to_each_descriptor_open_at_it() {
     let mut wrong = Vec::new();
     for kind in ["ext4", "xfs", "btrfs"] {
-        for what in told_of_a_failed_writeback(kind) {
+        for what in quiet_journal(|| told_of_a_failed_writeback(kind)) {
             wrong.push(format!("{kind}: {what}"));
         }
     }
@@ -1377,7 +1391,7 @@ fn a_failed_writeback_is_told_once_to_each_descriptor_open_at_it() {
 /// failure. The WRITE's own `fsync` then answers 0, and the filesystem
 /// can commit: the WRITE is still not answered as on stable storage, for
 /// data that is not there after a power cut. What is not so.
-fn a_stable_write_another_sync_was_told_of(kind: &'static str) -> Vec<String> {
+fn a_stable_write_another_sync_was_told_of(kind: &'static str) -> (Vec<String>, Option<Healed>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     let base = tempfile::TempDir::with_prefix("crash-").unwrap();
@@ -1410,9 +1424,8 @@ fn a_stable_write_another_sync_was_told_of(kind: &'static str) -> Vec<String> {
                 // Another request's sync of the file, through the
                 // descriptor kept for it: a COMMIT, a second WRITE.
                 let regular = crate::fsal::Requires::RegularFile;
-                let held = super::handles::Pinned::open_for_test(&path, regular).unwrap();
-                let synced = files
-                    .open(&held, super::Access::Write, &of)
+                let synced = super::handles::Pinned::open_for_test(&path, regular)
+                    .and_then(|held| files.open(&held, super::Access::Write, &of))
                     .and_then(|file| file.sync());
                 *telling.lock().unwrap() = Some((written_out.is_err(), synced.is_err()));
             }
@@ -1425,6 +1438,10 @@ fn a_stable_write_another_sync_was_told_of(kind: &'static str) -> Vec<String> {
         }
         let written = fs.write(&a, WriteAt::new(0, &data).unwrap()).await;
         fs.export.after_each_write(|| {});
+        // The hook healed the device, unless the WRITE failed before its
+        // data went in (its filesystem shut down by a journal that wrote
+        // while the device failed): healed now, for the guard to judge.
+        volume.lock().unwrap().heal();
         let told = told.lock().unwrap().take();
         if told != Some((true, true)) {
             wrong.push(format!(
@@ -1454,20 +1471,22 @@ fn a_stable_write_another_sync_was_told_of(kind: &'static str) -> Vec<String> {
     });
     crate::fsal::durable::waiting(|| drop(fs));
     let mut volume = Arc::try_unwrap(volume).ok().unwrap().into_inner().unwrap();
+    let healed = volume.healed();
     volume.crash();
     let there = bytes_of(&export.join("a"), b's');
     if there == MEGABYTE {
         wrong.push("the data of the WRITE is on the device".to_string());
     }
-    wrong
+    (wrong, healed)
 }
 
 volume_test! {
-/// [`a_stable_write_another_sync_was_told_of`], on ext4, XFS and btrfs.
+/// [`a_stable_write_another_sync_was_told_of`], on ext4, XFS and btrfs, in
+/// a window the journal did not write in ([`quiet_journal`]).
 fn a_stable_write_is_not_answered_from_a_sync_another_was_told_the_failure_of() {
     let mut wrong = Vec::new();
     for kind in ["ext4", "xfs", "btrfs"] {
-        for what in a_stable_write_another_sync_was_told_of(kind) {
+        for what in quiet_journal(|| a_stable_write_another_sync_was_told_of(kind)) {
             wrong.push(format!("{kind}: {what}"));
         }
     }
@@ -1677,7 +1696,10 @@ enum Next {
 /// COMMIT that follows, through a new descriptor, answers another
 /// verifier than the WRITE did; a COMMIT through the descriptor kept
 /// fails. The client is never told its data is committed. What is not so.
-fn a_passing_failure_reaches_the_writer(kind: &'static str, next: Next) -> Vec<String> {
+fn a_passing_failure_reaches_the_writer(
+    kind: &'static str,
+    next: Next,
+) -> (Vec<String>, Option<Healed>) {
     let base = tempfile::TempDir::with_prefix("crash-").unwrap();
     let mut volume = Flakey::make(kind, base.path(), kind);
     let export = volume.at.join("export");
@@ -1701,21 +1723,34 @@ fn a_passing_failure_reaches_the_writer(kind: &'static str, next: Next) -> Vec<S
         let unsynced = WriteAt::new(0, &data).unwrap().asking(Stability::Unstable);
         volume.settle();
         volume.fail_writes();
-        let written = fs.write(&a, unsynced).await.unwrap();
+        let written = fs.write(&a, unsynced).await;
+        let written_out = write_out(&export.join("a"));
+        volume.heal();
+        // Not unwrapped: a journal that wrote while the device failed
+        // fails the WRITE too, and the attempt is then the guard's to judge.
+        let written = match written {
+            Ok(written) => written,
+            Err(error) => {
+                wrong.push(format!("the WRITE failed: {error:#}"));
+                return fs;
+            }
+        };
         if written.committed() != Stability::Unstable {
             wrong.push(format!("the WRITE was answered {:?}", written.committed()));
         }
-        let written_out = write_out(&export.join("a"));
-        volume.heal();
         if written_out.is_ok() {
             wrong.push("the writeback did not fail".to_string());
         }
         // What a descriptor of a request's own would be told, were the
         // file opened anew for each: nothing.
-        let late = fs::File::open(export.join("a")).unwrap();
-        let told = (late.sync_all().is_err(), late.sync_all().is_err());
-        if told != (false, false) {
-            wrong.push(format!("a descriptor opened after the failure: {told:?}"));
+        match fs::File::open(export.join("a")) {
+            Ok(late) => {
+                let told = (late.sync_all().is_err(), late.sync_all().is_err());
+                if told != (false, false) {
+                    wrong.push(format!("a descriptor opened after the failure: {told:?}"));
+                }
+            }
+            Err(error) => wrong.push(format!("a descriptor opened after the failure: {error}")),
         }
         let root = fs.root_file_handle();
         if let Err(error) = fs
@@ -1758,22 +1793,23 @@ fn a_passing_failure_reaches_the_writer(kind: &'static str, next: Next) -> Vec<S
         fs
     });
     crate::fsal::durable::waiting(|| drop((fs, shared)));
+    let healed = volume.healed();
     volume.crash();
     let there = bytes_of(&export.join("a"), b'u');
     if there == MEGABYTE {
         wrong.push("the data whose writeback failed is on the device".to_string());
     }
-    wrong
+    (wrong, healed)
 }
 
 volume_test! {
 /// [`a_passing_failure_reaches_the_writer`], both ways, on ext4, XFS and
-/// btrfs.
+/// btrfs, in a window the journal did not write in ([`quiet_journal`]).
 fn a_failed_writeback_that_passed_changes_what_the_writer_is_answered() {
     let mut wrong = Vec::new();
     for kind in ["ext4", "xfs", "btrfs"] {
         for next in [Next::GivesItsPlace, Next::Commit] {
-            for what in a_passing_failure_reaches_the_writer(kind, next) {
+            for what in quiet_journal(|| a_passing_failure_reaches_the_writer(kind, next)) {
                 wrong.push(format!("{kind}, {next:?}: {what}"));
             }
         }
