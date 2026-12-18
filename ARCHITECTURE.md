@@ -63,9 +63,10 @@ Beside the layers:
 4. A host that no export lists is refused here, before any program's
    code (`src/clients.rs`; `src/rpc/server_client_rules.rs` holds
    nfsd's answers).
-5. On a connection, a copy of a non-idempotent call already in flight
-   or just answered is dropped (`src/rpc/duplicates.rs`, which also says
-   why this is not a reply cache).
+5. A copy of a non-idempotent call in flight is dropped, and a copy of
+   one answered in the last 120 s is answered with the reply kept, on
+   whichever connection of its client it comes
+   (`src/rpc/reply_cache.rs`, which also says what it does not do).
 6. The program's dispatcher: `src/nfs/dispatcher.rs`, and the
    `handle_*_call` of `src/portmap/mod.rs`, `src/mount/mod.rs` and
    `src/nlm/mod.rs`. Each matches the procedure type of its version with
@@ -202,8 +203,9 @@ What is written here is intended, not built.
   `src/rpc/outbound.rs` for NFSv4.0's callbacks (4.1's go back on the
   client's own connection).
 - To change: `src/nfs/stale.rs` rewrites NFSv3 statuses by place, which
-  NFSv4's results do not allow; `src/rpc/duplicates.rs` is no reply
-  cache, which NFSv4.0 needs and NFSv4.1's sessions replace.
+  NFSv4's results do not allow; `src/rpc/reply_cache.rs` keeps replies
+  of NFSv3's size, where NFSv4.0's COMPOUND needs room for longer ones
+  and NFSv4.1's sessions keep their own.
 
 ## References
 

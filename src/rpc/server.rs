@@ -23,10 +23,10 @@ use crate::rpc::auth;
 use crate::rpc::connections::{
     self, Connection, ConnectionBudget, ConnectionLimits, Listener, Listening, Permit,
 };
-use crate::rpc::duplicates::{CopyOf, Duplicates, Original, Seen};
 use crate::rpc::peer::Peer;
 use crate::rpc::programs::{self, Procedure};
 use crate::rpc::record::{self, Next, RecordError};
+use crate::rpc::reply_cache::{Pending, ReplyCache, Seen};
 use crate::shutdown::InFlight;
 
 /// RPC server handling TCP connections with record marking
@@ -183,6 +183,7 @@ impl RpcService {
             allowed_programs: self.allowed_programs.clone(),
             metrics: self.metrics.clone(),
             locks: self.locks.clone(),
+            replies: ReplyCache::new(self.metrics.clone()),
         });
         connections::accept_until_shutdown(listener, listening, |socket, peer_addr, connection| {
             let serving = Arc::clone(&serving);
@@ -374,10 +375,6 @@ struct Reply {
     /// differently for, so the reply is written even when the connection
     /// is told to close.
     succeeded: bool,
-    /// Its request, if of a procedure whose retransmissions are filtered
-    /// (`duplicates`): in flight until this reply is written or dropped,
-    /// and remembered once it is written.
-    original: Option<Original>,
     /// What its request was in flight with, given back with the reply: a
     /// peer that takes no replies keeps the permits of those it is owed,
     /// and no more. Before `_running`, as in [`Request`]: the permit is
@@ -441,6 +438,10 @@ struct Serving {
     allowed_programs: Vec<u32>,
     metrics: Arc<Metrics>,
     locks: Locks,
+    /// The replies kept of the requests not to be executed twice, all
+    /// the listener's connections together (`crate::rpc::reply_cache`):
+    /// the NFS listener's, the server's one, is the only one to keep any.
+    replies: Arc<ReplyCache>,
 }
 
 /// What a listener offers: its programs, and how NLM's lock calls are
@@ -523,7 +524,7 @@ impl Drop for ClosesWhenUnwound {
 /// what two that overlap come to. What must hold is said of each reply:
 /// a change answered is on stable storage (`fsal::durable`), whatever
 /// else was in flight. A retransmission must not be executed beside its
-/// original, or beside what the client sent later: `duplicates`.
+/// original, or beside what the client sent later: `reply_cache`.
 async fn read_requests<R: AsyncRead + Unpin>(
     mut socket: R,
     link: Link<'_>,
@@ -539,7 +540,6 @@ async fn read_requests<R: AsyncRead + Unpin>(
     let mut buffer = BytesMut::with_capacity(RECORD_BUFFER);
     let idle = connection.idle_timeout;
     let counters = &serving.metrics.server;
-    let duplicates = Duplicates::default();
 
     loop {
         // Room for one more request in flight, before its record is
@@ -614,25 +614,21 @@ async fn read_requests<R: AsyncRead + Unpin>(
         let record = record.freeze();
         debug!("Complete RPC message received ({} bytes)", record.len());
 
-        // A retransmission of a request this connection has in flight,
-        // or has just answered, is not executed again (`duplicates`).
-        let original = match duplicates.seen(&record, tokio::time::Instant::now()) {
-            Seen::Unfiltered => None,
-            Seen::First(original) => Some(original),
+        // A retransmission of a request in flight is dropped, and one of
+        // a request answered is answered with the reply kept, on
+        // whichever connection of the client it comes (`reply_cache`).
+        let now = tokio::time::Instant::now();
+        let (pending, kept) = match serving.replies.seen(&record, connection.peer, now) {
+            Seen::Unkept | Seen::Other => (None, None),
+            Seen::First(pending) => (Some(pending), None),
             // Its reply, still to come, answers the copy.
-            Seen::Copy(CopyOf::InFlight) => {
-                let dropped = &counters.duplicates_dropped_in_flight_total;
-                dropped.fetch_add(1, Relaxed);
+            Seen::InFlight => {
                 debug!("A retransmission of a request in flight: dropped");
                 continue;
             }
-            // Nothing more comes for this one: nfsd would send the reply
-            // it kept (`duplicates`, "What a copy dropped costs").
-            Seen::Copy(CopyOf::Answered) => {
-                let dropped = &counters.duplicates_dropped_answered_total;
-                dropped.fetch_add(1, Relaxed);
-                debug!("A retransmission of a request just answered: dropped, unanswered");
-                continue;
+            Seen::Answered(reply) => {
+                debug!("A retransmission of a request answered: its reply kept is sent again");
+                (None, Some(reply))
             }
         };
 
@@ -660,7 +656,8 @@ async fn read_requests<R: AsyncRead + Unpin>(
         // end, holding its permit, whatever becomes of the connection.
         let request = Request {
             record,
-            original,
+            pending,
+            kept,
             permit,
             running: requests.begin(),
             close: close.clone(),
@@ -675,7 +672,11 @@ async fn read_requests<R: AsyncRead + Unpin>(
 /// A request read whole and given its permit, to be executed.
 struct Request {
     record: Bytes,
-    original: Option<Original>,
+    /// Its place in the reply cache, when its reply is to be kept.
+    pending: Option<Pending>,
+    /// The reply kept for it, when it is the copy of a request answered:
+    /// sent again, and nothing executed.
+    kept: Option<BytesMut>,
     permit: Permit,
     running: Running,
     /// Its connection's, to cancel should the request panic.
@@ -695,30 +696,48 @@ impl Request {
         // permit is given back before the request stops counting.
         let Request {
             record,
-            original,
+            pending,
+            kept,
             running,
             permit,
             close,
         } = self;
         let _unwound = ClosesWhenUnwound(close);
-        let Some(bytes) = answer(&record, &serving, connection.peer).await else {
-            return;
+        let (bytes, succeeded) = match kept {
+            // Sent again as it was made. It proves nothing of this
+            // connection, as an answer from nfsd's cache, made before
+            // `fh_verify`, does not (fs/nfsd/nfssvc.c, `nfsd_dispatch`).
+            Some(bytes) => {
+                let succeeded = connections::shows_access(&record, &bytes);
+                (bytes, succeeded)
+            }
+            None => {
+                let Some(bytes) = answer(&record, &serving, connection.peer).await else {
+                    return;
+                };
+                // Kept now, before it is written: a reply lost with its
+                // connection answers the copy sent on the next
+                // (`reply_cache`).
+                if let Some(pending) = pending {
+                    pending.made(&bytes, tokio::time::Instant::now());
+                }
+                // A peer that proved it may use the server is no longer
+                // counted or closed for the limit, and may have several
+                // requests in flight (`connections`). The same test says
+                // whether this request may have changed something a
+                // retransmission would then be answered differently for:
+                // a reply to write even when told to close.
+                let succeeded = connection.answered(&record, &bytes);
+                note_refusal(&serving, &connection, &bytes);
+                (bytes, succeeded)
+            }
         };
-        // A peer that proved it may use the server is no longer counted
-        // or closed for the limit, and may have several requests in
-        // flight (`connections`). The same test says whether this
-        // request may have changed something a retransmission would then
-        // be answered differently for: a reply to write even when told
-        // to close.
-        let succeeded = connection.answered(&record, &bytes);
-        note_refusal(&serving, &connection, &bytes);
         // The request is done with: its record, which may be as long as
         // the longest, is not held while the reply is.
         drop(record);
         let reply = Reply {
             bytes,
             succeeded,
-            original,
             _permit: permit,
             _running: running,
         };
@@ -842,12 +861,6 @@ async fn write_replies<W: AsyncWrite + Unpin>(
         let unwritten = match write_reply(&mut socket, &reply, link).await {
             Ok(()) => {
                 debug!("Sent response ({} bytes)", reply.bytes.len());
-                // Its request, if one whose retransmissions are
-                // filtered, is remembered from now, when the reply is in
-                // the stream.
-                if let Some(original) = reply.original {
-                    original.answered(&reply.bytes, tokio::time::Instant::now());
-                }
                 continue;
             }
             Err(unwritten) => unwritten,
@@ -1899,6 +1912,8 @@ mod tests {
         /// A server serving `limits` on connections the test hands it.
         struct Served {
             accepts: mpsc::UnboundedSender<std::io::Result<DuplexStream>>,
+            /// Connections from the address and port the test names.
+            from: mpsc::UnboundedSender<(DuplexStream, std::net::SocketAddr)>,
             shutdown: CancellationToken,
             task: tokio::task::JoinHandle<()>,
             in_flight: Arc<InFlight>,
@@ -1924,24 +1939,54 @@ mod tests {
             let metrics = server.service.metrics.clone();
             let in_flight = Arc::new(InFlight::new());
             let (accepts, script) = mpsc::unbounded_channel();
+            let (from, named) = mpsc::unbounded_channel();
+            let listener = Addressed {
+                scripted: Scripted(script),
+                named,
+            };
             let shutdown = CancellationToken::new();
             let task = {
                 let (shutdown, in_flight) = (shutdown.clone(), in_flight.clone());
                 tokio::spawn(async move {
                     server
                         .service
-                        .serve_from(Scripted(script), shutdown, in_flight)
+                        .serve_from(listener, shutdown, in_flight)
                         .await
                 })
             };
             Served {
                 accepts,
+                from,
                 shutdown,
                 task,
                 in_flight,
                 metrics,
                 root,
                 _export: export,
+            }
+        }
+
+        /// [`Scripted`]'s connections, each from an address of its own,
+        /// and those from the address and port a test names
+        /// ([`Served::connect_from`]): a client that connects again.
+        struct Addressed {
+            scripted: Scripted,
+            named: mpsc::UnboundedReceiver<(DuplexStream, std::net::SocketAddr)>,
+        }
+
+        impl Listener for Addressed {
+            type Stream = DuplexStream;
+            fn accept(
+                &mut self,
+            ) -> impl std::future::Future<
+                Output = std::io::Result<(DuplexStream, std::net::SocketAddr)>,
+            > + Send {
+                async {
+                    tokio::select! {
+                        next = self.scripted.accept() => next,
+                        Some(named) = self.named.recv() => Ok(named),
+                    }
+                }
             }
         }
 
@@ -1980,6 +2025,14 @@ mod tests {
             fn connect_buffered(&self, bytes: usize) -> DuplexStream {
                 let (client, server) = tokio::io::duplex(bytes);
                 self.accepts.send(Ok(server)).unwrap();
+                client
+            }
+
+            /// A connection from `peer`, which the test names: the same
+            /// address and port as one before it, or not.
+            fn connect_from(&self, peer: &str) -> DuplexStream {
+                let (client, server) = tokio::io::duplex(4096);
+                self.from.send((server, peer.parse().unwrap())).unwrap();
                 client
             }
 
@@ -2228,7 +2281,12 @@ mod tests {
                 .backend()
                 .root_handle_for("/data")
                 .unwrap();
-            let exports = vec![ExportConfig::local("/data", 1, export.path().to_path_buf())];
+            // Any port, as `empty_backend`'s: a client of a real socket
+            // calls from a high one.
+            let exports = vec![ExportConfig {
+                insecure_ports: true,
+                ..ExportConfig::local("/data", 1, export.path().to_path_buf())
+            }];
             drop(plain);
             let faulty = Arc::new(crate::fsal::faulty::FaultyBackend::new(
                 MultiExportFilesystem::build_from_config(
@@ -3583,31 +3641,6 @@ mod tests {
             server.stop().await;
         }
 
-        /// A retransmission dropped, unanswered, starts the time again
-        /// from when it came, though no request ended then: the record
-        /// was whole, and the reader waits anew.
-        #[tokio::test(start_paused = true)]
-        async fn a_retransmission_dropped_starts_the_time_again() {
-            use crate::rpc::duplicates::REMEMBERED_FOR;
-            use std::os::unix::fs::PermissionsExt;
-            use std::sync::atomic::Ordering::Relaxed;
-            // The copy comes while its original is remembered.
-            assert!(LIMITS.idle_timeout <= REMEMBERED_FOR);
-            let server = served(LIMITS).await;
-            let export = server._export.path();
-            std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o777)).unwrap();
-            let mut client = proven(&server, 4096).await;
-            let mkdir = mkdir_call(7, &server.root, "made");
-            within(client.write_all(&mkdir)).await.unwrap();
-            assert_eq!(xids_of(&mut client, 1).await, [7]);
-            tokio::time::sleep(LIMITS.idle_timeout - Duration::from_millis(10)).await;
-            within(client.write_all(&mkdir)).await.unwrap();
-            idle_from_now(&server, &mut client).await;
-            let dropped = &server.metrics.server.duplicates_dropped_answered_total;
-            assert_eq!(dropped.load(Relaxed), 1, "the copy was dropped");
-            server.stop().await;
-        }
-
         /// How many times a future's waker was woken.
         struct Wakes(std::sync::atomic::AtomicUsize);
 
@@ -3675,28 +3708,58 @@ mod tests {
             call
         }
 
-        /// A retransmission on the connection of its original is not
-        /// executed again: not while the original is in flight (executed
-        /// once, answered once), and not for a minute after its reply was
-        /// written. After that it is, as every retransmission was; so is
-        /// one of an idempotent call at any time; and a call refused
-        /// before its procedure is not remembered.
-        #[tokio::test(start_paused = true)]
-        async fn a_retransmission_on_its_connection_is_not_executed_again() {
-            use crate::fsal::faulty::Op;
-            use crate::rpc::duplicates::REMEMBERED_FOR;
+        /// The NFS status of a whole reply.
+        fn status_of(reply: &[u8]) -> u32 {
+            u32::from_be_bytes(reply[24..28].try_into().unwrap())
+        }
+
+        /// A server whose export anyone may make directories in, on a
+        /// backend that holds what the test asks.
+        async fn writable_faulty_served() -> (
+            Served,
+            Arc<crate::fsal::faulty::FaultyBackend<crate::fsal::multi_export::InProcess>>,
+        ) {
             use std::os::unix::fs::PermissionsExt;
-            use std::sync::atomic::Ordering::Relaxed;
             let limits = ConnectionLimits {
-                idle_timeout: 4 * REMEMBERED_FOR,
+                idle_timeout: 4 * crate::rpc::reply_cache::KEPT_FOR,
                 ..LIMITS
             };
             let (server, faulty) = faulty_served(limits).await;
             let export = server._export.path();
             std::fs::set_permissions(export, std::fs::Permissions::from_mode(0o777)).unwrap();
+            (server, faulty)
+        }
+
+        /// Waits until the reply cache keeps `entries` replies: the reply
+        /// of a request whose connection is gone is made, and kept, with
+        /// no one to read it. In paused time the clock stands still while
+        /// the backend works (tokio holds it for `spawn_blocking`).
+        async fn kept(metrics: &Metrics, entries: u64) {
+            use std::sync::atomic::Ordering::Relaxed;
+            within(async {
+                while metrics.server.reply_cache_entries.load(Relaxed) < entries {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+        }
+
+        /// A retransmission on the connection of its original: dropped
+        /// while the original is in flight (executed once, answered
+        /// once); answered with the reply kept, byte for byte and
+        /// unexecuted, for 120 seconds from when the reply was made, its
+        /// answers from the cache not extending that; executed again
+        /// after. An idempotent call is executed each time it comes, and
+        /// a call refused before its procedure keeps nothing.
+        #[tokio::test(start_paused = true)]
+        async fn a_retransmission_on_its_connection_is_answered_with_the_reply_kept() {
+            use crate::fsal::faulty::Op;
+            use crate::rpc::reply_cache::KEPT_FOR;
+            use std::sync::atomic::Ordering::Relaxed;
+            let (server, faulty) = writable_faulty_served().await;
             let mut client = proven(&server, 4096).await;
             let executed = &server.metrics.nfs_ops.mkdir;
-            let status = |reply: &[u8]| u32::from_be_bytes(reply[24..28].try_into().unwrap());
+            let counters = &server.metrics.server;
             let mkdir = mkdir_call(7, &server.root, "made");
             let getattr = |xid: u32| getattr_call(xid, &server.root);
 
@@ -3709,38 +3772,40 @@ mod tests {
             within(client.write_all(&getattr(8))).await.unwrap();
             assert_eq!(xids_of(&mut client, 1).await, [8]);
             assert_eq!((held.arrived_now(), executed.load(Relaxed)), (1, 1));
+            assert_eq!(
+                counters.reply_cache_dropped_in_flight_total.load(Relaxed),
+                1
+            );
             held.let_all_go();
-            let (xid, reply) = reply_of(&mut client).await.unwrap();
-            assert_eq!((xid, status(&reply)), (7, 0), "answered once, NFS3_OK");
+            let (xid, made) = reply_of(&mut client).await.unwrap();
+            assert_eq!((xid, status_of(&made)), (7, 0), "answered once, NFS3_OK");
+            assert_eq!(counters.reply_cache_entries.load(Relaxed), 1);
 
-            // A copy that comes after the reply was written is dropped,
-            // and nothing is sent for it.
-            tokio::time::sleep(REMEMBERED_FOR - Duration::from_secs(1)).await;
-            within(client.write_all(&mkdir)).await.unwrap();
-            within(client.write_all(&getattr(9))).await.unwrap();
-            assert_eq!(xids_of(&mut client, 1).await, [9]);
+            // Its copies, at once and until 120 seconds after, are
+            // answered with that reply, and nothing is executed.
+            for after in [Duration::ZERO, KEPT_FOR - Duration::from_secs(1)] {
+                tokio::time::sleep(after).await;
+                within(client.write_all(&mkdir)).await.unwrap();
+                let (_, again) = reply_of(&mut client).await.unwrap();
+                assert_eq!(again, made, "the reply kept");
+            }
             assert_eq!(executed.load(Relaxed), 1);
+            assert_eq!(counters.reply_cache_answered_total.load(Relaxed), 2);
 
-            // A minute after the reply, it is executed again, as every
-            // retransmission was: the directory is there.
+            // 120 seconds after it was made it is forgotten, though it
+            // answered a copy a second before: the next is executed, and
+            // finds the directory there.
             tokio::time::sleep(Duration::from_secs(1)).await;
             within(client.write_all(&mkdir)).await.unwrap();
             let (xid, reply) = reply_of(&mut client).await.unwrap();
-            assert_eq!((xid, status(&reply)), (7, 17), "NFS3ERR_EXIST");
+            assert_eq!((xid, status_of(&reply)), (7, 17), "NFS3ERR_EXIST");
             assert_eq!(executed.load(Relaxed), 2);
-            // That one failed, and is remembered as much.
+            // That reply, a failure, is kept as well.
             within(client.write_all(&mkdir)).await.unwrap();
-            within(client.write_all(&getattr(10))).await.unwrap();
-            assert_eq!(xids_of(&mut client, 1).await, [10]);
+            let (_, again) = reply_of(&mut client).await.unwrap();
+            assert_eq!(again, reply);
             assert_eq!(executed.load(Relaxed), 2);
-            // Each copy dropped is counted, by what it was the copy of:
-            // one of the request in flight, two of requests answered.
-            let counters = &server.metrics.server;
-            let dropped = (
-                counters.duplicates_dropped_in_flight_total.load(Relaxed),
-                counters.duplicates_dropped_answered_total.load(Relaxed),
-            );
-            assert_eq!(dropped, (1, 2), "in flight, and answered");
+            assert_eq!(counters.reply_cache_entries.load(Relaxed), 1);
 
             // An idempotent call sent twice is executed twice.
             let held = faulty.hold(Op::Getattr);
@@ -3751,8 +3816,7 @@ mod tests {
             assert_eq!(xids_of(&mut client, 2).await, [11, 11]);
 
             // A MKDIR cut short after its directory's handle is garbage,
-            // each time it comes: nothing was executed, nothing is
-            // remembered.
+            // each time it comes: nothing was executed, nothing is kept.
             let mut cut = mkdir_call(12, &server.root, "cut");
             cut.truncate(4 + 40 + 4 + server.root.len().next_multiple_of(4));
             let length = (cut.len() as u32 - 4) | 0x8000_0000;
@@ -3763,7 +3827,208 @@ mod tests {
                 let accept_stat = u32::from_be_bytes(reply[20..24].try_into().unwrap());
                 assert_eq!((xid, accept_stat), (12, 4), "GARBAGE_ARGS");
             }
+            assert_eq!(counters.reply_cache_entries.load(Relaxed), 1);
             server.stop().await;
+        }
+
+        /// The reply to a request whose connection died before it was
+        /// written answers the copy the client sends on its next
+        /// connection, from the same address and port; from another port
+        /// of the address, or another address, the same call is another
+        /// client's, and executed. A copy of a request still in flight on
+        /// a connection that has died is dropped, as nfsd drops it, and
+        /// the next is answered from the cache.
+        #[tokio::test(start_paused = true)]
+        async fn a_retransmission_on_the_next_connection_is_answered_with_the_reply_kept() {
+            use crate::fsal::faulty::Op;
+            use std::sync::atomic::Ordering::Relaxed;
+            let (server, faulty) = writable_faulty_served().await;
+            let executed = &server.metrics.nfs_ops.mkdir;
+            let counters = &server.metrics.server;
+            let (client, other_port, other_address) =
+                ("127.9.0.1:800", "127.9.0.1:801", "127.9.0.2:800");
+            let mkdir = mkdir_call(7, &server.root, "made");
+
+            // Executed while its connection dies.
+            let held = faulty.hold(Op::Mkdir);
+            let mut first = server.connect_from(client);
+            within(first.write_all(&mkdir)).await.unwrap();
+            within(held.arrived(1)).await;
+            drop(first);
+            held.let_all_go();
+            kept(&server.metrics, 1).await;
+
+            // Its copy, on the client's next connection.
+            let mut next = server.connect_from(client);
+            within(next.write_all(&mkdir)).await.unwrap();
+            let (xid, reply) = reply_of(&mut next).await.unwrap();
+            assert_eq!((xid, status_of(&reply)), (7, 0), "the reply kept");
+            assert_eq!(executed.load(Relaxed), 1);
+
+            // The same call from elsewhere is executed.
+            for elsewhere in [other_port, other_address] {
+                let mut connection = server.connect_from(elsewhere);
+                within(connection.write_all(&mkdir)).await.unwrap();
+                let (_, reply) = reply_of(&mut connection).await.unwrap();
+                assert_eq!(status_of(&reply), 17, "{elsewhere}: NFS3ERR_EXIST");
+            }
+            assert_eq!(executed.load(Relaxed), 3);
+
+            // A request in flight on a connection that dies: its copy on
+            // the next is dropped; once the original is answered (to no
+            // one), the copy after is answered from the cache.
+            let second = mkdir_call(20, &server.root, "second");
+            let held = faulty.hold(Op::Mkdir);
+            let mut dying = server.connect_from(client);
+            within(dying.write_all(&second)).await.unwrap();
+            within(held.arrived(1)).await;
+            drop(dying);
+            let mut next = server.connect_from(client);
+            within(next.write_all(&second)).await.unwrap();
+            within(next.write_all(&getattr_call(21, &server.root)))
+                .await
+                .unwrap();
+            assert_eq!(xids_of(&mut next, 1).await, [21], "the copy dropped");
+            assert_eq!(
+                counters.reply_cache_dropped_in_flight_total.load(Relaxed),
+                1
+            );
+            held.let_all_go();
+            // One for each request executed: this is the fourth.
+            kept(&server.metrics, 4).await;
+            within(next.write_all(&second)).await.unwrap();
+            let (xid, reply) = reply_of(&mut next).await.unwrap();
+            assert_eq!((xid, status_of(&reply)), (20, 0), "the reply kept");
+            assert_eq!(executed.load(Relaxed), 4);
+            assert_eq!(counters.reply_cache_answered_total.load(Relaxed), 2);
+            server.stop().await;
+        }
+
+        /// A retransmission dropped, unanswered, starts its connection's
+        /// idle time again from when it came, though no request of that
+        /// connection ended then: the record was whole, and the reader
+        /// waits anew. (Its original is in flight on the client's
+        /// connection before, which is busy and not closed for idleness.)
+        #[tokio::test(start_paused = true)]
+        async fn a_retransmission_dropped_starts_the_time_again() {
+            use crate::fsal::faulty::Op;
+            use std::sync::atomic::Ordering::Relaxed;
+            let (server, faulty) = faulty_served(LIMITS).await;
+            let counters = &server.metrics.server;
+            let mkdir = mkdir_call(7, &server.root, "made");
+            let held = faulty.hold(Op::Mkdir);
+            let mut first = server.connect_from("127.9.0.1:800");
+            within(first.write_all(&mkdir)).await.unwrap();
+            within(held.arrived(1)).await;
+            let mut next = server.connect_from("127.9.0.1:800");
+            tokio::time::sleep(LIMITS.idle_timeout - Duration::from_millis(10)).await;
+            within(next.write_all(&mkdir)).await.unwrap();
+            tokio::time::sleep(LIMITS.idle_timeout - Duration::from_secs(1)).await;
+            let idle_closed = || counters.connections_idle_closed_total.load(Relaxed);
+            assert_eq!(idle_closed(), 0, "open just short of the timeout");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(closed(&mut next).await, "closed just past it");
+            let dropped = counters.reply_cache_dropped_in_flight_total.load(Relaxed);
+            assert_eq!((idle_closed(), dropped), (1, 1), "the copy was dropped");
+            held.let_all_go();
+            server.stop().await;
+        }
+
+        /// Two listening sockets of one server: a client that connects
+        /// again reaches the other.
+        struct TwoPorts(TcpListener, TcpListener);
+
+        impl Listener for TwoPorts {
+            type Stream = TcpStream;
+            fn accept(
+                &mut self,
+            ) -> impl std::future::Future<
+                Output = std::io::Result<(TcpStream, std::net::SocketAddr)>,
+            > + Send {
+                async {
+                    tokio::select! {
+                        one = self.0.accept() => one,
+                        other = self.1.accept() => other,
+                    }
+                }
+            }
+        }
+
+        /// Over real sockets, a client's address and port as the kernel
+        /// gives them to `accept`: a MKDIR executed while its connection
+        /// is reset, and its copy, sent on the client's next connection
+        /// from the same local address and port, answered with the reply
+        /// kept.
+        ///
+        /// Tests run side by side in this binary, and none can take the
+        /// port or stand in the way. The next connection's socket binds
+        /// the port while the first still holds it (both with
+        /// SO_REUSEADDR), on 127.86.67.1, which no other test binds: a
+        /// port so held is given to no socket that asks for any port
+        /// (net/ipv4/inet_connection_sock.c, `inet_csk_find_open_port`
+        /// and `inet_bind_conflict` with `relax` false, v6.12). And the
+        /// next connection goes to a second port of the server, the
+        /// client's end being all the cache looks at, so that it does
+        /// not wait for the kernel to let go of the first: a child that
+        /// another test starts holds a copy of the first's descriptor
+        /// until its exec (`crate::test_children`), and the reset is
+        /// sent only once that copy is gone.
+        #[tokio::test]
+        async fn a_client_that_connects_again_from_its_port_is_answered_from_the_cache() {
+            use crate::fsal::faulty::Op;
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::Ordering::Relaxed;
+            const CLIENT: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 86, 67, 1);
+            let (export, server, faulty) = faulty_nfs_server(LIMITS).await;
+            std::fs::set_permissions(export.path(), std::fs::Permissions::from_mode(0o777))
+                .unwrap();
+            let RpcServer { listener, service } = server;
+            let root = service
+                .filesystem
+                .for_client(crate::clients::Client::IN_PROCESS)
+                .backend()
+                .root_handle_for("/data")
+                .unwrap();
+            let metrics = service.metrics.clone();
+            let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (one, other) = (listener.local_addr().unwrap(), second.local_addr().unwrap());
+            let shutdown = CancellationToken::new();
+            let serving = {
+                let (shutdown, listeners) = (shutdown.clone(), TwoPorts(listener, second));
+                let in_flight = Arc::new(InFlight::new());
+                tokio::spawn(
+                    async move { service.serve_from(listeners, shutdown, in_flight).await },
+                )
+            };
+            let bound_to = |port: u16| {
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.set_reuseaddr(true).unwrap();
+                socket.bind((CLIENT, port).into()).unwrap();
+                socket
+            };
+            let mkdir = mkdir_call(7, &root, "made");
+
+            let held = faulty.hold(Op::Mkdir);
+            let first = bound_to(0);
+            let port = first.local_addr().unwrap().port();
+            let mut first = within(first.connect(one)).await.unwrap();
+            within(first.write_all(&mkdir)).await.unwrap();
+            within(held.arrived(1)).await;
+            let next = bound_to(port);
+            first.set_zero_linger().unwrap();
+            drop(first);
+            held.let_all_go();
+            kept(&metrics, 1).await;
+
+            let mut next = within(next.connect(other)).await.unwrap();
+            assert_eq!(next.local_addr().unwrap(), (CLIENT, port).into());
+            within(next.write_all(&mkdir)).await.unwrap();
+            let (xid, reply) = reply_of(&mut next).await.unwrap();
+            assert_eq!((xid, status_of(&reply)), (7, 0), "the reply kept");
+            assert_eq!(metrics.nfs_ops.mkdir.load(Relaxed), 1);
+            assert_eq!(metrics.server.reply_cache_answered_total.load(Relaxed), 1);
+            shutdown.cancel();
+            within(serving).await.unwrap();
         }
 
         /// A request that panics closes its connection, which the client

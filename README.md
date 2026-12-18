@@ -198,26 +198,39 @@ not measured. `ARCHITECTURE.md` says where each thing lives in the code.
 
 ### A request sent again
 
-The server keeps no replies (no duplicate reply cache, issue #66). The
-Linux client sends a request again, with the same transaction id, when
-it has had no reply: on the same connection after its `timeo` (60 s by
-default), and on a new connection after the old one broke (the server
-restarted, the network failed). On the same connection, the server drops
-a copy of SETATTR, WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR,
-RENAME or LINK that arrives while the original is being executed or
-within 60 s after it was answered (`src/rpc/duplicates.rs`). On a new
-connection, or later, the copy is executed again, and when the first
-one had succeeded the application can be told that it failed (read in
-Linux 6.12, `fs/nfs/dir.c`; not measured):
+The Linux client sends a request again, with the same transaction id,
+when it has had no reply: on the same connection after its `timeo` (60 s
+by default), and on a new connection after the old one broke. The server
+keeps the reply to each SETATTR, WRITE, CREATE, MKDIR, SYMLINK, MKNOD,
+REMOVE, RMDIR, RENAME and LINK for 120 s, and answers a copy with it
+instead of executing the call again, on whichever connection of the
+client the copy comes (`src/rpc/reply_cache.rs`). A copy of a call still
+being executed is dropped: the reply to the first answers it.
 
-- `unlink`, `rmdir` and `rename` fail with ENOENT ("No such file or
-  directory"), the name being gone already;
-- `mkdir`, `symlink`, `link` and `mknod` fail with EEXIST ("File
-  exists").
+Where no reply is kept the copy is executed again, and when the first
+one had succeeded the application is told that it failed (measured on
+Linux 6.8 and 7.0, against a server that kept no replies): `unlink`,
+`rmdir` and `rename` fail with ENOENT, the name being gone already, and
+`mkdir`, `symlink`, `link` and `mknod` with EEXIST. `chmod`, a write, and
+an `open` with `O_CREAT`, with or without `O_EXCL`, succeed either way.
+That is still so:
 
-An `open` with `O_CREAT | O_EXCL` sent again succeeds: the client sends
-it EXCLUSIVE with a verifier, and the server knows the file it made by
-it. The window is a request in flight when its connection breaks.
+- after the server restarted: replies are kept in memory only (as
+  Linux's own server keeps them);
+- when the client comes back from another address or port, which is how
+  the server tells whose copy it is. A Linux client connects again from
+  the port it had (measured, with and without `noresvport`); a NAT that
+  gives the new connection another port was not measured;
+- when the copy comes more than 120 s after its reply was made (unit
+  tests), or after newer replies have taken its place: 65,536 are kept,
+  which under N such calls a second is the last 52,000 / N seconds at
+  least (`server.reply_cache_evicted_early_total` in `arcticwolfctl
+  metrics` counts the replies that went so).
+
+A copy that comes while the first is still being executed on a
+connection that has since broken is dropped as well, and the client
+sends it once more after its `timeo`: a wait, not a failure (unit
+tests).
 
 ### Where the exports live
 

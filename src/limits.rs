@@ -49,11 +49,12 @@
 //! than 256 KiB). A request that names an entry holds no more: a name
 //! over [`MAX_NAME`] is read past and never kept. The memory budget
 //! counts a request in flight at that
-//! (`rpc::connections::REQUEST_MEMORY`), and a connection at its one
-//! request, the record it reads and the requests it remembers so as not
-//! to execute a retransmission again (`rpc::duplicates`), which is
-//! `CONNECTION_MEMORY`. That is what the server holds for a connection,
-//! not what the kernel does: "What the budget does not count", below. A
+//! (`rpc::connections::REQUEST_MEMORY`), a connection at its one request
+//! and the record it reads, which is `CONNECTION_MEMORY`, and the replies
+//! the server keeps so as not to execute a retransmission again, once for
+//! all connections (`rpc::reply_cache::MEMORY`). That is what the server
+//! holds for its connections, not what the kernel does: "What the budget
+//! does not count", below. A
 //! connection told to close ends
 //! at once, but one with requests being executed, which finishes them
 //! first; the reply of each that succeeded is still written, abandoned
@@ -77,11 +78,13 @@
 //!   `by_memory`), or
 //!   `[server] max_connections`;
 //!   `[server] max_shared_requests` replaces the number of shared
-//!   requests. At 1024 descriptors and plenty of memory that is 77
-//!   connections and 77 shared requests (a quarter of the descriptors
-//!   being the files kept open, `fsal::local::open_files_for`); in a pod
-//!   limited to 512 MiB, 62 and 62; in the deployment's pod (2 GiB,
-//!   1,048,576 descriptors), 264 and 264, what the memory allows. An export
+//!   requests. What the reply cache holds (`rpc::reply_cache::MEMORY`)
+//!   is taken from that half first. At 1024 descriptors and plenty of
+//!   memory that is 77 connections and 77 shared requests (a quarter of
+//!   the descriptors being the files kept open,
+//!   `fsal::local::open_files_for`); in a pod limited to 512 MiB, 58 and
+//!   58; in the deployment's pod (2 GiB, 1,048,576 descriptors), 277 and
+//!   277, what the memory allows. An export
 //!   added at run time lowers the connections by what its descriptors
 //!   take (`crate::startup::ConnectionPlan`). At the budget a
 //!   newcomer takes the place of the oldest unproven connection of any
@@ -214,9 +217,9 @@
 //!     socket buffers (`sock`), the page cache giving way to both;
 //!   - with 56 the kernel killed it, in three runs of four on 6.8 and
 //!     three of three on 7.0, at 210 to 261 MiB of its own and 186 to
-//!     295 MiB in socket buffers. The 62 connections the budget works
-//!     out for that pod are past that, and the one run made at them,
-//!     on 6.8, was killed as well;
+//!     295 MiB in socket buffers. The 62 connections the budget worked
+//!     out for that pod then (58 since the reply cache) are past that,
+//!     and the one run made at them, on 6.8, was killed as well;
 //!   - READs of 1 MiB the same way killed nothing: at 62, five runs of
 //!     five on each kernel, 158 to 190 MiB of its own and 10 MiB at the
 //!     most in socket buffers;

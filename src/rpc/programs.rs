@@ -233,8 +233,8 @@ fn resolve_in(
 /// The NFSv3 procedure the record `record` calls, told from its call
 /// header as the table tells it: a CALL of RPC version 2, of the program
 /// and version served as NFSv3. What proves a peer
-/// (`connections::shows_access`) and what the duplicate filter keys
-/// (`duplicates`) are told by this, so that a call of another version
+/// (`connections::shows_access`) and what the reply cache keys
+/// (`reply_cache`) are told by this, so that a call of another version
 /// (NFSv4's COMPOUND is procedure 1) is neither by its number alone.
 pub(crate) fn nfs3_procedure_of(record: &[u8]) -> Option<crate::nfs::Procedure> {
     let word = |at: usize| {
