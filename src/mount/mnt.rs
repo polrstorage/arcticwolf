@@ -21,10 +21,22 @@ use crate::rpc::peer::Peer;
 /// root file handle; MNT3ERR_ACCES when the export does not list the
 /// caller or does not take its port, as mountd answers both
 /// (`get_rootfh`, nfs-utils utils/mountd/mountd.c: `auth_authenticate`
-/// gave no export); MNT3ERR_NOENT when no export has the name. There
-/// mountd says ACCES too; NOENT is kept because EXPORT lists every name
-/// to every caller anyway, and it tells an operator with a typo in the
-/// path from one missing in the list.
+/// gave no export); MNT3ERR_NOENT when no export has the name.
+///
+/// For a path under no export, mountd answers MNT3ERR_ACCES
+/// (`auth_authenticate`, support/export/auth.c, finds no export at the
+/// path or any parent of it, and `get_rootfh` answers ACCES); NOENT is
+/// kept here because EXPORT lists every name to every caller anyway, and
+/// it tells an operator with a typo in the path from one missing in the
+/// list.
+///
+/// A directory below an export, mountd mounts: `auth_authenticate` takes
+/// the longest exported parent of the path, and `get_rootfh` opens the
+/// rest below it and answers its handle (ACCES across a filesystem
+/// without `crossmnt`). Here it is refused MNT3ERR_NOENT, as a name no
+/// export has, and the line logged names the export it lies under
+/// ([`not_exported`]); RFC 1813 section 5.2.1 lists NOENT and says no
+/// more of a path below an export.
 ///
 /// Every MNT is logged with the caller's address and the path, escaped
 /// (what a client sends is any bytes): a refusal at warn, as mountd logs
@@ -65,7 +77,11 @@ pub async fn handle(
             MountMessage::serialize_mountres3(&mount_res)?
         }
         Err(Unmountable::NotExported) => {
-            warn!("MNT of {dirpath} from {peer} refused: no export has that name");
+            let why = match std::str::from_utf8(&sent) {
+                Ok(path) => not_exported(path, registry),
+                Err(_) => NO_EXPORT.to_string(),
+            };
+            warn!("MNT of {dirpath} from {peer} refused: {why}");
             MountMessage::serialize_mount_status(MNT3ERR_NOENT)
         }
         Err(Unmountable::Refused(refusal)) => {
@@ -85,6 +101,41 @@ pub async fn handle(
     response.extend_from_slice(&mount_body);
     debug!("MOUNT MNT response: {} bytes total", response.len());
     Ok(response)
+}
+
+/// Why an MNT is refused whose path lies under no export.
+const NO_EXPORT: &str = "no export has that name";
+
+/// Why an MNT of `path`, which no export has as its name, is refused, for
+/// the line logged: the export it lies under, if one does, and what to do.
+/// Only an export itself can be mounted (README, "Mounting"); the deepest
+/// export the path lies under is named, `/data/a` for `/data/a/b` when
+/// `/data` is one too.
+fn not_exported(path: &str, registry: &dyn ExportRegistry) -> String {
+    let exports = registry.list_exports();
+    let under = exports
+        .iter()
+        .map(|export| export.name.as_str())
+        .filter(|name| lies_under(path, name))
+        .max_by_key(|name| name.len());
+    match under {
+        Some(name) => {
+            let name = Escaped(name.as_bytes());
+            format!(
+                "it lies under the export {name}, and only an export itself can be \
+                 mounted: mount {name} and use the subdirectory in it"
+            )
+        }
+        None => NO_EXPORT.to_string(),
+    }
+}
+
+/// Whether `path` names something below the export named `export`.
+fn lies_under(path: &str, export: &str) -> bool {
+    match path.strip_prefix(export) {
+        Some(rest) => rest.starts_with('/') || (export.ends_with('/') && !rest.is_empty()),
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -118,7 +169,20 @@ mod tests {
             self.roots.get(name).cloned()
         }
         fn list_exports(&self) -> Vec<ExportInfo> {
-            vec![]
+            self.roots
+                .iter()
+                .map(|(name, handle)| ExportInfo {
+                    name: name.clone(),
+                    uid: u32::from_be_bytes(handle[..4].try_into().unwrap()),
+                    read_only: false,
+                    squash: crate::config::Squash::Root,
+                    anonuid: crate::config::DEFAULT_ANON_ID,
+                    anongid: crate::config::DEFAULT_ANON_ID,
+                    fsal: "local".to_string(),
+                    clients: vec!["*".to_string()],
+                    insecure_ports: false,
+                })
+                .collect()
         }
         fn is_read_only(&self, _handle: &FileHandle) -> bool {
             false
@@ -245,5 +309,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&mnt_body(&response, 9)[..4], &[0, 0, 0, 0]);
+    }
+
+    /// A subdirectory of an export is refused MNT3ERR_NOENT, as any name
+    /// no export has; the reason logged names the export it lies under,
+    /// the deepest, and what to do. A name that only begins as an export's
+    /// does not lie under it.
+    #[tokio::test]
+    async fn mnt_of_a_subdirectory_names_its_export() {
+        let registry = FakeRegistry::with_exports(&[("/data", 1), ("/data/a", 2)]);
+        let call = make_mnt_call(5);
+        let args = encode_dirpath("/data/sub");
+        let response = super::handle(&call, &args, &registry, Peer::IN_PROCESS)
+            .await
+            .unwrap();
+        assert_eq!(mnt_body(&response, 5), &[0, 0, 0, 2]);
+
+        let why = not_exported("/data/sub", &registry);
+        assert_eq!(
+            why,
+            "it lies under the export \"/data\", and only an export itself can be \
+             mounted: mount \"/data\" and use the subdirectory in it"
+        );
+        assert!(not_exported("/data/a/b/c", &registry).contains("mount \"/data/a\" and"));
+        for path in ["/database", "/dat", "/", "", "/other/data"] {
+            assert_eq!(not_exported(path, &registry), NO_EXPORT, "{path}");
+        }
+        let root = FakeRegistry::with_exports(&[("/", 1)]);
+        assert!(not_exported("/x", &root).contains("under the export \"/\","));
+        assert_eq!(not_exported("/", &root), NO_EXPORT);
     }
 }

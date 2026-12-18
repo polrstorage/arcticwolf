@@ -245,17 +245,24 @@ not measured. `ARCHITECTURE.md` says where each thing lives in the code.
 ### Mounting
 
 - Only an export itself can be mounted, by its exact name. Mounting a
-  subdirectory of it fails. With no `vers=`, `mount.nfs` says (checked on
-  Linux 7.0):
+  subdirectory of it fails, and `mount.nfs` says (checked on Linux 6.8
+  and 7.0):
 
   ```
+  $ mount -t nfs -o nfsvers=3,tcp,nolock <server>:/data/sub /mnt/sub
+  mount.nfs: mounting <server>:/data/sub failed, reason given by server: No such file or directory
   $ mount -t nfs -o tcp,nolock <server>:/data/sub /mnt/sub
   mount.nfs: Protocol not supported for <server>:/data/sub on /mnt/sub
   ```
 
-  The server answers MOUNT "no such export" (`src/mount/mnt.rs`); the
-  wording is the client's. Mount the export and use the subdirectory
-  under it.
+  The server answers MOUNT "no such file or directory"
+  (MNT3ERR_NOENT, `src/mount/mnt.rs`); with no `vers=` the client's
+  wording is misleading. The server's log says which export the path
+  lies under. Mount the export (`<server>:/data`) and use the
+  subdirectory in it. The kernel server's mountd mounts a subdirectory
+  of an export (nfs-utils `get_rootfh`; read in its source, not
+  measured), so this is the first difference a reader coming from it
+  meets.
 - Who may mount, and from which ports: `clients` and `insecure_ports`,
   above.
 
