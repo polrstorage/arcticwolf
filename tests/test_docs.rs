@@ -197,41 +197,18 @@ fn exists(path: &str) -> bool {
     !candidates.is_empty()
 }
 
-/// Paths a document names that are not meant to exist, each with why: a
-/// name it stands in for, written before `<placeholder>` was the form.
-const NOT_PATHS: [(&str, &str, &str); 2] = [
-    (
-        "CLAUDE.md",
-        "src/nfs/operation_name.rs",
-        "the file of a new operation",
-    ),
-    (
-        "tests/rfc1813/README.md",
-        "src/nfs/x.rs",
-        "the handler of procedure X in a message",
-    ),
-];
-
+/// A path that stands for any file, such as the handler of a procedure, is
+/// written with a `<placeholder>` (`src/nfs/<procedure>.rs`), which
+/// [`exists`] takes as any name: no path is exempt.
 #[test]
 fn every_path_a_document_names_exists() {
     let ignored = ignored();
     let mut missing = Vec::new();
     for document in markdown_files() {
         for (number, path) in named_paths(&read(&document)) {
-            let exempt = NOT_PATHS
-                .iter()
-                .any(|(d, p, _)| *d == document && *p == path);
-            if !exempt && !is_ignored(&path, &ignored) && !exists(&path) {
+            if !is_ignored(&path, &ignored) && !exists(&path) {
                 missing.push(format!("{document}:{number}: {path}"));
             }
-        }
-    }
-    for (document, path, _) in NOT_PATHS {
-        let named = named_paths(&read(document)).iter().any(|(_, p)| p == path);
-        if !named || exists(path) {
-            missing.push(format!(
-                "NOT_PATHS lists {path} in {document}, which is no longer needed: delete it"
-            ));
         }
     }
     assert!(
