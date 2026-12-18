@@ -64,10 +64,10 @@ fn register_services(
     registry.set(&nfs_tcp);
     println!("  NFS v3 (TCP) on port {}", nfs_port);
 
-    // NLM (program 100021), version 4: served, and every request for a
-    // lock is answered "no locks available" (`arcticwolf::nlm`), which a client
-    // turns into ENOLCK at once. Locks between clients are not offered
-    // yet (upstream issue #3, README.md).
+    // NLM (program 100021), version 4: locks between clients with a
+    // state directory (`arcticwolf::startup::locks`); without one, every
+    // request for a lock is answered "no locks available"
+    // (`arcticwolf::nlm`), which a client turns into ENOLCK at once.
     let nlm_tcp = mapping {
         prog: arcticwolf::nlm::NLM_PROGRAM,
         vers: arcticwolf::nlm::NLM_V4,
@@ -75,11 +75,10 @@ fn register_services(
         port: nlm_port,
     };
     registry.set(&nlm_tcp);
-    println!(
-        "  NLM v4 (TCP) on port {nlm_port}: every request for a lock answered \"no locks available\" \
-         (ENOLCK); clients mount with nolock to lock for themselves"
-    );
-    // No NSM (program 100024): GETPORT for it is answered 0.
+    // Whether it grants locks is said once, with the locks' own lines.
+    println!("  NLM v4 (TCP) on port {nlm_port}");
+    // No NSM (program 100024) served: GETPORT for it is answered 0. With
+    // locks on, the server calls each client's own status monitor.
     println!("  NSM (status monitor): not served");
 
     println!();
@@ -378,6 +377,16 @@ async fn serve(
     }
     println!();
 
+    // The locks, before any listener is bound: with `[server] state_dir`,
+    // the state directory opened (its `flock` taken, the server's number
+    // synced) and the books made from it; without, locks off. Said here,
+    // one line each (`startup::locks`).
+    let locking = arcticwolf::startup::locks::locking(&config, metrics.clone())?;
+    for line in locking.said() {
+        println!("{line}");
+    }
+    println!();
+
     // Create portmapper registry
     let registry = portmap::Registry::new();
 
@@ -425,9 +434,9 @@ async fn serve(
         )
     })?;
 
-    // The lock manager, on a listener of its own: its connections are to
-    // be served one request at a time, in order, once it keeps locks
-    // (the design, section 3).
+    // The lock manager, on a listener of its own: its connections are
+    // served one request at a time, in order (the design, section 3), its
+    // lock calls decided by the lock service when locks are on.
     let nlm_server = rpc::server::RpcServer::bind(
         &config.bind_addr_for(config.server.nlm_port),
         registry.clone(),
@@ -442,6 +451,7 @@ async fn serve(
             config.server.nlm_port
         )
     })?;
+    let nlm_server = locking.with_locks(nlm_server);
     let actual_nlm_port = nlm_server.local_port()? as u32;
 
     // Register services with their actual ports
@@ -532,15 +542,15 @@ async fn serve(
     // beside what the backend needs and what the memory the process may
     // use allows, or `[server] max_connections` and
     // `max_shared_requests`; worked out now that everything startup opens
-    // is open (listeners, exports, audit log, admin socket). Too few
-    // stops the server here, saying why.
+    // is open (listeners, exports, audit log, admin socket, the state
+    // directory), with what the lock service opens later (its records
+    // being written, its calls out) and the memory of its books kept.
+    // Too few stops the server here, saying why.
     let (budget, warnings) = arcticwolf::startup::connection_budget(
         configured(&config),
-        multi_export.descriptors_to_come(),
+        locking.descriptors_to_come(multi_export.descriptors_to_come()),
         multi_export.open_files(),
-        // No lock service is built yet (`arcticwolf::nlm::service`): the
-        // server that builds one keeps `startup::lock_books_memory` here.
-        0,
+        locking.memory(),
     )?;
     for warning in warnings {
         eprintln!("Warning: {warning}");
@@ -596,6 +606,11 @@ async fn serve(
         .collect();
     handles.push(("admin", tokio::spawn(admin_future)));
 
+    // The listeners serve and the lock manager is registered: the
+    // restart's notices may go (a client reclaims at once), and the idle
+    // records are swept every minute (`startup::locks::Locking::start`).
+    let locks_running = locking.start(&registry)?;
+
     // Block until the shutdown signal fires (the signal task cancels the
     // token). Until then every server is busy in its own task.
     shutdown_token.cancelled().await;
@@ -629,7 +644,11 @@ async fn serve(
             }
         }
     };
-    let _ = shutdown::drain_with_timeout(drain, drain_timeout, &in_flight).await;
+    // Once the drain is over and no lock call is decided any more, the
+    // notices and the sweep end and the state directory is given back, its
+    // `flock` let go once no listener's task holds the lock service.
+    let drain = shutdown::drain_with_timeout(drain, drain_timeout, &in_flight);
+    let _ = locks_running.stop_after(drain).await;
 
     // What clients wrote UNSTABLE and have not committed is synced, in
     // what is left of the drain's time. Nothing a client was told depends

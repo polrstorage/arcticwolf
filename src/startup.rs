@@ -13,6 +13,8 @@ use anyhow::{Context, Result};
 use crate::config::{BackendConfig, Config};
 use crate::fsal::MultiExportFilesystem;
 
+pub mod locks;
+
 /// The exports a server starts with, and the banner's lines about them.
 pub struct Exports {
     pub filesystem: Arc<MultiExportFilesystem>,
@@ -418,9 +420,9 @@ fn arenas_set_by_operator(
 ///
 /// `to_come`: descriptors the exports will hold that are not open yet
 /// (a canary not made yet: `MultiExportFilesystem::descriptors_to_come`),
-/// counted as open; with a lock service, its state directory's records
-/// being written besides (`fsal::state::StateDir::DESCRIPTORS_TO_COME`:
-/// the directory, `clients/` and its canary are open by then, and counted
+/// counted as open; with locks on, the records being written and the
+/// calls out besides (`locks::Locking::descriptors_to_come`: the state
+/// directory, `clients/` and its canary are open by then, and counted
 /// as such). `open_files`: the files the exports keep open at most
 /// (`MultiExportFilesystem::open_files`), counted as taken whether or not
 /// they are open yet, so that a full table never takes a descriptor a
@@ -428,10 +430,9 @@ fn arenas_set_by_operator(
 ///
 /// `kept_for_locks`: the bytes the lock books and their arbiter may
 /// hold at most ([`lock_books_memory`]), taken from the connections'
-/// share of the memory ([`memory_for_connections`]); 0 while no lock
-/// service is built. What the reply cache holds at most
-/// (`rpc::reply_cache::MEMORY`) is taken from it the same way, always:
-/// one cache for all connections.
+/// share of the memory ([`memory_for_connections`]); 0 with locks off.
+/// What the reply cache holds at most (`rpc::reply_cache::MEMORY`) is
+/// taken from it the same way, always: one cache for all connections.
 ///
 /// Also the warnings to print where startup warnings go: the limit that
 /// could not be raised, and a `max_connections` above what the memory
@@ -754,9 +755,8 @@ pub fn blocking_threads_within(
 /// hold with `bounds`: the books' entries at their most, the clients'
 /// records among them (`Bounds::bytes`), and for each range the arbiter
 /// may hold (`MOST_RANGES`) its entry and the books' record of a split
-/// that made it. What [`connection_budget`] is told to keep, by whoever
-/// builds a lock service (pull request 5, in `main.rs`, beside
-/// `crate::locks::restart`).
+/// that made it. What [`connection_budget`] is told to keep by a server
+/// with locks on (`locks::Locking::memory`).
 pub fn lock_books_memory(bounds: &crate::locks::Bounds) -> u64 {
     use crate::fsal::locks::memory::{ENTRY_BYTES, MOST_RANGES};
     let per_range = ENTRY_BYTES.saturating_add(crate::locks::SPLIT_BYTES);

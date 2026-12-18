@@ -299,13 +299,29 @@ What clients' handles survive:
 - `nlm_port` — the port the lock manager (NLM, program 100021 version 4)
   listens on, registered with the portmapper. Default 4045, so that a
   firewall rule can name it; `0` lets the kernel choose, as `mount_port = 0`
-  does. It grants no lock yet: a request for a lock is answered "no locks
-  available" (ENOLCK on the client, at once), a cancel or an unlock is
-  granted, as nothing is held. Clients still mount with `nolock` to lock,
-  each for itself (issue #3).
+  does. Without `state_dir` it grants no lock: a request for a lock is
+  answered "no locks available" (ENOLCK on the client, at once), a cancel
+  or an unlock is granted, as nothing is held, and startup says locks are
+  off.
 
 No two of 111 (the portmapper), `nfs_port`, `mount_port` and `nlm_port` may
 be equal (`0` excepted): the server refuses to start.
+
+### `[server] state_dir` and `[locks]`: locks between clients
+
+- `state_dir` — the server's own state directory, which turns NLM locks
+  on (`src/startup/locks.rs`, `src/fsal/state.rs`): each client is
+  recorded there before its first lock is granted, and told of a restart
+  from there. `validate()` refuses a relative path, and one inside an
+  export's `path` or holding one, as written; startup compares them
+  again once resolved, and refuses a directory that does not exist (it
+  is never made), one on tmpfs, ramfs or overlayfs, and one another
+  server holds (`flock`).
+- `[locks] notify_name` — what the notices of a restart give as
+  `mon_name` in place of the address each client reached: needed where
+  clients mount an address the server does not own. 1 to 1024 bytes of
+  printable ASCII, no space, no `/`; refused without `state_dir` (it would
+  do nothing). `[locks]` carries `deny_unknown_fields`.
 
 ### `[[exports]]`
 
@@ -390,6 +406,7 @@ Optional fields:
 - an export without `clients`, or with a list that is none (above)
 - a relative `handle_key_file`
 - `server.max_connections` below 3, or above what the descriptor limit allows
+- a `state_dir` or a `notify_name` as the section on them above says
 
 and the server then refuses to start when the handle key cannot be read, an
 export's handles cannot be served, or two exports would report one `fsid`

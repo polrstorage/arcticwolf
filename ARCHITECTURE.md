@@ -138,9 +138,15 @@ filesystem's identity and the export root's own handle.
 
 ## Locks
 
-- `src/nlm/`: the NLM front end. Every listener has locks off today: a
-  lock is answered "no locks available" (`src/nlm/arbiter.rs`), and no
-  server builds the lock service of `src/nlm/service.rs` yet.
+- `src/startup/locks.rs`: locks on or off, from `[server] state_dir`:
+  the state directory checked and opened before any listener is bound,
+  the lock service given to the NLM listener, what the connection budget
+  keeps for it, and, once the lock manager is registered, the notices,
+  the sweep of idle records and their end at shutdown.
+- `src/nlm/`: the NLM front end. With locks on, TEST, LOCK, CANCEL and
+  UNLOCK are decided by the lock service of `src/nlm/service.rs`; with
+  locks off (no state directory) a lock is answered "no locks
+  available" (`src/nlm/arbiter.rs`).
 - `src/locks/`: the lock books, who holds and who waits, for NLM and
   for NFSv4, with no protocol type and no system call. `records.rs`,
   `grace.rs` and `restart.rs`: the clients recorded on stable storage,
@@ -150,8 +156,8 @@ filesystem's identity and the export root's own handle.
 - `src/rpc/outbound.rs`: the server's calls out to a client, over TCP,
   to the port the client's own portmapper answers, within a deadline.
   The one place that connects to another host
-  (`only_the_outbound_client_connects_out`). No running server calls
-  it yet: it is the lock service's, which none builds.
+  (`only_the_outbound_client_connects_out`); only a server with locks on
+  calls it.
 - `src/nlm/reach.rs`: the probe: before a client is recorded at a
   server address, its status monitor is asked for from that address,
   and a client that does not answer gets no lock. The calls are NSM's
@@ -159,12 +165,14 @@ filesystem's identity and the export root's own handle.
   sends; it serves no NSM).
 - `src/nlm/notify.rs`: the notices of a restart, SM_NOTIFY to each
   recorded client at each address it reached, on `sm-notify`'s
-  schedule; once all are told the grace period ends early. Started by
-  no server yet.
+  schedule; once all are told the grace period ends early.
 - `src/fsal/locks.rs`: the arbiter, the backend's answer to whether a
-  range is free; `src/fsal/state.rs`: the server's state directory,
-  where the books keep what lasts a restart. No configuration key names
-  that directory yet.
+  range is free; `src/fsal/state.rs`: the server's state directory
+  (`[server] state_dir`), where the books keep what lasts a restart,
+  refused on a filesystem a restart loses.
+- What a restart came to is counted in `src/metrics.rs`
+  (`nlm_restart`: clients told and given up on, reclaims, probes
+  refused).
 
 ## Operating
 

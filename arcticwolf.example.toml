@@ -10,15 +10,25 @@ nfs_port = 2049
 # Portmapper is always on port 111 (RFC 1833)
 mount_port = 0
 # Lock manager (NLM v4) port (default: 4045, the port Solaris and illumos
-# give lockd; 0 = dynamic). It answers every request for a lock "no
-# locks available", which a client's application sees as ENOLCK at once:
-# locks between clients are not served yet (README.md). A firewall in
-# front of the server opens it beside 111, 2049 and mount_port. No two of
-# the ports may be the same. With 0, a restart can leave a Linux client
-# asking the old port, now another listener's or none, for up to a minute
-# (its lockd looks the port up again at most every 60 s, fs/lockd/host.c,
-# NLM_HOST_REBIND); the fixed default avoids that.
+# give lockd; 0 = dynamic). Without state_dir (below) it answers every
+# request for a lock "no locks available", which a client's application
+# sees as ENOLCK at once. A firewall in front of the server opens it
+# beside 111, 2049 and mount_port. No two of the ports may be the same.
+# With 0, a restart can leave a Linux client asking the old port, now
+# another listener's or none, for up to a minute (its lockd looks the
+# port up again at most every 60 s, fs/lockd/host.c, NLM_HOST_REBIND);
+# the fixed default avoids that.
 nlm_port = 4045
+# The server's own state directory, which turns locks between clients
+# on (README.md, "Locks"): each client that locks is recorded there
+# before its first lock is granted, and told of a restart from there.
+# Absolute, not inside an export nor holding one, made by you (the
+# server never makes it), on a disk that outlives the server: tmpfs,
+# ramfs and overlayfs are refused at startup. One server per directory.
+# The server then calls each client's rpcbind (TCP 111) and rpc.statd:
+# a client it cannot reach gets ENOLCK at its first lock. Without it,
+# locks are off.
+# state_dir = "/var/lib/arcticwolf"
 
 # Request sizes and the limit on unproven connections are not
 # configuration; they follow Linux nfsd (src/limits.rs and
@@ -226,6 +236,17 @@ handles = "kernel"
 [logging]
 # Log level: "error", "warn", "info", "debug", "trace" (default: "info")
 level = "info"
+
+# The lock manager, with [server] state_dir set (optional).
+[locks]
+# The name the notices of a restart give the server (NSM's mon_name), in
+# place of the address each client reached it at. A Linux client acts on
+# a notice that names the address it mounted, or comes from it: set this
+# where clients mount an address the server does not own (a Kubernetes
+# Service's ClusterIP, a load balancer, a NAT, a DNS name), to what they
+# mount. 1 to 1024 bytes of printable ASCII, no space, no '/'. Only with
+# state_dir.
+# notify_name = "nfs.example.com"
 
 # Graceful shutdown (optional; omit the section to accept the defaults).
 #

@@ -8,7 +8,7 @@ use anyhow::bail;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::clients::{Access, ClientList, Prefix};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -33,6 +33,7 @@ pub struct Config {
     pub admin: AdminConfig,
     pub audit: AuditConfig,
     pub shutdown: ShutdownConfig,
+    pub locks: LocksConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -44,9 +45,17 @@ pub struct ServerConfig {
     /// The port the lock manager (NLM, program 100021 version 4) listens
     /// on, registered with the portmapper: [`crate::nlm::DEFAULT_NLM_PORT`]
     /// unless set, so that a firewall rule can name it; `0` lets the
-    /// kernel choose, as `mount_port = 0` does. It answers every request for a lock
-    /// "no locks available" (`crate::nlm`).
+    /// kernel choose, as `mount_port = 0` does. Without a `state_dir` it
+    /// answers every request for a lock "no locks available" (`crate::nlm`).
     pub nlm_port: u16,
+    /// The server's own state directory, which turns NLM locks on: the
+    /// clients that hold locks are recorded there before their first lock
+    /// is granted, and told of a restart from there
+    /// (`crate::fsal::state`). Absolute, never inside an export's path
+    /// nor holding one, and it must exist (it is never made). A directory
+    /// on tmpfs, ramfs or overlayfs is refused at startup: a restart loses
+    /// it. Without one, locks are off.
+    pub state_dir: Option<PathBuf>,
     /// The file the key every file handle is signed with is read from, at
     /// startup: [`DEFAULT_HANDLE_KEY_FILE`] when not given. Every handle is
     /// signed: the server does not start without the key.
@@ -447,6 +456,57 @@ pub struct ShutdownConfig {
     pub drain_timeout_seconds: u64,
 }
 
+/// The lock manager's settings, for a server with locks on (`[server]
+/// state_dir`).
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocksConfig {
+    /// The name the restart's notices give as `mon_name`, in place of the
+    /// server address each client reached (`crate::nlm::notify`): needed
+    /// where clients mount an address that is not the server's own (a
+    /// Kubernetes Service, a NAT), the address or name they mount. 1 to
+    /// 1024 bytes of printable ASCII, no space and no `/`. Only with a
+    /// `state_dir`.
+    pub notify_name: Option<String>,
+}
+
+/// The most bytes of `[locks] notify_name`: NSM's `SM_MAXSTRLEN`
+/// (`sm_inter.x`), the most a `mon_name` may be.
+pub const MOST_NOTIFY_NAME_BYTES: usize = 1024;
+
+impl LocksConfig {
+    /// Refuses a `notify_name` a client's statd could not take or a log
+    /// line could not show as given: empty, longer than
+    /// [`MOST_NOTIFY_NAME_BYTES`], or with a byte that is not printable
+    /// ASCII, a space or a `/`.
+    fn validate(&self) -> anyhow::Result<()> {
+        let Some(name) = &self.notify_name else {
+            return Ok(());
+        };
+        if name.is_empty() || name.len() > MOST_NOTIFY_NAME_BYTES {
+            bail!(
+                "locks.notify_name is {} bytes: it is 1 to {MOST_NOTIFY_NAME_BYTES}",
+                name.len()
+            );
+        }
+        if let Some(wrong) = name.bytes().find(|b| !b.is_ascii_graphic() || *b == b'/') {
+            bail!(
+                "locks.notify_name {:?} has the byte {:?}: a name or address clients mount, \
+                 printable ASCII with no space and no '/'",
+                name,
+                char::from(wrong)
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Whether one of `a` and `b` is the other or inside it, by their
+/// components as written (`Path::starts_with`).
+pub fn nested(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 impl Default for ShutdownConfig {
     fn default() -> Self {
         Self {
@@ -462,6 +522,7 @@ impl Default for ServerConfig {
             nfs_port: 2049,
             mount_port: 0, // 0 = dynamic (OS-assigned)
             nlm_port: crate::nlm::DEFAULT_NLM_PORT,
+            state_dir: None,
             handle_key_file: None,
             max_connections: None,
             max_shared_requests: None,
@@ -486,6 +547,7 @@ impl Default for Config {
             admin: AdminConfig::default(),
             audit: AuditConfig::default(),
             shutdown: ShutdownConfig::default(),
+            locks: LocksConfig::default(),
         }
     }
 }
@@ -577,6 +639,7 @@ impl Config {
         }
 
         self.server.validate_ports()?;
+        self.validate_locks()?;
 
         if let Some(max) = self.server.max_connections
             && max < crate::startup::FEWEST_CONNECTIONS
@@ -655,6 +718,43 @@ impl Config {
         Ok(())
     }
 
+    /// Refuses what turns locks on wrongly (README.md, "Locks"): a
+    /// `notify_name` the restart's notices could not send, one with no
+    /// `state_dir` to send it from (a key that would do nothing), and a
+    /// `state_dir` that is relative, inside an export's path or holding
+    /// one, as written: startup compares them again once each is resolved
+    /// (`crate::startup::locks`).
+    fn validate_locks(&self) -> anyhow::Result<()> {
+        self.locks.validate()?;
+        let Some(state) = &self.server.state_dir else {
+            if self.locks.notify_name.is_some() {
+                bail!(
+                    "locks.notify_name is set and server.state_dir is not: without a state \
+                     directory locks are off and no notice is sent; set state_dir, or remove \
+                     notify_name"
+                );
+            }
+            return Ok(());
+        };
+        if !state.is_absolute() {
+            bail!("server.state_dir '{}' must be absolute", state.display());
+        }
+        for export in &self.exports {
+            let BackendConfig::Local { path, .. } = &export.backend;
+            if nested(state, path) {
+                bail!(
+                    "server.state_dir '{}' and the path '{}' of export '{}' are one inside the \
+                     other: the state directory is the server's own, and no client may reach \
+                     it, nor may the server's records hold an export",
+                    state.display(),
+                    path.display(),
+                    export.name
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Get the bind address for a specific port
     pub fn bind_addr_for(&self, port: u16) -> String {
         format!("{}:{}", self.server.bind_address, port)
@@ -718,6 +818,83 @@ mod tests {
             let refused = with(server).unwrap_err().to_string();
             assert!(refused.starts_with(said), "{server}: {refused}");
         }
+    }
+
+    /// `[server] state_dir` and `[locks] notify_name` are read, through
+    /// the loader's own path (unknown keys refused), and each wrong value
+    /// is refused, one by one, naming the key.
+    #[test]
+    fn the_locks_keys_are_read_and_each_wrong_value_refused() {
+        let with = |server: &str, locks: &str| -> anyhow::Result<Config> {
+            let toml = format!(
+                "[server]\n{server}\n[locks]\n{locks}\n[[exports]]\nclients = [\"*\"]\n\
+                 name = \"/data\"\nuid = 1\nbackend = \"local\"\npath = \"/srv/data\"\n"
+            );
+            let config = load_from_str(&toml)?;
+            config.validate().map(|()| config)
+        };
+        let config = with(
+            "state_dir = \"/var/lib/arcticwolf\"",
+            "notify_name = \"nfs.example\"",
+        )
+        .unwrap();
+        assert_eq!(
+            config.server.state_dir,
+            Some(PathBuf::from("/var/lib/arcticwolf"))
+        );
+        assert_eq!(config.locks.notify_name.as_deref(), Some("nfs.example"));
+        let off = with("", "").unwrap();
+        assert_eq!((off.server.state_dir, off.locks.notify_name), (None, None));
+        let state = "state_dir = \"/var/lib/arcticwolf\"";
+        let longest = format!("notify_name = \"{}\"", "n".repeat(MOST_NOTIFY_NAME_BYTES));
+        assert!(with(state, &longest).is_ok());
+        let too_long = format!(
+            "notify_name = \"{}\"",
+            "n".repeat(MOST_NOTIFY_NAME_BYTES + 1)
+        );
+        for (server, locks, said) in [
+            (
+                "state_dir = \"var/lib\"",
+                "",
+                "server.state_dir 'var/lib' must be absolute",
+            ),
+            (
+                "state_dir = \"/srv/data/state\"",
+                "",
+                "server.state_dir '/srv/data/state' and the path '/srv/data' of export '/data' are one inside the other",
+            ),
+            (
+                "state_dir = \"/srv\"",
+                "",
+                "server.state_dir '/srv' and the path '/srv/data'",
+            ),
+            (
+                "state_dir = \"/srv/data\"",
+                "",
+                "server.state_dir '/srv/data' and the path '/srv/data'",
+            ),
+            (
+                "",
+                "notify_name = \"nfs.example\"",
+                "locks.notify_name is set and server.state_dir is not",
+            ),
+            (state, "notify_name = \"\"", "locks.notify_name is 0 bytes"),
+            (state, &too_long, "locks.notify_name is 1025 bytes"),
+            (state, "notify_name = \"nfs example\"", "has the byte ' '"),
+            (state, "notify_name = \"nfs/example\"", "has the byte '/'"),
+            (
+                state,
+                "notify_name = \"nfs\\u0007\"",
+                "has the byte '\\u{7}'",
+            ),
+            (state, "notify_name = \"nfs\u{e9}\"", "has the byte"),
+            (state, "notify_nam = \"x\"", "notify_nam"),
+        ] {
+            let refused = format!("{:#}", with(server, locks).err().expect(locks));
+            assert!(refused.contains(said), "{server} {locks}: {refused}");
+        }
+        // A path that only shares a prefix of its name is not inside.
+        assert!(with("state_dir = \"/srv/data-state\"", "").is_ok());
     }
 
     #[test]
@@ -1005,6 +1182,7 @@ path = "/srv/data"
             admin: AdminConfig::default(),
             audit: AuditConfig::default(),
             shutdown: ShutdownConfig::default(),
+            locks: LocksConfig::default(),
         };
         let err = config.validate().expect_err("empty exports must fail");
         let msg = err.to_string();
@@ -1023,6 +1201,7 @@ path = "/srv/data"
             admin: AdminConfig::default(),
             audit: AuditConfig::default(),
             shutdown: ShutdownConfig::default(),
+            locks: LocksConfig::default(),
         };
         let err = config.validate().expect_err("duplicate uid must fail");
         let msg = err.to_string();
@@ -1049,6 +1228,7 @@ path = "/srv/data"
             admin: AdminConfig::default(),
             audit: AuditConfig::default(),
             shutdown: ShutdownConfig::default(),
+            locks: LocksConfig::default(),
         };
         let err = config.validate().expect_err("duplicate name must fail");
         let msg = err.to_string();
@@ -1067,6 +1247,7 @@ path = "/srv/data"
             admin: AdminConfig::default(),
             audit: AuditConfig::default(),
             shutdown: ShutdownConfig::default(),
+            locks: LocksConfig::default(),
         };
         let err = config.validate().expect_err("uid 0 must fail");
         let msg = err.to_string();
@@ -1131,6 +1312,7 @@ path = "/srv/data"
             admin: AdminConfig::default(),
             audit: AuditConfig::default(),
             shutdown: ShutdownConfig::default(),
+            locks: LocksConfig::default(),
         };
         let err = config.validate().expect_err("relative name must fail");
         let msg = err.to_string();
@@ -1165,6 +1347,7 @@ path = "/srv/data"
             admin: AdminConfig::default(),
             audit: AuditConfig::default(),
             shutdown: ShutdownConfig::default(),
+            locks: LocksConfig::default(),
         };
         config.validate().expect("distinct exports must validate");
     }

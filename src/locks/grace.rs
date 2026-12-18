@@ -5,9 +5,10 @@
 //! in it, and none after it, as lockd's `nlmsvc_lock`, fs/lockd/
 //! svclock.c v6.12 and v7.0).
 //!
-//! Notifying is pull request 5's: it calls [`GraceClock::all_notified`]
-//! when the last recorded client has been told. Until then nobody calls
-//! it, and the grace period ends at [`LONGEST`].
+//! The notices of a restart (`crate::nlm::notify`) call
+//! [`GraceClock::all_notified`] when the last recorded client has been
+//! told; until then, or if one never is, the grace period ends at
+//! [`LONGEST`].
 //!
 //! A start whose records could not all be read back ([`Kind::Full`]) has
 //! clients nobody can tell: [`GraceClock::all_notified`] does not shorten

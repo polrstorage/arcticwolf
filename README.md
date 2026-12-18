@@ -9,10 +9,10 @@ there, is under "What is and is not supported" below.
 
 ## Mounting from a Linux client
 
-Mount with `tcp` and `nolock`:
+Mount with `tcp`:
 
 ```sh
-mount -t nfs -o tcp,nolock <server>:/data /mnt/data
+mount -t nfs -o tcp <server>:/data /mnt/data
 ```
 
 `tcp` because the server serves TCP only, and without it `mount.nfs`
@@ -23,36 +23,97 @@ seconds, measured with Ubuntu 26.04's `mount.nfs`).
 No `vers=` is needed: `mount.nfs` asks for NFSv4 first, the server
 answers that it serves version 3 only, and the client mounts with NFSv3.
 `/proc/mounts` then shows `vers=3`. Naming the version
-(`-o nfsvers=3,tcp,nolock`) skips that first exchange.
+(`-o nfsvers=3,tcp`) skips that first exchange.
 
-`nolock` is how to mount because the server does not offer file locking
-between clients yet. It serves the NLM (Network Lock Manager, on port
-4045 unless `nlm_port` says otherwise), but answers every request for a lock
-"no locks available", and it serves no NSM (status monitor). Locks
-between clients are planned before a release
-([issue #3](https://github.com/polrstorage/arcticwolf/issues/3)).
+### Locks
 
-With `nolock`, the client keeps locks to itself. `flock` and `fcntl` locks
-work between processes on the same client, but another client never sees
-them, so two clients can hold the same lock at once: two clients that
-each added to a counter 300 times under an exclusive lock left it below
-600. Do not rely on file locks to coordinate work across machines. For
-example, do not put a SQLite database on an export and use it from two
-machines.
+A server with a state directory (`[server] state_dir`, a directory on a
+disk of its own; `CLAUDE.md` and `arcticwolf.example.toml` say how)
+serves `flock` and `fcntl` locks between clients through its lock
+manager (NLM, on port 4045 unless `nlm_port` says otherwise), and keeps
+them across a restart of its own. The client runs `rpcbind` and
+`rpc.statd` (Debian and Ubuntu: `nfs-common`); without `rpc.statd`,
+`mount.nfs` refuses a mount without `nolock` and says so. What a Linux
+client sees (measured with Linux 6.8 and 7.0 clients):
 
-Without `nolock` (checked with `nfsvers=3`), the mount succeeds if the
-client runs `rpc.statd`. If it does not, `mount.nfs` refuses and tells
-you to use `nolock`. On a mount made without `nolock`, every lock request
-fails at once with ENOLCK ("No locks available"): `flock`, and `fcntl`'s
-`F_SETLK`, `F_SETLKW` and `F_GETLK`, and the client sends nothing more
-for it. A blocking lock request killed before its answer arrives makes
-the client cancel it once, and that is answered at once too. A program
-that cannot do without its lock stops there rather than going on
-unlocked.
+- A lock another client holds: `F_SETLK` and `flock(LOCK_NB)` fail
+  with EAGAIN; `F_SETLKW` and `flock` wait, and return once it is free.
+- The server restarts (it crashed, was upgraded, its pod was deleted):
+  each client that held a lock is told, and its kernel takes its locks
+  again by itself; the application notices nothing. For up to 45 s
+  after the start, until every client is told and 5 s more, only those
+  are granted: other lock calls wait, the client asking again every 5 s
+  by itself.
+- Before a client's first lock the server calls the client's `rpcbind`
+  (TCP 111) and `rpc.statd`, the way a notice of a restart takes. A
+  client it cannot reach gets ENOLCK ("No locks available") at once,
+  and the server says why in its log: open TCP 111 and statd's port to
+  the server (pin statd's port, `[statd] port=` in `/etc/nfs.conf`, so
+  that a firewall rule can name it), or mount with `nolock`.
 
-macOS clients mount with local locks until the server answers NLM's
-asynchronous calls: the macOS lock manager sends only those and waits
-for their answer (read in Apple's sources, not measured).
+A server with no state directory says so as it starts, and answers
+every lock request "no locks available": on a mount without `nolock`,
+`flock` and `fcntl`'s `F_SETLK`, `F_SETLKW` and `F_GETLK` fail at once
+with ENOLCK, and the client sends nothing more for it. Mount with
+`nolock` there: the client then keeps locks to itself. `flock` and
+`fcntl` locks work between processes on the same client, but another
+client never sees them, so two clients can hold the same lock at once:
+two clients that each added to a counter 300 times under an exclusive
+lock left it below 600. Do not rely on such locks to coordinate work
+across machines (a SQLite database used from two machines, say).
+
+What the locks do not do:
+
+- A blocking lock is granted when the client next asks, up to 30 s after
+  the lock came free, and not in the order asked: the server does not
+  call back (nor does knfsd on ext4 and XFS in Linux 6.8 and 6.12; in
+  7.0 it does, for a filesystem with no `->lock` of its own; read in
+  their source).
+- A client that dies holding a lock keeps it until it locks again after
+  its restart (its new state number frees the old locks) or the server
+  restarts; others wait meanwhile. A client's own restart notice is not
+  heard yet: it is sent over UDP, which the server does not serve.
+- A client that cannot be reached when the server restarts is told for
+  15 minutes; if it is told after the 45 s, its locks are lost and its
+  applications are not told: its kernel logs "lockd: failed to reclaim
+  lock". The server logs it and counts it (`arcticwolfctl metrics`,
+  `nlm_restart`).
+- The locks are the server's own: a process on the server's machine, or
+  another server on the same files, does not see them.
+- A client registers the server under the address it mounted, and acts
+  on a notice of a restart that names that address or comes from it.
+  The server sends from the address the client reached and names it,
+  which is enough where clients mount the server's own address (a server
+  on its host's network, as `deploy/k8s/deployment.yaml` runs it). Where
+  they mount an address the server does not own (a Kubernetes Service, a
+  NAT, a name), set `[locks] notify_name` to what they mount.
+- A client behind NAT (a container that mounts for itself behind its
+  host's bridge) is seen as the NAT host. If that host answers for no
+  status monitor, the client gets ENOLCK; if it runs `rpcbind` and
+  `rpc.statd` of its own, the client is granted locks, but the notices of
+  a restart go to that host, which ignores them, and the locks are lost
+  without a word.
+- Kubernetes Services, measured in one k3s 1.37 node (flannel, its
+  service load balancer, Linux 7.0), with a plain TCP pod in the
+  server's place: a pod that reaches a ClusterIP Service is seen by its
+  own address and can be called back, so locks work with `notify_name`
+  set to the ClusterIP; so does a LoadBalancer with
+  `externalTrafficPolicy: Local` reached from a pod. Reached from the
+  node (a volume the kubelet mounts), any Service shows the node's
+  address, which is the client there. A container behind the node's
+  docker bridge, and a pod reaching a LoadBalancer with `Cluster`, are
+  seen as the node: the NAT case above. A client on another machine was
+  not measured.
+- The state directory must outlive the server: tmpfs, ramfs and
+  overlayfs are refused at startup. An `emptyDir` on the node's disk
+  cannot be told from a volume and is taken, but goes with the pod:
+  every start there is a first one, and the locks clients held are lost
+  without a word. One server per directory (a second is refused): with
+  Kubernetes, a `Recreate` deployment.
+- macOS clients mount with local locks until the server answers NLM's
+  asynchronous calls: the macOS lock manager sends only those and waits
+  for their answer (read in Apple's sources, not measured). SHARE and
+  NM_LOCK (DOS and Windows clients) are answered "no locks available".
 
 You do not need to set `rsize` or `wsize`: the client uses the transfer
 sizes the server advertises.
@@ -177,7 +238,8 @@ not measured. `ARCHITECTURE.md` says where each thing lives in the code.
   `net/sunrpc/auth_unix.c`, `unx_marshal`), and the server does not look
   a user's groups up itself. So a permission a user has only through a
   17th group is refused (inferred, not measured).
-- File locking between clients: see "Mounting from a Linux client" above.
+- File locking between clients, with a state directory: see "Locks"
+  above.
 
 ### Mounting
 
