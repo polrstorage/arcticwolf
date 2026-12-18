@@ -1038,3 +1038,14 @@ async fn a_clients_epoch_is_its_highest_but_zero() {
     w.unlock(1, &a, ALL).await;
     assert_eq!(w.books.epoch(&client), None);
 }
+
+/// A server's clock reads 0 when made and then the runtime's time since:
+/// a test that pauses that time moves it.
+#[tokio::test(start_paused = true)]
+async fn the_servers_clock_is_the_runtimes_time_since_it_was_made() {
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let clock = Uptime::starting();
+    assert_eq!(clock.now(), Duration::ZERO);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(clock.now(), Duration::from_secs(61));
+}

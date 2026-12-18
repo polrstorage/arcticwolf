@@ -40,6 +40,8 @@
 //!   [`PROBES_AT_ONCE`] places taken until its deadline is refused and
 //!   not remembered: the server was busy, not the client.
 //! - **TEST, UNLOCK and CANCEL make none**: they record nothing.
+//! - **Counted**: each lock refused so, probed or remembered, in the
+//!   metrics' `nlm_restart.probes_refused`.
 //!
 //! # A limit
 //!
@@ -72,6 +74,7 @@ use tracing::{debug, warn};
 
 use crate::locks::records::Namer;
 use crate::locks::{ClientName, Clock, Contact, Probe};
+use crate::metrics::Metrics;
 use crate::protocol::v3::nsm::{NsmMessage, SM_NOTIFY, SM_NULL, SM_PROGRAM, SM_VERSION};
 use crate::rpc::outbound::{Callee, call_registered};
 
@@ -186,6 +189,8 @@ pub struct Prober {
     /// The books' clock, which says how long a refusal is remembered.
     clock: Arc<dyn Clock>,
     namer: Namer,
+    /// Where each refusal is counted (`nlm_restart.probes_refused`).
+    metrics: Arc<Metrics>,
     places: Semaphore,
     /// Until when each target that did not answer is refused, on
     /// `clock`.
@@ -193,11 +198,17 @@ pub struct Prober {
 }
 
 impl Prober {
-    pub fn new(statd: Arc<dyn Statd>, clock: Arc<dyn Clock>, namer: Namer) -> Self {
+    pub fn new(
+        statd: Arc<dyn Statd>,
+        clock: Arc<dyn Clock>,
+        namer: Namer,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             statd,
             clock,
             namer,
+            metrics,
             places: Semaphore::new(PROBES_AT_ONCE),
             unreachable: Mutex::new(HashMap::new()),
         }
@@ -222,6 +233,17 @@ impl Prober {
 #[async_trait]
 impl Probe for Prober {
     async fn probe(&self, client: &ClientName, contact: &Contact) -> Result<(), String> {
+        let probed = self.probed(client, contact).await;
+        if probed.is_err() {
+            self.metrics.nlm_restart.probe_refused();
+        }
+        probed
+    }
+}
+
+impl Prober {
+    /// [`Probe::probe`], before its refusal is counted.
+    async fn probed(&self, client: &ClientName, contact: &Contact) -> Result<(), String> {
         let Some(target) = target(client, contact) else {
             return Err("not a client this server can call".into());
         };

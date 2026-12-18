@@ -183,7 +183,7 @@ async fn the_network_calls_the_monitor_from_the_address_reached() {
 async fn an_unreachable_client_is_refused_and_remembered_for_60_s() {
     let monitor = Monitor::new(Says::Refuses);
     let clock = Arc::new(Seconds::default());
-    let prober = Prober::new(monitor.clone(), clock.clone(), shown);
+    let prober = Prober::new(monitor.clone(), clock.clone(), shown, Arc::default());
     let client = client_named("host-a");
     assert!(prober.probe(&client, &contact()).await.is_err());
     clock.0.store(59, Ordering::SeqCst);
@@ -208,6 +208,7 @@ fn remembered_clients_stay_their_60_s_and_are_bounded() {
         Monitor::new(Says::Answers),
         Arc::new(Seconds::default()),
         shown,
+        Arc::default(),
     );
     let at = |n: u32| Target {
         client: IpAddr::V4(Ipv4Addr::from(n)),
@@ -234,7 +235,12 @@ fn remembered_clients_stay_their_60_s_and_are_bounded() {
 #[tokio::test]
 async fn a_caller_name_address_is_never_called() {
     let monitor = Monitor::new(Says::Answers);
-    let prober = Prober::new(monitor.clone(), Arc::new(Seconds::default()), shown);
+    let prober = Prober::new(
+        monitor.clone(),
+        Arc::new(Seconds::default()),
+        shown,
+        Arc::default(),
+    );
     let client = client_named("198.51.100.7");
     prober.probe(&client, &contact()).await.unwrap();
     let target = Target {
@@ -252,7 +258,12 @@ async fn a_caller_name_address_is_never_called() {
 #[tokio::test(start_paused = true)]
 async fn the_probe_ends_within_5_s() {
     let monitor = Monitor::new(Says::Silent);
-    let prober = Prober::new(monitor.clone(), Arc::new(Seconds::default()), shown);
+    let prober = Prober::new(
+        monitor.clone(),
+        Arc::new(Seconds::default()),
+        shown,
+        Arc::default(),
+    );
     let started = Instant::now();
     let refused = prober.probe(&client_named("a"), &contact()).await;
     assert!(refused.is_err());
@@ -264,7 +275,12 @@ async fn the_probe_ends_within_5_s() {
 #[tokio::test(start_paused = true)]
 async fn a_busy_server_refuses_and_remembers_nothing() {
     let monitor = Monitor::new(Says::Answers);
-    let prober = Prober::new(monitor.clone(), Arc::new(Seconds::default()), shown);
+    let prober = Prober::new(
+        monitor.clone(),
+        Arc::new(Seconds::default()),
+        shown,
+        Arc::default(),
+    );
     let held = prober
         .places
         .acquire_many(PROBES_AT_ONCE as u32)
@@ -288,7 +304,13 @@ async fn an_unreachable_client_gets_nolocks_and_no_record() {
     let dir = TempDir::new().unwrap();
     let monitor = Monitor::new(Says::Refuses);
     let clock = Arc::new(Seconds::default());
-    let prober = Arc::new(Prober::new(monitor.clone(), clock.clone(), shown));
+    let metrics = Arc::new(Metrics::new());
+    let prober = Arc::new(Prober::new(
+        monitor.clone(),
+        clock.clone(),
+        shown,
+        metrics.clone(),
+    ));
     let s = Stage::probed_by(dir.path(), prober);
     let f = s.file("f", 1000, 0o644).await;
     let a = A.process(1);
@@ -298,10 +320,14 @@ async fn an_unreachable_client_gets_nolocks_and_no_record() {
     assert_eq!(s.unlock(a, &f, ALL).await, NLM4_GRANTED);
     assert_eq!(s.cancel(a, &f, ALL, true).await, NLM4_GRANTED);
     assert_eq!(monitor.asked().len(), 1, "only the LOCK probed");
+    assert_eq!(s.lock(a, &f, ALL, WRITE).await, NLM4_DENIED_NOLOCKS);
+    let refused = || metrics.nlm_restart.count("probes_refused");
+    assert_eq!(refused(), 2, "each LOCK refused, probed or remembered");
     monitor.set(A.address.parse().unwrap(), Says::Answers);
     clock.0.store(60, Ordering::SeqCst);
     assert_eq!(s.lock(a, &f, ALL, WRITE).await, NLM4_GRANTED);
     assert_eq!(s.records_on_disk(), 1);
+    assert_eq!(refused(), 2);
     let target = monitor.asked()[1].0;
     assert_eq!(target.from, SERVER.parse::<IpAddr>().unwrap());
 }

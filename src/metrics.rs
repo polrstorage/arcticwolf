@@ -55,6 +55,8 @@ pub struct Metrics {
     pub nlm_ops: NlmOpsMetrics,
     /// What the lock books hold, and what TEST and LOCK came to.
     pub nlm_locks: NlmLockMetrics,
+    /// What a restart came to: notices, reclaims, probes refused.
+    pub nlm_restart: NlmRestartMetrics,
     /// Admin-command counters.
     pub admin: AdminMetrics,
     /// The backend's read-only calls made on the runtime worker that asks
@@ -101,6 +103,7 @@ impl Metrics {
     ///   "nfs_ops": { "getattr": .., "read": .., ... },
     ///   "nlm_ops": { "test": .., "lock": .., ... },
     ///   "nlm_locks": { "held": .., "waiters": .., "clients": .., "owed": .., "outcomes": { "granted": .., ... } },
+    ///   "nlm_restart": { "notified": .., "given_up": .., "pending": .., "reclaims_granted": .., ... },
     ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .., "listing_looks_failed": .., "refused": .. } ],
     ///   "admin":   { "commands_total": .., "by_command": { "status": .., ... } }
     /// }
@@ -144,6 +147,7 @@ impl Metrics {
             "nfs_ops": self.nfs_ops.to_json(),
             "nlm_ops": self.nlm_ops.to_json(),
             "nlm_locks": self.nlm_locks.to_json(),
+            "nlm_restart": self.nlm_restart.to_json(),
             "exports": exports,
             "admin": self.admin.to_json(),
         })
@@ -492,6 +496,102 @@ impl NlmLockMetrics {
             "owed": self.owed.load(Ordering::Relaxed),
             "outcomes": outcomes,
         })
+    }
+}
+
+/// What a restart came to, for the lock manager: the notices of this
+/// start (`crate::nlm::notify`), the reclaims they brought, and the
+/// first locks refused for a client the server could not reach
+/// (`crate::nlm::reach`). Zero with locks off. All count up but
+/// `pending`, the clients the notices are still trying.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct NlmRestartMetrics {
+    counters: [AtomicU64; NlmRestartMetrics::KINDS.len()],
+}
+
+impl NlmRestartMetrics {
+    /// The counters, in their order.
+    const KINDS: [&'static str; 7] = [
+        // Clients recorded before this start told at every address.
+        "notified",
+        // Clients not told in 15 minutes, or with no address to tell.
+        "given_up",
+        // Clients still being told.
+        "pending",
+        // Reclaims granted in the grace period.
+        "reclaims_granted",
+        // Reclaims not granted (after the grace period, or in the way).
+        "reclaims_refused",
+        // Reclaims after the grace period of what their owner holds
+        // (`crate::locks::Books::late_reclaim`), apart from the others.
+        "late_reclaims_granted",
+        // Lock calls refused because the client's status monitor did not
+        // answer (or the server had no place to ask it).
+        "probes_refused",
+    ];
+
+    fn at(&self, kind: &str) -> Option<&AtomicU64> {
+        Self::KINDS
+            .iter()
+            .zip(&self.counters)
+            .find(|(k, _)| **k == kind)
+            .map(|(_, counter)| counter)
+    }
+
+    fn add(&self, kind: &str) {
+        if let Some(counter) = self.at(kind) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The notices of this start begin, for `clients` clients.
+    pub fn notifying(&self, clients: usize) {
+        if let Some(pending) = self.at("pending") {
+            pending.store(
+                u64::try_from(clients).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// One client's notices ended: `told` at every address, or not.
+    pub fn concluded(&self, told: bool) {
+        self.add(if told { "notified" } else { "given_up" });
+        if let Some(pending) = self.at("pending") {
+            let _ = pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+        }
+    }
+
+    /// A reclaim came to `outcome`, after the grace period when `late`.
+    pub fn reclaimed(&self, outcome: &crate::locks::Outcome, late: bool) {
+        self.add(match (outcome, late) {
+            (crate::locks::Outcome::Granted, true) => "late_reclaims_granted",
+            (crate::locks::Outcome::Granted, false) => "reclaims_granted",
+            _ => "reclaims_refused",
+        });
+    }
+
+    /// A first lock was refused: its client could not be reached.
+    pub fn probe_refused(&self) {
+        self.add("probes_refused");
+    }
+
+    /// The counter `kind` (one of [`Self::KINDS`]).
+    pub fn count(&self, kind: &str) -> u64 {
+        self.at(kind)
+            .map_or(0, |counter| counter.load(Ordering::Relaxed))
+    }
+
+    fn to_json(&self) -> Value {
+        Value::Object(
+            Self::KINDS
+                .iter()
+                .map(|kind| (kind.to_string(), Value::from(self.count(kind))))
+                .collect(),
+        )
     }
 }
 
@@ -970,6 +1070,44 @@ mod tests {
         assert_eq!(snap["server"]["reads_fell_back_total"], 13);
     }
 
+    /// A restart's counters, each under its own key: a reclaim granted in
+    /// the grace period, one after it apart, every other outcome refused;
+    /// `pending` down by one for each client concluded, never below 0.
+    #[test]
+    fn a_restarts_counters_each_have_their_key() {
+        use crate::locks::Outcome;
+        let metrics = Metrics::new();
+        let restart = &metrics.nlm_restart;
+        restart.notifying(3);
+        restart.concluded(true);
+        restart.concluded(false);
+        restart.reclaimed(&Outcome::Granted, false);
+        restart.reclaimed(&Outcome::Granted, false);
+        restart.reclaimed(&Outcome::Granted, true);
+        restart.reclaimed(&Outcome::GracePeriod, true);
+        restart.reclaimed(&Outcome::NoResources, false);
+        restart.reclaimed(&Outcome::Queued, false);
+        for _ in 0..4 {
+            restart.probe_refused();
+        }
+        let snap = metrics.snapshot_json(0, Vec::new());
+        assert_eq!(
+            snap["nlm_restart"],
+            json!({
+                "notified": 1,
+                "given_up": 1,
+                "pending": 1,
+                "reclaims_granted": 2,
+                "reclaims_refused": 3,
+                "late_reclaims_granted": 1,
+                "probes_refused": 4,
+            })
+        );
+        restart.concluded(true);
+        restart.concluded(true);
+        assert_eq!(restart.count("pending"), 0);
+    }
+
     /// Golden shape for the full snapshot of a fresh registry: every section
     /// present, all server / nfs_ops counters at 0, exports empty, and the
     /// admin `by_command` map carrying exactly the pre-populated known tags
@@ -1069,6 +1207,15 @@ mod tests {
                         "no_resources": 0,
                         "failed": 0,
                     },
+                },
+                "nlm_restart": {
+                    "notified": 0,
+                    "given_up": 0,
+                    "pending": 0,
+                    "reclaims_granted": 0,
+                    "reclaims_refused": 0,
+                    "late_reclaims_granted": 0,
+                    "probes_refused": 0,
                 },
                 "exports": [],
                 "admin": {
