@@ -93,6 +93,7 @@ use crate::locks::grace::GraceClock;
 use crate::locks::records::Namer;
 use crate::locks::restart::Recalled;
 use crate::locks::{ClientName, Clock};
+use crate::metrics::Metrics;
 
 use super::reach::{Statd, Target, target};
 
@@ -129,6 +130,9 @@ pub struct Notices {
     pub clock: Arc<dyn Clock>,
     pub statd: Arc<dyn Statd>,
     pub namer: Namer,
+    /// Where each client's end is counted (`nlm_restart`: notified,
+    /// given up, pending).
+    pub metrics: Arc<Metrics>,
 }
 
 /// What the notices came to.
@@ -221,6 +225,8 @@ pub async fn notify(notices: Notices, serving: oneshot::Receiver<()>) -> Told {
         .unwrap_or(0);
     let mut tasks = JoinSet::new();
     let mut unreachable = vec![false; notices.clients.len()];
+    // How many targets of each client are still being tried.
+    let mut left = vec![0usize; notices.clients.len()];
     for nth in 0..most {
         for (index, recalled) in notices.clients.iter().enumerate() {
             let Some(contact) = recalled.contacts.get(nth) else {
@@ -232,6 +238,9 @@ pub async fn notify(notices: Notices, serving: oneshot::Receiver<()>) -> Told {
                 }
                 continue;
             };
+            if let Some(tried) = left.get_mut(index) {
+                *tried += 1;
+            }
             let (notices, places) = (Arc::clone(&notices), Arc::clone(&places));
             tasks.spawn(async move {
                 let client = notices.clients.get(index).map(|r| r.client.clone());
@@ -257,19 +266,21 @@ pub async fn notify(notices: Notices, serving: oneshot::Receiver<()>) -> Told {
             );
         }
     }
-    // How many targets of each client are still untold; a client with
-    // one that cannot be called is never told.
-    let mut untold: Vec<usize> = notices
-        .clients
-        .iter()
-        .map(|recalled| recalled.contacts.len())
-        .collect();
+    // A client with a target that cannot be called is never told; one
+    // with none being tried is done with now, the others as their last
+    // target's tries end.
     let mut failed = unreachable;
+    let restart = &notices.metrics.nlm_restart;
+    for (tried, failure) in left.iter().zip(&failed) {
+        if *tried == 0 {
+            restart.concluded(!failure);
+        }
+    }
+    restart.notifying(left.iter().filter(|n| **n > 0).count());
     let mut all_told_once = false;
-    let all_told = |untold: &[usize], failed: &[bool]| {
-        untold.iter().all(|n| *n == 0) && failed.iter().all(|f| !f)
-    };
-    if all_told(&untold, &failed) {
+    let all_told =
+        |left: &[usize], failed: &[bool]| left.iter().all(|n| *n == 0) && failed.iter().all(|f| !f);
+    if all_told(&left, &failed) {
         notices.grace.all_notified(notices.clock.now());
         all_told_once = true;
     }
@@ -277,13 +288,16 @@ pub async fn notify(notices: Notices, serving: oneshot::Receiver<()>) -> Told {
         let Ok((index, told)) = done else {
             continue;
         };
-        if let Some(left) = untold.get_mut(index) {
-            *left = left.saturating_sub(1);
-        }
         if !told && let Some(failure) = failed.get_mut(index) {
             *failure = true;
         }
-        if !all_told_once && all_told(&untold, &failed) {
+        if let Some(tried) = left.get_mut(index) {
+            *tried = tried.saturating_sub(1);
+            if *tried == 0 {
+                restart.concluded(failed.get(index) == Some(&false));
+            }
+        }
+        if !all_told_once && all_told(&left, &failed) {
             notices.grace.all_notified(notices.clock.now());
             all_told_once = true;
         }

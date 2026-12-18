@@ -251,10 +251,15 @@ impl On<'_> {
         epoch
     }
 
-    /// LOCK: `request` decided by the books.
+    /// LOCK: `request` decided by the books; a reclaim counted apart, as
+    /// made in the grace period or after it (`nlm_restart`).
     pub async fn lock(&self, request: Request) -> Outcome {
+        let reclaim = request.reclaim.then(|| !self.service.books.in_grace());
         let outcome = self.service.books.lock(request).await;
         self.counted(&outcome);
+        if let Some(late) = reclaim {
+            self.metrics.nlm_restart.reclaimed(&outcome, late);
+        }
         outcome
     }
 

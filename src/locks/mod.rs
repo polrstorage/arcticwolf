@@ -283,6 +283,26 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Duration;
 }
 
+/// The books' clock in a server: the runtime's monotonic time since it
+/// was made, which the grace period, the records' idle time and the
+/// probe's memory of a refusal are measured on. tokio's, so that a test
+/// whose runtime's time is paused moves it as it moves the timers the
+/// notices and the sweep wait on.
+pub struct Uptime(tokio::time::Instant);
+
+impl Uptime {
+    /// A clock at 0 now.
+    pub fn starting() -> Self {
+        Self(tokio::time::Instant::now())
+    }
+}
+
+impl Clock for Uptime {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
 /// Whether the grace period is on (the server's: [`grace::GraceClock`]).
 pub trait Grace: Send + Sync {
     fn in_grace(&self, now: Duration) -> bool;

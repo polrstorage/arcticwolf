@@ -72,6 +72,11 @@ mod tests {
         assert_eq!(s.lock(a, &g, ALL, RECLAIM).await, NLM4_DENIED_GRACE_PERIOD);
         assert_eq!(s.unlock(a, &f, ALL).await, NLM4_GRANTED);
         assert_eq!(s.lock(b, &f, ALL, WRITE).await, NLM4_GRANTED);
+        // The one reclaim in the grace period granted, the late one refused.
+        let restart = &s.metrics.nlm_restart;
+        assert_eq!(restart.count("reclaims_granted"), 1);
+        assert_eq!(restart.count("reclaims_refused"), 1);
+        assert_eq!(restart.count("late_reclaims_granted"), 0);
     }
 
     /// Change A: a notice after the grace period makes a Linux client
@@ -106,6 +111,11 @@ mod tests {
             NLM4_DENIED_GRACE_PERIOD
         );
         assert_eq!(s.lock(b, &h, (199, 1), WRITE).await, NLM4_DENIED);
+        // Change A's grants counted apart from the grace period's.
+        let restart = &s.metrics.nlm_restart;
+        assert_eq!(restart.count("late_reclaims_granted"), 2);
+        assert_eq!(restart.count("reclaims_refused"), 2);
+        assert_eq!(restart.count("reclaims_granted"), 0);
     }
 
     /// No client recorded at the start, the number kept: no grace period.

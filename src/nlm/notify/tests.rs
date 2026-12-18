@@ -61,6 +61,7 @@ struct Run {
     monitor: Arc<Monitor>,
     grace: Arc<GraceClock>,
     clock: Arc<Tokio>,
+    metrics: Arc<Metrics>,
 }
 
 impl Run {
@@ -71,6 +72,7 @@ impl Run {
             monitor,
             grace,
             clock,
+            metrics: Arc::new(Metrics::new()),
         }
     }
 
@@ -83,7 +85,15 @@ impl Run {
             clock: self.clock.clone(),
             statd: self.monitor.clone(),
             namer: edge::shown,
+            metrics: self.metrics.clone(),
         }
+    }
+
+    /// The restart's counters of the notices: notified, given up, pending.
+    fn counted(&self) -> (u64, u64, u64) {
+        let restart = &self.metrics.nlm_restart;
+        let count = |kind| restart.count(kind);
+        (count("notified"), count("given_up"), count("pending"))
     }
 
     /// The notices of `clients`, the listeners serving at once.
@@ -267,6 +277,29 @@ async fn grace_ends_5_s_after_the_last_notice() {
     );
     assert_eq!(run.tries_of(address(2)), [0, 2]);
     assert_eq!(run.grace.end(), Duration::from_secs(2) + AFTER_NOTIFIED);
+}
+
+/// Each client is counted once as it ends: told at every address it
+/// reached, or given up on (one address refusing for 15 minutes, or a
+/// record with no address); `pending` counts those still being tried.
+#[tokio::test(start_paused = true)]
+async fn each_client_is_counted_once_told_or_given_up() {
+    let run = Run::new(Monitor::new(Says::Answers));
+    run.monitor.set(address(2), Says::Refuses);
+    let (serving, served) = oneshot::channel();
+    serving.send(()).unwrap();
+    let clients = vec![recalled(1, &[1, 2]), recalled(2, &[1]), recalled(3, &[])];
+    let task = tokio::spawn(notify(run.notices(clients, None), served));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(run.counted(), (1, 1, 1), "1 told, 3 given up, 2 pending");
+    assert_eq!(
+        task.await.unwrap(),
+        Told {
+            told: 1,
+            not_told: 2
+        }
+    );
+    assert_eq!(run.counted(), (1, 2, 0));
 }
 
 /// One client silent: the grace period runs its 45 s, the others told.
