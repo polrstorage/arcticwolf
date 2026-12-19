@@ -143,10 +143,18 @@ mutants:
     RUN cargo install cargo-mutants --locked --version 27.1.0
     COPY --if-exists .cargo/mutants.toml .cargo/mutants.toml
     ARG ARGS=""
-    # Each mutant meets the unit tests, and the one integration test that
-    # runs the server binary (tests/test_server_binary.rs): only it sees a
-    # change to `main`. The other integration suites take far longer and
-    # see nothing the unit tests do not. cargo-mutants exits non-zero when a
+    # Each mutant meets the unit tests; the one integration test that runs
+    # the server binary (tests/test_server_binary.rs): only it sees a
+    # change to `main`; and the two that hold rules no unit test does:
+    # tests/test_architecture.rs, which reads the source (where a call a
+    # rule wants may be what a mutant removed), and
+    # tests/test_rfc1813_coverage.rs, whose table sends every handle status
+    # through the dispatcher. Cargo stops at the first target that fails,
+    # so they run only for a mutant the unit tests miss: no cost measured
+    # on a shard of 16 (2026-12-19). tests/test_docs.rs is not among them
+    # (the documents are not in this image, and no mutant changes them);
+    # the other integration suites take far longer and see nothing the
+    # unit tests do not. cargo-mutants exits non-zero when a
     # mutant survives; ci/mutants.sh takes the verdict from the output.
     # Privileged, with TMPDIR on a tmpfs, like +test (see TEST_RUN_NOTE).
     # Unlike +test it cannot compile unprivileged first: cargo-mutants
@@ -154,7 +162,8 @@ mutants:
     # scripts and proc macros of each mutant's build run privileged too.
     RUN --no-cache --privileged --mount=type=tmpfs,target=/run/test-tmp \
         --mount=type=secret,id=mutants_diff,target=/tmp/mutants.diff \
-        cargo mutants $ARGS --no-shuffle -j 2 -- --lib --test test_server_binary || true
+        cargo mutants $ARGS --no-shuffle -j 2 -- --lib --test test_server_binary \
+            --test test_architecture --test test_rfc1813_coverage || true
 
 # earthly -P +measure
 # What READ, WRITE and COMMIT cost (src/measure.rs), run whole: through

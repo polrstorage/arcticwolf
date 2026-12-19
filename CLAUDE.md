@@ -835,7 +835,8 @@ When a review finds a class of mistake, add the lint or test that catches it
 rather than another paragraph here.
 
 `make mutants` breaks the lines a change touched, one small edit at a time, and
-lists the edits every unit test survives; CI runs it on every pull request.
+lists the edits every unit test survives, and the server binary's,
+architecture and RFC 1813 coverage tests too; CI runs it on every pull request.
 Each line it prints is either a missing test, or an edit that makes no
 difference; record the second kind in `.cargo/mutants.toml` with the reason.
 An edit the tests do catch, but only by hanging or in a run longer than the

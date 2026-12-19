@@ -192,7 +192,7 @@ refuses what cannot be served, saying why.
 | `tests/test_xdr_bounds.rs` | every variable-length XDR field has a maximum |
 | `tests/test_docs.rs` | the paths and tests the documents name exist, this one names every module, the ports and suites they name are the real ones |
 | `tests/test_server_binary.rs`, `tests/test_admin_*.rs`, `tests/test_graceful_shutdown.rs` | the daemon itself, its admin socket, its shutdown |
-| `make mutants` (`ci/mutants.sh`, `.cargo/mutants.toml`) | each changed line is noticed by a unit test |
+| `make mutants` (`ci/mutants.sh`, `.cargo/mutants.toml`) | each changed line is noticed by a unit test, the server binary's test, or the architecture or RFC 1813 coverage test |
 | `make guards` (`ci/guards.sh`) | what a change does to the checks themselves |
 | `ci/nfstest.sh` (`make verify`, CI) | a Linux client: `verify`, then nfstest_posix, cthon04 and pjdfstest, each held to its known failures (`ci/known-failures-check.py`) |
 | `.github/workflows/xfstests-nightly.yml` | xfstests' `auto` group, nightly |
