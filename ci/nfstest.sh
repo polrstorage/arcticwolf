@@ -194,6 +194,24 @@ sys.exit(1 if wrong else 0)
 ' "${IMAGE}" "${pod}" "${built}"
 }
 
+# The pod's grace period, the time from SIGTERM to SIGKILL, holds the
+# server's own ceiling for stopping, [shutdown] drain_timeout_seconds of
+# the configuration deployed (30 when it sets none), and 10 s for what
+# follows it (deploy/k8s/deployment.yaml says what). A drain is short
+# when nothing is stuck, so no stop the stage makes shows a grace too
+# short; this does.
+grace_covers_drain() {
+  local grace drain
+  grace="$(kc get deployment arcticwolf -o jsonpath='{.spec.template.spec.terminationGracePeriodSeconds}')"
+  drain="$(kc get configmap arcticwolf-config -o jsonpath='{.data.config\.toml}' |
+    python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read()).get("shutdown", {}).get("drain_timeout_seconds", 30))')"
+  echo "grace period ${grace} s; the server's drain at most ${drain} s"
+  if ! [ "${grace}" -ge $((drain + 10)) ] 2>/dev/null; then
+    echo "FAILURE: the pod's grace period (${grace:-unset} s) is shorter than the server's drain (${drain} s) and 10 s: a slow stop is killed" >&2
+    return 1
+  fi
+}
+
 # [renderer]: the function that prints the manifest (default
 # render_manifest; the xfstests run deploys its own, xfstests_manifest).
 cmd_deploy() {
@@ -220,6 +238,7 @@ cmd_deploy() {
   kc rollout status deployment/arcticwolf --timeout=120s
   kc wait --for=condition=Ready pod -l app=arcticwolf --timeout=120s
   built_image_runs
+  grace_covers_drain
 
   kc get pods -o wide
   echo "NFS server available at $(node_ip) (hostNetwork)"
@@ -1379,7 +1398,7 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   # for a file it holds open or a working directory.
   # (/backup and /scratch are emptyDirs, made afresh with the pod: only
   # /data, a PVC, is used after this.)
-  log "Verify handles outlive a server restart"
+  log "Verify handles outlive a server restart, the pod stopped while a client writes"
   local holder_pid old new i
   # Root-owned: with fs.protected_regular, root may not write a file
   # another user owns in /tmp.
@@ -1391,7 +1410,56 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
   local holder
   holder="$(sudo cat "${holder_pid}")"
   old="$(kc get pods -l app=arcticwolf -o jsonpath='{.items[0].metadata.name}')"
-  kc delete pod "${old}" --wait=true
+  # The pod is stopped while a client writes: 128 MiB, 1 MiB at a time
+  # with a pause between, committed every 8 MiB, so that WRITEs and
+  # COMMITs are in flight when SIGTERM comes. The old server has to end
+  # by itself ("shutdown complete" its last line: a SIGKILL leaves none)
+  # within the pod's grace period; the client then sends again, to the
+  # new one, what was not committed, and the file is whole.
+  local grace source writer logged stopping wrote
+  grace="$(kc get deployment arcticwolf -o jsonpath='{.spec.template.spec.terminationGracePeriodSeconds}')"
+  source="$(mktemp)"
+  logged="$(mktemp)"
+  head -c $((128 << 20)) /dev/urandom >"${source}"
+  sudo timeout 240 python3 -c '
+import os, sys, time
+data = open(sys.argv[1], "rb").read()
+with open(sys.argv[2], "wb") as out:
+    for i in range(0, len(data), 1 << 20):
+        out.write(data[i:i + (1 << 20)])
+        if (i >> 20) % 8 == 7:
+            out.flush()
+            os.fsync(out.fileno())
+        time.sleep(0.05)
+    out.flush()
+    os.fsync(out.fileno())
+' "${source}" /mnt/nfs_data/restart/stream &
+  writer=$!
+  for i in $(seq 100); do
+    [ "$(sudo stat -c %s /mnt/nfs_data/restart/stream 2>/dev/null || echo 0)" -ge $((16 << 20)) ] && break
+    sleep 0.2
+  done
+  timeout $((grace + 60)) kubectl -n "${NS}" logs -f --tail=1 "pod/${old}" >"${logged}" 2>&1 &
+  local follower=$!
+  sleep 2
+  wrote="$(sudo stat -c %s /mnt/nfs_data/restart/stream)"
+  stopping="${SECONDS}"
+  kc delete pod "${old}" --wait=true --timeout=$((grace + 60))s
+  wait "${follower}" || true
+  sed -i 's/\x1b\[[0-9;]*m//g' "${logged}"
+  echo "pod ${old} deleted with $((wrote >> 20)) MiB of 128 written; gone in $((SECONDS - stopping)) s (grace ${grace} s); its last lines:"
+  tail -n 3 "${logged}"
+  local took
+  took="$(grep 'shutdown complete' "${logged}" | sed -nE 's/.*total_ms=([0-9]+).*/\1/p' | tail -n 1)"
+  if ! tail -n 1 "${logged}" | grep -q 'shutdown complete' || [ -z "${took}" ] ||
+    [ "${took}" -ge $((grace * 1000)) ]; then
+    echo "FAILURE: pod ${old}, stopped while a client wrote, did not end by itself within its grace period of ${grace} s (shutdown in ${took:-no} ms)" >&2
+    exit 1
+  fi
+  if [ "${wrote}" -ge $((128 << 20)) ]; then
+    echo "FAILURE: the client had written the whole file before the pod was stopped: nothing was in flight" >&2
+    exit 1
+  fi
   new=""
   for i in $(seq 90); do
     new="$(kc get pods -l app=arcticwolf \
@@ -1405,6 +1473,16 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${d}/sock"
     exit 1
   fi
   echo "pod ${old} replaced by ${new}"
+  if ! wait "${writer}"; then
+    echo "FAILURE: the client writing while the pod stopped did not finish" >&2
+    exit 1
+  fi
+  if ! sudo cmp "${source}" /mnt/nfs_data/restart/stream; then
+    echo "FAILURE: the file written while the pod stopped is not what the client wrote" >&2
+    exit 1
+  fi
+  rm -f "${source}" "${logged}"
+  echo "a client writing while the pod stopped: the server ended in ${took} ms, the file is whole"
   # Through the file held open, and in the directory held.
   sudo bash -c "printf held >> /proc/${holder}/fd/3"
   sudo bash -c "echo made > /proc/${holder}/cwd/made-after"
