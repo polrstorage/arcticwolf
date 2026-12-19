@@ -60,8 +60,11 @@ data:
     path = "/tmp/nfs_scratch"
     handles = "kernel"
 
+    # For a line on every request and connection, "debug" (or, with an
+    # [admin] socket, `arcticwolfctl log-level set debug` until the next
+    # restart). ci/nfstest.sh runs its server at debug.
     [logging]
-    level = "debug"
+    level = "info"
   # The command of the Deployment's probes (see there): an NFS NULL call
   # to this server on a connection of its own, its reply checked byte
   # for byte (record mark, xid 1, accepted, AUTH_NONE verifier, SUCCESS).

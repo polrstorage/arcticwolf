@@ -64,11 +64,17 @@ PUBLISHED_IMAGE=ghcr.io/polrstorage/arcticwolf:head
 # from the registry (cmd_deploy checks that it took), and turn on the
 # admin socket, which the manifest
 # leaves off, in a directory the image has: cmd_verify reads the
-# server's own counters through it. Rendered to stdout so the checked-in
-# manifest is never modified.
+# server's own counters through it. The server logs at debug, which the
+# manifest does not, so that the logs a failed run keeps say what each
+# request was (cmd_verify asks the server its level). Rendered to stdout
+# so the checked-in manifest is never modified.
 render_manifest() {
   if ! grep -q '^    \[logging\]$' "${MANIFEST}"; then
     echo "render_manifest: no [logging] section in ${MANIFEST} to put [admin] before" >&2
+    return 1
+  fi
+  if [ "$(grep -c '^    level = "info"$' "${MANIFEST}")" != 1 ]; then
+    echo "render_manifest: no one line level = \"info\" in ${MANIFEST} to make debug" >&2
     return 1
   fi
   if ! grep -q "image: ${PUBLISHED_IMAGE}$" "${MANIFEST}"; then
@@ -79,7 +85,21 @@ render_manifest() {
       -e '/imagePullPolicy/d' \
       -e "s|image: ${IMAGE}|image: ${IMAGE}\n          imagePullPolicy: Never|g" \
       -e "s|^    \[logging\]$|    [admin]\n    enabled = true\n    socket_path = \"${ADMIN_SOCKET}\"\n\n    [logging]|" \
+      -e 's|^    level = "info"$|    level = "debug"|' \
       "${MANIFEST}"
+}
+
+# That the server under test logs at level $1, by its own word.
+server_logs_at() {
+  local said
+  said="$(kc exec deploy/arcticwolf -- ./target/release/arcticwolfctl \
+      --socket "${ADMIN_SOCKET}" --json log-level get |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["level"])')"
+  echo "the server logs at ${said}"
+  if [ "${said}" != "$1" ]; then
+    echo "FAILURE: the server under test logs at ${said}, not $1" >&2
+    return 1
+  fi
 }
 
 # What the server under test says of itself: the value of `server.<name>`
@@ -548,6 +568,7 @@ ready_by_probe() {
 cmd_verify() {
   local ip
   ip="$(node_ip)"
+  server_logs_at debug
 
   # Phase 4 of #26: MOUNT MNT now routes the client dirpath against
   # ExportRegistry, and MOUNT EXPORT (proc 5) enumerates configured
