@@ -4,7 +4,8 @@
 # once more, alone. Prints cargo-mutants' own lines, and one line for each
 # mutant run again, "mutants-run: again <outcome> <mutant>[<TAB>running:
 # <tests>]", outcome caught, missed, timeout or unknown; or, when more
-# mutants timed out than are run again, "mutants-run: over <n> <most>".
+# mutants timed out than are run again, "mutants-run: over <n> <most>";
+# and every mutant of the first run, "mutants-run: list <outcome> <mutant>".
 # The verdict is ci/mutants.sh's.
 #
 # A timeout is the run's limit met, not a result. The limit (five times
@@ -43,6 +44,13 @@ log=/tmp/mutants-run.log
 # cargo-mutants' exit code is not the verdict: it is 2 or 3 for a missed
 # mutant or a timeout, and ci/mutants.sh reads the output.
 cargo mutants "$@" --no-shuffle -j 2 -- "${tests[@]}" 2>&1 | tee "${log}"
+
+# Every mutant by its outcome, for ci/mutants.sh to group the ones that did
+# not build by function: cargo-mutants prints the caught and the unviable
+# only when asked, and then each with its timings.
+for kind in caught missed timeout unviable; do
+  sed "s/^/mutants-run: list ${kind} /" "mutants.out/${kind}.txt" 2>/dev/null || true
+done
 
 timeouts=mutants.out/timeout.txt
 [ -s "${timeouts}" ] || exit 0
