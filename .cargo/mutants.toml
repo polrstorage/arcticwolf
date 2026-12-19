@@ -22,6 +22,21 @@
 # that really hangs is still stopped, a minute in.
 minimum_test_timeout = 60
 
+# A function that returns a Result gets a mutant that answers an error
+# too, built from each of these; the one of the function's own error type
+# builds, the others do not. It is what builds for many a function whose
+# `Ok(Default::default())` does not (a proof type such as `Synced` or
+# `Answered` has no `Default`, on purpose: a default would be a proof
+# forged), and it shows a function no test sees fail (issue #94). On
+# #93's range (cb26730..1c384b5, 87 mutants) they added 78: 25 built,
+# all caught; the slowest of four shards went from 7 to 14 minutes on
+# the 6.8 VM (2026-12-19).
+error_values = [
+    "::std::io::Error::other(\"mutant\")",
+    "::anyhow::anyhow!(\"mutant\")",
+    "crate::fsal::Stopped::Failed(::anyhow::anyhow!(\"mutant\"))",
+]
+
 exclude_re = [
     # The arbiter in memory loses no lock by itself: `revoked` answers an
     # empty list, which is what the mutant answers too.
