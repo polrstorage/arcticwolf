@@ -21,7 +21,9 @@
 # slow file. Every shard builds and tests the unmutated tree first. CI
 # runs four shards side by side.
 #
-# Each mutant is run against the unit tests only. Exits 0 when nothing is
+# Each mutant is run against the unit tests, tests/test_server_binary.rs,
+# tests/test_architecture.rs and tests/test_rfc1813_coverage.rs (the
+# Earthfile's +mutants says why those). Exits 0 when nothing is
 # missed, 1 when something is, 2 when the run itself failed.
 
 set -euo pipefail
