@@ -34,6 +34,8 @@ pub(crate) struct Monitor {
     /// When each call was made, on tokio's clock, from `epoch`.
     pub at: Mutex<Vec<(IpAddr, Duration)>>,
     pub epoch: Instant,
+    /// What [`Statd::ours`] answers of an address: ours unless set.
+    pub owned: Mutex<HashMap<IpAddr, Owned>>,
 }
 
 impl Monitor {
@@ -44,11 +46,16 @@ impl Monitor {
             asked: Mutex::default(),
             at: Mutex::default(),
             epoch: Instant::now(),
+            owned: Mutex::default(),
         })
     }
 
     pub fn set(&self, client: IpAddr, says: Says) {
         self.says.lock().unwrap().insert(client, says);
+    }
+
+    pub fn own(&self, address: IpAddr, owned: Owned) {
+        self.owned.lock().unwrap().insert(address, owned);
     }
 
     pub fn asked(&self) -> Vec<(Target, u32, Vec<u8>, u32)> {
@@ -100,6 +107,11 @@ impl Statd for Monitor {
             .unwrap()
             .push((target, SM_NOTIFY, mon_name.to_vec(), state));
         self.answer(target, deadline).await
+    }
+
+    fn ours(&self, address: IpAddr) -> Owned {
+        let owned = self.owned.lock().unwrap().get(&address).copied();
+        owned.unwrap_or(Owned::Ours)
     }
 }
 
@@ -197,6 +209,28 @@ async fn an_unreachable_client_is_refused_and_remembered_for_60_s() {
     clock.0.store(120, Ordering::SeqCst);
     assert_eq!(prober.probe(&client, &contact()).await, Ok(()));
     assert!(prober.remembered().is_empty());
+}
+
+/// Which recorded contacts may be left out: with a name, only those the
+/// kernel says are not the server's; one it says nothing certain of, one
+/// still ours, and a contact that is no address are kept. Without a
+/// name, none, whatever became of them. The question makes no call.
+#[test]
+fn only_a_named_server_leaves_out_an_address_the_kernel_says_is_gone() {
+    let monitor = Monitor::new(Says::Answers);
+    let at = |n: u8| {
+        let reached = IpAddr::V4(Ipv4Addr::new(10, 42, 0, n));
+        edge::contact(Peer::new(SocketAddr::new(CLIENT, 801)).reached_at(reached))
+    };
+    monitor.own(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1)), Owned::Gone);
+    monitor.own(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 2)), Owned::Unknown);
+    let recorded = [at(1), at(2), at(3), Contact::new(b"s").unwrap()];
+    let clock = Arc::new(Seconds::default());
+    let prober =
+        |named| Prober::new(monitor.clone(), clock.clone(), shown, Arc::default()).naming(named);
+    assert_eq!(prober(true).gone(&recorded), [true, false, false, false]);
+    assert_eq!(prober(false).gone(&recorded), [false; 4]);
+    assert!(monitor.asked().is_empty());
 }
 
 /// What is remembered of unreachable clients: one remembered later does

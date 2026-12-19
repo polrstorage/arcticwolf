@@ -319,7 +319,9 @@ be equal (`0` excepted): the server refuses to start.
   server holds (`flock`).
 - `[locks] notify_name` — what the notices of a restart give as
   `mon_name` in place of the address each client reached: needed where
-  clients mount an address the server does not own. 1 to 1024 bytes of
+  clients mount an address the server does not own; with it, a client's
+  record leaves out addresses no longer the server's (`src/locks/records.rs`,
+  `src/rpc/outbound.rs`, `owned`). 1 to 1024 bytes of
   printable ASCII, no space, no `/`; refused without `state_dir` (it would
   do nothing). `[locks]` carries `deny_unknown_fields`.
 

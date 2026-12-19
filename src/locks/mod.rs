@@ -329,6 +329,14 @@ pub trait Probe: Send + Sync {
     /// did not, and its lock is then refused. Returns within the
     /// implementation's own bound.
     async fn probe(&self, client: &ClientName, contact: &Contact) -> Result<(), String>;
+
+    /// Which of `recorded` a record may leave out, as no longer the
+    /// server's (`records`, "Each server address"); in their order.
+    /// Asked before a new contact is recorded, and waits for nothing.
+    /// None, unless the front end says otherwise.
+    fn gone(&self, recorded: &[Contact]) -> Vec<bool> {
+        vec![false; recorded.len()]
+    }
 }
 
 /// A probe every client passes: for tests of what is not the probe.

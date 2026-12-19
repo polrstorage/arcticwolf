@@ -43,6 +43,19 @@
 //! - **Counted**: each lock refused so, probed or remembered, in the
 //!   metrics' `nlm_restart.probes_refused`.
 //!
+//! # Addresses no longer the server's
+//!
+//! With `[locks] notify_name` set ([`Prober::naming`]), before a record
+//! gains a contact the probe says which of its contacts the kernel says
+//! are not this machine's ([`Statd::ours`], `crate::rpc::outbound::owned`,
+//! whose doc says the limits of that answer), and the record leaves them
+//! out (`crate::locks::records`). A notice from such an address goes out
+//! from the address the kernel picks, and the client's statd matches it
+//! by the name (`sm_notify_1_svc`); an address still the server's, or one
+//! the kernel says nothing certain of, is kept. Without a name nothing is
+//! left out. The question waits for nothing (each one a bind of
+//! microseconds, one at a time): the probe keeps its 5 s whole.
+//!
 //! # A limit
 //!
 //! The probe shows that something at the client's address answered for a
@@ -76,7 +89,7 @@ use crate::locks::records::Namer;
 use crate::locks::{ClientName, Clock, Contact, Probe};
 use crate::metrics::Metrics;
 use crate::protocol::v3::nsm::{NsmMessage, SM_NOTIFY, SM_NULL, SM_PROGRAM, SM_VERSION};
-use crate::rpc::outbound::{Callee, call_registered};
+use crate::rpc::outbound::{Callee, Owned, call_registered, owned};
 
 use super::edge;
 
@@ -98,8 +111,9 @@ const MOST_REMEMBERED: usize = 4096;
 /// The descriptors the server's calls out hold at most at once: one for
 /// each probe and each notice in flight (each call holds one socket at a
 /// time, `crate::rpc::outbound`). What the connection budget is to keep
-/// for them in a server that turns locks on.
-pub const DESCRIPTORS: usize = PROBES_AT_ONCE + super::notify::AT_ONCE;
+/// for them in a server that turns locks on; and one for the question
+/// whether an address is still the server's, asked one at a time.
+pub const DESCRIPTORS: usize = PROBES_AT_ONCE + super::notify::AT_ONCE + 1;
 
 /// A client's status monitor, as a probe or a notice reaches it: its
 /// address and the server address to call it from.
@@ -134,6 +148,9 @@ pub trait Statd: Send + Sync {
         state: u32,
         deadline: Instant,
     ) -> Result<(), String>;
+
+    /// Whether `address` is still the server's (the module's doc).
+    fn ours(&self, address: IpAddr) -> Owned;
 }
 
 /// The status monitors on the network, through `crate::rpc::outbound`.
@@ -180,6 +197,10 @@ impl Statd for Network {
             .map(drop)
             .map_err(|error| error.to_string())
     }
+
+    fn ours(&self, address: IpAddr) -> Owned {
+        owned(address)
+    }
 }
 
 /// D1's probe (the module's doc), given to the records
@@ -195,6 +216,9 @@ pub struct Prober {
     /// Until when each target that did not answer is refused, on
     /// `clock`.
     unreachable: Mutex<HashMap<Target, Duration>>,
+    /// A `notify_name` is set: contacts no longer the server's may be
+    /// left out (the module's doc).
+    named: bool,
 }
 
 impl Prober {
@@ -211,7 +235,14 @@ impl Prober {
             metrics,
             places: Semaphore::new(PROBES_AT_ONCE),
             unreachable: Mutex::new(HashMap::new()),
+            named: false,
         }
+    }
+
+    /// The same probe, of a server whose notices give a `notify_name`
+    /// (`named`) or not.
+    pub fn naming(self, named: bool) -> Self {
+        Self { named, ..self }
     }
 
     fn remembered(&self) -> std::sync::MutexGuard<'_, HashMap<Target, Duration>> {
@@ -238,6 +269,17 @@ impl Probe for Prober {
             self.metrics.nlm_restart.probe_refused();
         }
         probed
+    }
+
+    fn gone(&self, recorded: &[Contact]) -> Vec<bool> {
+        recorded
+            .iter()
+            .map(|contact| {
+                self.named
+                    && edge::reached_of(contact)
+                        .is_some_and(|address| self.statd.ours(address) == Owned::Gone)
+            })
+            .collect()
     }
 }
 

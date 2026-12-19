@@ -88,6 +88,19 @@ What the locks do not do:
   on its host's network, as `deploy/k8s/deployment.yaml` runs it). Where
   they mount an address the server does not own (a Kubernetes Service, a
   NAT, a name), set `[locks] notify_name` to what they mount.
+  With it set, a server behind a Service whose pod is started again at
+  a new address keeps its clients' locks, its state directory kept: a
+  client's record follows the pod. When a client first locks at an
+  address its record does not name, the addresses of that record which
+  the server's kernel says are no longer the server's are left out (as
+  judged at that instant: with `net.ipv4.ip_nonlocal_bind` 1 in the
+  server's network namespace every address counts as its own, nothing
+  is left out and a fifth address is refused; an IPv6 address counts as
+  gone while its link is down); one still the server's is always kept, so a
+  client that mounts the server's own addresses is told at each of
+  them. A directory whose records are full (four addresses, from a
+  server before this) is healed at each client's next lock at the new
+  pod's address.
 - A client behind NAT (a container that mounts for itself behind its
   host's bridge) is seen as the NAT host. If that host answers for no
   status monitor, the client gets ENOLCK; if it runs `rpcbind` and

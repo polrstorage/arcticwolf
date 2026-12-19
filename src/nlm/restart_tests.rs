@@ -172,6 +172,35 @@ mod tests {
         assert_eq!(clients, vec![client_of(a), client_of(b)]);
     }
 
+    /// A named server whose address changes at each start, as a pod's
+    /// behind a Service: through the NLM front, the client's reclaim at
+    /// the fifth address is granted, the four gone left out of its record.
+    #[tokio::test]
+    async fn a_named_server_moved_four_times_grants_the_reclaim_at_the_fifth() {
+        use crate::nlm::reach::Prober;
+        use crate::nlm::reach::tests::{Monitor, Says};
+        use crate::rpc::outbound::Owned;
+        let dir = TempDir::new().unwrap();
+        let monitor = Monitor::new(Says::Answers);
+        let clock = std::sync::Arc::new(TestClock::default());
+        let prober = Prober::new(monitor.clone(), clock, edge::shown, Default::default());
+        let mut s = Stage::probed_by(dir.path(), std::sync::Arc::new(prober.naming(true)));
+        let f = s.file("f", 1000, 0o644).await;
+        let a = A.process(0);
+        assert_eq!(s.lock(a, &f, ALL, WRITE).await, NLM4_GRANTED);
+        for n in 1..=4 {
+            let moved = IpAddr::from([10, 42, 0, n]);
+            let was = std::mem::replace(&mut *s.server.lock().unwrap(), moved);
+            monitor.own(was, Owned::Gone);
+            s.at(u64::from(n) * 100);
+            s.restart();
+            assert_eq!(s.lock(a, &f, ALL, RECLAIM).await, NLM4_GRANTED, "move {n}");
+        }
+        let probed: Vec<IpAddr> = monitor.asked().iter().map(|(t, ..)| t.from).collect();
+        assert_eq!(probed.last(), Some(&IpAddr::from([10, 42, 0, 4])));
+        assert_eq!(probed.len(), 5, "once at each address");
+    }
+
     /// A record that cannot be synced: the LOCK is NLM4_DENIED_NOLOCKS
     /// (ENOLCK at once to the application), nothing is held, and the next
     /// LOCK, the sync working again, is granted with its record written.

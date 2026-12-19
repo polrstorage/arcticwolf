@@ -150,7 +150,8 @@ pub(crate) fn locking_with(config: &Config, metrics: Arc<Metrics>, ways: Ways) -
         Arc::clone(&ways.clock),
         edge::shown,
         Arc::clone(&metrics),
-    );
+    )
+    .naming(config.locks.notify_name.is_some());
     let restarted = restart(
         opened,
         Bounds::default(),
