@@ -238,6 +238,7 @@ cmd_deploy() {
   kc rollout status deployment/arcticwolf --timeout=120s
   kc wait --for=condition=Ready pod -l app=arcticwolf --timeout=120s
   built_image_runs
+  ready_by_probe
   grace_covers_drain
 
   kc get pods -o wide
@@ -463,6 +464,85 @@ verify_reply_cache() {
   fi
   rm -rf "${dir}"
   echo "a REMOVE and a MKDIR sent again after a reconnect were answered with the replies kept"
+}
+
+# The probes of the manifest (deploy/k8s/deployment.yaml): the pod's
+# readiness and liveness probes may fail only while the stage has the
+# server stopped on purpose, from just before it stops it until it
+# serves again, and 5 s more. Each such time is a window, as "<start> <end>" in epoch
+# seconds; kill_window_open and kill_window_close mark one.
+PROBE_WINDOWS=()
+KILL_STARTED=""
+RESTARTS_EXPECTED=0
+kill_window_open() { KILL_STARTED="$(date +%s)"; }
+# [restarts]: how many restarts of the container this stop makes (1 for
+# a process killed in its pod, 0 for a pod deleted, whose successor
+# starts at 0).
+# Called once the server serves again. The kubelet's events are stamped
+# to the second, and a probe it began just before may be counted after.
+kill_window_close() {
+  PROBE_WINDOWS+=("$((KILL_STARTED - 1)) $(($(date +%s) + 5))")
+  RESTARTS_EXPECTED=$((RESTARTS_EXPECTED + ${1:-0}))
+}
+
+# That no probe failed outside those windows. A startup probe failing
+# is not counted: it is what a starting server does until it listens,
+# and one that gave up would show as a kill. Also: the pod's container
+# was restarted only as often as the stage restarted it, and never for
+# a failed probe. Readiness gates the rollout cmd_deploy waits for.
+probes_held() {
+  log "Verify the pod's probes failed only while the server was stopped on purpose"
+  local events pod
+  events="$(kc get events -o json)"
+  pod="$(kc get pods -l app=arcticwolf -o json)"
+  python3 -c '
+import json, sys
+from datetime import datetime
+windows = [tuple(map(int, w.split())) for w in sys.argv[1].split(",") if w]
+expected = int(sys.argv[2])
+events, pods = json.loads(sys.argv[3])["items"], json.loads(sys.argv[4])["items"]
+def epoch(stamp):
+    return int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else None
+def inside(t):
+    return any(start <= t <= end for start, end in windows)
+print("windows:", windows or "none")
+wrong, counted = [], 0
+for e in events:
+    message, reason = e.get("message", ""), e.get("reason")
+    first = epoch(e.get("firstTimestamp") or e.get("eventTime"))
+    last = epoch(e.get("lastTimestamp") or (e.get("series") or {}).get("lastObservedTime")) or first
+    said = "%s %s x%s %s..%s: %s" % (e["involvedObject"]["name"], reason, e.get("count", 1), first, last, message[:120])
+    if reason == "Killing" and "probe" in message:
+        wrong.append("killed for a probe: " + said)
+    elif reason == "Unhealthy":
+        counted += 1
+        print(said)
+        if not message.startswith("Startup probe") and not (inside(first) and inside(last)):
+            wrong.append("outside the stops: " + said)
+for p in pods:
+    for s in p["status"].get("containerStatuses", []):
+        print(p["metadata"]["name"], s["name"], "restarts:", s["restartCount"])
+        if s["name"] == "arcticwolf" and s["restartCount"] != expected:
+            wrong.append("%s restarted %d times, %d expected" % (p["metadata"]["name"], s["restartCount"], expected))
+for line in wrong:
+    print("FAILURE:", line, file=sys.stderr)
+print("probe failures seen: %d event(s), none outside the stops" % counted if not wrong else "")
+sys.exit(1 if wrong else 0)
+' "$(IFS=,; echo "${PROBE_WINDOWS[*]}")" "${RESTARTS_EXPECTED}" "${events}" "${pod}"
+}
+
+# That the pod became ready by its probes: every one of the three is
+# set on the server's container, so Ready (which `kc rollout status`
+# waited for) is the readiness probe's verdict, not the start of the
+# process.
+ready_by_probe() {
+  local set
+  set="$(kc get pods -l app=arcticwolf -o jsonpath='{range .items[0].spec.containers[?(@.name=="arcticwolf")]}{.startupProbe.exec.command} {.readinessProbe.exec.command} {.livenessProbe.exec.command}{end}')"
+  echo "probes: ${set}"
+  if [ "$(grep -o 'probe.sh' <<<"${set}" | wc -l)" -ne 3 ]; then
+    echo "FAILURE: the server's container has not its three probes, each running probe.sh" >&2
+    return 1
+  fi
 }
 
 cmd_verify() {
@@ -1444,6 +1524,7 @@ with open(sys.argv[2], "wb") as out:
   sleep 2
   wrote="$(sudo stat -c %s /mnt/nfs_data/restart/stream)"
   stopping="${SECONDS}"
+  kill_window_open
   kc delete pod "${old}" --wait=true --timeout=$((grace + 60))s
   wait "${follower}" || true
   sed -i 's/\x1b\[[0-9;]*m//g' "${logged}"
@@ -1472,6 +1553,7 @@ with open(sys.argv[2], "wb") as out:
     echo "FAILURE: no new arcticwolf pod became ready after ${old} was deleted" >&2
     exit 1
   fi
+  kill_window_close 0
   echo "pod ${old} replaced by ${new}"
   if ! wait "${writer}"; then
     echo "FAILURE: the client writing while the pod stopped did not finish" >&2
@@ -1543,6 +1625,8 @@ with open(sys.argv[2], "wb") as out:
       ;;
     *) echo "the export is on ${export_fs}: READ on a worker is not checked" ;;
   esac
+
+  probes_held
 }
 
 # What the server under test counts of its locks: `<section> <key>` of its
@@ -1705,12 +1789,14 @@ verify_locks() {
   docker pause "${a}" >/dev/null
   # The server's process in the pod, by its whole command line (the
   # image's entrypoint, no argument): the kubelet starts it again.
+  kill_window_open
   sudo pkill -KILL -x -f './target/release/arcticwolf'
   for _ in $(seq 120); do
     rpcinfo -t "${ip}" 100021 4 >/dev/null 2>&1 && break
     sleep 1
   done
   rpcinfo -t "${ip}" 100021 4 | grep -x 'program 100021 version 4 ready and waiting'
+  kill_window_close 1
   echo "the server serves again $((SECONDS - started)) s after it was killed"
   docker exec "${b}" sh -c 'python3 /ci/nlm-locks.py try /mnt/lock/locks/f 120 > /tmp/tried' &
   local trier=$!
@@ -2219,6 +2305,9 @@ cmd_all() {
   for suite in posix cthon04 pjdfstest; do
     "cmd_${suite}" || rc=1
   done
+  # Again, under the suites' load. (CI runs each step in a process of its
+  # own, and checks the probes after verify alone.)
+  probes_held || rc=1
   return "${rc}"
 }
 
