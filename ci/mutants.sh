@@ -18,6 +18,11 @@
 # give that wait an exit. A hang fails nothing. More timeouts in a shard
 # than are run again fail it, as undecided, not as missed.
 #
+# The mutants that did not build (cargo-mutants' "unviable": most often a
+# function's body replaced with `Default::default()` for a type that has
+# none) are listed by function, and a function none of whose mutants
+# builds is named: the run says nothing about it. That fails nothing.
+#
 # MUTANTS_SHARD=k/n (`make mutants SHARD=k/n`) runs one shard of those
 # mutants, k from 0 to n-1: cargo-mutants' `--shard k/n` with
 # `--sharding round-robin`, mutant i of the list (filtered by the diff)
@@ -153,6 +158,44 @@ fi
 if [ -n "${missed}" ]; then
   printf '%s\n' "${missed}"
 fi
+# The mutants that did not build, by function (fails nothing): a function
+# none of whose mutants builds is one about which this run says nothing.
+# A mutant's function is the name after its last " in " (an operator, an
+# arm), or the one it replaces ("replace f -> T with v", "replace f with
+# ()"); a mutant outside any function counts under its file. A shard sees
+# only its own share of a function's mutants (round-robin), so what it
+# says is of that shard: another may have built one.
+printf '%s\n' "${report}" | sed -nE 's/^mutants-run: list //p' | awk -v where="${shard:+shard ${shard}}" '
+  {
+    kind = $1; name = substr($0, length(kind) + 2)
+    file = name; sub(/:.*/, "", file)
+    rest = name; sub(/^[^:]*:[0-9]+:[0-9]+: /, "", rest)
+    function_name = "(outside a function)"
+    if (match(rest, / in [^ ].*$/)) {
+      function_name = rest
+      while (match(function_name, / in [^ ]/)) function_name = substr(function_name, RSTART + 4)
+    } else if (rest ~ /^replace /) {
+      function_name = substr(rest, 9); sub(/ (->|with) .*$/, "", function_name)
+      # An operator outside a function ("replace | with ^") is no name.
+      if (function_name !~ /^[A-Za-z_<]/) function_name = "(outside a function)"
+    }
+    key = file ": " function_name
+    if (!(key in total)) order[++keys] = key
+    total[key]++
+    if (kind == "unviable") unviable[key]++
+  }
+  END {
+    for (i = 1; i <= keys; i++) {
+      key = order[i]
+      if (!(key in unviable)) continue
+      if (!header++) print "Did not build, by function (fails nothing):"
+      none = ""
+      if (unviable[key] == total[key])
+        none = " (none builds: " (where == "" ? "this run" : where) " says nothing about it)"
+      printf "  %s: %d of %d%s\n", key, unviable[key], total[key], none
+    }
+  }
+'
 echo "${summary}"
 if [ -n "${unknown}" ]; then
   echo "mutants: a mutant run again has no outcome:" >&2
