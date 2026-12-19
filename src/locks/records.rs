@@ -34,6 +34,11 @@
 //! refused, never one dropped for it: a dropped address is a host the
 //! client would never be told of.
 //!
+//! With a single configured mount name the addresses of the previous
+//! start can be ephemeral (for example, Kubernetes Pod IPs). They serve
+//! that restart's notices, then [`super::restart`] lets the record collect
+//! this start's addresses under the same bound.
+//!
 //! # Forgetting, and the race with the same client's next lock
 //!
 //! [`DurableRecords::sweep`] forgets a client that has held nothing
@@ -151,7 +156,8 @@ struct Entry {
 struct State {
     /// The record is on stable storage.
     recorded: bool,
-    /// The contacts the record on stable storage names.
+    /// Contacts verified for use by this server. Empty on a named
+    /// service until its first lock replaces the stored contacts.
     contacts: Vec<Contact>,
     /// When the client last asked, on the books' clock.
     last_use: Duration,
@@ -431,7 +437,7 @@ impl ClientRecords for DurableRecords {
                 );
                 return Err(error.into());
             }
-            let first = !state.recorded;
+            let first = state.contacts.is_empty();
             state.recorded = true;
             state.contacts = contacts;
             if first {

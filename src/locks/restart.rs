@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::grace::{GraceClock, Kind, LONGEST};
 use super::records::{DurableRecords, Namer, client_of, contacts_of};
-use super::{Books, Bounds, ClientName, Clock, Contact, Probe};
+use super::{Books, Bounds, ClientName, Clock, Contact, Front, Probe};
 use crate::fsal::state::{Number, Opened, StateNumber};
 
 /// What a start on a state directory made.
@@ -104,6 +104,21 @@ pub fn restart(
     namer: Namer,
     probe: Arc<dyn Probe>,
 ) -> Restarted {
+    restart_with_contacts(opened, bounds, clock, namer, probe, None)
+}
+
+/// As [`restart`], with a front end whose clients all mount one stable
+/// name. The notifier still needs every old address. For new locks and
+/// reclaims, collect the addresses reached in this start only. The first
+/// successful probe and durable write replace the old list on disk.
+pub(crate) fn restart_with_contacts(
+    opened: Opened,
+    bounds: Bounds,
+    clock: Arc<dyn Clock>,
+    namer: Namer,
+    probe: Arc<dyn Probe>,
+    named: Option<Front>,
+) -> Restarted {
     let Opened {
         dir,
         number,
@@ -131,7 +146,14 @@ pub fn restart(
     let grace = Arc::new(GraceClock::started(kind, clock.now()));
     let loaded: Vec<(ClientName, Vec<Contact>)> = clients
         .iter()
-        .map(|recalled| (recalled.client.clone(), recalled.contacts.clone()))
+        .map(|recalled| {
+            let contacts = if named == Some(recalled.client.front()) {
+                Vec::new()
+            } else {
+                recalled.contacts.clone()
+            };
+            (recalled.client.clone(), contacts)
+        })
         .collect();
     let records = Arc::new(DurableRecords::new(
         dir,

@@ -51,8 +51,8 @@ use tracing::info;
 use crate::config::{BackendConfig, Config, nested};
 use crate::fsal::state::{Opened, StateDir};
 use crate::locks::grace::{GraceClock, Kind};
-use crate::locks::restart::{Restarted, restart};
-use crate::locks::{Bounds, Clock, Uptime};
+use crate::locks::restart::{Restarted, restart_with_contacts};
+use crate::locks::{Bounds, Clock, Front, Uptime};
 use crate::metrics::Metrics;
 use crate::nlm::notify::{Notices, notify};
 use crate::nlm::reach::{self, Network, Prober, Statd};
@@ -151,12 +151,13 @@ pub(crate) fn locking_with(config: &Config, metrics: Arc<Metrics>, ways: Ways) -
         edge::shown,
         Arc::clone(&metrics),
     );
-    let restarted = restart(
+    let restarted = restart_with_contacts(
         opened,
         Bounds::default(),
         Arc::clone(&ways.clock),
         edge::shown,
         Arc::new(prober),
+        config.locks.notify_name.as_ref().map(|_| Front::Nlm),
     );
     let service = Arc::new(LockService::new(Arc::clone(&restarted.books)));
     Ok(Locking::On(Box::new(LocksOn {
