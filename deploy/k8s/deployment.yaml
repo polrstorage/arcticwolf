@@ -132,14 +132,29 @@ spec:
       # not. The sticky-bit rules are checked on /data instead.
       initContainers:
         - name: init-scratch
-          image: freezevicente/arcticwolf:latest
+          image: ghcr.io/polrstorage/arcticwolf:head
+          imagePullPolicy: Always
           command: ["chmod", "0777", "/tmp/nfs_scratch"]
           volumeMounts:
             - name: nfs-scratch
               mountPath: /tmp/nfs_scratch
       containers:
         - name: arcticwolf
-          image: freezevicente/arcticwolf:latest
+          # The image .github/workflows/head-image.yml publishes from every
+          # commit of main: `head` is the newest, `sha-<commit>` each one
+          # (pin one of those for a deployment that must not move; set it
+          # in kustomization.yaml). Anyone may pull it, no login needed.
+          # `head` moves, and a node keeps the image it pulled under a tag:
+          # without the pull policy Always (the default only for `latest`)
+          # a node would go on starting the first `head` it ever pulled.
+          # It is built for linux/amd64 only: on an arm64 node the pod
+          # does not start (measured 2026-12-19 on arm64 Linux under
+          # Apple's Rosetta: "rosetta error: unhandled auxillary vector
+          # type 29"; a node with no amd64 emulation at all would say
+          # "exec format error"). Build the image on such a node with
+          # `make image` and name it here.
+          image: ghcr.io/polrstorage/arcticwolf:head
+          imagePullPolicy: Always
           ports:
             - containerPort: 111
               name: portmap

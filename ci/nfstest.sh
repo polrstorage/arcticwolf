@@ -56,8 +56,13 @@ node_ip() {
 # render_manifest turns it on there, and server_metric asks through it.
 ADMIN_SOCKET=/tmp/arcticwolf-admin.sock
 
+# The image the manifest names, which .github/workflows/head-image.yml
+# publishes from main: never the one under test.
+PUBLISHED_IMAGE=ghcr.io/polrstorage/arcticwolf:head
+
 # Point the deployment at the locally built image instead of pulling
-# from the registry, and turn on the admin socket, which the manifest
+# from the registry (cmd_deploy checks that it took), and turn on the
+# admin socket, which the manifest
 # leaves off, in a directory the image has: cmd_verify reads the
 # server's own counters through it. Rendered to stdout so the checked-in
 # manifest is never modified.
@@ -66,7 +71,11 @@ render_manifest() {
     echo "render_manifest: no [logging] section in ${MANIFEST} to put [admin] before" >&2
     return 1
   fi
-  sed -e "s|freezevicente/arcticwolf:latest|${IMAGE}|g" \
+  if ! grep -q "image: ${PUBLISHED_IMAGE}$" "${MANIFEST}"; then
+    echo "render_manifest: ${MANIFEST} names no image ${PUBLISHED_IMAGE} to put ${IMAGE} in place of" >&2
+    return 1
+  fi
+  sed -e "s|image: ${PUBLISHED_IMAGE}$|image: ${IMAGE}|" \
       -e '/imagePullPolicy/d' \
       -e "s|image: ${IMAGE}|image: ${IMAGE}\n          imagePullPolicy: Never|g" \
       -e "s|^    \[logging\]$|    [admin]\n    enabled = true\n    socket_path = \"${ADMIN_SOCKET}\"\n\n    [logging]|" \
@@ -140,6 +149,51 @@ load_apparmor_profile() {
   sudo grep '^arcticwolf ' /sys/kernel/security/apparmor/profiles
 }
 
+# The pod runs the image this run built, not the one the manifest names:
+# every container of it (the init container too) names ${IMAGE}, is never
+# pulled, and ran the image k3s holds under that name, by its ID. The
+# published image can be pulled by anyone, so a substitution that missed
+# would test it and pass. The manifest rendered ($1) is checked before it
+# is applied, so that a pod of another image is never started.
+rendered_names_built_image() {
+  local named policies wrong
+  named="$(sed -nE 's/^ *image: *//p' <<<"$1")"
+  wrong="$(grep -vxF "${IMAGE}" <<<"${named}" || true)"
+  policies="$(grep -cE '^ *imagePullPolicy: Never$' <<<"$1" || true)"
+  if [ -z "${named}" ] || [ -n "${wrong}" ] || [ "${policies}" != "$(grep -c . <<<"${named}")" ]; then
+    echo "FAILURE: the manifest rendered names the images [${named//$'\n'/, }], ${policies} of them never pulled: not ${IMAGE} alone, never pulled" >&2
+    return 1
+  fi
+}
+
+built_image_runs() {
+  log "Verify the pod runs the image under test, ${IMAGE}"
+  local pod built
+  pod="$(kc get pods -l app=arcticwolf -o json)"
+  built="$(sudo k3s crictl inspecti -o json "${IMAGE}")"
+  python3 -c '
+import json, sys
+image, pod, built = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])["status"]
+known = {built["id"]} | set(built.get("repoDigests") or [])
+print("image under test:", " ".join(sorted(known)))
+wrong = []
+for item in pod["items"]:
+    spec, status = item["spec"], item["status"]
+    for c in spec.get("initContainers", []) + spec["containers"]:
+        named, policy = c["image"], c.get("imagePullPolicy")
+        if named != image or policy != "Never":
+            wrong.append(c["name"] + " names " + named + ", pull policy " + str(policy))
+    for s in status.get("initContainerStatuses", []) + status.get("containerStatuses", []):
+        ran = s["imageID"]
+        print(item["metadata"]["name"], s["name"] + ":", ran)
+        if ran not in known and not any(ran.endswith("@" + d.split("@")[-1]) for d in known):
+            wrong.append(s["name"] + " ran " + ran)
+for line in wrong:
+    print("FAILURE:", line, file=sys.stderr)
+sys.exit(1 if wrong else 0)
+' "${IMAGE}" "${pod}" "${built}"
+}
+
 # [renderer]: the function that prints the manifest (default
 # render_manifest; the xfstests run deploys its own, xfstests_manifest).
 cmd_deploy() {
@@ -159,9 +213,13 @@ cmd_deploy() {
     kc create secret generic arcticwolf-handle-key --from-file=handle.key="${key}"
     rm -f "${key}"
   fi
-  "${render}" | kc apply -f -
+  local rendered
+  rendered="$("${render}")"
+  rendered_names_built_image "${rendered}"
+  kc apply -f - <<<"${rendered}"
   kc rollout status deployment/arcticwolf --timeout=120s
   kc wait --for=condition=Ready pod -l app=arcticwolf --timeout=120s
+  built_image_runs
 
   kc get pods -o wide
   echo "NFS server available at $(node_ip) (hostNetwork)"
