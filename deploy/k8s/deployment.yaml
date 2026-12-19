@@ -62,6 +62,13 @@ data:
 
     [logging]
     level = "debug"
+  # The command of the Deployment's probes (see there): an NFS NULL call
+  # to this server on a connection of its own, its reply checked byte
+  # for byte (record mark, xid 1, accepted, AUTH_NONE verifier, SUCCESS).
+  probe.sh: |
+    exec 3<>/dev/tcp/127.0.0.1/2049
+    printf '\x80\x00\x00\x28\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01\x86\xa3\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' >&3
+    [ "$(head -c 28 <&3 | od -An -tx1 | tr -d ' \n')" = 80000018000000010000000100000000000000000000000000000000 ]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -208,6 +215,57 @@ spec:
           env:
             - name: RUST_LOG
               value: "info"
+          # The three probes run one command, probe.sh of the ConfigMap:
+          # an NFS NULL call to 127.0.0.1:2049 whose reply is checked
+          # whole. A reply shows that the process accepts a connection,
+          # reads a request, executes it and writes the reply. A TCP
+          # probe (tcpSocket) would show less: the kernel completes a
+          # connection into the listener's queue without the process, so
+          # it passes while the server is wedged.
+          # A NULL names no file: no export's disk is touched. A call
+          # that waits for a disk holds at most one fewer of the
+          # runtime's workers than there are, and the sockets stay
+          # watched (src/fsal/local/pool.rs, `daemon_runtime`): a slow or
+          # hung disk does not fail the probe, and so does not restart
+          # the pod, which would not mend it; a wedged runtime or accept
+          # loop does. NULL is answered for any host, whatever the
+          # exports' `clients` say (src/rpc/server_client_rules.rs).
+          # What each probe costs the server (measured 2026-12-19): one
+          # connection, opened and closed at once, with one request on
+          # its own permit (src/rpc/connections.rs); one more in the
+          # `nfs_ops.null`
+          # and `rpc_requests_total` counters; no line at level info,
+          # eight at debug; about 19 ms of `docker exec` on the node.
+          # Readiness and liveness together make eight a minute.
+          # The command needs bash, timeout, head, od and tr in the
+          # image, which the image built on the Rust toolchain has; an
+          # image without them needs a probe of its own.
+          # - startup: up to 120 s to serve (60 tries 2 s apart); the
+          #   other two wait for it;
+          # - readiness: out of a Service's endpoints, and a rollout not
+          #   done, after 30 s without an answer;
+          # - liveness: restarted after about two minutes without an
+          #   answer (4 tries 30 s apart, 10 s each). A restart costs
+          #   every client a stall and, with locks, a grace period: it
+          #   is for a server that answers nothing, not a slow one.
+          startupProbe:
+            exec:
+              command: ["timeout", "4", "bash", "/etc/arcticwolf/probe.sh"]
+            periodSeconds: 2
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["timeout", "4", "bash", "/etc/arcticwolf/probe.sh"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command: ["timeout", "8", "bash", "/etc/arcticwolf/probe.sh"]
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 4
           volumeMounts:
             - name: nfs-data
               mountPath: /tmp/nfs_data
