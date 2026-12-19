@@ -34,6 +34,20 @@
 //! refused, never one dropped for it: a dropped address is a host the
 //! client would never be told of.
 //!
+//! One exception, the [`Probe`]'s to make ([`Probe::gone`]): where the
+//! front end says so, a record that gains a contact leaves out those the
+//! server no longer has, before the list is held against the bound.
+//! NLM says so only with a `notify_name` and only when the kernel says
+//! an address is not this machine's (`crate::nlm::reach`): a notice can
+//! then only go out from another address, and the client's statd
+//! matches it by the name alone. Behind a Kubernetes Service the record
+//! so follows the pod. Nothing else changes on that path, and a contact
+//! the record names is answered as before. Memory names only contacts
+//! that every record the disk may hold names: a write that fails may
+//! have left the old record or the new one (`StateDir` can fail after
+//! its rename), so memory then keeps only the contacts both name, and a
+//! lock at one left out is written again before it is granted.
+//!
 //! # Forgetting, and the race with the same client's next lock
 //!
 //! [`DurableRecords::sweep`] forgets a client that has held nothing
@@ -407,7 +421,14 @@ impl ClientRecords for DurableRecords {
             if state.recorded && state.contacts.contains(contact) {
                 return Ok(Recorded::holding(guard));
             }
-            if state.contacts.len() >= MOST_CONTACTS {
+            let gone = self.probe.gone(&state.contacts);
+            let mut contacts: Vec<Contact> = (0..)
+                .zip(&state.contacts)
+                .filter(|(n, _)| gone.get(*n) != Some(&true))
+                .map(|(_, kept)| kept.clone())
+                .collect();
+            let left_out = state.contacts.len().saturating_sub(contacts.len());
+            if contacts.len() >= MOST_CONTACTS {
                 warn!(
                     "{}: reached the server at a {}th address, and its lock is refused: a \
                      record keeps {MOST_CONTACTS}, and one dropped is an address it would \
@@ -422,18 +443,28 @@ impl ClientRecords for DurableRecords {
                 .probe(client, contact)
                 .await
                 .map_err(|why| anyhow::anyhow!("not reachable: {why}"))?;
-            let mut contacts = state.contacts.clone();
             contacts.push(contact.clone());
             if let Err(error) = self.store.record(&record_with(client, &contacts)).await {
                 warn!(
                     "{}: could not be recorded, and its lock is refused: {error}",
                     (self.namer)(client)
                 );
+                // The old record or the new one is on disk, nobody knows
+                // which: memory keeps only the contacts both name.
+                state.contacts.retain(|kept| contacts.contains(kept));
                 return Err(error.into());
             }
             let first = !state.recorded;
             state.recorded = true;
             state.contacts = contacts;
+            if left_out > 0 {
+                info!(
+                    "{}: {left_out} server address(es) left out of its record: no longer \
+                     this server's, and a notice of a restart names the server by the name \
+                     the client mounted",
+                    (self.namer)(client)
+                );
+            }
             if first {
                 info!(
                     "{}: recorded, so that its locks can be reclaimed after a restart",

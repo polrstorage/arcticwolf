@@ -131,8 +131,11 @@ mod tests {
         }
 
         fn peer(self) -> Peer {
-            Peer::new(SocketAddr::new(self.host.address.parse().unwrap(), 801))
-                .reached_at(SERVER.parse().unwrap())
+            self.peer_at(SERVER.parse().unwrap())
+        }
+
+        fn peer_at(self, server: std::net::IpAddr) -> Peer {
+            Peer::new(SocketAddr::new(self.host.address.parse().unwrap(), 801)).reached_at(server)
         }
 
         fn cred(self) -> Credentials {
@@ -211,6 +214,9 @@ mod tests {
         /// (`crate::nlm::reach`): every client answers, unless a test
         /// gives another ([`Stage::probed_by`]).
         pub probe: Arc<dyn crate::locks::Probe>,
+        /// The server address the calls reach: [`SERVER`], unless a test
+        /// moves it (a pod started again).
+        pub server: Mutex<std::net::IpAddr>,
     }
 
     /// What a stage on a state directory has besides the books.
@@ -342,6 +348,7 @@ mod tests {
                 locks,
                 metrics: Metrics::new(),
                 probe: Arc::new(crate::locks::Reachable),
+                server: Mutex::new(SERVER.parse().unwrap()),
             }
         }
 
@@ -454,7 +461,7 @@ mod tests {
             let asked = Call {
                 msg: &msg,
                 cred: &cred,
-                peer: who.peer(),
+                peer: who.peer_at(*self.server.lock().unwrap()),
             };
             let reply =
                 handle_nlm_call(procedure, asked, &wire, backend, &self.locks, &self.metrics);

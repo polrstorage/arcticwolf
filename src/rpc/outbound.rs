@@ -47,10 +47,32 @@
 //!   six words and a result of one at most. A longer record is refused
 //!   once its length is read, and nothing more of it is read.
 //! - AUTH_NONE, as `sm-notify` calls.
+//!
+//! # Whether an address is still the server's
+//!
+//! [`owned`] asks the question the bind above asks: a socket bound to the
+//! address, port 0, and closed. Only "not this machine's"
+//! (EADDRNOTAVAIL) says [`Owned::Gone`]; any other error says nothing
+//! ([`Owned::Unknown`]). The answer is the kernel's at that instant:
+//! - an IPv6 address is gone while its link is down (the kernel deletes
+//!   it), and while duplicate address detection runs after it is added
+//!   again (`ipv6_chk_addr` leaves out a tentative one: net/ipv6/
+//!   af_inet6.c, `__inet6_bind`, v7.0). Measured for the link down, read
+//!   for detection. An IPv4 address on a link that is down is still
+//!   bound (measured);
+//! - a network namespace with no address at all, its loopback down, binds
+//!   any IPv4 address (measured, Linux 7.0; read: no local table yet, so
+//!   `__inet_dev_addr_type` answers RTN_BROADCAST, fib_frontend.c), so
+//!   every one reads [`Owned::Ours`];
+//! - with `net.ipv4.ip_nonlocal_bind` (or its IPv6 twin) 1 every bind
+//!   succeeds (measured), and every address reads ours.
+//!
+//! Questions are asked one at a time: one descriptor, for microseconds.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -224,6 +246,35 @@ async fn connected(callee: &Callee, port: u16) -> Result<TcpStream, CallError> {
         socket = unbound(to).map_err(unreachable)?;
     }
     socket.connect(to).await.map_err(unreachable)
+}
+
+/// Whether an address is still this machine's (the module's doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owned {
+    Ours,
+    /// The kernel says it is not this machine's (EADDRNOTAVAIL).
+    Gone,
+    /// Any other answer: taken as nothing said.
+    Unknown,
+}
+
+/// Held while a question is asked: one at a time.
+static ASKING: Mutex<()> = Mutex::new(());
+
+/// Whether `address` can be bound now (the module's doc).
+pub fn owned(address: IpAddr) -> Owned {
+    let _one = ASKING.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = SocketAddr::new(address.to_canonical(), 0);
+    owned_of(unbound(at).and_then(|socket| socket.bind(at)))
+}
+
+/// What a bind's result says of its address.
+fn owned_of(bound: io::Result<()>) -> Owned {
+    match bound {
+        Ok(()) => Owned::Ours,
+        Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => Owned::Gone,
+        Err(_) => Owned::Unknown,
+    }
 }
 
 /// A new socket for `to`, unbound.

@@ -14,6 +14,7 @@ use crate::nlm::reach::Target;
 use crate::nlm::reach::tests::{Monitor, Says};
 use crate::protocol::v3::nlm::{lm_name, netobj, nlm4_lock};
 use crate::protocol::v3::nsm::SM_NOTIFY;
+use crate::rpc::outbound::Owned;
 use crate::rpc::peer::Peer;
 
 /// The server address every client here reached.
@@ -199,7 +200,7 @@ async fn the_budget_counts_the_calls_out_and_the_books() {
     let monitor = Monitor::new(Says::Answers);
     let config = setup.config(Some(setup.state()), None);
     let locking = setup.locking(&config, &monitor, &Arc::default());
-    assert_eq!(locking.descriptors_to_come(3), 3 + 8 + 40);
+    assert_eq!(locking.descriptors_to_come(3), 3 + 8 + 41);
     let books = super::super::lock_books_memory(&Bounds::default());
     assert_eq!(locking.memory(), books);
     assert!(books > 0);
@@ -256,6 +257,167 @@ async fn no_notice_before_registered_and_notify_name_is_the_mon_name() {
     );
     within(|| metrics.nlm_restart.count("notified") == 1).await;
     running.stop_after(async {}).await;
+}
+
+/// Pod `n`'s address, 10.42.0.`n`.
+fn pod(n: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(10, 42, 0, n))
+}
+
+/// Client 7's contact when its calls reach `server`.
+fn reaching(server: IpAddr) -> Contact {
+    let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 801);
+    edge::contact(Peer::new(from).reached_at(server))
+}
+
+/// The contacts a start on `config`'s directory finds for its client.
+fn recalled(setup: &Setup, config: &Config, monitor: &Arc<Monitor>) -> Vec<Contact> {
+    let locking = setup.locking(config, monitor, &Arc::default());
+    let first = on(&locking).restarted.clients.first();
+    first.map(|r| r.contacts.clone()).unwrap_or_default()
+}
+
+/// Client 7 recorded at each of `servers` in turn, by a start on `config`:
+/// whether each was.
+async fn recorded_at(
+    setup: &Setup,
+    config: &Config,
+    monitor: &Arc<Monitor>,
+    servers: &[IpAddr],
+) -> Vec<bool> {
+    let locking = setup.locking(config, monitor, &Arc::default());
+    let records = &on(&locking).restarted.records;
+    let mut done = Vec::new();
+    for server in servers {
+        let recorded = records.record(&client(7).0, &reaching(*server)).await;
+        done.push(recorded.is_ok());
+    }
+    done
+}
+
+/// A named server upgraded with a state directory whose record is full of
+/// pod addresses it no longer has, started at ten more in turn: each
+/// time the client's two reclaims are granted, it is probed once, from
+/// the new address, and the record names that address alone.
+#[tokio::test]
+async fn a_named_server_reclaims_at_ten_pod_addresses_from_a_full_record() {
+    use crate::fsal::locks::memory::MemoryArbiter;
+    use crate::fsal::locks::{LockKey, LockObject, Mode, Range};
+    use crate::locks::{Epoch, Outcome, Owner, Request};
+    use crate::protocol::v3::nsm::SM_NULL;
+    let setup = Setup::new();
+    let monitor = Monitor::new(Says::Answers);
+    for n in 1..=14 {
+        monitor.own(pod(n), Owned::Gone);
+    }
+    let named = setup.config(Some(setup.state()), Some("10.43.0.1"));
+    let older = setup.config(Some(setup.state()), None);
+    let four = [pod(1), pod(2), pod(3), pod(4)];
+    let done = recorded_at(&setup, &older, &monitor, &four).await;
+    assert_eq!(done, [true; 4]);
+    let a = client(7).0;
+    for n in 5..=14 {
+        let locking = setup.locking(&named, &monitor, &Arc::default());
+        let started = &on(&locking).restarted;
+        monitor.asked.lock().unwrap().clear();
+        let arbiter = Arc::new(MemoryArbiter::default());
+        for file in [1, 2] {
+            let request = Request {
+                object: LockObject {
+                    key: LockKey::new("test", &[file]),
+                    arbiter: arbiter.clone(),
+                },
+                owner: Owner::new(a.clone(), &[1]).unwrap(),
+                epoch: Epoch(0),
+                range: Range::WHOLE,
+                mode: Mode::Exclusive,
+                blocking: false,
+                reclaim: true,
+                contact: reaching(pod(n)),
+            };
+            let lock = started.books.lock(request);
+            let outcome = tokio::time::timeout(Duration::from_secs(10), lock).await;
+            assert_eq!(outcome.unwrap(), Outcome::Granted, "pod {n}, file {file}");
+        }
+        let target = Target {
+            client: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)),
+            from: pod(n),
+        };
+        assert_eq!(monitor.asked(), [(target, SM_NULL, vec![], 0)]);
+        drop(locking);
+        assert_eq!(recalled(&setup, &named, &monitor), [reaching(pod(n))]);
+    }
+}
+
+/// A named server whose address stays: after a restart a lock at the
+/// recorded address makes no probe and no write, though another address
+/// of the record is gone meanwhile.
+#[tokio::test]
+async fn an_address_that_stays_is_neither_probed_nor_written() {
+    let setup = Setup::new();
+    let monitor = Monitor::new(Says::Answers);
+    let named = setup.config(Some(setup.state()), Some("nfs.example"));
+    let both = [pod(1), SERVER_AT];
+    let done = recorded_at(&setup, &named, &monitor, &both).await;
+    assert_eq!(done, [true; 2]);
+    monitor.own(pod(1), Owned::Gone);
+    let locking = setup.locking(&named, &monitor, &Arc::default());
+    let records = &on(&locking).restarted.records;
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&writes);
+    records.store().hook(Some(Box::new(move |_| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    })));
+    monitor.asked.lock().unwrap().clear();
+    let (a, contact) = client(7);
+    drop(records.record(&a, &contact).await.unwrap());
+    assert!(monitor.asked().is_empty());
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drop(locking);
+    let kept: Vec<Contact> = both.iter().map(|at| reaching(*at)).collect();
+    assert_eq!(recalled(&setup, &named, &monitor), kept);
+}
+
+/// A name set and two addresses that are still the server's: a lock at a
+/// third, after a restart, leaves all three; a fifth of five still ours
+/// is refused as without a name, and the four kept.
+#[tokio::test]
+async fn a_named_server_never_leaves_out_an_address_still_its_own() {
+    let setup = Setup::new();
+    let monitor = Monitor::new(Says::Answers);
+    let named = setup.config(Some(setup.state()), Some("nfs.example"));
+    let ours = [pod(1), pod(2), pod(3), pod(4), pod(5)];
+    let [first, second, third, ..] = ours;
+    let done = recorded_at(&setup, &named, &monitor, &[first, second]).await;
+    assert_eq!(done, [true; 2]);
+    let done = recorded_at(&setup, &named, &monitor, &[third]).await;
+    assert_eq!(done, [true]);
+    let three: Vec<Contact> = ours[..3].iter().map(|at| reaching(*at)).collect();
+    assert_eq!(recalled(&setup, &named, &monitor), three);
+    let done = recorded_at(&setup, &named, &monitor, &ours[3..]).await;
+    assert_eq!(done, [true, false]);
+    let four: Vec<Contact> = ours[..4].iter().map(|at| reaching(*at)).collect();
+    assert_eq!(recalled(&setup, &named, &monitor), four);
+}
+
+/// Without a name nothing is left out, whatever became of the addresses:
+/// the fifth is refused and the four kept.
+#[tokio::test]
+async fn without_a_name_nothing_is_left_out() {
+    let setup = Setup::new();
+    let monitor = Monitor::new(Says::Answers);
+    let plain = setup.config(Some(setup.state()), None);
+    let five = [pod(1), pod(2), pod(3), pod(4), pod(5)];
+    for at in five {
+        monitor.own(at, Owned::Gone);
+    }
+    let done = recorded_at(&setup, &plain, &monitor, &five[..4]).await;
+    assert_eq!(done, [true; 4]);
+    let done = recorded_at(&setup, &plain, &monitor, &five[4..]).await;
+    assert_eq!(done, [false]);
+    let four: Vec<Contact> = five[..4].iter().map(|at| reaching(*at)).collect();
+    assert_eq!(recalled(&setup, &plain, &monitor), four);
 }
 
 /// The records of clients that hold nothing are swept every minute: one
