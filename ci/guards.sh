@@ -5,11 +5,18 @@
 #
 # Compares the working tree with its merge base on <base> and lists every
 # edit to what decides whether a change passes: lint levels, new
-# #[allow]/#[expect], tests that were removed or ignored, the lists of
-# tolerated failures, untested cells and excluded mutants, and the tests,
-# scripts, client image (nfstest/client) and workflows that do the checking.
-# Such an edit can be right. It must not
+# #[allow]/#[expect], tests that were removed or ignored, tests changed in
+# place (a body changed, a test renamed or gone, under a `#[test]` line the
+# diff leaves alone), the lists of tolerated failures, untested cells and
+# excluded mutants, and the tests, scripts, client image (nfstest/client)
+# and workflows that do the checking. Such an edit can be right. It must not
 # go unseen: put this output in the pull request.
+#
+# A test is a function under an attribute that ends in `test` (#[test],
+# #[tokio::test(...)]), its body up to the first `}` at its own indent, as
+# rustfmt writes it. Not seen: a helper function a test calls, changed in
+# place; a test that a macro makes (`fn $name`); a test moved to another
+# file (it shows as gone, or not at all when the file was renamed).
 #
 # Prints one line when the checks are untouched. Always exits 0.
 
@@ -74,10 +81,78 @@ report "Lint levels: lines added" \
 report "New #[allow] or #[expect]" \
   "$(changed_lines + '#!?[[](allow|expect)[(]' '*.rs')"
 
-report "Tests removed" \
-  "$(changed_lines - '#[[](tokio::)?test' '*.rs')"
+removed_tests="$(changed_lines - '#[[](tokio::)?test' '*.rs')"
+report "Tests removed" "${removed_tests}"
 report "Tests ignored" \
   "$(changed_lines + '#[[]ignore' '*.rs')"
+
+# The tests of a Rust source on stdin, one a line: name, the line of its
+# attribute, the line of its `fn`, and its body joined into one field with
+# the name blanked, so that a renamed test has the same body as before.
+tests_in() {
+  awk '
+    function emit() {
+      inside = 0
+      gsub(/\t/, " ", body)
+      printf "%s\t%d\t%d\t%s\n", name, attr, start, body
+    }
+    inside { body = body "\\n" $0; if ($0 == indent "}") emit(); next }
+    /^[ \t]*#\[([a-z_]+::)?test[(\]]/ { if (!pending) attr = NR; pending = 1; next }
+    pending && /^[ \t]*#\[/ { next }
+    pending && /^[ \t]*(pub(\([a-z]+\))? )?(async )?fn [A-Za-z0-9_]+/ {
+      pending = 0
+      match($0, /^[ \t]*/); indent = substr($0, 1, RLENGTH)
+      name = $0
+      sub(/^[ \t]*(pub(\([a-z]+\))? )?(async )?fn /, "", name)
+      sub(/[^A-Za-z0-9_].*/, "", name)
+      body = $0; sub("fn " name, "fn _", body)
+      if (seen[name]++) name = name "#" seen[name]
+      start = NR; inside = 1
+      if ($0 ~ /[{]}$/) emit()
+      next
+    }
+    { pending = 0 }
+  '
+}
+
+# Tests whose body changed, that were renamed, or that are gone without
+# their attribute line in "Tests removed" (passed as $1), in the Rust files
+# present on both sides.
+tests_changed_in_place() {
+  local removed="$1" path
+  tree_diff --name-only --no-renames --diff-filter=M "${base}" -- '*.rs' |
+    while IFS= read -r path; do
+      {
+        git show "${base}:${path}" | tests_in | sed 's/^/B\t/'
+        GIT_INDEX_FILE="${scratch_index}" git show ":${path}" | tests_in | sed 's/^/H\t/'
+      } | REMOVED="${removed}" awk -F '\t' -v path="${path}" '
+        BEGIN { n = split(ENVIRON["REMOVED"], lines, "\n"); for (i = 1; i <= n; i++) gone_attr[lines[i]] = 1 }
+        $1 == "B" { b_attr[$2] = $3; b_body[$2] = $5 }
+        $1 == "H" { h_line[$2] = $4; h_body[$2] = $5 }
+        END {
+          for (name in b_body) {
+            if (name in h_body) {
+              if (b_body[name] != h_body[name])
+                printf "%s:%d: %s: body changed\n", path, h_line[name], name
+              continue
+            }
+            renamed = ""
+            for (new in h_body)
+              if (!(new in b_body) && !(new in taken) && h_body[new] == b_body[name]) { renamed = new; break }
+            if (renamed != "") {
+              taken[renamed] = 1
+              printf "%s:%d: %s -> %s: renamed\n", path, h_line[renamed], name, renamed
+            } else if (!((path ":" b_attr[name]) in gone_attr)) {
+              printf "%s:%d: %s: gone (the line before the change)\n", path, b_attr[name], name
+            }
+          }
+        }
+      ' | sort -t: -k2,2n
+    done
+}
+
+report "Tests changed in place (body changed, renamed, or gone)" \
+  "$(tests_changed_in_place "$(printf '%s\n' "${removed_tests}" | cut -d: -f1,2)")"
 
 # Every suite's list in ci/ by its name, so that a new suite's list is seen
 # from its first line (not ci/known-failures-tests/, the checker's own

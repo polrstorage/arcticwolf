@@ -852,7 +852,10 @@ a line added to `ci/nfstest-posix.known-failures`,
 `tests/entry-names/known-failures.txt` or `.cargo/mutants.toml`, a removed
 test, a CI script or the client suites' image (`nfstest/client`). That can
 be right, but it must not go unseen: run `make guards` and put what it
-prints in the pull request description.
+prints in the pull request description. It lists a test changed in place
+too (its body changed, or renamed, under a `#[test]` line the diff leaves
+alone), but not a helper function a test calls, changed in place: say so
+in the description when a change rewrites one.
 
 ### Logging Initialization Order
 Do not use `tracing::info!` or other tracing macros before `tracing_subscriber::init()` - messages will be silently dropped. Use `println!` or `eprintln!` for output before tracing is initialized.
