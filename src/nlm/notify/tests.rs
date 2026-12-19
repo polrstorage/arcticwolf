@@ -212,10 +212,11 @@ async fn a_silent_client_is_given_1_5_s_then_5_s_a_try() {
 }
 
 /// What the calls out may hold at once, for the connection budget: a
-/// descriptor for each probe (8) and each notice (32) in flight.
+/// descriptor for each probe (8) and each notice (32) in flight, and one
+/// for the question whether an address is still the server's.
 #[test]
-fn the_calls_out_hold_40_descriptors_at_most() {
-    assert_eq!(crate::nlm::reach::DESCRIPTORS, 40);
+fn the_calls_out_hold_41_descriptors_at_most() {
+    assert_eq!(crate::nlm::reach::DESCRIPTORS, 41);
 }
 
 crate::test_children::alone_test! {

@@ -53,6 +53,8 @@ mod cases {
     struct Probed {
         asked: Mutex<Vec<(ClientName, Contact)>>,
         silent: Mutex<HashSet<Contact>>,
+        /// The contacts it says are no longer the server's.
+        gone: Mutex<HashSet<Contact>>,
     }
 
     impl Probed {
@@ -76,6 +78,14 @@ mod cases {
                 return Err("silent".into());
             }
             Ok(())
+        }
+
+        fn gone(&self, recorded: &[Contact]) -> Vec<bool> {
+            let gone = unpoisoned(&self.gone);
+            recorded
+                .iter()
+                .map(|contact| gone.contains(contact))
+                .collect()
         }
     }
 
@@ -530,7 +540,8 @@ mod cases {
 
     crate::test_children::alone_test! {
     crate::test_children::Setup::Plain,
-    /// The log says a client's first record once, then each address more.
+    /// The log says a client's first record once, then each address more,
+    /// and the addresses left out when some are.
     fn the_log_says_a_first_record_and_an_address_more(alone) {
         let logged = alone.capture();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -541,11 +552,17 @@ mod cases {
             let w = World::new(Bounds::default());
             assert_eq!(w.lock_at("a", 0, false, "s1").await, Outcome::Granted);
             assert_eq!(w.lock_at("a", 1, false, "s2").await, Outcome::Granted);
+            unpoisoned(&w.probed.gone).insert(at("s1"));
+            assert_eq!(w.lock_at("a", 2, false, "s3").await, Outcome::Granted);
         });
         let first = "recorded, so that its locks can be reclaimed";
         assert_eq!(logged.lines(first).len(), 1);
+        // s2, then s3 with s1 left out: two addresses each time.
         let more = "recorded at a server address more (2 now)";
-        assert_eq!(logged.lines(more).len(), 1);
+        assert_eq!(logged.lines(more).len(), 2);
+        let left_out = "1 server address(es) left out of its record: no longer";
+        assert_eq!(logged.lines("left out").len(), 1);
+        assert_eq!(logged.lines(left_out).len(), 1);
     }
     }
 
@@ -560,6 +577,10 @@ mod cases {
             _ => Ok(()),
         })));
         assert_eq!(w.lock_at("a", 1, false, "s2").await, Outcome::NoResources);
+        // Only a contact added: s1 stays in memory, and costs no write.
+        let writes = w.count_writes();
+        assert_eq!(w.lock_at("a", 3, false, "s1").await, Outcome::Granted);
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
         w.records().store.hook(None);
         assert_eq!(w.lock_at("a", 1, false, "s2").await, Outcome::Granted);
         assert_eq!(w.read_back(), vec![(client("a"), vec![at("s1"), at("s2")])]);
@@ -579,6 +600,62 @@ mod cases {
         let kept: Vec<Contact> = four.iter().map(|contact| at(contact)).collect();
         assert_eq!(w.read_back(), vec![(client("a"), kept)]);
         assert_eq!(w.lock_at("a", 9, false, "s4").await, Outcome::Granted);
+    }
+
+    /// Addresses left out of a list that is not written: a probe that
+    /// fails changes nothing at all; a write that fails before its rename
+    /// leaves every old address on disk, and memory only those both
+    /// records name, so a lock at one left out is written again.
+    #[tokio::test]
+    async fn a_failed_probe_or_write_after_leaving_out_keeps_the_disk() {
+        let w = World::new(Bounds::default());
+        let four = ["s1", "s2", "s3", "s4"];
+        for (n, contact) in (0..).zip(four) {
+            assert_eq!(w.lock_at("a", n, false, contact).await, Outcome::Granted);
+        }
+        let kept: Vec<Contact> = four.iter().map(|contact| at(contact)).collect();
+        unpoisoned(&w.probed.gone).extend([at("s1"), at("s2"), at("s3")]);
+        w.probed.silence(&at("s5"));
+        assert_eq!(w.lock_at("a", 9, false, "s5").await, Outcome::NoResources);
+        assert_eq!(w.read_back(), vec![(client("a"), kept.clone())]);
+        let writes = w.count_writes();
+        assert_eq!(w.lock_at("a", 8, false, "s1").await, Outcome::Granted);
+        assert_eq!(writes.load(Ordering::SeqCst), 0, "s1 is still in memory");
+        unpoisoned(&w.probed.silent).clear();
+        // Before the rename: the old record stays the one on disk.
+        w.records().store.hook(Some(Box::new(|step| match step {
+            Step::FileSynced => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            _ => Ok(()),
+        })));
+        assert_eq!(w.lock_at("a", 9, false, "s5").await, Outcome::NoResources);
+        assert_eq!(w.read_back(), vec![(client("a"), kept)]);
+        let writes = w.count_writes();
+        assert_eq!(w.lock_at("a", 7, false, "s1").await, Outcome::Granted);
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "s1 left memory");
+        assert_eq!(w.read_back(), vec![(client("a"), vec![at("s4"), at("s1")])]);
+        assert_eq!(w.lock_at("a", 9, false, "s5").await, Outcome::Granted);
+        assert_eq!(w.read_back(), vec![(client("a"), vec![at("s4"), at("s5")])]);
+    }
+
+    /// The reviewer's sequence: A left out, the write of [B] fails after
+    /// its rename, so the disk names B alone; a lock at A, back again, is
+    /// not answered from memory but written, granted, and A on disk.
+    #[tokio::test]
+    async fn a_write_failed_after_its_rename_leaves_no_contact_in_memory_alone() {
+        let w = World::new(Bounds::default());
+        assert_eq!(w.lock_at("a", 0, false, "s1").await, Outcome::Granted);
+        unpoisoned(&w.probed.gone).insert(at("s1"));
+        w.records().store.hook(Some(Box::new(|step| match step {
+            Step::DirSynced => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            _ => Ok(()),
+        })));
+        assert_eq!(w.lock_at("a", 1, false, "s2").await, Outcome::NoResources);
+        assert_eq!(w.read_back(), vec![(client("a"), vec![at("s2")])]);
+        unpoisoned(&w.probed.gone).clear();
+        let writes = w.count_writes();
+        assert_eq!(w.lock_at("a", 2, false, "s1").await, Outcome::Granted);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(w.read_back(), vec![(client("a"), vec![at("s1")])]);
     }
 
     /// A restart finds each client with the contacts its record names, and

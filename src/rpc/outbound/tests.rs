@@ -161,6 +161,28 @@ async fn a_source_that_is_gone_is_not_bound() {
     assert_eq!(other_family.from, None);
 }
 
+/// The question against the kernel: the loopback is this machine's,
+/// 192.0.2.1 (RFC 5737) is not; a link-local IPv6 address with no scope
+/// cannot be asked of (EINVAL, or no IPv6 at all), so nothing is said.
+#[tokio::test]
+async fn an_address_of_this_machine_is_ours_and_another_is_gone() {
+    assert_eq!(owned(IpAddr::V4(Ipv4Addr::LOCALHOST)), Owned::Ours);
+    assert_eq!(owned(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))), Owned::Gone);
+    assert_eq!(owned("fe80::1".parse().unwrap()), Owned::Unknown);
+}
+
+/// Only "not this machine's" is gone: no descriptor, or any other error,
+/// says nothing, and the address is kept.
+#[test]
+fn only_an_address_not_available_is_gone() {
+    use io::ErrorKind::{AddrInUse, AddrNotAvailable, InvalidInput, Other, Unsupported};
+    assert_eq!(owned_of(Ok(())), Owned::Ours);
+    assert_eq!(owned_of(Err(AddrNotAvailable.into())), Owned::Gone);
+    for other in [Other, InvalidInput, Unsupported, AddrInUse] {
+        assert_eq!(owned_of(Err(other.into())), Owned::Unknown, "{other:?}");
+    }
+}
+
 /// GETPORT answering 0: nothing registered, and nothing else called.
 #[tokio::test]
 async fn port_zero_is_not_registered() {

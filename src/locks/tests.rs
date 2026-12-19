@@ -20,6 +20,13 @@ impl Clock for TestClock {
     }
 }
 
+/// A probe that says nothing of addresses leaves out none of a record's.
+#[test]
+fn a_probe_leaves_out_nothing_unless_it_says_so() {
+    let two = [Contact::new(b"s1").unwrap(), Contact::new(b"s2").unwrap()];
+    assert_eq!(Reachable.gone(&two), [false, false]);
+}
+
 /// In grace until this second.
 #[derive(Default)]
 struct GraceUntil(AtomicU64);
