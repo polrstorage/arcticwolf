@@ -258,6 +258,100 @@ async fn no_notice_before_registered_and_notify_name_is_the_mon_name() {
     running.stop_after(async {}).await;
 }
 
+/// A named service keeps its client and NSM identity while each new Pod
+/// has a different IP. Start with a full record from an older server.
+#[tokio::test]
+async fn a_named_service_reclaims_at_ten_successive_pod_addresses() {
+    use crate::fsal::locks::memory::MemoryArbiter;
+    use crate::fsal::locks::{LockKey, LockObject, Mode, Range};
+    use crate::locks::{Epoch, Outcome, Owner, Request};
+    use crate::protocol::v3::nsm::SM_NULL;
+
+    let setup = Setup::new();
+    let monitor = Monitor::new(Says::Answers);
+    let direct = setup.config(Some(setup.state()), None);
+    let named = setup.config(Some(setup.state()), Some("10.43.0.1"));
+    let (a, _) = client(7);
+    let address = edge::address_of(&a).unwrap();
+    let peer = Peer::new(SocketAddr::new(address, 801));
+    let pod = |n| IpAddr::V4(Ipv4Addr::new(10, 42, 0, n));
+    let at = |n| edge::contact(peer.reached_at(pod(n)));
+    let mut previous: Vec<_> = (1..=4).map(at).collect();
+    let first = setup.locking(&direct, &monitor, &Arc::default());
+    for contact in &previous {
+        on(&first)
+            .restarted
+            .records
+            .record(&a, contact)
+            .await
+            .unwrap();
+    }
+    drop(first);
+
+    // Direct mounts still need every recorded address after restart.
+    let direct = setup.locking(&direct, &monitor, &Arc::default());
+    assert!(
+        on(&direct)
+            .restarted
+            .records
+            .record(&a, &at(5))
+            .await
+            .is_err()
+    );
+    drop(direct);
+
+    // A failed probe must leave the old notification targets on disk.
+    monitor.set(address, Says::Refuses);
+    let failed = setup.locking(&named, &monitor, &Arc::default());
+    assert!(
+        on(&failed)
+            .restarted
+            .records
+            .record(&a, &at(5))
+            .await
+            .is_err()
+    );
+    drop(failed);
+    monitor.set(address, Says::Answers);
+
+    for n in 5..=14 {
+        let locking = setup.locking(&named, &monitor, &Arc::default());
+        let started = &on(&locking).restarted;
+        assert_eq!(started.clients.len(), 1);
+        assert_eq!(started.clients[0].contacts, previous);
+        monitor.asked.lock().unwrap().clear();
+        let arbiter = Arc::new(MemoryArbiter::default());
+        for file in [1, 2] {
+            let request = Request {
+                object: LockObject {
+                    key: LockKey::new("test", &[file]),
+                    arbiter: arbiter.clone(),
+                },
+                owner: Owner::new(a.clone(), &[1]).unwrap(),
+                epoch: Epoch(0),
+                range: Range::WHOLE,
+                mode: Mode::Exclusive,
+                blocking: false,
+                reclaim: true,
+                contact: at(n),
+            };
+            let outcome =
+                tokio::time::timeout(Duration::from_secs(10), started.books.lock(request))
+                    .await
+                    .unwrap();
+            assert_eq!(outcome, Outcome::Granted, "Pod {n}, file {file}");
+        }
+        let target = Target {
+            client: address,
+            from: pod(n),
+        };
+        assert_eq!(monitor.asked(), [(target, SM_NULL, vec![], 0)]);
+        previous = vec![at(n)];
+    }
+    let last = setup.locking(&named, &monitor, &Arc::default());
+    assert_eq!(on(&last).restarted.clients[0].contacts, previous);
+}
+
 /// The records of clients that hold nothing are swept every minute: one
 /// recorded at the start and idle is forgotten once its 300 s are past,
 /// its file gone.
