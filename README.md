@@ -88,6 +88,14 @@ What the locks do not do:
   on its host's network, as `deploy/k8s/deployment.yaml` runs it). Where
   they mount an address the server does not own (a Kubernetes Service, a
   NAT, a name), set `[locks] notify_name` to what they mount.
+  Use one stable mount name for all clients of that server. On restart,
+  the server sends notices using the previous contacts. The first lock
+  or reclaim for each client probes its status monitor from the current
+  server address and replaces the stored contacts before granting the
+  lock. A replacement Pod can therefore have a new IP on every restart.
+  Keep the same state directory, including when upgrading a server whose
+  clients already have four contacts. Without `notify_name`, the server
+  keeps the addresses across restarts for clients mounting them directly.
 - A client behind NAT (a container that mounts for itself behind its
   host's bridge) is seen as the NAT host. If that host answers for no
   status monitor, the client gets ENOLCK; if it runs `rpcbind` and

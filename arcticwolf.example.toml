@@ -245,7 +245,9 @@ level = "info"
 # where clients mount an address the server does not own (a Kubernetes
 # Service's ClusterIP, a load balancer, a NAT, a DNS name), to what they
 # mount. 1 to 1024 bytes of printable ASCII, no space, no '/'. Only with
-# state_dir.
+# state_dir. Use one stable name for all clients. With this setting, the
+# first lock or reclaim per client after restart refreshes its recorded
+# server addresses so that old Pod IPs do not accumulate.
 # notify_name = "nfs.example.com"
 
 # Graceful shutdown (optional; omit the section to accept the defaults).
