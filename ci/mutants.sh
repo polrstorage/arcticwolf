@@ -12,6 +12,12 @@
 # first kind. Record the second kind, with the reason, in
 # .cargo/mutants.toml.
 #
+# A mutant that TIMED OUT is not counted as missed: it is run again alone
+# (ci/mutants-run.sh), and is then caught, missed (the tests passed), or
+# listed as one with which the tests hang, the tests still running named:
+# give that wait an exit. A hang fails nothing. More timeouts in a shard
+# than are run again fail it, as undecided, not as missed.
+#
 # MUTANTS_SHARD=k/n (`make mutants SHARD=k/n`) runs one shard of those
 # mutants, k from 0 to n-1: cargo-mutants' `--shard k/n` with
 # `--sharding round-robin`, mutant i of the list (filtered by the diff)
@@ -22,9 +28,10 @@
 # runs four shards side by side.
 #
 # Each mutant is run against the unit tests, tests/test_server_binary.rs,
-# tests/test_architecture.rs and tests/test_rfc1813_coverage.rs (the
-# Earthfile's +mutants says why those). Exits 0 when nothing is
-# missed, 1 when something is, 2 when the run itself failed.
+# tests/test_architecture.rs and tests/test_rfc1813_coverage.rs
+# (ci/mutants-run.sh says why those). Exits 0 when nothing is missed, 1
+# when something is, 2 when the run itself failed, 3 when more mutants
+# timed out than are run again.
 
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -109,10 +116,53 @@ if [ -z "${summary}" ]; then
   exit 2
 fi
 
-missed="$(printf '%s\n' "${report}" | grep -E '^(MISSED|TIMEOUT) ' || true)"
+# Drop the timings: "... in 6s build + 1s test".
+untimed() { sed -E 's/ in [0-9.]+s build \+ [0-9.]+s test$//'; }
+missed="$(printf '%s\n' "${report}" | grep -E '^MISSED ' | untimed || true)"
+timed_out="$(printf '%s\n' "${report}" | grep -E '^TIMEOUT ' | untimed || true)"
+again="$(printf '%s\n' "${report}" | sed -nE 's/^mutants-run: again //p')"
+over="$(printf '%s\n' "${report}" | sed -nE 's/^mutants-run: over //p')"
+
+# What each mutant run again came to (ci/mutants-run.sh).
+outcome_of() { printf '%s\n' "${again}" | sed -nE "s/^$1 //p" | grep . || true; }
+again_missed="$(outcome_of missed)"
+hangs="$(outcome_of timeout)"
+unknown="$(outcome_of unknown)"
+# Every mutant that timed out is run again, unless there are too many.
+count_of() { printf '%s' "$1" | grep -c . || true; }
+if [ -z "${over}" ] && [ "$(count_of "${timed_out}")" -ne "$(count_of "${again}")" ]; then
+  unknown="$(printf '%s\n' "${unknown}" "${timed_out} (not run again)" | grep . || true)"
+fi
+if [ -n "${again_missed}" ]; then
+  missed="$(printf '%s\n' "${missed}" "$(printf '%s\n' "${again_missed}" |
+    sed -E 's/^/MISSED   /; s/$/ (timed out; run again alone, the tests passed)/')" | grep .)"
+fi
+
+if [ -n "${over}" ]; then
+  echo "Timed out (too many to run again):"
+  printf '%s\n' "${timed_out}" | sed -E 's/^TIMEOUT +/  /'
+elif [ -n "${timed_out}" ]; then
+  echo "Timed out, and run again alone (not counted as missed):"
+  printf '%s\n' "${timed_out}" | sed -E 's/^TIMEOUT +/  /'
+  outcome_of caught | sed 's/^/  caught when run again: /'
+fi
+if [ -n "${hangs}" ]; then
+  echo "The tests hang with this edit: give the wait an exit (fails nothing):"
+  printf '%s\n' "${hangs}" | awk -F '\t' '{ print "  " $1; if ($2 != "") print "    " $2 }'
+fi
 if [ -n "${missed}" ]; then
-  # Drop the timings: "... in 6s build + 1s test".
-  printf '%s\n' "${missed}" | sed -E 's/ in [0-9.]+s build \+ [0-9.]+s test$//'
+  printf '%s\n' "${missed}"
 fi
 echo "${summary}"
+if [ -n "${unknown}" ]; then
+  echo "mutants: a mutant run again has no outcome:" >&2
+  printf '%s\n' "${unknown}" >&2
+  printf '%s\n' "${report}" | grep -vE '^(caught|ok|unviable|MISSED|TIMEOUT) ' | tail -n 30 >&2
+  exit 2
+fi
+if [ -n "${over}" ]; then
+  read -r count most <<<"${over}"
+  echo "mutants: ${count} mutants timed out, more than are run again (${most}): not decided" >&2
+  exit 3
+fi
 [ -z "${missed}" ]
