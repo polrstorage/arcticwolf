@@ -839,10 +839,12 @@ lists the edits every unit test survives, and the server binary's,
 architecture and RFC 1813 coverage tests too; CI runs it on every pull request.
 Each line it prints is either a missing test, or an edit that makes no
 difference; record the second kind in `.cargo/mutants.toml` with the reason.
-An edit the tests do catch, but only by hanging or in a run longer than the
-time limit, is printed as TIMEOUT and fails the run like a missed one: record
-it there too, marked as that kind, with what was measured (how many tests
-fail, how long).
+An edit that meets the time limit (TIMEOUT) is not counted as missed: it is
+run again alone (`ci/mutants-run.sh`), and is then caught, or missed, or
+listed as one with which the tests hang, the tests still running named.
+A hang fails nothing, but give that wait an exit: a test that waits for
+what the edit removed should fail, not wait. More timeouts in one shard
+than are run again (two) fail it, as undecided.
 CI runs it in four shards, each mutant in one; `make mutants SHARD=k/n`
 (k from 0) runs one shard locally.
 

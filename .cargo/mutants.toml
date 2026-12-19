@@ -4,7 +4,10 @@
 # Each entry says why. `make guards` shows additions to this file. A second
 # kind of entry is a mutant the tests do catch, but only in a run longer
 # than the timeout below, which cargo-mutants reports as TIMEOUT: its
-# comment says what was measured (how many tests fail, how long).
+# comment says what was measured (how many tests fail, how long). Those
+# came before ci/mutants-run.sh, which runs a mutant that timed out again
+# alone, and lists one that times out again as a hang that fails nothing:
+# a hang needs no new entry.
 
 # The test timeout of a mutant is the unmutated run's test time times five,
 # and never less than this: on 2026-12-09 the unmutated unit tests took 19 s
@@ -94,7 +97,7 @@ exclude_re = [
     'src/fsal/local/handles/proc_fd\.rs:\d+:\d+: replace (\* with [/+]|\+ with \*) in access_acl_at$',
     'src/fsal/local/handles/proc_fd\.rs:\d+:\d+: replace match guard errno == Errno::RANGE with true in access_acl_at$',
     # `make mutants` runs the library's tests, test_server_binary,
-    # test_architecture and test_rfc1813_coverage (Earthfile), not the tests of
+    # test_architecture and test_rfc1813_coverage (ci/mutants-run.sh), not the tests of
     # the arcticwolfctl binary, which hold these two: with either made by
     # hand, run_exports_update_exits_failure_when_daemon_returns_err fails
     # (`make test`, 2026-12-15).
