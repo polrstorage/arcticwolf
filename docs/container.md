@@ -16,7 +16,7 @@ amd64 nodes with AppArmor (below).
 
 ```sh
 sudo apparmor_parser -r deploy/apparmor/arcticwolf   # on each node
-head -c 32 /dev/urandom > handle.key                 # once: keep it
+(umask 077; head -c 32 /dev/urandom > handle.key)    # once: keep it
 kubectl create secret generic arcticwolf-handle-key --from-file=handle.key
 kubectl apply -k deploy/k8s/service
 kubectl get service arcticwolf                       # the address to mount

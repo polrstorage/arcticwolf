@@ -142,7 +142,7 @@ spec:
       #   `arcticwolf-handle-key`, which has to exist before the pod
       #   starts. Make it once per cluster (changing it makes every handle
       #   a client holds stale):
-      #     head -c 32 /dev/urandom > handle.key
+      #     (umask 077; head -c 32 /dev/urandom > handle.key)
       #     kubectl create secret generic arcticwolf-handle-key \
       #       --from-file=handle.key=handle.key
       # The server refuses to start, saying why, when any is missing.
