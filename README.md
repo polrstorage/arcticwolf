@@ -8,6 +8,12 @@ its COMMIT is answered), and after a pod restart clients take their
 locks again on their own. Each behaviour with Linux clients is tested
 in CI and written down with how it is known.
 
+Against NFS-Ganesha 15.13 ([measured](docs/performance.md) on 2026-12-19,
+on one virtual machine): ahead with many requests in flight (up to 1.95
+times its rate, on 4 KiB reads), 4 to 11% behind with one, and well
+behind on chmod, create and link, which arcticwolf syncs before
+answering.
+
 Status: no release yet. NFSv4 is the next goal.
 
 ## Quick start
@@ -97,6 +103,7 @@ the image built from the commit, into a one-node k3s cluster
   and the AppArmor profile.
 - [What is and is not supported](docs/support.md): each statement with
   how it is known.
+- [Performance against NFS-Ganesha](docs/performance.md): method, cells, limits.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): where each thing lives in the
   code.
 - [`arcticwolf.example.toml`](arcticwolf.example.toml): every setting,
