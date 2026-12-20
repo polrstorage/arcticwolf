@@ -108,7 +108,7 @@ const NO_EXPORT: &str = "no export has that name";
 
 /// Why an MNT of `path`, which no export has as its name, is refused, for
 /// the line logged: the export it lies under, if one does, and what to do.
-/// Only an export itself can be mounted (README, "Mounting"); the deepest
+/// Only an export itself can be mounted (docs/support.md, "Mounting"); the deepest
 /// export the path lies under is named, `/data/a` for `/data/a/b` when
 /// `/data` is one too.
 fn not_exported(path: &str, registry: &dyn ExportRegistry) -> String {

@@ -1,7 +1,7 @@
 # AppArmor profile "arcticwolf": the container runtime's default profile,
 # with the two network denies its template's main branch adds, and one
 # rule more (the last), which lets the server hard-link a file it holds
-# by its kernel handle (issue #73; README.md, "Running in a container").
+# by its kernel handle (issue #73; docs/container.md, "Running in a container").
 #
 # Follows containerd's default, `cri-containerd.apparmor.d`, as
 # contrib/apparmor/template.go generates it in containerd v2.3.4 (k3s's

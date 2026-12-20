@@ -5,7 +5,7 @@ programs over TCP: the portmapper (100000 v2, port 111), MOUNT (100005
 v3, a port the kernel chooses unless `mount_port` says), NFS (100003 v3,
 port 2049) and the lock manager (NLM, 100021 v4, port 4045); with locks
 on, also the portmapper and a status monitor (NSM, 100024 v1, port 4046)
-over UDP. What a user can rely on, and what not, is in `README.md`; the configuration and the
+over UDP. What a user can rely on, and what not, is in `docs/support.md`; the configuration and the
 rules a change follows are in `CLAUDE.md`. This document says where
 things are and which check holds each rule. The details live in the
 module docs it names: read those, not a copy here.
@@ -213,7 +213,7 @@ refuses what cannot be served, saying why.
 | `tests/test_rfc1813_coverage.rs`, `tests/rfc1813/` | every status RFC 1813 lists for a procedure, against that handler's tests |
 | `tests/test_nlm4_coverage.rs`, `tests/nlm4/` | the same for NLM v4's lock procedures |
 | `tests/test_xdr_bounds.rs` | every variable-length XDR field has a maximum |
-| `tests/test_docs.rs` | the paths and tests the documents name exist, this one names every module, the ports and suites they name are the real ones |
+| `tests/test_docs.rs` | the paths and tests the documents name exist, the links they make lead to a file and heading, this one names every module, the ports and suites they name are the real ones |
 | `tests/test_server_binary.rs`, `tests/test_admin_*.rs`, `tests/test_graceful_shutdown.rs` | the daemon itself, its admin socket, its shutdown |
 | `make mutants` (`ci/mutants.sh`, `.cargo/mutants.toml`) | each changed line is noticed by a unit test, the server binary's test, or the architecture or RFC 1813 coverage test |
 | `make guards` (`ci/guards.sh`) | what a change does to the checks themselves |

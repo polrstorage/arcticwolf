@@ -18,7 +18,7 @@
 // The other calls the server makes by handle pass there (READ, WRITE,
 // SETATTR): only LINK names the object itself as a path's target. The
 // repository ships a profile that is the runtime's default and the one
-// rule more (deploy/apparmor/arcticwolf, README "Running in a
+// rule more (deploy/apparmor/arcticwolf, docs/container.md, "Running in a
 // container").
 //
 // So: at startup, once per process and only for exports whose handles are
@@ -52,7 +52,7 @@ use super::proc_fd;
 
 /// Where an operator reads what to do.
 const THE_FIX: &str = "Run the server under the AppArmor profile shipped in \
-     deploy/apparmor/arcticwolf, which allows such links (README.md, \"Running in a \
+     deploy/apparmor/arcticwolf, which allows such links (docs/container.md, \"Running in a \
      container\").";
 
 /// What the process's AppArmor label says of it.

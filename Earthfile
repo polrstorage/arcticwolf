@@ -124,12 +124,12 @@ test:
     # capabilities. The privileged RUN runs what is built (and rustdoc,
     # which gathers the doctests; no build script runs there).
     RUN cargo test --no-run
-    # What tests/test_docs.rs reads: every Markdown file, and every path
-    # they name. After the build, so that a change to a document reruns the
-    # tests and compiles nothing. nfstest/kernel/out/ (a kernel, when one was
+    # What tests/test_docs.rs reads: every Markdown file (docs/ among
+    # them), and every path they name. After the build, so that a change to
+    # a document reruns the tests and compiles nothing. nfstest/kernel/out/ (a kernel, when one was
     # built) is left out: .gitignore says it is made, not kept.
     COPY *.md Makefile Earthfile LICENSE .gitignore ./
-    COPY --dir ci deploy .github ./
+    COPY --dir ci deploy docs .github ./
     COPY --dir nfstest/client nfstest/config nfstest/scripts nfstest/server ./nfstest/
     COPY nfstest/kernel/Dockerfile nfstest/kernel/apple-container.config ./nfstest/kernel/
     COPY --if-exists .cargo/mutants.toml .cargo/mutants.toml
