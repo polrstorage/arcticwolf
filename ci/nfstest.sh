@@ -147,7 +147,7 @@ cmd_setup() {
 APPARMOR_PROFILE="${REPO_ROOT}/deploy/apparmor/arcticwolf"
 
 # The manifest runs the server under the AppArmor profile arcticwolf
-# (deploy/apparmor/arcticwolf; README.md, "Running in a container"),
+# (deploy/apparmor/arcticwolf; docs/container.md, "Running in a container"),
 # which has to be loaded on the node before the pod starts: without it
 # the container does not start, and on a host without AppArmor the
 # kubelet does not admit the pod. Loaded (or replaced, -r) on every
@@ -588,7 +588,7 @@ cmd_verify() {
   # GETPORT to answer for a version not registered, as rpcbind does
   # (src/pmap_svc.c, `find_service_pmap`). A version not served is told
   # the range. `showmount -a` and `-d` call MOUNTPROC_DUMP, an empty list
-  # here (README.md).
+  # here (docs/clients.md, "Looking at the server").
   log "Verify rpcinfo and showmount"
   local listed want out
   listed="$(rpcinfo -p "${ip}")"
@@ -616,7 +616,7 @@ cmd_verify() {
   showmount -d "${ip}"
   echo "rpcinfo lists and reaches every service; showmount -a and -d answer"
 
-  # Mounts that name no version, as a user types them: README.md's
+  # Mounts that name no version, as a user types them: docs/clients.md's
   # command (tcp) and the barest one, each with nolock. mount.nfs tries
   # NFSv4 first, and steps down to v3 when the server answers
   # PROG_MISMATCH (nfs-utils utils/mount/stropts.c, `nfs_autonegotiate`:
@@ -785,9 +785,9 @@ cmd_verify() {
   fi
   echo "unknown dirpath correctly rejected"
 
-  # Only an export itself can be mounted (README, "Mounting"): a
+  # Only an export itself can be mounted (docs/support.md, "Mounting"): a
   # subdirectory of one is refused. What the client prints, with vers=3
-  # and with none, is shown (the README quotes it); the server's line
+  # and with none, is shown (docs/support.md quotes it); the server's line
   # names the export the path lies under.
   log "Verify a subdirectory of an export is refused, and said so"
   local options said
@@ -1791,13 +1791,13 @@ locks_said() {
   took="$(awk '{ print $4 }' <<<"${out}")"
   if [ "$(awk '{ print $2 }' <<<"${out}")" != "${said}" ] ||
     ! awk -v t="${took}" -v m="${most}" 'BEGIN { exit !(t + 0 <= m + 0) }'; then
-    echo "FAILURE: ${what}: expected ${said} within ${most} s (README.md, \"Locks\")" >&2
+    echo "FAILURE: ${what}: expected ${said} within ${most} s (docs/clients.md, \"Locks\")" >&2
     exit 1
   fi
 }
 
 # Locks between Linux clients, on the server's state directory
-# (README.md, "Locks"; deploy/k8s/deployment.yaml): two lock clients, A and
+# (docs/clients.md, "Locks"; deploy/k8s/deployment.yaml): two lock clients, A and
 # B, each a lock manager and a status monitor of its own. Every wait is
 # bounded (ci/nlm-locks.py, and the loops here).
 # - Two clients contend: B's F_SETLK is EAGAIN while A holds the lock;
@@ -2056,7 +2056,7 @@ lock_checks_rule_gone() {
 }
 
 # A client that dies holding a lock and starts again says so, and its lock
-# is free (README.md, "Locks"; src/nsm/). A is a container at an address
+# is free (docs/clients.md, "Locks"; src/nsm/). A is a container at an address
 # and with a host name and an rpc.statd state (a volume) of its own. It is
 # cut from its network, so that nothing it sends arrives, and the process
 # holding the lock is killed: B is EAGAIN. A second container then starts
@@ -2132,7 +2132,7 @@ lock_client_dies_and_starts() {
   fi
 }
 
-# A server with no state directory, locks off: what README.md says a
+# A server with no state directory, locks off: what docs/clients.md says a
 # client sees without nolock. A second server, in a container of its own
 # on docker's bridge (the first holds this host's ports), its export on a
 # tmpfs. A client with its own rpcbind and rpc.statd mounts it, and every
@@ -2147,7 +2147,7 @@ lock_client_dies_and_starts() {
 # server is "not responding". (The same words without "for net" count
 # every network namespace, so they also count what ran before: not
 # checked.) And the same calls on a mount with nolock succeed: the client
-# locks for itself. If this fails, locking changed: update README.md.
+# locks for itself. If this fails, locking changed: update docs/clients.md.
 verify_locks_off() {
   local name="arcticwolf-lock-server-off-$$" config server
   log "Verify a lock through a mount without nolock fails at once with ENOLCK, locks off"
@@ -2204,7 +2204,7 @@ verify_locks_off() {
   case "${lock_result}" in
     *local_lock=none*"without nolock rc=0"*local_lock=all*"with nolock rc=0"*) ;;
     *)
-      echo "FAILURE: a lock without nolock did not fail at once with ENOLCK, or one with nolock failed, as README.md says; if locking changed, update README.md" >&2
+      echo "FAILURE: a lock without nolock did not fail at once with ENOLCK, or one with nolock failed, as docs/clients.md says; if locking changed, update docs/clients.md" >&2
       exit 1
       ;;
   esac
@@ -2212,7 +2212,7 @@ verify_locks_off() {
     echo "FAILURE: a lock call left lockd retrying in the client's kernel" >&2
     exit 1
   fi
-  echo "with locks off, a lock without nolock fails at once with ENOLCK and leaves nothing behind, as README.md says"
+  echo "with locks off, a lock without nolock fails at once with ENOLCK and leaves nothing behind, as docs/clients.md says"
 }
 
 # A server with `[locks] tell_waiters = false`: a waiting client gets its
@@ -2255,7 +2255,7 @@ verify_locks_untold() {
 # of secret_server.
 SERVICE_NS="${NS}-svc"
 
-# The manifest as render_manifest gives it, changed as README.md ("Locks")
+# The manifest as render_manifest gives it, changed as docs/clients.md ("Locks")
 # says a server behind a Service is: no host network, the MOUNT port one
 # the Service has, and notify_name the Service's address <ip>.
 service_manifest() {
@@ -2301,7 +2301,7 @@ service_up() {
   kc create configmap lock-tools --from-file="${REPO_ROOT}/ci/nlm-locks.py"
   "${server}"
   # The clients once the server is Ready, not before: while the Service has
-  # no pod, k3s lets a pod's connection to it leave the node (README.md,
+  # no pod, k3s lets a pod's connection to it leave the node (docs/clients.md,
   # "Restarts behind a Kubernetes Service"), and a client that starts then
   # waits for one that nobody answers: 75 s where the network outside
   # refuses it in the end (a VM), and over the 120 s where it does not.
@@ -2432,12 +2432,12 @@ service_locks_kept() {
 }
 
 # Clients keep their locks behind a Service whose pod is started again at
-# a new address (README.md, "Locks"): 0 and 1 hold a lock each, 1 without
+# a new address (docs/clients.md, "Locks"): 0 and 1 hold a lock each, 1 without
 # another lock call. The pod is deleted, while 0 locks and unlocks another
 # file, so that its lock manager is called at any moment of the restart;
 # then its server is killed, 0 having stopped that just before. Not while:
 # a client that calls as the server is killed can lose its lock, a limit
-# README.md states (measured on k3s as it comes, which this is: at 5 of 100
+# docs/clients.md states (measured on k3s as it comes, which this is: at 5 of 100
 # such restarts, and at none of 50 deletions, nor in 100 kills for a client
 # that had locked shortly before).
 # After each, 2, which asks for both locks from the grace period on, is
@@ -2455,7 +2455,7 @@ verify_locks_behind_service() {
     setsid sh -c "while test -e /tmp/busy; do python3 /ci/nlm-locks.py try /mnt/lock/busy 200; sleep 0.1; done; : > /tmp/idle" >/dev/null 2>&1 &'
   for how in delete kill; do
     if [ "${how}" = kill ]; then
-      # The loop's last call may hang since the restart before (README.md:
+      # The loop's last call may hang since the restart before (docs/clients.md:
       # the NFS connection), until the network outside the node refuses the
       # connection (78 s, measured in a VM) or the client's kernel gives it
       # up: 131 s after its first SYN, which it sends again at 1, 2, 3, 4,
@@ -2515,8 +2515,8 @@ state_data() {
     python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin).get("data", {}), sort_keys=True))'
 }
 
-# That the Secret holds what README.md says ("With `state_secret`"): the
-# number, a holder that is `held`, <clients> records, and nothing else.
+# That the Secret holds what docs/clients.md says ("With `state_secret`"):
+# the number, a holder that is `held`, <clients> records, and nothing else.
 state_keys_are() {
   python3 -c '
 import base64, json, re, sys
@@ -2592,11 +2592,11 @@ for key in "startupProbe", "readinessProbe", "livenessProbe", "securityContext",
 }
 
 # The manifests of deploy/k8s/service, as they are shipped, against the
-# cluster's own API (README.md, "Behind a Kubernetes Service"): the state
-# in a Secret made empty.
+# cluster's own API (docs/container.md, "Behind a Kubernetes Service"): the
+# state in a Secret made empty.
 # - The server starts on it and grants locks, and the Secret then holds the
-#   keys README.md names. The server's account may read and replace that
-#   one object, and nothing else.
+#   keys docs/clients.md names. The server's account may read and replace
+#   that one object, and nothing else.
 # - The manifests applied again, client-side and server-side, leave the
 #   Secret's data as it was, and the pod too.
 # - The Role taken from the account for a while: the API answers 403, which
