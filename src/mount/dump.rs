@@ -22,7 +22,7 @@ use crate::protocol::v3::rpc::{RpcMessage, rpc_call_msg};
 /// keeps no such list: MNT does not record who mounted what, and UMNT
 /// and UMNTALL have nothing to take away. So DUMP is the empty list, and
 /// `showmount -a` and `showmount -d` succeed and list no mount, whoever
-/// has the server mounted (README.md).
+/// has the server mounted (docs/clients.md, "Looking at the server").
 pub fn handle(call: &rpc_call_msg) -> Result<BytesMut> {
     debug!(
         "MOUNT DUMP: xid={}: no mount table, an empty list",

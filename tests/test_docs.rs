@@ -8,15 +8,18 @@
 //!
 //! - every path of the repository a document names exists, in every
 //!   Markdown file of the repository;
+//! - every relative link a document makes leads to a file that exists,
+//!   and its `#fragment` to a heading of that file;
 //! - every test a document names by its name is a function of the tree;
 //! - `ARCHITECTURE.md` names every module of the crate and every binary;
-//! - a port the README or `ARCHITECTURE.md` names is a default of the
-//!   configuration, and `ARCHITECTURE.md` names each default;
-//! - each client suite the README names is a step CI runs, and each suite
-//!   CI runs is named in the README.
+//! - a port any document names is a default of the configuration, and
+//!   `ARCHITECTURE.md` names each default;
+//! - each client suite `docs/support.md` names is a step CI runs, and each
+//!   suite CI runs is named there.
 //!
-//! Earthly's `+test` copies the documents and what they name (Earthfile);
-//! a path that exists in the checkout and not there is a missing COPY.
+//! Earthly's `+test` copies the documents (`*.md` and `docs/`) and what
+//! they name (Earthfile); a path that exists in the checkout and not there
+//! is a missing COPY.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,8 +33,8 @@ fn read(path: &str) -> String {
 }
 
 /// The directories of the repository a path in a document starts with.
-const ROOTS: [&str; 8] = [
-    "src/", "tests/", "ci/", "xdr/", "deploy/", "nfstest/", ".cargo/", ".github/",
+const ROOTS: [&str; 9] = [
+    "src/", "tests/", "ci/", "xdr/", "deploy/", "nfstest/", "docs/", ".cargo/", ".github/",
 ];
 
 /// What `.gitignore` leaves out of the repository: a path under one of
@@ -199,14 +202,20 @@ fn exists(path: &str) -> bool {
 
 /// A path that stands for any file, such as the handler of a procedure, is
 /// written with a `<placeholder>` (`src/nfs/<procedure>.rs`), which
-/// [`exists`] takes as any name: no path is exempt.
+/// [`exists`] takes as any name: no path is exempt. A bare name of a
+/// Markdown file is looked for beside the document too (`clients.md` in
+/// `docs/support.md`).
 #[test]
 fn every_path_a_document_names_exists() {
     let ignored = ignored();
     let mut missing = Vec::new();
     for document in markdown_files() {
+        let beside = |path: &str| match document.rsplit_once('/') {
+            Some((dir, _)) if !path.contains('/') => exists(&format!("{dir}/{path}")),
+            _ => false,
+        };
         for (number, path) in named_paths(&read(&document)) {
-            if !is_ignored(&path, &ignored) && !exists(&path) {
+            if !is_ignored(&path, &ignored) && !exists(&path) && !beside(&path) {
                 missing.push(format!("{document}:{number}: {path}"));
             }
         }
@@ -406,8 +415,8 @@ fn the_ports_the_documents_name_are_the_defaults() {
         server.nsm_port(),
     ];
     let mut wrong = Vec::new();
-    for document in ["README.md", "ARCHITECTURE.md"] {
-        for (number, port) in ports_named(&read(document)) {
+    for document in markdown_files() {
+        for (number, port) in ports_named(&read(&document)) {
             if !defaults.iter().any(|d| u32::from(*d) == port) {
                 wrong.push(format!("{document}:{number}: port {port}"));
             }
@@ -469,8 +478,11 @@ const NOT_SUITES: [&str; 10] = [
     "xfstests-cleanup",
 ];
 
+/// The document that names the client suites CI runs.
+const SUITES_DOCUMENT: &str = "docs/support.md";
+
 #[test]
-fn the_suites_the_readme_names_are_the_ones_ci_runs() {
+fn the_suites_the_support_page_names_are_the_ones_ci_runs() {
     // A step is a `run: ./ci/nfstest.sh <step>`; a comment that names the
     // script says no `./`.
     let mut steps = Vec::new();
@@ -489,29 +501,184 @@ fn the_suites_the_readme_names_are_the_ones_ci_runs() {
         !steps.is_empty(),
         "no ci/nfstest.sh step found in .github/workflows"
     );
-    let readme = read("README.md");
+    let support = read(SUITES_DOCUMENT);
     let mut wrong = Vec::new();
     for step in &steps {
         if NOT_SUITES.contains(&step.as_str()) {
             continue;
         }
         match SUITES.iter().find(|(_, s)| s == step) {
-            Some((name, _)) if !readme.contains(name) => wrong.push(format!(
-                "CI runs `ci/nfstest.sh {step}`, and the README does not name {name}"
+            Some((name, _)) if !support.contains(name) => wrong.push(format!(
+                "CI runs `ci/nfstest.sh {step}`, and {SUITES_DOCUMENT} does not name {name}"
             )),
             Some(_) => {}
             None => wrong.push(format!(
                 "CI runs `ci/nfstest.sh {step}`, which this test does not know: a suite (SUITES, \
-                 and say it in the README) or not one (NOT_SUITES)"
+                 and say it in {SUITES_DOCUMENT}) or not one (NOT_SUITES)"
             )),
         }
     }
     for (name, step) in SUITES {
-        if readme.contains(name) && !steps.iter().any(|s| s == step) {
+        if support.contains(name) && !steps.iter().any(|s| s == step) {
             wrong.push(format!(
-                "the README names {name}, and no workflow runs `ci/nfstest.sh {step}`"
+                "{SUITES_DOCUMENT} names {name}, and no workflow runs `ci/nfstest.sh {step}`"
             ));
         }
     }
     assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+}
+
+/// The lines of `text` outside fenced code blocks, each with its 1-based
+/// number.
+fn prose(text: &str) -> Vec<(usize, &str)> {
+    let mut fenced = false;
+    let mut found = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced {
+            found.push((number + 1, line));
+        }
+    }
+    found
+}
+
+/// The anchor GitHub gives a heading (github-slugger): the text in lower
+/// case, without each character that is not a letter, a digit, `_`, `-`
+/// or a space, and each space a `-`.
+fn anchor(heading: &str) -> String {
+    heading
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || "_- ".contains(*c))
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
+}
+
+/// The anchors of the headings of `text`, in order: a heading whose anchor
+/// was taken already gets `-1`, `-2`, ... as on GitHub.
+fn anchors(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut taken = std::collections::HashMap::new();
+    for (_, line) in prose(text) {
+        let level = line.chars().take_while(|c| *c == '#').count();
+        let Some(title) = line[level..].strip_prefix(' ') else {
+            continue;
+        };
+        if !(1..=6).contains(&level) {
+            continue;
+        }
+        let base = anchor(title.trim_end_matches('#'));
+        let count = taken.entry(base.clone()).or_insert(0);
+        found.push(match *count {
+            0 => base,
+            n => format!("{base}-{n}"),
+        });
+        *count += 1;
+    }
+    found
+}
+
+/// The targets of the relative links of `text`, `[words](target)`, each
+/// with the 1-based line of its `](`. A link to a site or a mail address,
+/// and one in code, is left out.
+fn links(text: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    for (number, line) in prose(text) {
+        for piece in line.split('`').step_by(2) {
+            let mut rest = piece;
+            while let Some(at) = rest.find("](") {
+                let after = &rest[at + 2..];
+                let Some(end) = after.find(')') else { break };
+                let target = after[..end].split_whitespace().next().unwrap_or("");
+                let target = target.trim_start_matches('<').trim_end_matches('>');
+                if !target.is_empty() && !target.contains("://") && !target.starts_with("mailto:") {
+                    found.push((number, target.to_string()));
+                }
+                rest = &after[end + 1..];
+            }
+        }
+    }
+    found
+}
+
+/// A link is resolved as GitHub does: beside the document, or from the
+/// root when it starts with `/`; a bare `#fragment` is the document
+/// itself. A fragment is held to the headings of a Markdown file only
+/// (`src/x.rs#L10` is a line, not a heading).
+#[test]
+fn every_link_a_document_makes_leads_somewhere() {
+    let mut broken = Vec::new();
+    for document in markdown_files() {
+        let dir = Path::new(&document).parent().unwrap();
+        for (number, target) in links(&read(&document)) {
+            let (file, fragment) = match target.split_once('#') {
+                Some((file, fragment)) => (file, Some(fragment)),
+                None => (target.as_str(), None),
+            };
+            let path = match file {
+                "" => PathBuf::from(&document),
+                _ => match file.strip_prefix('/') {
+                    Some(rooted) => PathBuf::from(rooted),
+                    None => dir.join(file),
+                },
+            };
+            let full = root().join(&path);
+            if !full.exists() {
+                broken.push(format!(
+                    "{document}:{number}: {target}: no {}",
+                    path.display()
+                ));
+                continue;
+            }
+            let markdown = path.extension().is_some_and(|e| e == "md");
+            if let Some(fragment) = fragment.filter(|_| markdown) {
+                let text = fs::read_to_string(&full).unwrap();
+                if !anchors(&text).iter().any(|a| a == fragment) {
+                    broken.push(format!(
+                        "{document}:{number}: {target}: no heading of {} has the anchor #{fragment}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "\nThese links lead nowhere (a file renamed or moved, a heading \
+         reworded, or a file not copied into Earthly's +test):\n{}\n",
+        broken.join("\n")
+    );
+}
+
+#[test]
+fn the_link_rule_sees_each_form() {
+    let targets = |text: &str| -> Vec<String> { links(text).into_iter().map(|(_, t)| t).collect() };
+    assert_eq!(
+        targets("see [Locks](clients.md#locks)."),
+        ["clients.md#locks"]
+    );
+    assert_eq!(
+        links("x ([Mounting from a\n  Linux client](clients.md#mounting); y"),
+        [(2, "clients.md#mounting".to_string())]
+    );
+    assert_eq!(
+        targets("[a](../README.md \"title\") and [b](<docs/x.md>), [c](#here)"),
+        ["../README.md", "docs/x.md", "#here"]
+    );
+    assert!(targets("[site](https://example.com) `[code](not.md)` [m](mailto:a@b.c)").is_empty());
+    assert!(targets("```\n[fenced](not.md)\n```").is_empty());
+    assert_eq!(
+        anchor("Mounting from a Linux client"),
+        "mounting-from-a-linux-client"
+    );
+    assert_eq!(
+        anchor("`[server] state_dir` and `[locks]`: locks between clients"),
+        "server-state_dir-and-locks-locks-between-clients"
+    );
+    assert_eq!(
+        anchors("# A\n## A\n```\n# not a heading\n```\n#not one\n### B-c d ##"),
+        ["a", "a-1", "b-c-d"]
+    );
 }

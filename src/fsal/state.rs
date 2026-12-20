@@ -67,7 +67,7 @@
 //!   locks of its clients away without a word. [`StateDir::open`] does
 //!   not ask: the tests' directories are on a tmpfs. What `statfs` cannot
 //!   tell apart is not refused: an `emptyDir` on the node's disk is the
-//!   node's filesystem, and goes with the pod (README.md says so).
+//!   node's filesystem, and goes with the pod (docs/clients.md, "Locks", says so).
 //!
 //! # Descriptors
 //!
