@@ -1,11 +1,95 @@
 # arcticwolf
 
-Arctic Wolf is an NFSv3 server written in Rust. It serves NFSv3 (RFC 1813),
-MOUNT v3 and its own portmapper (RFC 1833) over TCP, for one or more
-exports of a local directory. The exports are listed in
-`/etc/arcticwolf/config.toml` (or the file given with `--config`); see
-`arcticwolf.example.toml`. What it does not do yet, and what a client sees
-there, is in [What is and is not supported](docs/support.md).
+Arctic Wolf is an NFSv3 server meant to run as one pod in Kubernetes: a
+single Rust process serves NFS, MOUNT, the portmapper and the lock
+manager, with no `rpcbind`, `rpc.statd` or D-Bus daemon beside it. A
+change it has answered is on stable storage (an UNSTABLE write, once
+its COMMIT is answered), and after a pod restart clients take their
+locks again on their own. Each behaviour with Linux clients is tested
+in CI and written down with how it is known.
+
+Status: no release yet. NFSv4 is the next goal.
+
+## Quick start
+
+On a Linux machine with Docker and an NFS client (`nfs-common` on Debian
+and Ubuntu). The image is built for x86-64 only; elsewhere,
+`make image IMAGE_REPO=local IMAGE_TAG=dev` (it needs Earthly) builds
+`local/arcticwolf:dev` from this repository, to name in step 2 instead.
+
+1. A directory to export, the key the server signs its file handles
+   with, and a configuration with one export:
+
+   ```sh
+   mkdir -p arcticwolf/export && chmod 0777 arcticwolf/export
+   head -c 32 /dev/urandom > arcticwolf/handle.key && chmod 0400 arcticwolf/handle.key && sudo chown root arcticwolf/handle.key
+   printf '%s\n' '[[exports]]' 'name = "/data"' 'uid = 1' 'clients = ["*"]' \
+     'backend = "local"' 'path = "/export"' > arcticwolf/config.toml
+   ```
+
+2. Start the server. It needs one added capability, and an export on a
+   volume rather than the container's own overlayfs
+   ([Running in a container](docs/container.md)):
+
+   ```sh
+   docker run -d --name arcticwolf --cap-add DAC_READ_SEARCH \
+     -v "$PWD/arcticwolf:/etc/arcticwolf:ro" -v "$PWD/arcticwolf/export:/export" \
+     ghcr.io/polrstorage/arcticwolf:head
+   ```
+
+3. Mount it, with `nolock` because this server has no state directory,
+   so it grants no locks:
+
+   ```sh
+   server=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' arcticwolf)
+   sudo mkdir -p /mnt/arcticwolf
+   sudo mount -t nfs -o tcp,nolock "$server:/data" /mnt/arcticwolf
+   ```
+
+4. Use it:
+
+   ```sh
+   echo hello > /mnt/arcticwolf/hello && ls -l /mnt/arcticwolf
+   ```
+
+To stop: `sudo umount /mnt/arcticwolf && docker rm -f arcticwolf`.
+[Mounting from a Linux client](docs/clients.md) says why `tcp`, and what
+a state directory changes.
+
+## What works and what does not
+
+From [What is and is not supported](docs/support.md), which says how
+each is known:
+
+- NFSv3, MOUNT v3, the portmapper and the lock manager (NLM 4) over TCP;
+  with locks on, the portmapper and a status monitor (NSM) over UDP too.
+  No NFSv4 yet.
+- `AUTH_SYS` and `AUTH_NONE`; Kerberos is refused.
+- File locks between clients, with a state directory or, in Kubernetes,
+  a Secret: a client that waits is told when its lock comes free, and
+  locks are kept across a restart of the server
+  ([Locks](docs/clients.md#locks)).
+- Every export is synchronous; there is no `async` option.
+- The reply to a change is kept for 120 s and answers a copy of the
+  request the client sends again.
+- Only an export itself can be mounted, not a subdirectory of it.
+- Exports on ext4, XFS, btrfs or tmpfs; any other filesystem is refused.
+- No NFSACL: clients cannot read or set ACLs.
+- No quotas of the server's own.
+- Linux 7.0 clients are tested in CI; macOS is read in Apple's sources,
+  not measured; Windows and FreeBSD are not known.
+
+## Kubernetes
+
+[`deploy/k8s/`](deploy/k8s/) runs the server as one pod of a `Recreate`
+deployment on the node's network, with `DAC_READ_SEARCH` added and the
+AppArmor profile of [`deploy/apparmor/`](deploy/apparmor/), its
+configuration in a ConfigMap, the handle key in a Secret, and its state
+directory on a volume claim of its own. CI deploys this manifest, with
+the image built from the commit, into a one-node k3s cluster
+(`ci/nfstest.sh deploy`) and runs its client suites against that pod.
+
+## Documentation
 
 - [Mounting from a Linux client](docs/clients.md): mount options, locks,
   and looking at the server with `rpcinfo` and `showmount`.
@@ -13,3 +97,18 @@ there, is in [What is and is not supported](docs/support.md).
   and the AppArmor profile.
 - [What is and is not supported](docs/support.md): each statement with
   how it is known.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md): where each thing lives in the
+  code.
+- [`arcticwolf.example.toml`](arcticwolf.example.toml): every setting,
+  explained.
+
+## Building and testing
+
+```sh
+make build    # build, in a container
+make test     # the unit and integration tests
+make lint     # clippy and rustfmt
+make verify   # lint, test and the client suites, on a Linux host
+```
+
+Licensed under the Apache License, Version 2.0 ([`LICENSE`](LICENSE)).

@@ -24,8 +24,8 @@ A server that keeps its state, in a directory on a disk of its own
 (`[server] state_dir`) or, in Kubernetes, in a Secret (`state_secret`,
 below), serves `flock` and `fcntl` locks between clients through its lock
 manager (NLM, on port 4045 unless `nlm_port` says otherwise), and keeps
-them across a restart of its own (`CLAUDE.md` and
-`arcticwolf.example.toml` describe the keys). The client runs `rpcbind` and
+them across a restart of its own (`arcticwolf.example.toml` describes
+the keys). The client runs `rpcbind` and
 `rpc.statd` (Debian and Ubuntu: `nfs-common`); without `rpc.statd`,
 `mount.nfs` refuses a mount without `nolock` and says so. What a Linux
 client sees (measured with Linux 6.8 and 7.0 clients, and checked by
