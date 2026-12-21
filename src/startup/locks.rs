@@ -17,7 +17,9 @@
 //!    number synced) and the books made from it
 //!    (`crate::locks::restart`), with D1's probe (`crate::nlm::reach`):
 //!    before any listener is bound.
-//! 2. The NLM listener given the lock service ([`Locking::with_locks`]).
+//! 2. The NLM listener given the lock service ([`Locking::with_locks`]),
+//!    and the UDP socket a client that restarted asks at bound
+//!    ([`Locking::datagrams`]); a server with locks off binds none.
 //! 3. Registration with the portmapper.
 //! 4. The connection budget, which keeps the descriptors the lock service
 //!    opens later ([`Locking::descriptors_to_come`]: the records being
@@ -59,8 +61,9 @@ use crate::nlm::notify::{Notices, notify};
 use crate::nlm::reach::{self, Network, Prober, Statd};
 use crate::nlm::service::LockService;
 use crate::nlm::{NLM_PROGRAM, NLM_V4, edge};
-use crate::portmap::Registry;
+use crate::portmap::{PORTMAP_PROGRAM, Registry};
 use crate::protocol::v3::portmap::mapping;
+use crate::rpc::datagram::DatagramServer;
 use crate::rpc::server::RpcServer;
 
 /// What a server with locks off says at startup.
@@ -213,6 +216,28 @@ impl Locking {
         }
     }
 
+    /// The server's UDP listeners: the portmapper's at `portmap_at`, for
+    /// the `sm-notify` of a client that restarted, which asks there where
+    /// the status monitor is (`crate::rpc::datagram`); none with locks
+    /// off, where nobody has a lock such a client could have left.
+    pub async fn datagrams(
+        &self,
+        portmap_at: &str,
+        registry: &Registry,
+    ) -> Result<Option<Datagrams>> {
+        let Locking::On(on) = self else {
+            return Ok(None);
+        };
+        let listen = async |at, program, whose| {
+            let metrics = Arc::clone(&on.metrics);
+            DatagramServer::bind(at, program, registry.clone(), metrics)
+                .await
+                .with_context(|| format!("{whose}, {at} over UDP, could not be listened on"))
+        };
+        let portmap = listen(portmap_at, PORTMAP_PROGRAM, "the portmapper's port").await?;
+        Ok(Some(Datagrams { portmap }))
+    }
+
     /// The descriptors the lock service opens after startup has counted
     /// what is open, for the connection budget: a record being written,
     /// at most `StateDir::DESCRIPTORS_TO_COME`, and a socket for each call
@@ -336,6 +361,11 @@ async fn grace_ended(
         restart.count("reclaims_granted"),
         restart.count("reclaims_refused")
     );
+}
+
+/// The UDP listeners of a server with locks on ([`Locking::datagrams`]).
+pub struct Datagrams {
+    pub portmap: DatagramServer,
 }
 
 /// What [`Locking::start`] set going, until [`Running::stop_after`].

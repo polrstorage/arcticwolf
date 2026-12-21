@@ -3,8 +3,8 @@
 Arctic Wolf is an NFSv3 server for Linux. One process serves four RPC
 programs over TCP: the portmapper (100000 v2, port 111), MOUNT (100005
 v3, a port the kernel chooses unless `mount_port` says), NFS (100003 v3,
-port 2049) and the lock manager (NLM, 100021 v4, port 4045). What a user
-can rely on, and what not, is in `README.md`; the configuration and the
+port 2049) and the lock manager (NLM, 100021 v4, port 4045); with locks
+on, also the portmapper over UDP. What a user can rely on, and what not, is in `README.md`; the configuration and the
 rules a change follows are in `CLAUDE.md`. This document says where
 things are and which check holds each rule. The details live in the
 module docs it names: read those, not a copy here.
@@ -160,6 +160,9 @@ filesystem's identity and the export root's own handle.
   The one place that connects to another host
   (`only_the_outbound_client_connects_out`); only a server with locks on
   calls it.
+- `src/rpc/datagram.rs`: the one place that listens on UDP, on a server
+  with locks on: the portmapper's GETPORT, for a client that restarted.
+  No reply is longer than its request.
 - `src/nlm/reach.rs`: the probe: before a client is recorded at a
   server address, its status monitor is asked for from that address,
   and a client that does not answer gets no lock. The calls are NSM's

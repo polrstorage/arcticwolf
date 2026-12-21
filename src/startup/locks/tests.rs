@@ -130,6 +130,20 @@ async fn locks_off_without_state_dir() {
     assert_eq!(std::fs::read_dir(setup.state()).unwrap().count(), 0);
 }
 
+/// Only a server with locks on listens on UDP: for the portmapper.
+#[tokio::test]
+async fn locks_off_bind_no_udp() {
+    let setup = Setup::new();
+    for state_dir in [None, Some(setup.state())] {
+        let on = state_dir.is_some();
+        let config = setup.config(state_dir, None);
+        let locking = setup.locking(&config, &Monitor::new(Says::Answers), &Arc::default());
+        let at = "127.0.0.1:0";
+        let bound = locking.datagrams(at, &Registry::new()).await;
+        assert_eq!(bound.unwrap().is_some(), on);
+    }
+}
+
 /// A `state_dir` that does not exist is refused, and not made.
 #[test]
 fn a_missing_state_dir_is_refused_never_made() {

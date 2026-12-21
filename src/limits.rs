@@ -97,6 +97,9 @@
 //!   the kernel holds. The memory read is the process's own cgroup's
 //!   limit (and the machine's): a lower limit set on a cgroup above it is
 //!   not seen, and the budget is then too high for it.
+//! - **Over UDP**, on a server with locks on (`crate::rpc::datagram`): one
+//!   datagram of at most 2 KiB at a time, and one descriptor for the
+//!   socket, bound before the budget counts what startup has opened.
 //!
 //! What a hostile host still can do: a host that can prove connections
 //! (any host that reaches MOUNT and NFS can: MNT checks no client address

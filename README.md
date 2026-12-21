@@ -1,7 +1,7 @@
 # arcticwolf
 
 Arctic Wolf is an NFSv3 server written in Rust. It serves NFSv3 (RFC 1813),
-MOUNT v3 and its own portmapper (RFC 1833), all over TCP, for one or more
+MOUNT v3 and its own portmapper (RFC 1833) over TCP, for one or more
 exports of a local directory. The exports are listed in
 `/etc/arcticwolf/config.toml` (or the file given with `--config`); see
 `arcticwolf.example.toml`. What it does not do yet, and what a client sees
@@ -15,10 +15,10 @@ Mount with `tcp`:
 mount -t nfs -o tcp <server>:/data /mnt/data
 ```
 
-`tcp` because the server serves TCP only, and without it `mount.nfs`
-looks the MOUNT service up over UDP first: where UDP is dropped rather
-than refused, every mount then waits for that lookup to time out (3
-seconds, measured with Ubuntu 26.04's `mount.nfs`).
+`tcp` because the server serves mounts over TCP only, and without it
+`mount.nfs` looks the MOUNT service up over UDP first: where UDP is
+dropped rather than refused, every mount then waits for that lookup to
+time out (3 seconds, measured with Ubuntu 26.04's `mount.nfs`).
 
 No `vers=` is needed: `mount.nfs` asks for NFSv4 first, the server
 answers that it serves version 3 only, and the client mounts with NFSv3.
@@ -73,7 +73,7 @@ What the locks do not do:
 - A client that dies holding a lock keeps it until it locks again after
   its restart (its new state number frees the old locks) or the server
   restarts; others wait meanwhile. A client's own restart notice is not
-  heard yet: it is sent over UDP, which the server does not serve.
+  heard yet: it is sent to a status monitor, which the server is not.
 - A client that cannot be reached when the server restarts is told for
   15 minutes; if it is told after the 45 s, its locks are lost and its
   applications are not told: its kernel logs "lockd: failed to reclaim
@@ -236,9 +236,11 @@ not measured. `ARCHITECTURE.md` says where each thing lives in the code.
 ### Protocols
 
 - NFSv3, MOUNT v3, the portmapper (version 2) and the lock manager (NLM
-  version 4), over TCP only. Nothing listens on UDP, and no service is
-  registered for it (`src/rpc/programs.rs`; checked with `rpcinfo -p`,
-  above).
+  version 4), over TCP only. A server with locks on also answers the
+  portmapper's NULL and GETPORT over UDP, on port 111, which is where a
+  client that restarted asks (`src/rpc/datagram.rs`); one with locks off
+  listens on no UDP port. No service is registered for UDP
+  (`src/rpc/programs.rs`; checked with `rpcinfo -p`, above).
 - No NFSv4. A mount that names no version is asked for NFSv4 first, is
   told version 3 only, and mounts NFSv3 (checked: `ci/nfstest.sh verify`
   mounts with no `vers=`). NFSv4 is the project's next goal.

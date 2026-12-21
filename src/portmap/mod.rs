@@ -53,6 +53,29 @@ pub enum Procedure {
 }
 }
 
+crate::rpc::programs::procedure_enum! {
+/// The procedures of PORTMAP version 2 served over UDP
+/// (`crate::rpc::datagram`): a client's `sm-notify` asks GETPORT there.
+/// Any other is answered PROC_UNAVAIL.
+pub enum DatagramProcedure {
+    Null = procedures::NULL,
+    Getport = procedures::GETPORT,
+}
+}
+
+/// Dispatch a call over UDP, as [`handle_portmap_call`] one over TCP.
+pub fn handle_datagram(
+    procedure: DatagramProcedure,
+    call: &rpc_call_msg,
+    args_data: &[u8],
+    registry: &Registry,
+) -> Result<BytesMut> {
+    match procedure {
+        DatagramProcedure::Null => null::handle(call),
+        DatagramProcedure::Getport => getport::handle(call, args_data, registry),
+    }
+}
+
 /// Dispatch a Portmapper procedure call to its handler. The program,
 /// version and procedure were checked by the RPC layer
 /// (`crate::rpc::programs`), which answers any other.
