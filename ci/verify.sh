@@ -57,7 +57,7 @@ on_cluster() {
 # the log, which is the server's.
 suites() {
   sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$1" |
-    grep -E '^((nfstest_posix|cthon04|pjdfstest|xfstests): [0-9]+ (results|selected)|TIME |XFSTESTS WATCHDOG |(REGRESSION|FIXED) x[0-9]+: |NOT RUN: |BROKEN: |BAD  |known-failures-tests: )' |
+    grep -E '^((nfstest_posix|cthon04|pjdfstest|xfstests): [0-9]+ (results|selected)|TIME |XFSTESTS WATCHDOG |(REGRESSION|FIXED) x[0-9]+: |NOT RUN: |BROKEN: |BAD  |known-failures-tests: |fetch-tests: )' |
     sed 's/^/      /' || true
 }
 

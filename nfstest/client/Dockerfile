@@ -34,8 +34,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Each suite at a fixed commit, so a run means the same thing until its
-# line changes. fetch.sh clones over https, tries again over a short
-# outage, then over the second URL given (git://, the same repository),
+# line changes. fetch.sh clones over https, each clone within a time
+# limit, tries again over a short outage or a stall, then over the second URL given (git://, the same repository),
 # and checks out the full commit id, which is what verifies the content
 # whatever the transport. pjdfstest has no second URL: GitHub is its only
 # official home.
