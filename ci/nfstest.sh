@@ -1600,6 +1600,7 @@ with open(sys.argv[2], "wb") as out:
   echo "handles outlive a server restart and a rename"
 
   verify_locks "${ip}"
+  verify_lock_client_restart "${ip}"
   verify_locks_off
 
   # The shipped binary runs its read-only backend calls on the runtime
@@ -1650,6 +1651,11 @@ with open(sys.argv[2], "wb") as out:
   probes_held
 }
 
+# The network of verify_lock_client_restart, and the volume of the same
+# name; the first three numbers of its addresses.
+LOCK_NET="arcticwolf-lock-net"
+LOCK_SUBNET="172.31.77"
+
 # What the server under test counts of its locks: `<section> <key>` of its
 # counters (`nlm_restart <key>`, `nlm_locks outcomes <kind>`).
 server_locks() {
@@ -1662,15 +1668,20 @@ for key in sys.argv[1:]:
 print(v)' "$@"
 }
 
-# The containers and the firewall rule the lock checks make, all named
-# arcticwolf-lock-*: gone, whatever became of the checks (cmd_cleanup
-# calls this too). A client's mount is let go first.
+# The containers, the network, the volume and the firewall rule the lock
+# checks make, all named arcticwolf-lock-*: gone, whatever became of the
+# checks (cmd_cleanup calls this too). A client's mount is let go first,
+# and a client cut from its network is given it back before: removing one
+# whose kernel cannot reach the server hangs docker (measured).
 lock_checks_gone() {
   local name rule
   for name in $(docker ps -aq --filter 'name=^arcticwolf-lock'); do
+    docker network connect "${LOCK_NET}" "${name}" >/dev/null 2>&1 || true
     docker exec "${name}" umount -l /mnt/lock >/dev/null 2>&1 || true
     docker rm -f "${name}" >/dev/null 2>&1 || true
   done
+  docker network rm "${LOCK_NET}" >/dev/null 2>&1 || true
+  docker volume rm "${LOCK_NET}" >/dev/null 2>&1 || true
   local rules
   rules="$(sudo iptables -S INPUT 2>/dev/null | grep -F 'arcticwolf-lock-check' || true)"
   while read -r rule; do
@@ -1682,12 +1693,14 @@ lock_checks_gone() {
 # A lock client: a container of the client image on docker's bridge, with
 # a network namespace, an rpcbind and an rpc.statd of its own (this host's
 # port 111 is the server's), <server>:/data mounted without nolock at
-# /mnt/lock, left running. Waits for the mount, 60 s at most.
+# /mnt/lock, left running. Waits for the mount, 60 s at most. The
+# arguments after <server> are docker's.
 lock_client() {
   local name="$1" server="$2" i
-  docker run -d --privileged --name "${name}" -v "${REPO_ROOT}/ci:/ci:ro" \
+  shift 2
+  docker run -d --privileged --name "${name}" -v "${REPO_ROOT}/ci:/ci:ro" "$@" \
     "${NFSTEST_CLIENT_IMAGE}" \
-    "rpcbind -w && rpc.statd && mkdir -p /mnt/lock \
+    "mkdir -p /run/rpcbind /mnt/lock && rpcbind -w && rpc.statd \
       && mount -t nfs -o nfsvers=3,tcp ${server}:/data /mnt/lock && : > /tmp/mounted \
       && exec sleep 1800" >/dev/null
   for i in $(seq 60); do
@@ -1882,6 +1895,55 @@ verify_locks() {
 lock_checks_rule_gone() {
   sudo iptables -D INPUT -s "$1" -p tcp --dport 4045 \
     -m comment --comment arcticwolf-lock-check -j DROP
+}
+
+# A client that dies holding a lock and starts again says so, and its lock
+# is free (README.md, "Locks"; src/nsm/). A is a container at an address
+# and with a host name and an rpc.statd state (a volume) of its own. It is
+# cut from its network, so that nothing it sends arrives, and the process
+# holding the lock is killed: B is EAGAIN. A second container then starts
+# as A started again: the same address, name and state. Its rpc.statd runs
+# sm-notify, which tells the server over UDP; it asks for no lock, whose
+# state number would free the old one too. B gets the lock, in 60 s at
+# most (sm-notify sends again after 2, 4, 8 ... s), and the server counts
+# one notice that released something.
+verify_lock_client_restart() {
+  local ip="$1" a="arcticwolf-lock-c-$$" again="arcticwolf-lock-d-$$" b="arcticwolf-lock-e-$$"
+  local started="${SECONDS}" heard out="" released
+  log "Verify the lock of a client that died is free once the client starts again"
+  lock_checks_gone
+  docker network create --subnet "${LOCK_SUBNET}.0/24" "${LOCK_NET}" >/dev/null
+  local as_a=(--network "${LOCK_NET}" --ip "${LOCK_SUBNET}.10" --hostname arcticwolf-lock-a
+    --tmpfs /run -v "${LOCK_NET}:/var/lib/nfs")
+  lock_client "${a}" "${ip}" "${as_a[@]}"
+  lock_client "${b}" "${ip}" --network "${LOCK_NET}" --ip "${LOCK_SUBNET}.11"
+  docker exec "${a}" sh -c 'mkdir -p /mnt/lock/locks && : > /mnt/lock/locks/restart'
+  locks_hold "${a}" locks/restart
+  released="$(server_locks nsm released)"
+  docker network disconnect "${LOCK_NET}" "${a}"
+  locks_let_go "${a}" -KILL
+  sleep 3
+  locks_said "$(locks_in "${b}" try /mnt/lock/locks/restart 30)" EAGAIN 5 \
+    "B's F_SETLK, A dead with the lock"
+  lock_client "${again}" "${ip}" "${as_a[@]}"
+  heard="${SECONDS}"
+  while [ $((SECONDS - heard)) -lt 60 ]; do
+    out="$(locks_in "${b}" try /mnt/lock/locks/restart 10)"
+    case "${out}" in "try OK "*) break ;; esac
+    sleep 1
+  done
+  kc logs deploy/arcticwolf | grep 'started again' || true
+  locks_said "${out}" OK 10 "B's F_SETLK $((SECONDS - heard)) s after A started again"
+  released=$(($(server_locks nsm released) - released))
+  if [ "${released}" != 1 ]; then
+    echo "FAILURE: the server counts ${released} notice(s) that released a lock, not 1" >&2
+    exit 1
+  fi
+  echo "a client that starts again gives up what it held: TIME $((SECONDS - started))s"
+  docker exec "${again}" umount -l /mnt/lock
+  docker rm -f "${again}" >/dev/null
+  lock_checks_gone
+  sleep 5
 }
 
 # A server with no state directory, locks off: what README.md says a
