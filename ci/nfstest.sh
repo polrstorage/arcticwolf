@@ -2076,13 +2076,16 @@ cmd_posix() {
 # The checker that judges the suites' runs, held to its own tests first
 # (ci/known-failures-tests/run.py), by the same python; then the client
 # image's clone script, nfstest/client/fetch.sh (ci/fetch-tests/run.py),
-# and the probes' check (ci/probes-tests/run.py).
+# the probes' check (ci/probes-tests/run.py), and the release workflow's
+# script, ci/release.sh (ci/release-tests/run.py).
 cmd_selftest() {
   log "Test the known-failures checker"
   "${REPO_ROOT}/ci/known-failures-tests/run.py" || return
   log "Test the client image's clone script"
   "${REPO_ROOT}/ci/fetch-tests/run.py" || return
-  probes_selftest
+  probes_selftest || return
+  log "Test the release script"
+  "${REPO_ROOT}/ci/release-tests/run.py"
 }
 
 # Connectathon basic, general, special and lock, one result per program
