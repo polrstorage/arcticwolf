@@ -53,11 +53,12 @@ on_cluster() {
 # What each client suite the nfstest stage ran took, and its verdict, from
 # the stage's log: the lines ci/known-failures-check.py prints (each
 # REGRESSION, FIXED, NOT RUN and BROKEN, and the summary), and those of its
-# own tests. On a failure they would otherwise be lost above the tail of
+# own tests; and the probes' verdicts (ci/probes-check.py) and their
+# tests'. On a failure they would otherwise be lost above the tail of
 # the log, which is the server's.
 suites() {
   sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$1" |
-    grep -E '^((nfstest_posix|cthon04|pjdfstest|xfstests): [0-9]+ (results|selected)|TIME |XFSTESTS WATCHDOG |(REGRESSION|FIXED) x[0-9]+: |NOT RUN: |BROKEN: |BAD  |known-failures-tests: |fetch-tests: )' |
+    grep -E '^((nfstest_posix|cthon04|pjdfstest|xfstests): [0-9]+ (results|selected)|TIME |XFSTESTS WATCHDOG |(REGRESSION|FIXED) x[0-9]+: |NOT RUN: |BROKEN: |BAD  |known-failures-tests: |fetch-tests: |probes-tests: |probes: [0-9]+ failure event)' |
     sed 's/^/      /' || true
 }
 

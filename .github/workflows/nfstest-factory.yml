@@ -56,6 +56,15 @@ jobs:
         if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
         run: ./ci/nfstest.sh pjdfstest
 
+      # The pod's probes failed only while verify stopped the server on
+      # purpose (it records those stops in a file this step reads), and
+      # the server restarted only for those stops: held through the
+      # suites' load. It runs when a suite failed too, as they do: a probe
+      # that failed, or a restart, may be what explains that failure.
+      - name: Verify the probes held through the suites
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        run: ./ci/nfstest.sh probes
+
       - name: Get pod logs
         if: always()
         run: ./ci/nfstest.sh logs
