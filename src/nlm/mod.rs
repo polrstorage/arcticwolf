@@ -106,8 +106,9 @@
 //! by it. A Linux client calls only its own rpc.statd before a LOCK
 //! (fs/lockd/mon.c, `nsm_monitor`); it is that statd, after its host
 //! restarts, whose `sm-notify` asks this server's portmapper for 100024
-//! over UDP (measured: the design, section 1.3), which this server does
-//! not listen on: the notification goes unanswered, and `sm-notify` gives
+//! over UDP (measured: the design, section 1.3), which a server with locks
+//! off does not listen on, and one with locks on answers 0
+//! (`crate::rpc::datagram`): the notification goes nowhere, and `sm-notify` gives
 //! up on it after 15 minutes (nfs-utils utils/statd/sm-notify.c). There
 //! are no locks it could have freed.
 

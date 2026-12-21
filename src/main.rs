@@ -16,6 +16,7 @@ use arcticwolf::portmap;
 use arcticwolf::protocol::v3::portmap::mapping;
 use arcticwolf::rpc;
 use arcticwolf::shutdown::{self, Signal};
+use arcticwolf::startup::locks::Datagrams;
 
 /// Portmapper port is fixed at 111 per RFC 1833
 const PORTMAP_PORT: u16 = arcticwolf::config::PORTMAP_PORT;
@@ -454,6 +455,11 @@ async fn serve(
     let nlm_server = locking.with_locks(nlm_server);
     let actual_nlm_port = nlm_server.local_port()? as u32;
 
+    // The UDP listener a client that restarted asks at, with locks on.
+    let datagrams = locking
+        .datagrams(&config.bind_addr_for(PORTMAP_PORT), &registry)
+        .await?;
+
     // Register services with their actual ports
     register_services(
         &registry,
@@ -604,6 +610,11 @@ async fn serve(
             (label, serving)
         })
         .collect();
+    // A datagram is no connection: the budget has nothing to count.
+    if let Some(Datagrams { portmap }) = datagrams {
+        let serving = portmap.serve(shutdown_token.clone());
+        handles.push(("portmap over UDP", tokio::spawn(serving)));
+    }
     handles.push(("admin", tokio::spawn(admin_future)));
 
     // The listeners serve and the lock manager is registered: the

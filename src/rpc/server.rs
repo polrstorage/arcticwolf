@@ -1043,6 +1043,15 @@ async fn handle_rpc_message(
     }
 }
 
+/// Where the arguments of `call` begin in its record: after the fixed
+/// 24-byte call header and the two `opaque_auth` fields, whose bodies
+/// `deserialize_call` already decoded: each is flavor(4) + length(4) +
+/// body padded to a 4-byte boundary.
+pub(super) fn args_offset(call: &rpc_call_msg) -> usize {
+    let pad4 = |len: usize| (len + 3) & !3;
+    24 + 8 + pad4(call.cred.body.len()) + 8 + pad4(call.verf.body.len())
+}
+
 /// What [`route_rpc_call`] made of a call.
 enum Routed {
     /// Its procedure ran: this is its reply.
@@ -1122,13 +1131,8 @@ async fn route_rpc_call(
         }
     };
 
-    // Procedure arguments follow the fixed 24-byte call header and the two
-    // opaque_auth fields, whose bodies `deserialize_call` already decoded:
-    // each is flavor(4) + length(4) + body padded to a 4-byte boundary.
-    let pad4 = |len: usize| (len + 3) & !3;
-    let args_offset = 24 + 8 + pad4(call.cred.body.len()) + 8 + pad4(call.verf.body.len());
     // A share of the record, not a copy of it.
-    let args = data.slice(args_offset.min(data.len())..);
+    let args = data.slice(args_offset(call).min(data.len())..);
     let args_data: &[u8] = &args;
 
     // Every export is reached through a view bound to the caller, which

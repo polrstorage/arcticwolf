@@ -726,10 +726,12 @@ fn the_daemon_runs_on_the_runtime_made_in_one_place() {
 /// The server connects out from one place, src/rpc/outbound.rs, which
 /// calls a host only on an address a connection or a record gave
 /// (its doc): no other shipping code opens a socket towards another host
-/// (`TcpStream::connect`, a `TcpSocket`'s `.connect(`, `UdpSocket`, a
-/// `connect` of rustix or socket2), and a host to call (`Callee::new(`) is made only
+/// (`TcpStream::connect`, a `TcpSocket`'s `.connect(`, a `connect` of
+/// rustix or socket2), and a host to call (`Callee::new(`) is made only
 /// in src/nlm/reach.rs, from a client's own address and the server
-/// address it reached, never from a request's body.
+/// address it reached, never from a request's body. A `UdpSocket` is
+/// named in src/rpc/datagram.rs alone, which answers and never calls: it
+/// sends in one place, `Datagram::answer`, to a request's own source.
 #[test]
 fn only_the_outbound_client_connects_out() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -754,6 +756,7 @@ fn only_the_outbound_client_connects_out() {
             let connecting = connects.iter().find(|word| line.contains(*word));
             if let Some(word) = connecting
                 && shown != "src/rpc/outbound.rs"
+                && (*word, shown.as_str()) != ("UdpSocket", "src/rpc/datagram.rs")
             {
                 wrong.push(format!("{shown}:{number}: `{word}`"));
             }
@@ -774,6 +777,17 @@ fn only_the_outbound_client_connects_out() {
             .iter()
             .any(|(_, line)| line.contains(".connect(")),
         "src/rpc/outbound.rs no longer connects with `.connect(`: update this test"
+    );
+    let datagram = code_of(&fs::read_to_string(root.join("src/rpc/datagram.rs")).unwrap());
+    let sends: Vec<&str> = production_lines(&datagram)
+        .iter()
+        .map(|(_, line)| line.trim())
+        .filter(|line| line.contains("send"))
+        .collect();
+    assert!(
+        matches!(sends[..], [one] if one.contains("self.socket.send_to(room, self.from)")),
+        "src/rpc/datagram.rs sends anything but a reply in its request's own bytes, to \
+         where the request came from: {sends:?}"
     );
 }
 

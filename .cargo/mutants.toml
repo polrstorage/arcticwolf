@@ -124,4 +124,8 @@ exclude_re = [
     # with the length under 2^31, `|` and `^` with that bit are the same.
     'src/rpc/outbound\.rs:\d+:\d+: replace < with <= in call$',
     'src/rpc/outbound\.rs:\d+:\d+: replace \| with \^ in call$',
+    # A call over UDP that fails for another reason than its arguments not
+    # decoding is dropped, not answered GARBAGE_ARGS: only the encoding of
+    # a reply of a few fixed words into memory could, and it does not fail.
+    'src/rpc/datagram\.rs:\d+:\d+: replace match guard e\.is::<GarbageArgs>\(\) with true in Serving::reply$',
 ]

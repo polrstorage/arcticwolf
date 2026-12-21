@@ -34,6 +34,10 @@
 //! of its own unanswered. NFSv4 is one more line in [`PROGRAMS`] (version
 //! 4 of program 100003, whose procedures are NULL and COMPOUND), one more
 //! variant of [`Procedure`], and its dispatcher.
+//!
+//! What is served over UDP (`super::datagram`, on a server with locks on)
+//! is a table of its own, [`DATAGRAM_PROGRAMS`], read the same way: no
+//! program is served there for being served over TCP.
 
 use std::fmt;
 
@@ -77,6 +81,12 @@ pub enum Procedure {
     Nlm4(crate::nlm::Procedure),
 }
 
+/// A procedure the server serves over UDP (`super::datagram`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatagramProcedure {
+    Portmap2(crate::portmap::DatagramProcedure),
+}
+
 /// Why a call is not executed, and what it is answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -117,18 +127,18 @@ impl std::error::Error for Refusal {}
 /// A version of a program, and which of its procedures are served.
 ///
 /// `number` and `procedure` are not tied by type: `procedure` must make
-/// the [`Procedure`] variant of this very program and version (see
+/// the [`Procedure`] (`P`) variant of this very program and version (see
 /// [`PROGRAMS`], one function per row), which the tests of each row's
 /// numbers hold.
-struct Version {
+struct Version<P> {
     number: u32,
-    procedure: fn(u32) -> Option<Procedure>,
+    procedure: fn(u32) -> Option<P>,
 }
 
 /// A program, and the versions of it that are served.
-struct Program {
+struct Program<P: 'static> {
     number: u32,
-    versions: &'static [Version],
+    versions: &'static [Version<P>],
 }
 
 /// Every program, version and procedure the server serves. A port
@@ -149,7 +159,7 @@ struct Program {
 /// NLM is served at version 4 only, NFSv3's lock manager; versions 1 and
 /// 3 (NFSv2's) are answered PROG_MISMATCH 4..4, which no Linux client
 /// can be sent (`crate::nlm`, "Versions 1 and 3").
-const PROGRAMS: [Program; 4] = [
+const PROGRAMS: [Program<Procedure>; 4] = [
     Program {
         number: crate::portmap::PORTMAP_PROGRAM,
         versions: &[Version {
@@ -180,6 +190,20 @@ const PROGRAMS: [Program; 4] = [
     },
 ];
 
+/// Every program, version and procedure served over UDP: of the
+/// portmapper what `sm-notify` asks (nfs-utils 2.6.4 support/nsm/rpc.c,
+/// `nsm_xmit_getport`), and NULL. Its DUMP is not served there: the list
+/// is longer than the question.
+const DATAGRAM_PROGRAMS: [Program<DatagramProcedure>; 1] = [Program {
+    number: crate::portmap::PORTMAP_PROGRAM,
+    versions: &[Version {
+        number: crate::portmap::PORTMAP_V2,
+        procedure: |number| {
+            crate::portmap::DatagramProcedure::from_number(number).map(DatagramProcedure::Portmap2)
+        },
+    }],
+}];
+
 fn portmap_v2(number: u32) -> Option<Procedure> {
     crate::portmap::Procedure::from_number(number).map(Procedure::Portmap2)
 }
@@ -202,14 +226,24 @@ pub fn resolve(served: &[u32], prog: u32, vers: u32, proc_: u32) -> Result<Proce
     resolve_in(&PROGRAMS, served, prog, vers, proc_)
 }
 
-/// [`resolve`], in the table `programs`.
-fn resolve_in(
-    programs: &[Program],
+/// [`resolve`], for a call over UDP.
+pub fn resolve_datagram(
     served: &[u32],
     prog: u32,
     vers: u32,
     proc_: u32,
-) -> Result<Procedure, Refusal> {
+) -> Result<DatagramProcedure, Refusal> {
+    resolve_in(&DATAGRAM_PROGRAMS, served, prog, vers, proc_)
+}
+
+/// [`resolve`], in the table `programs`.
+fn resolve_in<P>(
+    programs: &[Program<P>],
+    served: &[u32],
+    prog: u32,
+    vers: u32,
+    proc_: u32,
+) -> Result<P, Refusal> {
     let program = programs
         .iter()
         .find(|program| program.number == prog && served.contains(&prog))
@@ -339,7 +373,7 @@ mod tests {
     /// served finds its procedures.
     #[test]
     fn the_range_is_the_lowest_and_highest_version_served() {
-        const TWO: [Program; 1] = [Program {
+        const TWO: [Program<Procedure>; 1] = [Program {
             number: 400000,
             versions: &[
                 Version {
