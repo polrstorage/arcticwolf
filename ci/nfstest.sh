@@ -6,7 +6,7 @@
 # already be in the local docker image store (`make image` +
 # `docker tag`).
 #
-# Usage: ci/nfstest.sh <selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all>
+# Usage: ci/nfstest.sh <selftest|setup|deploy|verify|posix|cthon04|pjdfstest|probes|logs|cleanup|all>
 #        ci/nfstest.sh <xfstests-deploy|xfstests|xfstests-logs|xfstests-cleanup|xfstests-all>
 
 set -euo pipefail
@@ -251,6 +251,7 @@ cmd_deploy() {
     kc create secret generic arcticwolf-handle-key --from-file=handle.key="${key}"
     rm -f "${key}"
   fi
+  probe_stops_reset
   local rendered
   rendered="$("${render}")"
   rendered_names_built_image "${rendered}"
@@ -489,11 +490,18 @@ verify_reply_cache() {
 # The probes of the manifest (deploy/k8s/deployment.yaml): the pod's
 # readiness and liveness probes may fail only while the stage has the
 # server stopped on purpose, from just before it stops it until it
-# serves again, and 5 s more. Each such time is a window, as "<start> <end>" in epoch
-# seconds; kill_window_open and kill_window_close mark one.
-PROBE_WINDOWS=()
+# serves again, and 5 s more. Each such time is a stop, recorded as a
+# line "<start> <end> <restarts>" (epoch seconds) of PROBE_STOPS_FILE:
+# kill_window_open and kill_window_close mark one. A file, not this
+# process's memory, because CI runs verify and each suite as steps of
+# their own, and asserts the probes in a later step (`probes`); cmd_all
+# reads the same file. cmd_deploy starts it empty, cmd_cleanup removes
+# it: it is the record of one deployment's stops. (A second `verify` on
+# the same deployment adds stops whose restarts no longer add up, as a
+# pod deleted starts its count again: deploy again first.)
+PROBE_STOPS_FILE="${NFSTEST_PROBE_STOPS:-/var/tmp/arcticwolf-nfstest-${NS}.probe-stops}"
 KILL_STARTED=""
-RESTARTS_EXPECTED=0
+probe_stops_reset() { : >"${PROBE_STOPS_FILE}"; }
 kill_window_open() { KILL_STARTED="$(date +%s)"; }
 # [restarts]: how many restarts of the container this stop makes (1 for
 # a process killed in its pod, 0 for a pod deleted, whose successor
@@ -501,54 +509,46 @@ kill_window_open() { KILL_STARTED="$(date +%s)"; }
 # Called once the server serves again. The kubelet's events are stamped
 # to the second, and a probe it began just before may be counted after.
 kill_window_close() {
-  PROBE_WINDOWS+=("$((KILL_STARTED - 1)) $(($(date +%s) + 5))")
-  RESTARTS_EXPECTED=$((RESTARTS_EXPECTED + ${1:-0}))
+  echo "$((KILL_STARTED - 1)) $(($(date +%s) + 5)) ${1:-0}" >>"${PROBE_STOPS_FILE}"
 }
 
-# That no probe failed outside those windows. A startup probe failing
-# is not counted: it is what a starting server does until it listens,
-# and one that gave up would show as a kill. Also: the pod's container
-# was restarted only as often as the stage restarted it, and never for
-# a failed probe. Readiness gates the rollout cmd_deploy waits for.
+# That no probe failed outside those stops, and the pod's container was
+# restarted only as often as they restart it, never for a failed probe
+# (ci/probes-check.py says what is judged, and prints the namespace's
+# events when it fails). Readiness gates the rollout cmd_deploy waits for.
 probes_held() {
   log "Verify the pod's probes failed only while the server was stopped on purpose"
-  local events pod
-  events="$(kc get events -o json)"
-  pod="$(kc get pods -l app=arcticwolf -o json)"
-  python3 -c '
-import json, sys
-from datetime import datetime
-windows = [tuple(map(int, w.split())) for w in sys.argv[1].split(",") if w]
-expected = int(sys.argv[2])
-events, pods = json.loads(sys.argv[3])["items"], json.loads(sys.argv[4])["items"]
-def epoch(stamp):
-    return int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else None
-def inside(t):
-    return any(start <= t <= end for start, end in windows)
-print("windows:", windows or "none")
-wrong, counted = [], 0
-for e in events:
-    message, reason = e.get("message", ""), e.get("reason")
-    first = epoch(e.get("firstTimestamp") or e.get("eventTime"))
-    last = epoch(e.get("lastTimestamp") or (e.get("series") or {}).get("lastObservedTime")) or first
-    said = "%s %s x%s %s..%s: %s" % (e["involvedObject"]["name"], reason, e.get("count", 1), first, last, message[:120])
-    if reason == "Killing" and "probe" in message:
-        wrong.append("killed for a probe: " + said)
-    elif reason == "Unhealthy":
-        counted += 1
-        print(said)
-        if not message.startswith("Startup probe") and not (inside(first) and inside(last)):
-            wrong.append("outside the stops: " + said)
-for p in pods:
-    for s in p["status"].get("containerStatuses", []):
-        print(p["metadata"]["name"], s["name"], "restarts:", s["restartCount"])
-        if s["name"] == "arcticwolf" and s["restartCount"] != expected:
-            wrong.append("%s restarted %d times, %d expected" % (p["metadata"]["name"], s["restartCount"], expected))
-for line in wrong:
-    print("FAILURE:", line, file=sys.stderr)
-print("probe failures seen: %d event(s), none outside the stops" % counted if not wrong else "")
-sys.exit(1 if wrong else 0)
-' "$(IFS=,; echo "${PROBE_WINDOWS[*]}")" "${RESTARTS_EXPECTED}" "${events}" "${pod}"
+  local dir rc=0
+  dir="$(mktemp -d)"
+  if kc get events -o json >"${dir}/events" && kc get pods -l app=arcticwolf -o json >"${dir}/pods"; then
+    "${REPO_ROOT}/ci/probes-check.py" "${PROBE_STOPS_FILE}" "${dir}/events" "${dir}/pods" || rc=$?
+  else
+    echo "FAILURE: could not read the namespace's events and pods" >&2
+    rc=1
+  fi
+  rm -rf "${dir}"
+  return "${rc}"
+}
+
+# The step CI runs after the suites: the probes held through their load.
+cmd_probes() { probes_held; }
+
+# probes_held's record and judge, without a cluster: two stops written as
+# verify writes them, then ci/probes-tests/run.py reads them back and holds
+# ci/probes-check.py to its verdicts on events made around them.
+probes_selftest() {
+  log "Test the probes' check"
+  local dir rc=0
+  dir="$(mktemp -d)"
+  local PROBE_STOPS_FILE="${dir}/stops" KILL_STARTED=""
+  probe_stops_reset
+  kill_window_open
+  kill_window_close 1
+  kill_window_open
+  kill_window_close 0
+  "${REPO_ROOT}/ci/probes-tests/run.py" "${PROBE_STOPS_FILE}" || rc=$?
+  rm -rf "${dir}"
+  return "${rc}"
 }
 
 # That the pod became ready by its probes: every one of the three is
@@ -2075,12 +2075,14 @@ cmd_posix() {
 
 # The checker that judges the suites' runs, held to its own tests first
 # (ci/known-failures-tests/run.py), by the same python; then the client
-# image's clone script, nfstest/client/fetch.sh (ci/fetch-tests/run.py).
+# image's clone script, nfstest/client/fetch.sh (ci/fetch-tests/run.py),
+# and the probes' check (ci/probes-tests/run.py).
 cmd_selftest() {
   log "Test the known-failures checker"
   "${REPO_ROOT}/ci/known-failures-tests/run.py" || return
   log "Test the client image's clone script"
-  "${REPO_ROOT}/ci/fetch-tests/run.py"
+  "${REPO_ROOT}/ci/fetch-tests/run.py" || return
+  probes_selftest
 }
 
 # Connectathon basic, general, special and lock, one result per program
@@ -2309,6 +2311,7 @@ cmd_cleanup() {
   sudo umount /mnt/nfs_relay 2>/dev/null || true
   sudo rmdir /mnt/nfs_relay 2>/dev/null || true
   sudo pkill -f 'reply-rela[y].py' 2>/dev/null || true
+  rm -f "${PROBE_STOPS_FILE}"
   # Only this run's namespace goes, PVC included; anything deployed from
   # the manifest elsewhere on the cluster is not ours to touch.
   kc_cluster delete namespace "${NS}" --ignore-not-found --wait --timeout=120s || true
@@ -2329,17 +2332,16 @@ cmd_all() {
   for suite in posix cthon04 pjdfstest; do
     "cmd_${suite}" || rc=1
   done
-  # Again, under the suites' load. (CI runs each step in a process of its
-  # own, and checks the probes after verify alone.)
-  probes_held || rc=1
+  # Again, under the suites' load: the step CI runs after them.
+  cmd_probes || rc=1
   return "${rc}"
 }
 
 case "${1:-}" in
-  selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all) "cmd_$1" ;;
+  selftest|setup|deploy|verify|posix|cthon04|pjdfstest|probes|logs|cleanup|all) "cmd_$1" ;;
   xfstests-deploy|xfstests|xfstests-logs|xfstests-cleanup|xfstests-all) "cmd_${1//-/_}" ;;
   *)
-    echo "usage: $0 <selftest|setup|deploy|verify|posix|cthon04|pjdfstest|logs|cleanup|all>" >&2
+    echo "usage: $0 <selftest|setup|deploy|verify|posix|cthon04|pjdfstest|probes|logs|cleanup|all>" >&2
     echo "       $0 <xfstests-deploy|xfstests|xfstests-logs|xfstests-cleanup|xfstests-all>" >&2
     exit 2
     ;;

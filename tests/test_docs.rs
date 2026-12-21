@@ -453,12 +453,14 @@ const SUITES: [(&str, &str); 4] = [
 ];
 
 /// The steps of `ci/nfstest.sh` that run no suite: they set up, check the
-/// client by hand (`verify`), or clean up.
-const NOT_SUITES: [&str; 9] = [
+/// client by hand (`verify`), check the pod's probes after the suites
+/// (`probes`), or clean up.
+const NOT_SUITES: [&str; 10] = [
     "selftest",
     "setup",
     "deploy",
     "verify",
+    "probes",
     "logs",
     "cleanup",
     "xfstests-deploy",
