@@ -31,6 +31,7 @@ mod tests {
     use crate::fsal::state::{Opened, StateDir, StateNumber};
     use crate::fsal::{ExportRegistry, FileHandle, Filesystem, MultiExportFilesystem, NfsBackend};
     use crate::locks::grace::GraceClock;
+    use crate::locks::offers::{CannotTell, Offers};
     use crate::locks::records::DurableRecords;
     use crate::locks::restart::{Restarted, restart};
     use crate::locks::{Books, Bounds, ClientName, ClientRecords, Clock, Counts, Grace};
@@ -265,6 +266,7 @@ mod tests {
                 self.clock.clone(),
                 edge::shown,
                 self.probe.clone(),
+                Arc::new(CannotTell),
             );
             self.locks = Locks::On(Arc::new(LockService::new(books.clone())));
             self.books = books;
@@ -299,6 +301,7 @@ mod tests {
                 self.clock.clone(),
                 self.grace.clone(),
                 Arc::new(Remembered::default()),
+                Arc::new(CannotTell),
             );
             dir
         }
@@ -313,6 +316,16 @@ mod tests {
         }
 
         pub fn with(read_only: bool, squash: Squash, bounds: Bounds) -> Self {
+            Self::telling(read_only, squash, bounds, Arc::new(CannotTell))
+        }
+
+        /// As [`with`](Self::with), the books' offers told to `offers`.
+        pub fn telling(
+            read_only: bool,
+            squash: Squash,
+            bounds: Bounds,
+            offers: Arc<dyn Offers>,
+        ) -> Self {
             let export = TempDir::new().unwrap();
             std::fs::set_permissions(export.path(), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
@@ -335,6 +348,7 @@ mod tests {
                 clock.clone(),
                 grace.clone(),
                 Arc::new(Remembered::default()),
+                offers,
             );
             let service = Arc::new(LockService::new(books.clone()));
             let locks = Locks::On(service);

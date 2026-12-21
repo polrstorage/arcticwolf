@@ -51,6 +51,7 @@ use tracing::info;
 use crate::config::{BackendConfig, Config, nested};
 use crate::fsal::state::{Opened, StateDir};
 use crate::locks::grace::{GraceClock, Kind};
+use crate::locks::offers::CannotTell;
 use crate::locks::restart::{Restarted, restart};
 use crate::locks::{Bounds, Clock, Uptime};
 use crate::metrics::Metrics;
@@ -158,6 +159,7 @@ pub(crate) fn locking_with(config: &Config, metrics: Arc<Metrics>, ways: Ways) -
         Arc::clone(&ways.clock),
         edge::shown,
         Arc::new(prober),
+        Arc::new(CannotTell),
     );
     let service = Arc::new(LockService::new(Arc::clone(&restarted.books)));
     Ok(Locking::On(Box::new(LocksOn {

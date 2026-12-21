@@ -39,6 +39,16 @@
 //!    v6.12 and v7.0) ([`refused`]).
 //! 4. The books, whose outcome is the answer ([`answer`], [`released`]).
 //!
+//! # Waiting
+//!
+//! A blocking LOCK in the way of another lock is NLM4_BLOCKED and queued,
+//! and granted at its client's next ask with nothing in its way: the
+//! server does not send GRANTED yet, so the books are told that no NLM
+//! client can be told (`crate::locks::offers::CannotTell`, given them at
+//! startup), and give no lock to a waiter before it asks. The GRANTED call
+//! turns that on; what it needs of a LOCK is already kept with the waiter
+//! (`super::edge::ticket`).
+//!
 //! # Giving up
 //!
 //! CANCEL and UNLOCK ask no permission and no `look`: the handle is

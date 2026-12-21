@@ -14,6 +14,7 @@ mod cases {
     use crate::fsal::locks::memory::MemoryArbiter;
     use crate::fsal::locks::{LockKey, LockObject, Mode, Range};
     use crate::fsal::state::{Record, Step};
+    use crate::locks::offers::{CannotTell, Ticket};
     use crate::locks::restart::{Restarted, restart};
     use crate::locks::{Bounds, Epoch, Outcome, Owner, Request};
 
@@ -105,7 +106,14 @@ mod cases {
             let clock = Arc::new(TestClock::default());
             let opened = StateDir::open(&path).unwrap();
             let probed = Arc::new(Probed::default());
-            let started = restart(opened, bounds, clock.clone(), shown, probed.clone());
+            let started = restart(
+                opened,
+                bounds,
+                clock.clone(),
+                shown,
+                probed.clone(),
+                Arc::new(CannotTell),
+            );
             Self {
                 _dir: dir,
                 path,
@@ -165,6 +173,7 @@ mod cases {
                 blocking: false,
                 reclaim,
                 contact: at(contact),
+                ticket: Ticket::empty(),
             };
             within(self.started.books.lock(request)).await
         }
@@ -300,6 +309,7 @@ mod cases {
             blocking: false,
             reclaim: false,
             contact: at("s1"),
+            ticket: Ticket::empty(),
         };
         let books = Arc::clone(&w.started.books);
         let asked = tokio::spawn(async move { books.lock(request).await });
@@ -335,6 +345,7 @@ mod cases {
             blocking: false,
             reclaim: false,
             contact: at("s1"),
+            ticket: Ticket::empty(),
         };
         let books = Arc::clone(&w.started.books);
         let asked = tokio::spawn(async move { books.lock(request).await });
@@ -385,7 +396,14 @@ mod cases {
             ..Bounds::default()
         };
         let opened = StateDir::open(&path).unwrap();
-        let started = restart(opened, bounds, clock.clone(), shown, probed);
+        let started = restart(
+            opened,
+            bounds,
+            clock.clone(),
+            shown,
+            probed,
+            Arc::new(CannotTell),
+        );
         let w = Later { path, clock };
         let recalled = crate::locks::restart::Recalled {
             client: client("a"),
@@ -681,6 +699,7 @@ mod cases {
             clock,
             shown,
             Arc::new(Probed::default()),
+            Arc::new(CannotTell),
         );
         let recalled = crate::locks::restart::Recalled {
             client: client("a"),
