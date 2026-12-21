@@ -18,6 +18,8 @@ const DEFAULT_CONFIG_PATH: &str = "/etc/arcticwolf/config.toml";
 #[derive(Parser, Debug)]
 #[command(name = "arcticwolf")]
 #[command(about = "Arctic Wolf NFS Server", long_about = None)]
+// `arcticwolf --version`: `arcticwolf <version> (<commit>)`.
+#[command(version = crate::build_info::version_line())]
 pub struct Cli {
     /// Path to configuration file
     #[arg(short, long)]

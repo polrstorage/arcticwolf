@@ -18,6 +18,9 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser, Debug)]
 #[command(name = "arcticwolfctl", about = "Arctic Wolf admin client", long_about = None)]
+// `arcticwolfctl --version`: `arcticwolfctl <version> (<commit>)`, the
+// stamp the daemon reports through `arcticwolfctl version`.
+#[command(version = arcticwolf::build_info::version_line())]
 struct Cli {
     /// Path to the daemon's admin Unix domain socket.
     #[arg(long, global = true, default_value = DEFAULT_ADMIN_SOCKET_PATH)]

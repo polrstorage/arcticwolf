@@ -79,13 +79,24 @@ release-source:
     COPY --dir Cargo.toml Cargo.lock build.rs clippy.toml src xdr ./
     COPY .cargo/config.toml .cargo/config.toml
 
+# STAMP_NOTE: the commit a build is made from is stamped in its binaries
+# (src/build_info.rs, `--version`). The build copies no .git, so it comes
+# from Earthly's own EARTHLY_GIT_HASH, as VERGEN_GIT_SHA, which build.rs's
+# vergen takes in place of git's answer. Declared only in the step that
+# compiles, after the dependencies' layers, which a new commit would
+# otherwise rebuild. Empty when Earthly cannot read the tree as git: the
+# binaries then say `unknown`.
 release-compile:
     FROM +release-source
+    ARG EARTHLY_GIT_HASH
     RUN cargo install xdrgen --version 0.4.4 --jobs 4 \
+        && if [ -n "$EARTHLY_GIT_HASH" ]; then export VERGEN_GIT_SHA="$EARTHLY_GIT_HASH"; fi \
         && cargo build --locked --release --jobs 4
 
 release-compile-with-proxy:
     FROM +release-source
+    # The commit's stamp: see STAMP_NOTE above.
+    ARG EARTHLY_GIT_HASH
     RUN --mount type=secret,id=build_ca,target=/run/build-ca.pem \
         --mount type=secret,id=HTTP_PROXY,target=/run/build-http-proxy \
         --mount type=secret,id=HTTPS_PROXY,target=/run/build-https-proxy \
@@ -94,6 +105,7 @@ release-compile-with-proxy:
         if [ -f /run/build-http-proxy ]; then export HTTP_PROXY="$(cat /run/build-http-proxy)"; fi; \
         if [ -f /run/build-https-proxy ]; then export HTTPS_PROXY="$(cat /run/build-https-proxy)"; fi; \
         if [ -f /run/build-no-proxy ]; then export NO_PROXY="$(cat /run/build-no-proxy)"; fi; \
+        if [ -n "$EARTHLY_GIT_HASH" ]; then export VERGEN_GIT_SHA="$EARTHLY_GIT_HASH"; fi; \
         cargo install xdrgen --version 0.4.4 --jobs 4 \
         && cargo build --locked --release --jobs 4
 
@@ -199,7 +211,11 @@ image:
     ARG IMAGE_REPO=freezevicente
     ARG IMAGE_TAG=latest
     FROM +common
-    RUN cargo build --release
+    # The commit's stamp: see STAMP_NOTE above. The release workflow
+    # (ci/release.sh) holds the image's binaries to it.
+    ARG EARTHLY_GIT_HASH
+    RUN if [ -n "$EARTHLY_GIT_HASH" ]; then export VERGEN_GIT_SHA="$EARTHLY_GIT_HASH"; fi; \
+        cargo build --release
     EXPOSE 111 2049
     ENTRYPOINT ["./target/release/arcticwolf"]
     SAVE IMAGE ${IMAGE_REPO}/arcticwolf:${IMAGE_TAG}

@@ -3,32 +3,26 @@
 use serde_json::json;
 
 use crate::admin::AdminResponse;
+use crate::build_info;
 
 /// Build the `version` response.
 ///
-/// `build_commit` and `rustc_version` come from the `vergen`-generated
-/// compile-time env vars (see `build.rs`). When the crate is built without a
-/// `.git` directory available — as in the container build, which copies only
-/// the sources — `vergen` cannot resolve the commit and `build_commit`
-/// falls back to `"unknown"`.
+/// `daemon_version` and `build_commit` are the stamp `--version` prints
+/// too (`crate::build_info`); `rustc_version` and `build_profile` come
+/// from the other `vergen`-generated compile-time env vars (`build.rs`).
 pub fn handle() -> AdminResponse {
     let data = json!({
-        "daemon_version": env!("CARGO_PKG_VERSION"),
-        "build_commit": build_commit(),
+        "daemon_version": build_info::VERSION,
+        "build_commit": build_info::commit(),
         "rustc_version": rustc_version(),
         "build_profile": build_profile(),
     });
     AdminResponse::Ok { data }
 }
 
-/// Git commit the daemon was built from, or `"unknown"`.
-fn build_commit() -> &'static str {
-    vergen_or_unknown(option_env!("VERGEN_GIT_SHA"))
-}
-
 /// `rustc` version the daemon was built with, or `"unknown"`.
 fn rustc_version() -> &'static str {
-    vergen_or_unknown(option_env!("VERGEN_RUSTC_SEMVER"))
+    build_info::known_or_unknown(option_env!("VERGEN_RUSTC_SEMVER"))
 }
 
 /// Cargo build profile (`"debug"` / `"release"`), or `"unknown"`.
@@ -36,17 +30,6 @@ fn build_profile() -> &'static str {
     match option_env!("VERGEN_CARGO_DEBUG") {
         Some("true") => "debug",
         Some("false") => "release",
-        _ => "unknown",
-    }
-}
-
-/// Normalize a `vergen` value: an unset var, an empty string, and vergen's
-/// `VERGEN_IDEMPOTENT_OUTPUT` placeholder (emitted when the underlying tool
-/// — e.g. `git` — was unavailable at build time) all collapse to
-/// `"unknown"`.
-fn vergen_or_unknown(value: Option<&'static str>) -> &'static str {
-    match value {
-        Some(v) if !v.is_empty() && v != "VERGEN_IDEMPOTENT_OUTPUT" => v,
         _ => "unknown",
     }
 }
@@ -73,6 +56,25 @@ mod tests {
             );
         }
         assert_eq!(data["daemon_version"], env!("CARGO_PKG_VERSION"));
+        // The same stamp `--version` prints.
+        assert_eq!(data["build_commit"], build_info::commit());
+    }
+
+    #[test]
+    fn the_rustc_version_is_a_version() {
+        // vergen asks rustc itself, which every build has: `1.91.0` and
+        // the like, never empty and never vergen's placeholder.
+        let version = rustc_version();
+        let mut parts = version.split('.');
+        assert!(
+            parts
+                .next()
+                .is_some_and(|major| major.parse::<u32>().is_ok())
+                && parts
+                    .next()
+                    .is_some_and(|minor| minor.parse::<u32>().is_ok()),
+            "the rustc version is <major>.<minor>...: {version:?}"
+        );
     }
 
     #[test]

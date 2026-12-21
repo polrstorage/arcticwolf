@@ -21,8 +21,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// without a `.git` directory available — as in the container build, which
 /// copies only the sources — vergen cannot resolve the commit; it falls
 /// back to a placeholder rather than failing, and the handler reports the
-/// field as "unknown".
+/// field as "unknown". A `VERGEN_GIT_SHA` in the build's environment is
+/// taken in place of git's answer, git or no git (vergen-gitcl 9.1.0,
+/// through `vergen_lib::add_default_map_entry`): the Earthfile sets it
+/// from Earthly's `EARTHLY_GIT_HASH` (`src/build_info.rs`).
 fn emit_build_metadata() -> Result<(), Box<dyn std::error::Error>> {
+    // vergen reruns this script when build.rs or the git HEAD changes, not
+    // when the override does: say so, or a build in the same target
+    // directory keeps the commit of the one before.
+    println!("cargo:rerun-if-env-changed=VERGEN_GIT_SHA");
     let cargo = CargoBuilder::all_cargo()?;
     let rustc = RustcBuilder::all_rustc()?;
     let gitcl = GitclBuilder::all_git()?;

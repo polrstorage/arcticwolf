@@ -17,6 +17,7 @@ compile_error!(
 // This library provides the core components for building an NFSv3 server
 
 pub mod admin;
+pub mod build_info;
 pub mod clients;
 pub mod config;
 pub mod fsal;
