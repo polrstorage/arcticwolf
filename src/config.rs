@@ -50,6 +50,12 @@ pub struct ServerConfig {
     /// kernel choose, as `mount_port = 0` does. Without a `state_dir` it
     /// answers every request for a lock "no locks available" (`crate::nlm`).
     pub nlm_port: u16,
+    /// The UDP port the status monitor (NSM, program 100024 version 1)
+    /// listens on, registered with the portmapper, where a client that
+    /// restarted says so (`crate::nsm`): [`crate::nsm::DEFAULT_NSM_PORT`]
+    /// unless set ([`Self::nsm_port`]); `0` lets the kernel choose. Only
+    /// a server with a `state_dir` listens there: refused without one.
+    pub nsm_port: Option<u16>,
     /// The server's own state directory, which turns NLM locks on: the
     /// clients that hold locks are recorded there before their first lock
     /// is granted, and told of a restart from there
@@ -84,15 +90,21 @@ pub const PORTMAP_PORT: u16 = 111;
 
 impl ServerConfig {
     /// Refuses two listeners on one port: the portmapper's (111),
-    /// `nfs_port`, and `mount_port` and `nlm_port` unless they are `0`
-    /// (the kernel then picks a free one). The second bind would fail at
-    /// startup anyway; this names the keys.
+    /// `nfs_port`, and `mount_port`, `nlm_port` and, with locks on,
+    /// `nsm_port` unless they are `0` (the kernel then picks a free one).
+    /// The second bind would fail at startup anyway; this names the keys.
+    /// (`nsm_port`'s, over UDP, would not: a firewall's rule and its
+    /// reader have one number for one listener.)
     fn validate_ports(&self) -> anyhow::Result<()> {
         let mut taken: Vec<(&str, u16)> = vec![("the portmapper (fixed)", PORTMAP_PORT)];
         for (key, port) in [
             ("server.nfs_port", self.nfs_port),
             ("server.mount_port", self.mount_port),
             ("server.nlm_port", self.nlm_port),
+            (
+                "server.nsm_port",
+                self.state_dir.as_ref().map_or(0, |_| self.nsm_port()),
+            ),
         ] {
             if port == 0 {
                 continue;
@@ -103,6 +115,11 @@ impl ServerConfig {
             taken.push((key, port));
         }
         Ok(())
+    }
+
+    /// The status monitor's port in effect: the one given, or the default.
+    pub fn nsm_port(&self) -> u16 {
+        self.nsm_port.unwrap_or(crate::nsm::DEFAULT_NSM_PORT)
     }
 
     /// The key file in effect: the one named, or the default.
@@ -527,6 +544,7 @@ impl Default for ServerConfig {
             nfs_port: 2049,
             mount_port: 0, // 0 = dynamic (OS-assigned)
             nlm_port: crate::nlm::DEFAULT_NLM_PORT,
+            nsm_port: None,
             state_dir: None,
             handle_key_file: None,
             max_connections: None,
@@ -725,7 +743,8 @@ impl Config {
 
     /// Refuses what turns locks on wrongly (README.md, "Locks"): a
     /// `notify_name` the restart's notices could not send, one with no
-    /// `state_dir` to send it from (a key that would do nothing), and a
+    /// `state_dir` to send it from and an `nsm_port` with none to listen
+    /// for (keys that would do nothing), and a
     /// `state_dir` that is relative, inside an export's path or holding
     /// one, as written: startup compares them again once each is resolved
     /// (`crate::startup::locks`).
@@ -737,6 +756,13 @@ impl Config {
                     "locks.notify_name is set and server.state_dir is not: without a state \
                      directory locks are off and no notice is sent; set state_dir, or remove \
                      notify_name"
+                );
+            }
+            if self.server.nsm_port.is_some() {
+                bail!(
+                    "server.nsm_port is set and server.state_dir is not: without a state \
+                     directory locks are off and no status monitor listens; set state_dir, or \
+                     remove nsm_port"
                 );
             }
             return Ok(());
@@ -781,6 +807,7 @@ mod tests {
         assert_eq!(config.nfs_port, 2049);
         assert_eq!(config.mount_port, 0);
         assert_eq!(config.nlm_port, 4045);
+        assert_eq!(config.nsm_port(), 4046);
     }
 
     /// `nlm_port` is read, `0` among its values; a port two listeners
@@ -798,6 +825,8 @@ mod tests {
         assert_eq!(with("nlm_port = 4001").unwrap(), 4001);
         assert_eq!(with("").unwrap(), 4045);
         assert_eq!(with("nlm_port = 0\nmount_port = 0").unwrap(), 0);
+        let locks_off = with("nlm_port = 4046").unwrap();
+        assert_eq!(locks_off, 4046, "nothing listens at nsm_port");
         for (server, said) in [
             (
                 "nlm_port = 2049",
@@ -810,6 +839,14 @@ mod tests {
             (
                 "mount_port = 4045",
                 "server.nlm_port = 4045 is the port of server.mount_port",
+            ),
+            (
+                "state_dir = \"/s\"\nmount_port = 4046",
+                "server.nsm_port = 4046 is the port of server.mount_port",
+            ),
+            (
+                "state_dir = \"/s\"\nnsm_port = 111",
+                "server.nsm_port = 111 is the port of the portmapper",
             ),
             (
                 "nfs_port = 111",
@@ -882,6 +919,11 @@ mod tests {
                 "",
                 "notify_name = \"nfs.example\"",
                 "locks.notify_name is set and server.state_dir is not",
+            ),
+            (
+                "nsm_port = 4046",
+                "",
+                "server.nsm_port is set and server.state_dir is not",
             ),
             (state, "notify_name = \"\"", "locks.notify_name is 0 bytes"),
             (state, &too_long, "locks.notify_name is 1025 bytes"),

@@ -9,7 +9,7 @@ pub mod xdr;
 #[cfg(test)]
 pub(crate) mod dir_reply_check;
 #[cfg(test)]
-mod test_truncated;
+pub(crate) mod test_truncated;
 
 // Re-export commonly used types
 pub use v3::{MountMessage, NfsMessage, PortmapMessage, RpcMessage};

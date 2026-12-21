@@ -29,6 +29,7 @@ use super::v3::nlm::{
     nlm4_lockargs, nlm4_notify, nlm4_res, nlm4_share, nlm4_shareargs, nlm4_stat, nlm4_stats,
     nlm4_testargs, nlm4_testres, nlm4_testrply, nlm4_unlockargs,
 };
+use super::v3::nsm::{NsmMessage, mon, mon_id, my_id, sm_name, stat_chge};
 use super::v3::portmap::{PortmapMessage, mapping};
 use super::v3::rpc::{
     GarbageArgs, RpcMessage, auth_flavor, auth_sys_params, deserialize_reply, msg_type,
@@ -123,6 +124,22 @@ fn long_name_case(
         shown,
         decodes,
         garbage: true,
+    }
+}
+
+/// MON's arguments.
+pub(crate) fn monitored() -> mon {
+    mon {
+        monitored: mon_id {
+            mon_name: b"client-a".to_vec(),
+            caller: my_id {
+                my_name: b"host".to_vec(),
+                my_prog: 100021,
+                my_vers: 3,
+                my_proc: 16,
+            },
+        },
+        private_data: [7; 16],
     }
 }
 
@@ -771,6 +788,38 @@ fn nlm_cases() -> Vec<Case> {
                     .map(drop)
                     .map_err(Into::into)
             },
+        ),
+        case(
+            "deserialize_stat_chge",
+            "NSM NOTIFY",
+            &stat_chge {
+                mon_name: b"client-a".to_vec(),
+                state: 5,
+            },
+            |d| Ok(NsmMessage::deserialize_stat_chge(d).map(drop)?),
+        ),
+        case(
+            "deserialize_sm_name",
+            "NSM STAT",
+            &sm_name {
+                mon_name: b"client-a".to_vec(),
+            },
+            |d| Ok(NsmMessage::deserialize_sm_name(d).map(drop)?),
+        ),
+        case("deserialize_mon", "NSM MON", &monitored(), |d| {
+            Ok(NsmMessage::deserialize_mon(d).map(drop)?)
+        }),
+        case(
+            "deserialize_mon_id",
+            "NSM UNMON",
+            &monitored().monitored,
+            |d| Ok(NsmMessage::deserialize_mon_id(d).map(drop)?),
+        ),
+        case(
+            "deserialize_my_id",
+            "NSM UNMON_ALL",
+            &monitored().monitored.caller,
+            |d| Ok(NsmMessage::deserialize_my_id(d).map(drop)?),
         ),
         case(
             "deserialize_testres",

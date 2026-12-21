@@ -70,10 +70,22 @@ What the locks do not do:
   call back (nor does knfsd on ext4 and XFS in Linux 6.8 and 6.12; in
   7.0 it does, for a filesystem with no `->lock` of its own; read in
   their source).
-- A client that dies holding a lock keeps it until it locks again after
-  its restart (its new state number frees the old locks) or the server
-  restarts; others wait meanwhile. A client's own restart notice is not
-  heard yet: it is sent to a status monitor, which the server is not.
+- A client that dies holding a lock keeps it until it starts again;
+  others wait meanwhile. It says so itself as it starts (its
+  `sm-notify`, which `rpc.statd` runs), and its old locks are free at
+  once; so they are when it locks again, if the notice did not arrive.
+  The notice comes over UDP: open UDP 111 and UDP 4046 (`nsm_port`) to
+  the server. It is not authenticated: it is taken from a host some
+  export lists and a reserved port, and names the client, as an NFS call
+  with `AUTH_SYS` does. Not freed so: the locks of a client that never
+  comes back, or comes back with another address or name (until the
+  server restarts); those of one that had only locks it kept across the
+  server's last restart and took none since (until it locks twice, or
+  the server restarts); and those of clients that mount an IPv6 address
+  of the server, whose `sm-notify` asks for a service the server does not
+  have (read in its source, not measured: `src/nsm/mod.rs`): they are
+  freed when the client locks again. What became of each notice is
+  counted (`arcticwolfctl metrics`, `nsm`).
 - A client that cannot be reached when the server restarts is told for
   15 minutes; if it is told after the 45 s, its locks are lost and its
   applications are not told: its kernel logs "lockd: failed to reclaim
@@ -153,8 +165,9 @@ server does not serve NFSACL, so `getfacl` on a mount shows the mode alone.
 
 `rpcinfo -p <server>` lists the programs the server's portmapper knows:
 itself (100000, version 2), NFS (100003, version 3), MOUNT (100005,
-version 3) and the lock manager (100021, version 4), all TCP. `rpcinfo -t <server> nfs` (with or without a
-version) and `showmount -e <server>` answer as they do against a Linux
+version 3) and the lock manager (100021, version 4) over TCP, and, with
+locks on, the status monitor (100024, version 1) over UDP. `rpcinfo -t
+<server> nfs` (with or without a version) and `showmount -e <server>` answer as they do against a Linux
 NFS server: checked with the Linux tools.
 
 `showmount -a <server>` and `showmount -d <server>` succeed and list no
@@ -237,10 +250,11 @@ not measured. `ARCHITECTURE.md` says where each thing lives in the code.
 
 - NFSv3, MOUNT v3, the portmapper (version 2) and the lock manager (NLM
   version 4), over TCP only. A server with locks on also answers the
-  portmapper's NULL and GETPORT over UDP, on port 111, which is where a
-  client that restarted asks (`src/rpc/datagram.rs`); one with locks off
-  listens on no UDP port. No service is registered for UDP
-  (`src/rpc/programs.rs`; checked with `rpcinfo -p`, above).
+  portmapper's NULL and GETPORT over UDP, on port 111, and listens there
+  for clients that restarted, as a status monitor (NSM version 1, port
+  4046 unless `nsm_port` says otherwise; `src/nsm/`); one with locks off
+  listens on no UDP port (`src/rpc/programs.rs`; checked with
+  `rpcinfo -p`, above).
 - No NFSv4. A mount that names no version is asked for NFSv4 first, is
   told version 3 only, and mounts NFSv3 (checked: `ci/nfstest.sh verify`
   mounts with no `vers=`). NFSv4 is the project's next goal.

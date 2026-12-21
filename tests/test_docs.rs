@@ -403,6 +403,7 @@ fn the_ports_the_documents_name_are_the_defaults() {
         arcticwolf::config::PORTMAP_PORT,
         server.nfs_port,
         server.nlm_port,
+        server.nsm_port(),
     ];
     let mut wrong = Vec::new();
     for document in ["README.md", "ARCHITECTURE.md"] {

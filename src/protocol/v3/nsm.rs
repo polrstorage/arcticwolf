@@ -1,10 +1,13 @@
 // Network Status Monitor Protocol Middleware
 //
 // Wraps xdrgen-generated NSM types: what the server sends a client's
-// status monitor (src/nlm/reach.rs). The server serves no NSM.
+// status monitor (src/nlm/reach.rs), and what it answers one (src/nsm/).
 
 use anyhow::Result;
+use bytes::BytesMut;
 use xdr_codec::Pack;
+
+use super::rpc::{GarbageArgs, decode, success_header};
 
 #[allow(
     dead_code,
@@ -42,6 +45,51 @@ impl NsmMessage {
         let mut wire = Vec::new();
         args.pack(&mut wire)?;
         Ok(wire)
+    }
+
+    /// STAT.
+    pub fn deserialize_sm_name(data: &[u8]) -> Result<sm_name, GarbageArgs> {
+        decode(data)
+    }
+
+    /// MON.
+    pub fn deserialize_mon(data: &[u8]) -> Result<mon, GarbageArgs> {
+        decode(data)
+    }
+
+    /// UNMON.
+    pub fn deserialize_mon_id(data: &[u8]) -> Result<mon_id, GarbageArgs> {
+        decode(data)
+    }
+
+    /// UNMON_ALL.
+    pub fn deserialize_my_id(data: &[u8]) -> Result<my_id, GarbageArgs> {
+        decode(data)
+    }
+
+    /// NOTIFY.
+    pub fn deserialize_stat_chge(data: &[u8]) -> Result<stat_chge, GarbageArgs> {
+        decode(data)
+    }
+
+    /// The accepted reply to `xid` of a procedure whose result is `void`.
+    pub fn reply_void(xid: u32) -> BytesMut {
+        success_header(xid)
+    }
+
+    /// The accepted reply to `xid` carrying `sm_stat`: a state number.
+    pub fn reply_state(xid: u32, state: i32) -> BytesMut {
+        let mut reply = success_header(xid);
+        reply.extend_from_slice(&state.to_be_bytes());
+        reply
+    }
+
+    /// The accepted reply to `xid` carrying `sm_stat_res`.
+    pub fn reply_stat_res(xid: u32, res: sm_res, state: i32) -> BytesMut {
+        let mut reply = success_header(xid);
+        reply.extend_from_slice(&(res as u32).to_be_bytes());
+        reply.extend_from_slice(&state.to_be_bytes());
+        reply
     }
 }
 

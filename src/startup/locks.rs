@@ -18,8 +18,8 @@
 //!    (`crate::locks::restart`), with D1's probe (`crate::nlm::reach`):
 //!    before any listener is bound.
 //! 2. The NLM listener given the lock service ([`Locking::with_locks`]),
-//!    and the UDP socket a client that restarted asks at bound
-//!    ([`Locking::datagrams`]); a server with locks off binds none.
+//!    and the UDP sockets a client that restarted asks at and says so at
+//!    bound ([`Locking::datagrams`]); a server with locks off binds none.
 //! 3. Registration with the portmapper.
 //! 4. The connection budget, which keeps the descriptors the lock service
 //!    opens later ([`Locking::descriptors_to_come`]: the records being
@@ -51,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::config::{BackendConfig, Config, nested};
+use crate::fsal::multi_export::Served;
 use crate::fsal::state::{Opened, StateDir};
 use crate::locks::grace::{GraceClock, Kind};
 use crate::locks::offers::CannotTell;
@@ -61,7 +62,9 @@ use crate::nlm::notify::{Notices, notify};
 use crate::nlm::reach::{self, Network, Prober, Statd};
 use crate::nlm::service::LockService;
 use crate::nlm::{NLM_PROGRAM, NLM_V4, edge};
+use crate::nsm::Monitor;
 use crate::portmap::{PORTMAP_PROGRAM, Registry};
+use crate::protocol::v3::nsm::SM_PROGRAM;
 use crate::protocol::v3::portmap::mapping;
 use crate::rpc::datagram::DatagramServer;
 use crate::rpc::server::RpcServer;
@@ -216,26 +219,36 @@ impl Locking {
         }
     }
 
-    /// The server's UDP listeners: the portmapper's at `portmap_at`, for
-    /// the `sm-notify` of a client that restarted, which asks there where
-    /// the status monitor is (`crate::rpc::datagram`); none with locks
-    /// off, where nobody has a lock such a client could have left.
+    /// The server's UDP listeners, for the `sm-notify` of a client that
+    /// restarted: the portmapper's at `portmap_at`, where it asks for the
+    /// status monitor, and the monitor's at `nsm_at` (`crate::nsm`), for
+    /// the hosts `exports` lists; none with locks off, where nobody has a
+    /// lock such a client could have left.
     pub async fn datagrams(
         &self,
         portmap_at: &str,
+        nsm_at: &str,
         registry: &Registry,
+        exports: Arc<dyn Served>,
     ) -> Result<Option<Datagrams>> {
         let Locking::On(on) = self else {
             return Ok(None);
         };
+        let monitor = Arc::new(Monitor::new(
+            Arc::clone(&on.service),
+            exports,
+            on.restarted.number.nsm(),
+            Arc::clone(&on.metrics),
+        ));
         let listen = async |at, program, whose| {
-            let metrics = Arc::clone(&on.metrics);
-            DatagramServer::bind(at, program, registry.clone(), metrics)
+            let (monitor, metrics) = (Arc::clone(&monitor), Arc::clone(&on.metrics));
+            DatagramServer::bind(at, program, registry.clone(), monitor, metrics)
                 .await
                 .with_context(|| format!("{whose}, {at} over UDP, could not be listened on"))
         };
         let portmap = listen(portmap_at, PORTMAP_PROGRAM, "the portmapper's port").await?;
-        Ok(Some(Datagrams { portmap }))
+        let nsm = listen(nsm_at, SM_PROGRAM, "[server] nsm_port").await?;
+        Ok(Some(Datagrams { portmap, nsm }))
     }
 
     /// The descriptors the lock service opens after startup has counted
@@ -366,6 +379,7 @@ async fn grace_ended(
 /// The UDP listeners of a server with locks on ([`Locking::datagrams`]).
 pub struct Datagrams {
     pub portmap: DatagramServer,
+    pub nsm: DatagramServer,
 }
 
 /// What [`Locking::start`] set going, until [`Running::stop_after`].

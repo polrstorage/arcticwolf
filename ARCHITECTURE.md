@@ -4,7 +4,8 @@ Arctic Wolf is an NFSv3 server for Linux. One process serves four RPC
 programs over TCP: the portmapper (100000 v2, port 111), MOUNT (100005
 v3, a port the kernel chooses unless `mount_port` says), NFS (100003 v3,
 port 2049) and the lock manager (NLM, 100021 v4, port 4045); with locks
-on, also the portmapper over UDP. What a user can rely on, and what not, is in `README.md`; the configuration and the
+on, also the portmapper and a status monitor (NSM, 100024 v1, port 4046)
+over UDP. What a user can rely on, and what not, is in `README.md`; the configuration and the
 rules a change follows are in `CLAUDE.md`. This document says where
 things are and which check holds each rule. The details live in the
 module docs it names: read those, not a copy here.
@@ -19,7 +20,7 @@ the arrows that are not allowed are checked, not trusted.
 | XDR specifications | `xdr/v3/*.x` (`build.rs` generates Rust from them) | |
 | RPC: connections, records, credentials, programs, calls out | `src/rpc/` | the OS (`std::fs`, `libc`, paths) |
 | Protocol middleware: decoding and encoding | `src/protocol/` (`src/protocol/v3/`) | the OS |
-| Front ends: one module per procedure | `src/portmap/`, `src/mount/`, `src/nfs/`, `src/nlm/` | the OS; NLM may not name NFS |
+| Front ends: one module per procedure | `src/portmap/`, `src/mount/`, `src/nfs/`, `src/nlm/`, `src/nsm/` | the OS; NLM may not name NFS |
 | Who a caller is, inside an export | `src/squash.rs`, `src/clients.rs` | |
 | Lock books | `src/locks/` | any protocol, the OS |
 | FSAL: the backend traits and the local backend | `src/fsal/`, `src/fsal/local/` | any protocol layer, `src/admin/` |
@@ -161,13 +162,14 @@ filesystem's identity and the export root's own handle.
   (`only_the_outbound_client_connects_out`); only a server with locks on
   calls it.
 - `src/rpc/datagram.rs`: the one place that listens on UDP, on a server
-  with locks on: the portmapper's GETPORT, for a client that restarted.
-  No reply is longer than its request.
+  with locks on: the portmapper's GETPORT and the status monitor, for a
+  client that restarted. No reply is longer than its request.
+- `src/nsm/`: the status monitor a client that restarted tells so, who
+  may tell it, and the release of what the client held (`notify.rs`).
 - `src/nlm/reach.rs`: the probe: before a client is recorded at a
   server address, its status monitor is asked for from that address,
   and a client that does not answer gets no lock. The calls are NSM's
-  (`xdr/v3/nsm.x`, `src/protocol/v3/nsm.rs`: only what the server
-  sends; it serves no NSM).
+  (`xdr/v3/nsm.x`, `src/protocol/v3/nsm.rs`).
 - `src/nlm/notify.rs`: the notices of a restart, SM_NOTIFY to each
   recorded client at each address it reached, on `sm-notify`'s
   schedule; once all are told the grace period ends early.

@@ -13,6 +13,8 @@ data:
     # The lock manager, its locks kept across a restart in state_dir, the
     # volume `state` below (README.md, "Locks").
     nlm_port = 4045
+    # Over UDP: where a client that restarted says so.
+    nsm_port = 4046
     state_dir = "/var/lib/arcticwolf"
     # Every file handle is signed with the key in this file, which the
     # Secret `arcticwolf-handle-key` provides (see the Deployment below).
@@ -113,7 +115,8 @@ spec:
       # (README.md, "Locks", has what was measured). What must reach what:
       # - each client to the node: TCP 111 (the portmapper), 2049 (NFS),
       #   the MOUNT port (mount_port; 0 is one the kernel picks: fix it to
-      #   write a rule for it) and 4045 (the lock manager);
+      #   write a rule for it) and 4045 (the lock manager); and UDP 111 and
+      #   4046, to say that it restarted, which frees the locks it held;
       # - the node to each client that locks: TCP 111 (its rpcbind) and the
       #   port of its rpc.statd, which is random unless pinned on the
       #   client ([statd] port= in /etc/nfs.conf). A client the server
@@ -180,12 +183,18 @@ spec:
             - containerPort: 111
               name: portmap
               protocol: TCP
+            - containerPort: 111
+              name: portmap-udp
+              protocol: UDP
             - containerPort: 2049
               name: nfs
               protocol: TCP
             - containerPort: 4045
               name: nlm
               protocol: TCP
+            - containerPort: 4046
+              name: nsm
+              protocol: UDP
           securityContext:
             # DAC_READ_SEARCH: to open files by their kernel handles. The
             # server also makes each new object as the client that asked

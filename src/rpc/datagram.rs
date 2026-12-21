@@ -25,9 +25,17 @@
 //! | a credential or verifier that does not decode | GARBAGE_ARGS |
 //! | a credential not accepted (`super::auth`) | AUTH_ERROR |
 //! | a program, version or procedure not served | as over TCP (`super::programs`) |
+//! | an NSM call from a host or a port not let in | AUTH_ERROR (`crate::nsm`, "Who is answered") |
 //! | arguments that do not decode | GARBAGE_ARGS |
 //!
 //! A datagram longer than [`MOST_BYTES`] is dropped too.
+//!
+//! # A notice does not hold the others
+//!
+//! What a notice releases takes as long as the backend does, so each is
+//! seen to in a task of its own and answered from there, and the loop
+//! goes on. At most [`MOST_NOTICES`] at once; one more is not answered,
+//! and `sm-notify` sends it again.
 //!
 //! # Where a reply comes from
 //!
@@ -47,6 +55,7 @@ use std::time::Duration;
 use anyhow::Result;
 use bytes::BytesMut;
 use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
@@ -54,14 +63,21 @@ use super::peer::Peer;
 use super::programs::{self, DatagramProcedure};
 use super::{auth, server};
 use crate::metrics::Metrics;
+use crate::nsm::notify::{self, Notice};
+use crate::nsm::{Answered, Monitor};
 use crate::portmap::Registry;
+use crate::protocol::v3::nsm::SM_PROGRAM;
 use crate::protocol::v3::rpc::{GarbageArgs, Header, RpcMessage};
+use crate::shutdown::{InFlight, InFlightGuard};
 
 /// The longest datagram taken: over the longest call served here, which
 /// is an SM_NOTIFY of 1,896 bytes (24 of header, a credential and a
 /// verifier of 8 and at most 400 each, a name of 4 and at most 1,024,
 /// the state's 4), and room to spare.
 pub const MOST_BYTES: usize = 2048;
+
+/// How many notices may be seen to at once.
+pub const MOST_NOTICES: usize = 8;
 
 /// The shortest datagram answered: the six words before the credential.
 const LEAST_BYTES: usize = 24;
@@ -78,6 +94,7 @@ struct Serving {
     /// (`programs::resolve_datagram`).
     program: u32,
     registry: Registry,
+    monitor: Arc<Monitor>,
     metrics: Arc<Metrics>,
 }
 
@@ -110,12 +127,14 @@ impl DatagramServer {
         addr: &str,
         program: u32,
         registry: Registry,
+        monitor: Arc<Monitor>,
         metrics: Arc<Metrics>,
     ) -> Result<Self> {
         let socket = Arc::new(UdpSocket::bind(addr).await?);
         let serving = Serving {
             program,
             registry,
+            monitor,
             metrics,
         };
         Ok(Self { socket, serving })
@@ -126,8 +145,9 @@ impl DatagramServer {
         Ok(self.socket.local_addr()?.port())
     }
 
-    /// Answers calls until `shutdown`.
-    pub async fn serve(self, shutdown: CancellationToken) -> Result<()> {
+    /// Answers calls until `shutdown`, then the notices it is seeing to,
+    /// each counted in `in_flight` as a connection is.
+    pub async fn serve(self, shutdown: CancellationToken, in_flight: Arc<InFlight>) -> Result<()> {
         info!(
             "RPC over UDP on {} for program {}",
             self.socket.local_addr()?,
@@ -136,6 +156,7 @@ impl DatagramServer {
         // One byte more than is taken, so that a longer datagram, which
         // the kernel cuts to the buffer, is seen to be longer.
         let mut buffer = vec![0; MOST_BYTES + 1];
+        let mut notices = JoinSet::new();
         loop {
             let received = tokio::select! {
                 () = shutdown.cancelled() => break,
@@ -156,11 +177,30 @@ impl DatagramServer {
                 from,
                 bytes: buffer.get(..length).unwrap_or_default().to_vec(),
             };
-            if let Some(reply) = self.serving.reply(&datagram.bytes, Peer::new(from)) {
-                datagram.answer(&reply).await;
+            while notices.try_join_next().is_some() {}
+            match self.serving.reply(&datagram.bytes, Peer::new(from)) {
+                None => {}
+                Some(Answered::Reply(reply)) => datagram.answer(&reply).await,
+                Some(Answered::Notice(_)) if notices.len() >= MOST_NOTICES => {
+                    self.serving.metrics.nsm.add("too_many");
+                    debug!("{MOST_NOTICES} notices are seen to: one from {from} is dropped");
+                }
+                Some(Answered::Notice(notice)) => {
+                    let seen_to = InFlightGuard::new(Arc::clone(&in_flight));
+                    let monitor = Arc::clone(&self.serving.monitor);
+                    notices.spawn(see_to(monitor, notice, datagram, seen_to));
+                }
             }
         }
+        while notices.join_next().await.is_some() {}
         Ok(())
+    }
+}
+
+/// `notice` seen to, and `datagram`, which it came in, answered.
+async fn see_to(monitor: Arc<Monitor>, notice: Notice, datagram: Datagram, _until: InFlightGuard) {
+    if let Some(reply) = notify::handle(&monitor, notice).await {
+        datagram.answer(&reply).await;
     }
 }
 
@@ -168,7 +208,8 @@ impl Serving {
     /// What the datagram `record` from `peer` is answered; `None` for one
     /// that is dropped (the module's doc). Counted as a record over TCP is
     /// (`crate::metrics::ServerMetrics`).
-    fn reply(&self, record: &[u8], peer: Peer) -> Option<BytesMut> {
+    fn reply(&self, record: &[u8], peer: Peer) -> Option<Answered> {
+        let whole = |reply: Result<BytesMut>| reply.ok().map(Answered::Reply);
         let server = &self.metrics.server;
         let undecodable = || server.rpc_decode_errors_total.fetch_add(1, Relaxed);
         let header = Header::of(record);
@@ -180,18 +221,24 @@ impl Serving {
         let xid = record.first_chunk().copied().map(u32::from_be_bytes)?;
         if let Header::OtherRpcVersion { .. } = header {
             undecodable();
-            return RpcMessage::create_rpc_mismatch_reply(xid).ok();
+            return whole(RpcMessage::create_rpc_mismatch_reply(xid));
         }
         let Ok(call) = RpcMessage::deserialize_call(record) else {
             undecodable();
-            return RpcMessage::create_garbage_args_reply(xid).ok();
+            return whole(RpcMessage::create_garbage_args_reply(xid));
         };
         server.rpc_requests_total.fetch_add(1, Relaxed);
         let refused = |reply: Result<BytesMut>| {
             server.rpc_errors_total.fetch_add(1, Relaxed);
-            reply.ok()
+            whole(reply)
         };
         if let Err(stat) = auth::parse_credentials(&call.cred, &call.verf) {
+            return refused(RpcMessage::create_auth_error_reply(xid, stat));
+        }
+        if call.prog == SM_PROGRAM
+            && self.program == SM_PROGRAM
+            && let Some(stat) = self.monitor.refused(call.proc_, peer)
+        {
             return refused(RpcMessage::create_auth_error_reply(xid, stat));
         }
         let args = record.get(server::args_offset(&call)..).unwrap_or_default();
@@ -207,10 +254,15 @@ impl Serving {
             }
             Ok(DatagramProcedure::Portmap2(procedure)) => {
                 crate::portmap::handle_datagram(procedure, &call, args, &self.registry)
+                    .map(Answered::Reply)
             }
+            Ok(DatagramProcedure::Nsm1(procedure)) => self
+                .monitor
+                .handle(procedure, &call, args, peer)
+                .map_err(anyhow::Error::from),
         };
         match answered {
-            Ok(reply) => Some(reply),
+            Ok(answered) => Some(answered),
             Err(e) if e.is::<GarbageArgs>() => refused(RpcMessage::create_garbage_args_reply(xid)),
             Err(e) => refused(Err(e)),
         }
