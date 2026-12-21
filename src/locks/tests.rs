@@ -7,9 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::double::{Call, Foreign};
+use super::offers::Offered;
 use super::*;
 use crate::fsal::locks::LockObject;
 use Mode::{Exclusive as X, Shared as S};
+
+mod offers;
 
 #[derive(Default)]
 struct TestClock(AtomicU64);
@@ -48,14 +51,48 @@ impl ClientRecords for Remembered {
     }
 }
 
+/// A front end that can tell its clients, but those it is told it cannot,
+/// and remembers what it was told; or none at all.
+#[derive(Default)]
+struct Told {
+    can: bool,
+    cannot: Mutex<HashSet<ClientName>>,
+    heard: Mutex<Vec<Offered>>,
+}
+
+impl Offers for Told {
+    fn can_tell(&self, client: &ClientName) -> bool {
+        self.can && !self.cannot.lock().unwrap().contains(client)
+    }
+
+    fn offered(&self, offer: &Offered) {
+        self.heard.lock().unwrap().push(offer.clone());
+    }
+}
+
 struct World {
     books: Arc<Books>,
+    told: Arc<Told>,
     clock: Arc<TestClock>,
     grace: Arc<GraceUntil>,
     arbiter: Arc<Foreign>,
 }
 
+/// Books whose front end can tell no client, as NLM's.
 fn world(bounds: Bounds) -> World {
+    world_of(bounds, false)
+}
+
+/// Books whose front end can tell its clients.
+fn telling(bounds: Bounds) -> World {
+    world_of(bounds, true)
+}
+
+fn world_of(bounds: Bounds, can: bool) -> World {
+    let told = Arc::new(Told {
+        can,
+        ..Told::default()
+    });
     let (clock, grace) = (
         Arc::new(TestClock::default()),
         Arc::new(GraceUntil::default()),
@@ -65,9 +102,11 @@ fn world(bounds: Bounds) -> World {
         clock.clone(),
         grace.clone(),
         Arc::new(Remembered::default()),
+        told.clone(),
     );
     World {
         books,
+        told,
         clock,
         grace,
         arbiter: Arc::new(Foreign::new()),
@@ -122,6 +161,7 @@ impl World {
             blocking,
             reclaim: false,
             contact: Contact::empty(),
+            ticket: Ticket::empty(),
         }
     }
 
@@ -424,9 +464,10 @@ async fn every_bound_answers_no_resources() {
 fn the_bounds_cost_what_their_entries_do() {
     let bounds = Bounds::default();
     let owner = 1024 + 1024 + (1024 + 1024 + 6) + 48;
+    let ticket = 128 + 16;
     assert_eq!(OWNER_BYTES, owner);
     assert_eq!(LOCK_BYTES, std::mem::size_of::<Lock>() + owner);
-    assert_eq!(WAITER_BYTES, std::mem::size_of::<Waiter>() + owner);
+    assert_eq!(WAITER_BYTES, std::mem::size_of::<Waiter>() + owner + ticket);
     assert_eq!(records::RECORD_BYTES, 1024 + 128);
     assert_eq!(
         bounds.bytes(),

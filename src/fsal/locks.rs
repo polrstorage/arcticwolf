@@ -12,7 +12,9 @@
 //!    lock the same files) replaces the arbiter, and nothing else.
 //! 2. The arbiter is asked on every lock and every unlock. The books
 //!    neither cache its answers nor answer for it: what another server
-//!    took or gave up a moment ago is known only to it.
+//!    took or gave up a moment ago is known only to it. (A lock they took
+//!    for a waiter is not asked for a second time when its client comes
+//!    for it: `crate::locks::offers`.)
 //! 3. A lock the arbiter loses by itself (the backend's session timed out
 //!    on its side) is a [`Revoked`] it reports; the books log and count
 //!    it. What a front end does with it is NFSv4's to say (a lease, a
@@ -426,8 +428,8 @@ pub trait LockArbiter: Send + Sync {
     async fn release(&self, key: &LockKey, who: &OwnerToken, range: Range) -> Answer<()>;
 
     /// What it has lost since it was last asked ([`Revoked`]), taken out
-    /// of its keeping. Called by the books after each LOCK, with the
-    /// object still held; never waits.
+    /// of its keeping. Called by the books after each call that may have
+    /// changed something, with the object still held; never waits.
     fn revoked(&self) -> Vec<Revoked>;
 
     /// How the books learn of a lock that came free.

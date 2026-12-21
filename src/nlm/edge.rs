@@ -37,8 +37,10 @@
 
 use std::net::IpAddr;
 
+use crate::fsal::FileHandle;
 use crate::fsal::locks::{Mode, Range};
 use crate::fsal::name::Escaped;
+use crate::locks::offers::Ticket;
 use crate::locks::{ClientName, Conflict, Contact, Front, Owner};
 use crate::protocol::v3::nlm::{netobj, nlm4_holder, nlm4_lock};
 use crate::rpc::peer::Peer;
@@ -133,6 +135,25 @@ pub fn reached_of(contact: &Contact) -> Option<IpAddr> {
         (address, []) => Some(address),
         _ => None,
     }
+}
+
+/// What a GRANTED needs of a LOCK from `peer` beside its owner, range and
+/// mode: the server address the call reached, and the file handle as the
+/// client sent it. The Linux client matches a GRANTED by these and the
+/// lock's `svid`, first and last byte (fs/lockd/clntlock.c,
+/// `nlmclnt_grant`), which [`holder`] gives back.
+pub fn ticket(peer: Peer, handle: &FileHandle) -> Ticket {
+    let mut bytes = Vec::with_capacity(17 + handle.len());
+    address_bytes(peer.reached(), &mut bytes);
+    bytes.extend_from_slice(handle);
+    // At most 17 bytes and a handle of this server's (`NFS3_FHSIZE`, 64),
+    // which the call was let through with: never empty.
+    Ticket::new(&bytes).unwrap_or_else(Ticket::empty)
+}
+
+/// The server address and the file handle of an NLM ticket.
+pub fn from_ticket(ticket: &Ticket) -> Option<(IpAddr, FileHandle)> {
+    address_from(ticket.bytes()).map(|(address, handle)| (address, handle.to_vec()))
 }
 
 /// The address an NLM client called from, out of its name; `None` for a
@@ -474,6 +495,45 @@ mod tests {
         let nfs4 = Owner::new(nfs4, &owner_bytes(9, b"9@x")).unwrap();
         let answered = holder(&Conflict::Ours(nfs4, whole(3, 4), Mode::Exclusive));
         assert_eq!(answered, holder(&foreign));
+    }
+
+    /// What a GRANTED is to carry comes back from the books as the LOCK
+    /// had it, read as a Linux client reads it: `svid` and `oh`, the first
+    /// and the last byte (a length of 0, or a last byte at `OFFSET_MAX`,
+    /// being the same "to the end"), and from the ticket the handle and
+    /// the server's address, of either family.
+    #[test]
+    fn what_a_grant_carries_is_as_the_lock_came() {
+        // fs/lockd/xdr4.c, `nlm4svc_set_file_lock_range`.
+        let last_byte = |offset: u64, length: u64| match length {
+            0 => LAST_BYTE,
+            _ => (offset + length - 1).min(LAST_BYTE),
+        };
+        let asked = [
+            (0, 0),
+            (7, 0),
+            (0, 1),
+            (9, 91),
+            (0, LAST_BYTE + 1),
+            (5, LAST_BYTE - 4),
+        ];
+        for (offset, length) in asked {
+            let lock = sent("client-a", 12, offset, length);
+            let made = owner(A, &lock).unwrap();
+            let range = range(offset, length).unwrap();
+            let carried = holder(&Conflict::Ours(made, range, mode(true)));
+            assert_eq!((carried.svid, carried.oh), (lock.svid, lock.oh));
+            assert_eq!(carried.l_offset, offset);
+            let last = last_byte(carried.l_offset, carried.l_len);
+            assert_eq!(last, last_byte(offset, length), "{offset} {length}");
+        }
+        let from = std::net::SocketAddr::new(B, 801);
+        for server in [A, IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            let handle = vec![7; 64];
+            let made = ticket(Peer::new(from).reached_at(server), &handle);
+            assert_eq!(from_ticket(&made), Some((server, handle)));
+        }
+        assert_eq!(from_ticket(&Ticket::empty()), None);
     }
 
     /// The edge and back again: what a lock is made into is what TEST

@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use super::grace::{GraceClock, Kind, LONGEST};
+use super::offers::Offers;
 use super::records::{DurableRecords, Namer, client_of, contacts_of};
 use super::{Books, Bounds, ClientName, Clock, Contact, Probe};
 use crate::fsal::state::{Number, Opened, StateNumber};
@@ -103,6 +104,7 @@ pub fn restart(
     clock: Arc<dyn Clock>,
     namer: Namer,
     probe: Arc<dyn Probe>,
+    offers: Arc<dyn Offers>,
 ) -> Restarted {
     let Opened {
         dir,
@@ -141,7 +143,7 @@ pub fn restart(
         bounds.clients,
         probe,
     ));
-    let books = Books::new(bounds, clock, grace.clone(), records.clone());
+    let books = Books::new(bounds, clock, grace.clone(), records.clone(), offers);
     records.serve(&books);
     let mut said: Vec<String> = warnings
         .into_iter()
@@ -222,6 +224,7 @@ mod tests {
             Arc::new(At0),
             namer,
             Arc::new(crate::locks::Reachable),
+            Arc::new(crate::locks::offers::CannotTell),
         );
         assert_eq!(started.grace.kind(), Kind::Full);
         assert!(started.books.in_grace());

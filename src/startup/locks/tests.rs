@@ -334,6 +334,7 @@ async fn a_named_server_reclaims_at_ten_pod_addresses_from_a_full_record() {
                 blocking: false,
                 reclaim: true,
                 contact: reaching(pod(n)),
+                ticket: crate::locks::offers::Ticket::empty(),
             };
             let lock = started.books.lock(request);
             let outcome = tokio::time::timeout(Duration::from_secs(10), lock).await;

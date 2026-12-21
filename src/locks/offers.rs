@@ -1,0 +1,340 @@
+//! Offers: a lock that comes free is given to the first waiter it was in
+//! the way of, before that waiter's client asks again, where its front
+//! end can tell the client so.
+//!
+//! After every change that can free something on an object, the task that
+//! made it goes through the object's queue in order, the object still
+//! held ([`Books::pass`]): a waiter with nothing in its way is locked at
+//! the arbiter and becomes a held lock, marked offered. It is a lock in
+//! every respect (conflicts, what TEST names, the bounds, a release of its
+//! owner or client, the search for a deadlock). The mark ends when:
+//!
+//! - it is **taken**: its owner asks again for that range and mode, or
+//!   the front end says the client holds it ([`Holds::Yes`]). An owner's
+//!   lock of a part of it, or of the other mode, makes that part an
+//!   ordinary lock and leaves the rest offered;
+//! - it is **given back**: its owner unlocks it (after a CANCEL answered
+//!   [`Cancelled::Held`](super::Cancelled::Held), a Linux client does);
+//! - it is **withdrawn**: the front end says that the client certainly
+//!   does not hold it ([`Holds::No`]); or the client has not asked for
+//!   [`WAITER_EXPIRY`] since its last ask, and the front end has not said
+//!   that it may hold it ([`Holds::Maybe`]). It is released at the
+//!   arbiter, and the queue gone through again.
+//!
+//! A withdrawal for its age waits for the object's next visit, with no timer of its
+//! own: a waiter behind it asks again within 30 s, a request or a TEST
+//! that meets it withdraws it first, and so nobody who asks here is told of
+//! it past its time. Whoever asks at the arbiter from outside never comes
+//! here, and is told of it until then.
+//!
+//! # Who is not offered
+//!
+//! Two waiters keep their place, and are granted at their own ask once
+//! nothing is in their way; nobody behind them whom they are in the way
+//! of is offered past them:
+//!
+//! - One whose client its front end cannot tell ([`Offers::can_tell`]). A
+//!   Linux client asks again every 30 s (`NLMCLNT_POLL_TIMEOUT`,
+//!   fs/lockd/clntproc.c): a lock held for one that is not told would lie
+//!   idle until then at every change of hands, where the next to ask
+//!   takes it now.
+//! - One whose range meets a lock its owner already holds (an upgrade
+//!   from shared to exclusive). The arbiter would make one lock of the
+//!   two, so taking the offer back would take the lock the client had
+//!   before, without a word: at a withdrawal, and at a CANCEL, whose
+//!   answer makes a Linux client drop the range (clntproc.c,
+//!   `nlmclnt_lock`: `out_unlock`).
+//!
+//! # That a pass ends
+//!
+//! It goes through the queue once and asks the arbiter at most once for
+//! each waiter; what it grants frees nothing. An arbiter that fails, or
+//! has no room, ends it with that waiter still queued: the object's next
+//! visit begins with another. What the arbiter lost meanwhile is written
+//! off after it, with no second pass.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tracing::warn;
+
+use super::{
+    Books, ClientName, Lock, Owner, Record, Slot, Visit, WAITER_EXPIRY, Waiter, unpoisoned,
+};
+use crate::fsal::locks::{Acquired, ArbiterError, LockKey, Mode, Range};
+
+/// The most bytes of a [`Ticket`]: NLM's, a server address (17) and a file
+/// handle (64, `NFS3_FHSIZE`), with room.
+pub const MOST_TICKET_BYTES: usize = 128;
+
+/// What a front end needs of a waiter's request to tell its client of the
+/// grant, beside its owner, range and mode: bytes opaque here, kept with
+/// the waiter from its last ask and gone with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ticket(Arc<[u8]>);
+
+impl Ticket {
+    /// The ticket `bytes`; `None` past [`MOST_TICKET_BYTES`].
+    pub fn new(bytes: &[u8]) -> Option<Self> {
+        (bytes.len() <= MOST_TICKET_BYTES).then(|| Self(Arc::from(bytes)))
+    }
+
+    /// No ticket: a front end that has none to give.
+    pub fn empty() -> Self {
+        Self(Arc::from(&[][..]))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// One offer, never another's: what a front end names it by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OfferId(u64);
+
+/// An offer, as its front end is told of it.
+#[derive(Clone, Debug)]
+pub struct Offered {
+    pub id: OfferId,
+    pub key: LockKey,
+    pub owner: Owner,
+    pub range: Range,
+    pub mode: Mode,
+    pub ticket: Ticket,
+}
+
+/// The front end's side of an offer. Both are called with the object held:
+/// they wait for nothing, and call the books from a task of their own if
+/// at all.
+pub trait Offers: Send + Sync {
+    /// Whether `client` can be told that a lock it waits for is its own.
+    /// Asked when the lock comes free, not carried by the request: what
+    /// the front end has learnt since the client's last ask counts.
+    fn can_tell(&self, client: &ClientName) -> bool;
+
+    /// `offer` was made: the client is to be told.
+    fn offered(&self, offer: &Offered);
+}
+
+/// A front end that can tell no client: NLM while it does not send
+/// GRANTED, NFSv4.0, whose clients only ask again. Every waiter is granted
+/// at its own ask.
+pub struct CannotTell;
+
+impl Offers for CannotTell {
+    fn can_tell(&self, _client: &ClientName) -> bool {
+        false
+    }
+
+    fn offered(&self, _offer: &Offered) {}
+}
+
+/// What a front end knows of whether the client of an offer holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holds {
+    /// The client said it does: the offer is taken.
+    Yes,
+    /// It was told and has not answered: the offer is not withdrawn.
+    Maybe,
+    /// It certainly does not (it said so, or no call reached it): the offer
+    /// is released now, and the queue gone through. The client may still
+    /// ask, and then waits like any other: a front end that would not have
+    /// it offered to again at once says so first ([`Offers::can_tell`]).
+    No,
+}
+
+/// The mark of a lock offered and not taken.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Offer {
+    /// When its client last asked.
+    asked: Duration,
+    may_be_held: bool,
+}
+
+impl Record {
+    /// Whether a release of `owner`'s that meets `range` is still owed: at
+    /// its next try it would take a lock granted there now.
+    pub(super) fn owes(&self, owner: &Owner, range: Range) -> bool {
+        self.owed
+            .iter()
+            .any(|(o, r)| o == owner && r.overlaps(range))
+    }
+
+    /// The locks still offered of which `which` holds, but those whose
+    /// release is already owed.
+    fn offers(&self, which: impl Fn(&Lock, Offer) -> bool) -> Vec<(Owner, Range)> {
+        self.locks
+            .iter()
+            .filter(|l| l.offer.is_some_and(|offer| which(l, offer)))
+            .filter(|l| !self.owes(&l.owner, l.range))
+            .map(|l| (l.owner.clone(), l.range))
+            .collect()
+    }
+
+    /// The offers to withdraw at `now` for their age.
+    pub(super) fn expired(&self, now: Duration) -> Vec<(Owner, Range)> {
+        self.offers(|_, offer| {
+            !offer.may_be_held && now.saturating_sub(offer.asked) >= WAITER_EXPIRY
+        })
+    }
+
+    /// What is left of offer `id`: a lock of a part of it splits it.
+    fn offered(&self, id: OfferId) -> Vec<(Owner, Range)> {
+        self.offers(|lock, _| lock.granted == id.0)
+    }
+
+    /// Whether nothing is in the way of `waiter`, one of its own, as far
+    /// as the books know: no lock of another, none of its owner's (the
+    /// module's doc, "Who is not offered"), no waiter ahead of it.
+    fn clear_for(&self, waiter: &Waiter) -> bool {
+        let meets =
+            |range: Range, mode: Mode| range.overlaps(waiter.range) && mode.conflicts(waiter.mode);
+        let own = |l: &Lock| l.owner == waiter.owner && l.range.overlaps(waiter.range);
+        let held = self.locks.iter().any(|l| own(l) || meets(l.range, l.mode));
+        let ahead = self
+            .waiters
+            .iter()
+            .take_while(|w| !w.is(&waiter.owner, waiter.range, waiter.mode))
+            .any(|w| w.owner != waiter.owner && meets(w.range, w.mode));
+        !held && !ahead && !self.owes(&waiter.owner, waiter.range)
+    }
+}
+
+impl Books {
+    /// The queue of `record` gone through once (the module's doc).
+    /// Nothing is offered in the grace period.
+    pub(super) async fn pass(&self, key: &LockKey, slot: &Slot, record: &mut Record) {
+        if self.in_grace() {
+            return;
+        }
+        let queue: Vec<Waiter> = record.waiters.iter().cloned().collect();
+        for waiter in queue {
+            if !self.offers.can_tell(waiter.owner.client())
+                || !record.clear_for(&waiter)
+                || self.over_bounds(&waiter.owner, Some(record.locks.len()))
+            {
+                continue;
+            }
+            let token = waiter.owner.token();
+            let answer = slot
+                .arbiter
+                .acquire(key, token, waiter.range, waiter.mode, false)
+                .await;
+            match answer {
+                Ok(Acquired::Granted) => self.offer(key, record, waiter),
+                Ok(Acquired::Conflict(_)) => {}
+                Err(ArbiterError::NoResources) => return,
+                Err(ArbiterError::Failed(error)) => {
+                    warn!("A lock that came free could not be given to its waiter: {error:#}");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `waiter` of `record`, whom the arbiter granted its lock, made its
+    /// holder; and its front end told.
+    fn offer(&self, key: &LockKey, record: &mut Record, waiter: Waiter) {
+        let at = record
+            .waiters
+            .iter()
+            .position(|w| w.is(&waiter.owner, waiter.range, waiter.mode));
+        let lock = Lock {
+            owner: waiter.owner.clone(),
+            range: waiter.range,
+            mode: waiter.mode,
+            epoch: waiter.epoch,
+            granted: 0,
+            offer: Some(Offer {
+                asked: waiter.asked,
+                may_be_held: false,
+            }),
+        };
+        let id = OfferId(self.written_grant(key, record, lock, at));
+        self.offers.offered(&Offered {
+            id,
+            key: key.clone(),
+            owner: waiter.owner,
+            range: waiter.range,
+            mode: waiter.mode,
+            ticket: waiter.ticket,
+        });
+    }
+
+    /// `offers` of `record`, withdrawn.
+    pub(super) async fn withdraw(
+        &self,
+        key: &LockKey,
+        slot: &Slot,
+        record: &mut Record,
+        offers: Vec<(Owner, Range)>,
+    ) {
+        for (owner, range) in offers {
+            let answer = slot.arbiter.release(key, owner.token(), range).await;
+            self.written_release(key, record, &owner, range, answer);
+        }
+    }
+
+    /// Whether an offer of `slot`'s object is past its time.
+    pub(super) async fn has_expired_offer(&self, slot: &Slot) -> bool {
+        let record = slot.record.lock().await;
+        !record.expired(self.clock.now()).is_empty()
+    }
+
+    /// What the front end knows of the client of offer `id` on `key`'s
+    /// object. `false`: there is no such offer any more (taken, given back
+    /// or withdrawn), and the client must not be told of it. So a front end
+    /// says [`Holds::Maybe`] before it tells the client, not after.
+    pub async fn client_holds(self: &Arc<Self>, key: &LockKey, id: OfferId, holds: Holds) -> bool {
+        let Some(slot) = unpoisoned(&self.slots).get(key).cloned() else {
+            return false;
+        };
+        let visit = Visit {
+            books: self,
+            key: key.clone(),
+            slot,
+        };
+        let mut record = visit.slot.record.lock().await;
+        let left = record.offered(id);
+        for lock in &mut record.locks {
+            if left.contains(&(lock.owner.clone(), lock.range)) {
+                lock.offer = lock.offer.filter(|_| holds != Holds::Yes);
+                if let Some(offer) = &mut lock.offer {
+                    offer.may_be_held = holds == Holds::Maybe;
+                }
+            }
+        }
+        drop(record);
+        // Over the bound of tasks it stays, to be withdrawn for its age.
+        if holds == Holds::No {
+            let (key, slot) = (key.clone(), Arc::clone(&visit.slot));
+            self.in_task(((), ()), |books| async move {
+                books.tend(key, slot, Some(id)).await;
+            })
+            .await;
+        }
+        !left.is_empty()
+    }
+
+    /// A visit of `key`'s object with nothing asked: what is due there
+    /// done, and the queue gone through.
+    /// First, what is left of offer `refused` is withdrawn.
+    pub(super) async fn tend(&self, key: LockKey, slot: Arc<Slot>, refused: Option<OfferId>) {
+        let visit = Visit {
+            books: self,
+            key,
+            slot,
+        };
+        let (key, slot) = (&visit.key, &visit.slot);
+        let mut record = slot.record.lock().await;
+        self.settle(key, slot, &mut record).await;
+        if let Some(id) = refused {
+            let left = record.offered(id);
+            self.withdraw(key, slot, &mut record, left).await;
+        }
+        let later = self.finish(key, slot, &mut record, true).await;
+        drop(record);
+        self.lost_elsewhere(later, &slot.arbiter).await;
+    }
+}

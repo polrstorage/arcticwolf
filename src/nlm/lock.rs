@@ -55,6 +55,7 @@ async fn decide(on: &On<'_>, args: &nlm4_lockargs) -> Result<Answer, NotGranted>
         blocking: args.block,
         reclaim: args.reclaim,
         contact: edge::contact(on.peer),
+        ticket: edge::ticket(on.peer, handle),
     };
     Ok(answer(on.lock(request).await))
 }
@@ -142,6 +143,71 @@ mod tests {
         s.at(60);
         assert_eq!(s.lock(b, &f, ALL, WAIT).await, NLM4_GRANTED);
         assert_eq!((s.counts().waiters, s.counts().locks), (0, 1));
+    }
+
+    /// NLM cannot tell a client yet that its lock came free, so the unlock
+    /// gives it to nobody: whoever asks next takes it, and the waiter is
+    /// granted at its own next ask.
+    #[tokio::test]
+    async fn an_unlock_gives_the_lock_to_no_waiter() {
+        let s = Stage::new();
+        let f = s.file("f", 1000, 0o644).await;
+        let (a, b, c) = (A.process(0), B.process(0), B.process(1));
+        s.lock(a, &f, ALL, WRITE).await;
+        assert_eq!(s.lock(b, &f, ALL, WAIT).await, NLM4_BLOCKED);
+        s.unlock(a, &f, ALL).await;
+        assert_eq!((s.counts().locks, s.counts().waiters), (0, 1));
+        assert_eq!(s.lock(c, &f, ALL, WRITE).await, NLM4_GRANTED);
+        assert_eq!(s.lock(b, &f, ALL, WAIT).await, NLM4_BLOCKED);
+        s.unlock(c, &f, ALL).await;
+        assert_eq!(s.lock(b, &f, ALL, WAIT).await, NLM4_GRANTED);
+    }
+
+    /// Where NLM can tell its clients, the unlock gives the lock to the
+    /// waiter: another client is denied, and told so by TEST; the waiter's
+    /// next ask is granted. What NLM is handed with it is all a GRANTED
+    /// needs: the owner, the range, the file handle and the address the
+    /// waiter's LOCK reached.
+    #[tokio::test]
+    async fn an_unlock_grants_the_first_waiter_before_it_asks() {
+        use crate::locks::ClientName;
+        use crate::locks::offers::{Offered, Offers};
+        use crate::nlm::edge;
+        use crate::protocol::v3::nlm::nlm4_testrply;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Heard(Mutex<Vec<Offered>>);
+        impl Offers for Heard {
+            fn can_tell(&self, _client: &ClientName) -> bool {
+                true
+            }
+            fn offered(&self, offer: &Offered) {
+                self.0.lock().unwrap().push(offer.clone());
+            }
+        }
+        let heard = Arc::new(Heard::default());
+        let s = Stage::telling(false, Squash::None, Bounds::default(), heard.clone());
+        let f = s.file("f", 1000, 0o644).await;
+        let (a, b, c) = (A.process(0), B.process(7), A.process(1));
+        s.lock(a, &f, ALL, WRITE).await;
+        assert_eq!(s.lock(b, &f, (5, 0), WAIT).await, NLM4_BLOCKED);
+        assert_eq!(s.unlock(a, &f, ALL).await, NLM4_GRANTED);
+        assert_eq!(s.lock(c, &f, ALL, WRITE).await, NLM4_DENIED);
+        let sent = b.alock(&f, 5, 0);
+        let named = match s.test(c, &f, ALL, true).await {
+            nlm4_testrply::NLM4_DENIED(holder) => holder,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((named.svid, &named.oh), (sent.svid, &sent.oh));
+        let offer = heard.0.lock().unwrap()[0].clone();
+        let conflict = crate::locks::Conflict::Ours(offer.owner, offer.range, offer.mode);
+        assert_eq!(edge::holder(&conflict), named);
+        assert_eq!((named.l_offset, named.l_len), (5, 0));
+        let reached = SERVER.parse().unwrap();
+        assert_eq!(edge::from_ticket(&offer.ticket), Some((reached, f.clone())));
+        assert_eq!(s.lock(b, &f, (5, 0), WAIT).await, NLM4_GRANTED);
+        assert_eq!((s.counts().locks, s.counts().waiters), (1, 0));
     }
 
     /// A waiter whose client stops asking is dropped 75 s after its last
