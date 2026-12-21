@@ -8,10 +8,15 @@ on:
   pull_request:
     types: [opened, reopened, synchronize]
 
+# A job that hangs waits for GitHub's own limit of six hours: each job
+# here has one of its own, a few times the longest of its last 100
+# successful runs (to 2026-12-20): Build 2.3 min, Lint 2.9, Test 6.9, the
+# Mutants check 0.5; a mutants shard has its 60 from CI's shard budget.
 jobs:
   run-build:
     name: Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -27,6 +32,7 @@ jobs:
   run-unit-test:
     name: Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -45,6 +51,7 @@ jobs:
   run-lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -105,6 +112,7 @@ jobs:
     if: always() && github.event_name == 'pull_request'
     needs: run-mutants-shard
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: read
     steps:
