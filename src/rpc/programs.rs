@@ -69,6 +69,7 @@ macro_rules! procedure_enum {
 }
 pub(crate) use procedure_enum;
 
+use crate::protocol::v3::nsm::{SM_PROGRAM, SM_VERSION};
 use crate::protocol::v3::rpc::{RPC_VERSION_SERVED, mismatch_info, msg_type, reply_data};
 
 /// A procedure the server serves, of the program and version it was
@@ -85,6 +86,7 @@ pub enum Procedure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DatagramProcedure {
     Portmap2(crate::portmap::DatagramProcedure),
+    Nsm1(crate::nsm::Procedure),
 }
 
 /// Why a call is not executed, and what it is answered.
@@ -193,16 +195,29 @@ const PROGRAMS: [Program<Procedure>; 4] = [
 /// Every program, version and procedure served over UDP: of the
 /// portmapper what `sm-notify` asks (nfs-utils 2.6.4 support/nsm/rpc.c,
 /// `nsm_xmit_getport`), and NULL. Its DUMP is not served there: the list
-/// is longer than the question.
-const DATAGRAM_PROGRAMS: [Program<DatagramProcedure>; 1] = [Program {
-    number: crate::portmap::PORTMAP_PROGRAM,
-    versions: &[Version {
-        number: crate::portmap::PORTMAP_V2,
-        procedure: |number| {
-            crate::portmap::DatagramProcedure::from_number(number).map(DatagramProcedure::Portmap2)
-        },
-    }],
-}];
+/// is longer than the question. And the status monitor, where it then
+/// says that its host restarted.
+const DATAGRAM_PROGRAMS: [Program<DatagramProcedure>; 2] = [
+    Program {
+        number: crate::portmap::PORTMAP_PROGRAM,
+        versions: &[Version {
+            number: crate::portmap::PORTMAP_V2,
+            procedure: |number| {
+                crate::portmap::DatagramProcedure::from_number(number)
+                    .map(DatagramProcedure::Portmap2)
+            },
+        }],
+    },
+    Program {
+        number: SM_PROGRAM,
+        versions: &[Version {
+            number: SM_VERSION,
+            procedure: |number| {
+                crate::nsm::Procedure::from_number(number).map(DatagramProcedure::Nsm1)
+            },
+        }],
+    },
+];
 
 fn portmap_v2(number: u32) -> Option<Procedure> {
     crate::portmap::Procedure::from_number(number).map(Procedure::Portmap2)

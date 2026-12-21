@@ -2,7 +2,10 @@
 //! [`Serving::reply`] as received. Every wait has a deadline.
 
 use super::*;
+use crate::nlm::stage::{ALL, Host, Stage, WRITE};
 use crate::portmap::PORTMAP_PROGRAM;
+use crate::protocol::v3::nlm::nlm4_stats;
+use crate::protocol::v3::nsm::NsmMessage;
 use crate::protocol::v3::portmap::mapping;
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -30,11 +33,44 @@ fn registry() -> Registry {
 }
 
 fn serving(program: u32) -> Serving {
+    let monitor = crate::nsm::tests::monitor(&Stage::new(), &["*"]);
     Serving {
         program,
         registry: registry(),
-        metrics: Arc::default(),
+        metrics: Arc::clone(&monitor.metrics),
+        monitor,
     }
+}
+
+/// What `monitor`'s server answers `record` from `from` on the port of
+/// `program`, a notice in it seen to: its words.
+pub(crate) async fn asked(
+    monitor: &Arc<Monitor>,
+    program: u32,
+    from: Peer,
+    record: &[u8],
+) -> Option<Vec<u32>> {
+    let serving = Serving {
+        program,
+        registry: registry(),
+        monitor: Arc::clone(monitor),
+        metrics: Arc::clone(&monitor.metrics),
+    };
+    let reply = match serving.reply(record, from)? {
+        Answered::Reply(reply) => reply,
+        Answered::Notice(notice) => tokio::time::timeout(DEADLINE, notify::handle(monitor, notice))
+            .await
+            .expect("a notice not seen to in time")?,
+    };
+    Some(words(&reply))
+}
+
+/// `answered`, which is no notice.
+fn whole(answered: Option<Answered>) -> Option<BytesMut> {
+    answered.map(|answered| match answered {
+        Answered::Reply(reply) => reply,
+        Answered::Notice(_) => BytesMut::new(),
+    })
 }
 
 /// `serving` on a port of the loopback address until dropped, and
@@ -44,14 +80,15 @@ async fn served(serving: Serving) -> (tokio_util::sync::DropGuard, SocketAddr, U
     let Serving {
         program,
         registry,
+        monitor,
         metrics,
     } = serving;
-    let server = DatagramServer::bind(at, program, registry, metrics)
+    let server = DatagramServer::bind(at, program, registry, monitor, metrics)
         .await
         .unwrap();
     let port = server.local_port().unwrap();
     let stop = CancellationToken::new();
-    tokio::spawn(server.serve(stop.clone()));
+    tokio::spawn(server.serve(stop.clone(), Arc::default()));
     let client = UdpSocket::bind(at).await.unwrap();
     (stop.drop_guard(), ([127, 0, 0, 1], port).into(), client)
 }
@@ -63,6 +100,16 @@ pub(crate) async fn received(client: &UdpSocket) -> Vec<u8> {
     let length = received.await.expect("no reply in time").unwrap();
     buffer.truncate(length);
     buffer
+}
+
+/// A client's socket on a reserved port of the loopback address.
+pub(crate) async fn reserved() -> UdpSocket {
+    for port in (600..1024).rev() {
+        if let Ok(socket) = UdpSocket::bind(("127.0.0.1", port)).await {
+            return socket;
+        }
+    }
+    panic!("no reserved port could be bound");
 }
 
 /// NULL and GETPORT, GETPORT as `sm-notify` 2.6.4 sent it (captured) but
@@ -133,7 +180,7 @@ fn a_datagram_that_is_no_call_of_ours() {
     ];
     for (what, record, answer, counts) in rows {
         let serving = serving(PORTMAP_PROGRAM);
-        let replied = serving.reply(&record, Peer::IN_PROCESS);
+        let replied = whole(serving.reply(&record, Peer::IN_PROCESS));
         assert_eq!(replied.map(|reply| words(&reply)), answer, "{what}");
         let server = &serving.metrics.server;
         let counted = [
@@ -159,7 +206,7 @@ async fn no_reply_is_longer_than_its_request() {
         state % below
     };
     let mut answered = 0;
-    for (program, version) in [(PORTMAP_PROGRAM, 2)] {
+    for (program, version) in [(PORTMAP_PROGRAM, 2), (SM_PROGRAM, 1)] {
         let serving = serving(program);
         for _ in 0..20_000 {
             let call = [9, 0, 2, program, version, random(8) as u32, 0, 0, 0, 0];
@@ -171,7 +218,7 @@ async fn no_reply_is_longer_than_its_request() {
                 record[4 * random(10) as usize + 3] = random(5) as u8;
             }
             record.truncate(record.len() - random(24) as usize);
-            if let Some(reply) = serving.reply(&record, Peer::IN_PROCESS) {
+            if let Some(reply) = whole(serving.reply(&record, Peer::IN_PROCESS)) {
                 answered += 1;
                 assert!(reply.len() <= record.len(), "{record:?}: {reply:?}");
             }
@@ -197,4 +244,48 @@ async fn no_reply_is_longer_than_its_request() {
 fn as_tokio(socket: std::net::UdpSocket) -> UdpSocket {
     socket.set_nonblocking(true).unwrap();
     UdpSocket::from_std(socket).unwrap()
+}
+
+/// While a release takes its time, the loop answers another call; it sees
+/// to eight notices at once, and the ninth is dropped and counted. Each
+/// of the eight is answered once its release is done, and, sent from the
+/// reserved ports `sm-notify` uses, taken.
+#[tokio::test]
+async fn a_slow_release_does_not_hold_the_loop() {
+    let s = Stage::new();
+    let host = Host {
+        address: "127.0.0.1",
+        name: "client-a",
+    };
+    let f = s.file("f", 1000, 0o644).await;
+    let locked = s.lock(host.process(0), &f, ALL, WRITE).await;
+    assert_eq!(locked, nlm4_stats::NLM4_GRANTED);
+    let mut serving = serving(SM_PROGRAM);
+    serving.monitor = crate::nsm::tests::monitor(&s, &["*"]);
+    serving.metrics = Arc::clone(&serving.monitor.metrics);
+    let metrics = Arc::clone(&serving.metrics);
+    let (_served, server, stranger) = served(serving).await;
+    let client = reserved().await;
+    let held = s.backend.hold_releases();
+    let args = NsmMessage::serialize_notify(host.name.as_bytes(), 5).unwrap();
+    for xid in 1..=9 {
+        let header = wire(&[xid, 0, 2, SM_PROGRAM, 1, 6, 0, 0, 0, 0]);
+        let notice = [&header[..], &args].concat();
+        client.send_to(&notice, server).await.unwrap();
+    }
+    let arrived = tokio::time::timeout(DEADLINE, held.arrived(1));
+    arrived.await.expect("no release began");
+    let null = wire(&[77, 0, 2, SM_PROGRAM, 1, 0, 0, 0, 0, 0]);
+    stranger.send_to(&null, server).await.unwrap();
+    assert_eq!(words(&received(&stranger).await)[0], 77);
+    assert_eq!(metrics.nsm.to_json()["too_many"], 1);
+    assert_eq!(s.counts().locks, 1, "a release is waiting");
+    held.let_all_go();
+    let mut answered = Vec::new();
+    for _ in 0..MOST_NOTICES {
+        answered.push(words(&received(&client).await)[0]);
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(s.counts().locks, 0);
 }

@@ -138,10 +138,92 @@ async fn locks_off_bind_no_udp() {
         let on = state_dir.is_some();
         let config = setup.config(state_dir, None);
         let locking = setup.locking(&config, &Monitor::new(Says::Answers), &Arc::default());
+        let exports = crate::nsm::tests::exports(config.exports[0].clone(), &["*"]);
         let at = "127.0.0.1:0";
-        let bound = locking.datagrams(at, &Registry::new()).await;
+        let bound = locking.datagrams(at, at, &Registry::new(), exports).await;
         assert_eq!(bound.unwrap().is_some(), on);
     }
+}
+
+/// Through the server's own fronts: a client's LOCK over TCP, its notice
+/// over UDP that it restarted, and then another client's LOCK, denied
+/// before, is granted.
+#[tokio::test]
+async fn a_notice_over_udp_frees_a_lock_taken_over_tcp() {
+    use crate::fsal::{ExportRegistry, Filesystem};
+    use crate::protocol::v3::nlm::{nlm4_lockargs, nlm4_stats};
+    use crate::rpc::datagram::tests::{received, reserved, wire};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use xdr_codec::Pack;
+
+    let setup = Setup::new();
+    std::fs::write(setup.base.path().join("export/f"), b"").unwrap();
+    let everyone = std::os::unix::fs::PermissionsExt::from_mode(0o666);
+    std::fs::set_permissions(setup.base.path().join("export/f"), everyone).unwrap();
+    let config = setup.config(Some(setup.state()), None);
+    let exports = crate::nsm::tests::exports(config.exports[0].clone(), &["*"]);
+    let backend = exports.for_client(crate::clients::Client::IN_PROCESS);
+    let root = backend.root_handle_for("/data").unwrap();
+    let f = crate::fsal::name::checked_lookup("f");
+    let handle = backend.lookup(&root, &f).await.unwrap();
+
+    let locking = setup.locking(&config, &Monitor::new(Says::Answers), &Arc::default());
+    let at = "127.0.0.1:0";
+    let nlm = RpcServer::bind(
+        at,
+        registered(),
+        exports.clone(),
+        vec![NLM_PROGRAM],
+        Arc::default(),
+    );
+    let nlm = locking.with_locks(nlm.await.unwrap());
+    let registry = registered();
+    let udp = locking.datagrams(at, at, &registry, exports.clone());
+    let nsm = udp.await.unwrap().unwrap().nsm;
+    let tcp = ("127.0.0.1", nlm.local_port().unwrap());
+    let told_at = (IpAddr::V4(Ipv4Addr::LOCALHOST), nsm.local_port().unwrap());
+    let stop = CancellationToken::new();
+    let _stopped = stop.clone().drop_guard();
+    tokio::spawn(nsm.serve(stop.clone(), Arc::default()));
+    tokio::spawn(async move { nlm.serve(stop, Arc::default()).await });
+
+    let lock = async |name: &str| {
+        let args = nlm4_lockargs {
+            cookie: netobj(vec![1, 2, 3, 4]),
+            block: false,
+            exclusive: true,
+            alock: nlm4_lock {
+                caller_name: lm_name(name.into()),
+                fh: netobj(handle.clone()),
+                oh: netobj(name.into()),
+                svid: 1,
+                l_offset: 0,
+                l_len: 0,
+            },
+            reclaim: false,
+            state: 3,
+        };
+        let mut call = wire(&[9, 0, 2, NLM_PROGRAM, NLM_V4, 2, 0, 0, 0, 0]);
+        args.pack(&mut call).unwrap();
+        let mark = 0x8000_0000 | u32::try_from(call.len()).unwrap();
+        let mut stream = tokio::net::TcpStream::connect(tcp).await.unwrap();
+        stream.write_all(&wire(&[mark])).await.unwrap();
+        stream.write_all(&call).await.unwrap();
+        // The mark, six words of header, the cookie and the status.
+        let mut reply = [0; 40];
+        let read = stream.read_exact(&mut reply);
+        let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+        read.expect("no reply in time").unwrap();
+        u32::from_be_bytes(reply[36..].try_into().unwrap())
+    };
+    assert_eq!(lock("client-a").await, nlm4_stats::NLM4_GRANTED as u32);
+    assert_eq!(lock("client-b").await, nlm4_stats::NLM4_DENIED as u32);
+    let client = reserved().await;
+    let header = wire(&[7, 0, 2, SM_PROGRAM, 1, SM_NOTIFY, 0, 0, 0, 0]);
+    let notice = [&header[..], b"\0\0\0\x08client-a\0\0\0\x05"].concat();
+    client.send_to(&notice, told_at).await.unwrap();
+    assert_eq!(received(&client).await, wire(&[7, 1, 0, 0, 0, 0]));
+    assert_eq!(lock("client-b").await, nlm4_stats::NLM4_GRANTED as u32);
 }
 
 /// A `state_dir` that does not exist is refused, and not made.

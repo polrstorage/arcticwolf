@@ -15,7 +15,7 @@ struct Rule {
 
 const RULES: &[Rule] = &[
     Rule {
-        layers: &["nfs", "nlm", "mount", "portmap", "protocol", "rpc"],
+        layers: &["nfs", "nlm", "nsm", "mount", "portmap", "protocol", "rpc"],
         forbidden: &[
             "std::fs",
             "tokio::fs",
@@ -34,6 +34,7 @@ const RULES: &[Rule] = &[
         forbidden: &[
             "crate::nfs",
             "crate::nlm",
+            "crate::nsm",
             "crate::mount",
             "crate::portmap",
             "crate::rpc",
@@ -46,7 +47,7 @@ const RULES: &[Rule] = &[
                   into src/fsal/ and let the upper layer import it",
     },
     Rule {
-        layers: &["nlm"],
+        layers: &["nlm", "nsm"],
         forbidden: &["crate::nfs"],
         instead: "NLM and NFSv3 are two front ends over one backend: what both \
                   need (the caller as an export squashes it, the permission \
@@ -58,6 +59,7 @@ const RULES: &[Rule] = &[
         forbidden: &[
             "crate::nfs",
             "crate::nlm",
+            "crate::nsm",
             "crate::mount",
             "crate::portmap",
             "crate::rpc",

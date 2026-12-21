@@ -57,6 +57,8 @@ pub struct Metrics {
     pub nlm_locks: NlmLockMetrics,
     /// What a restart came to: notices, reclaims, probes refused.
     pub nlm_restart: NlmRestartMetrics,
+    /// What clients' notices that they restarted came to.
+    pub nsm: NsmMetrics,
     /// Admin-command counters.
     pub admin: AdminMetrics,
     /// The backend's read-only calls made on the runtime worker that asks
@@ -104,6 +106,7 @@ impl Metrics {
     ///   "nlm_ops": { "test": .., "lock": .., ... },
     ///   "nlm_locks": { "held": .., "waiters": .., "clients": .., "owed": .., "outcomes": { "granted": .., ... } },
     ///   "nlm_restart": { "notified": .., "given_up": .., "pending": .., "reclaims_granted": .., ... },
+    ///   "nsm": { "released": .., "not_newer": .., "unknown_client": .., ... },
     ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .., "listing_looks_failed": .., "refused": .. } ],
     ///   "admin":   { "commands_total": .., "by_command": { "status": .., ... } }
     /// }
@@ -148,6 +151,7 @@ impl Metrics {
             "nlm_ops": self.nlm_ops.to_json(),
             "nlm_locks": self.nlm_locks.to_json(),
             "nlm_restart": self.nlm_restart.to_json(),
+            "nsm": self.nsm.to_json(),
             "exports": exports,
             "admin": self.admin.to_json(),
         })
@@ -592,6 +596,54 @@ impl NlmRestartMetrics {
                 .map(|kind| (kind.to_string(), Value::from(self.count(kind))))
                 .collect(),
         )
+    }
+}
+
+/// What the calls of the status monitor (`crate::nsm`) came to: each
+/// notice under one kind, and the calls refused. Zero with locks off.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct NsmMetrics {
+    counters: [AtomicU64; NsmMetrics::KINDS.len()],
+}
+
+impl NsmMetrics {
+    /// The counters, in their order.
+    const KINDS: [&'static str; 8] = [
+        // Notices that released what the client held before.
+        "released",
+        // Those whose release was not done: not answered.
+        "not_released",
+        // Notices from a client that holds nothing older, sent again say.
+        "not_newer",
+        // Those from a client known by its reclaims alone.
+        "only_reclaims",
+        // Those from no client the server knows.
+        "unknown_client",
+        // Those over the number seen to at once: not answered.
+        "too_many",
+        // Calls refused: from a host no export lists.
+        "unlisted_host",
+        // Calls refused: from a port of 1024 or more.
+        "unreserved_port",
+    ];
+
+    /// Counts one more of `kind`, one of [`Self::KINDS`].
+    pub fn add(&self, kind: &str) {
+        if let Some((_, counter)) = self.kinds().find(|(k, _)| *k == kind) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn kinds(&self) -> impl Iterator<Item = (&'static str, &AtomicU64)> {
+        Self::KINDS.into_iter().zip(&self.counters)
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        self.kinds()
+            .map(|(kind, counter)| (kind.to_string(), counter.load(Ordering::Relaxed).into()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
     }
 }
 
@@ -1216,6 +1268,16 @@ mod tests {
                     "reclaims_refused": 0,
                     "late_reclaims_granted": 0,
                     "probes_refused": 0,
+                },
+                "nsm": {
+                    "released": 0,
+                    "not_released": 0,
+                    "not_newer": 0,
+                    "only_reclaims": 0,
+                    "unknown_client": 0,
+                    "too_many": 0,
+                    "unlisted_host": 0,
+                    "unreserved_port": 0,
                 },
                 "exports": [],
                 "admin": {

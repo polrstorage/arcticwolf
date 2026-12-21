@@ -101,15 +101,16 @@
 //!
 //! # The status monitor
 //!
-//! Program 100024 is not served: a GETPORT for it is answered 0. The
-//! server calls no status monitor and records nobody, so nothing is lost
-//! by it. A Linux client calls only its own rpc.statd before a LOCK
+//! With locks on, program 100024 is served over UDP (`crate::nsm`): a
+//! client that restarted says so there, and what it held is released. With
+//! locks off it is not: a GETPORT for it is answered 0, and since the
+//! server calls no status monitor and records nobody, nothing is lost by
+//! it. A Linux client calls only its own rpc.statd before a LOCK
 //! (fs/lockd/mon.c, `nsm_monitor`); it is that statd, after its host
 //! restarts, whose `sm-notify` asks this server's portmapper for 100024
 //! over UDP (measured: the design, section 1.3), which a server with locks
-//! off does not listen on, and one with locks on answers 0
-//! (`crate::rpc::datagram`): the notification goes nowhere, and `sm-notify` gives
-//! up on it after 15 minutes (nfs-utils utils/statd/sm-notify.c). There
+//! off does not listen on: the notification goes unanswered, and
+//! `sm-notify` gives up on it after 15 minutes (nfs-utils utils/statd/sm-notify.c). There
 //! are no locks it could have freed.
 
 pub mod arbiter;

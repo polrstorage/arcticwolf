@@ -594,7 +594,7 @@ cmd_verify() {
   listed="$(rpcinfo -p "${ip}")"
   echo "${listed}"
   for want in '100000 +2 +tcp +111 ' '100003 +3 +tcp +2049 ' '100005 +3 +tcp +[0-9]+ ' \
-    '100021 +4 +tcp +4045 '; do
+    '100021 +4 +tcp +4045 ' '100024 +1 +udp +4046 '; do
     if ! grep -qE "^ *${want}" <<<"${listed} "; then
       echo "FAILURE: rpcinfo -p does not list ${want}" >&2
       exit 1

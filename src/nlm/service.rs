@@ -70,7 +70,9 @@
 //! (`nlmclnt_reclaim` zeroes the request). A LOCK with a state `s` other
 //! than 0, from a client the books know at a nonzero epoch `p < s`, first
 //! releases everything that client took at an epoch below `s`: it
-//! restarted, and what it held before is nobody's (design 4.1). Nothing
+//! restarted, and what it held before is nobody's (design 4.1). The
+//! notice its `sm-notify` sends as it starts (`crate::nsm::notify`) does
+//! the same, by the same function ([`LockService::restarted`]). Nothing
 //! else releases by state: a state of 0 never does, a number that went
 //! down never does (a request of the old incarnation arriving late
 //! changes nothing), and a client whose locks are all reclaims (epoch 0)
@@ -79,10 +81,17 @@
 //! # Open
 //!
 //! - A client that restarts while it holds only reclaimed locks keeps
-//!   them until it locks twice with a higher state, the server restarts,
-//!   or an operator clears them: SM_NOTIFY from its `sm-notify` closes
-//!   that in phase 2 (design D5), which needs the server's first UDP
-//!   listener (`sm-notify` sends over UDP only, design 1.3).
+//!   them, its notice or not, until it locks twice with a higher state or
+//!   the server restarts: a reclaim carries no state, and the client's
+//!   record does not say the one it had before the server's restart, so a
+//!   notice of an earlier restart that arrives late looks the same.
+//! - A lock taken while the client starts, before its statd has raised
+//!   the kernel's state number, carries the old one and goes with the
+//!   notice. knfsd frees it too, with all the client has
+//!   (fs/lockd/host.c, `nlm_host_rebooted`). It can happen: the
+//!   unit rpc-statd.service only `Wants=rpc-statd-notify.service`, neither
+//!   before nor after it, and `sm-notify` is what raises the number
+//!   (nfs-utils 2.6.4 systemd/, support/nsm/file.c `nsm_get_state`).
 //! - From pull request 2, carried as it is: an arbiter that loses every
 //!   lock (`Revoked::All`) races a grant made meanwhile
 //!   (`crate::fsal::locks::Revoked::All`), and an arbiter whose locks
@@ -95,7 +104,7 @@ use tracing::info;
 use crate::fsal::access::{Gate, WRITE, Want};
 use crate::fsal::locks::{LockObject, Mode, Range};
 use crate::fsal::{FileHandle, HandleError, NfsBackend, Requires, Unusable};
-use crate::locks::{Books, Epoch, Outcome, Owner, Released, Request};
+use crate::locks::{Books, ClientName, Epoch, Outcome, Owner, Released, Request};
 use crate::metrics::Metrics;
 use crate::protocol::v3::nlm::nlm4_lock;
 use crate::rpc::auth::Credentials;
@@ -118,6 +127,40 @@ impl LockService {
     pub fn books(&self) -> &Arc<Books> {
         &self.books
     }
+
+    /// `client` says, by a LOCK or by a notice (`crate::nsm::notify`),
+    /// that its NSM state is `state`: what it took in an older one is
+    /// released, if the books know it by one (the module's doc).
+    pub async fn restarted(&self, client: &ClientName, state: i32) -> Restart {
+        let state = epoch_of(state);
+        match self.books.epoch(client) {
+            Some(known) if known < state => {
+                Restart::Released(self.books.release_client(client, Some(state)).await)
+            }
+            Some(_) => Restart::NotNewer,
+            None if self.books.knows(client) => Restart::OnlyReclaims,
+            None => Restart::Unknown,
+        }
+    }
+}
+
+/// What a client's NSM state number came to ([`LockService::restarted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    /// The books have nothing of the client.
+    Unknown,
+    /// They know it by requests of epoch 0 alone, its reclaims: nothing to
+    /// compare the number with.
+    OnlyReclaims,
+    /// They know it by a state as high, or higher.
+    NotNewer,
+    /// It restarted, and the release of what it had came to this.
+    Released(Released),
+}
+
+/// The epoch of an NSM state number, an `int` on the wire.
+fn epoch_of(state: i32) -> Epoch {
+    Epoch(u64::from(u32::from_be_bytes(state.to_be_bytes())))
 }
 
 /// A lock call with locks on: what it is decided with.
@@ -248,17 +291,13 @@ impl On<'_> {
     /// The epoch of a LOCK with NSM state `state`, once what its client
     /// took in an older one is released (the module's doc).
     pub async fn epoch(&self, owner: &Owner, state: i32) -> Epoch {
-        let epoch = Epoch(u64::from(u32::from_be_bytes(state.to_be_bytes())));
-        let books = &self.service.books;
-        let known = books.epoch(owner.client());
-        if epoch != Epoch(0) && known.is_some_and(|known| known < epoch) {
-            let freed = books.release_client(owner.client(), Some(epoch)).await;
+        if let Restart::Released(freed) = self.service.restarted(owner.client(), state).await {
             info!(
                 "An NLM client locks with a new state number {state}: what it held \
                  before was released ({freed:?})"
             );
         }
-        epoch
+        epoch_of(state)
     }
 
     /// LOCK: `request` decided by the books; a reclaim counted apart, as
@@ -284,7 +323,7 @@ impl On<'_> {
 mod tests {
     use super::*;
     use crate::fsal::locks::Mode;
-    use crate::locks::{ClientName, Conflict, Front};
+    use crate::locks::{Conflict, Front};
     use crate::protocol::v3::nlm::nlm4_stats;
 
     /// Each outcome of the books is its status: the arbiter failing and a
@@ -317,6 +356,38 @@ mod tests {
         let nolocks = nlm4_stats::NLM4_DENIED_NOLOCKS;
         assert_eq!(released(Released::Owed).status(), nolocks);
         assert_eq!(released(Released::NoResources).status(), nolocks);
+    }
+
+    /// A lock the client takes in its new state between the look at the
+    /// state it was known by and the start of the release is kept: only
+    /// what is older goes.
+    #[tokio::test]
+    async fn a_lock_in_the_new_state_is_kept_by_a_release_about_to_start() {
+        use crate::fsal::locks::Locking;
+        use crate::nlm::stage::{A, Stage, WRITE, server_contact};
+
+        let s = Stage::new();
+        let f = s.file("f", 1000, 0o644).await;
+        let older = s.lock(A.process(0), &f, (0, 1), WRITE).await;
+        assert_eq!(older, nlm4_stats::NLM4_GRANTED);
+        let client = edge::client(A.address.parse().unwrap(), A.name.as_bytes()).unwrap();
+        let newer = Request {
+            object: s.backend.lock_object(&f).unwrap(),
+            owner: Owner::new(client.clone(), b"new").unwrap(),
+            epoch: Epoch(5),
+            range: Range::from_offset(5, 1),
+            mode: Mode::Exclusive,
+            blocking: false,
+            reclaim: false,
+            contact: server_contact(),
+            ticket: crate::locks::offers::Ticket::empty(),
+        };
+        let service = s.service();
+        let (lock, restart) =
+            tokio::join!(service.books().lock(newer), service.restarted(&client, 5));
+        assert_eq!(lock, Outcome::Granted);
+        assert_eq!(restart, Restart::Released(Released::Done));
+        assert_eq!(s.counts().locks, 1, "the newer");
     }
 
     /// A handle that is gone or not this server's is a stale handle;

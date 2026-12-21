@@ -417,6 +417,9 @@ pub struct FaultyBackend<B> {
     /// The lock arbiter's calls told to fail ([`Self::fail_arbiter`]),
     /// shared with the arbiters of the objects it names.
     arbiter_faults: std::sync::Arc<Mutex<std::collections::HashSet<ArbiterCall>>>,
+    /// Where the arbiters' releases wait, once a test says so
+    /// ([`Self::hold_releases`]), shared with them likewise.
+    held_releases: std::sync::Arc<Mutex<Option<Held>>>,
 }
 
 impl<B> FaultyBackend<B> {
@@ -431,6 +434,7 @@ impl<B> FaultyBackend<B> {
             held: Mutex::new(HashMap::new()),
             by_parts: Mutex::new(std::collections::HashSet::new()),
             arbiter_faults: Default::default(),
+            held_releases: Default::default(),
         }
     }
 
@@ -1075,6 +1079,14 @@ impl<B> FaultyBackend<B> {
         self.arbiter_faults.lock().unwrap().insert(call);
     }
 
+    /// From now on every release the arbiters are asked for waits until
+    /// the test lets it go, as [`Self::hold`] has a call wait.
+    pub fn hold_releases(&self) -> Held {
+        let held = Held::new();
+        *self.held_releases.lock().unwrap() = Some(held.clone());
+        held
+    }
+
     /// `call` of the arbiter no longer fails.
     pub fn heal_arbiter(&self, call: ArbiterCall) {
         self.arbiter_faults.lock().unwrap().remove(&call);
@@ -1087,6 +1099,7 @@ impl<B: super::locks::Locking> super::locks::Locking for FaultyBackend<B> {
         let arbiter = std::sync::Arc::new(FaultyArbiter {
             inner: object.arbiter,
             faults: std::sync::Arc::clone(&self.arbiter_faults),
+            held_releases: std::sync::Arc::clone(&self.held_releases),
         });
         Ok(super::locks::LockObject {
             key: object.key,
@@ -1099,6 +1112,7 @@ impl<B: super::locks::Locking> super::locks::Locking for FaultyBackend<B> {
 struct FaultyArbiter {
     inner: std::sync::Arc<dyn super::locks::LockArbiter>,
     faults: std::sync::Arc<Mutex<std::collections::HashSet<ArbiterCall>>>,
+    held_releases: std::sync::Arc<Mutex<Option<Held>>>,
 }
 
 impl FaultyArbiter {
@@ -1141,6 +1155,10 @@ impl super::locks::LockArbiter for FaultyArbiter {
         who: &super::locks::OwnerToken,
         range: super::locks::Range,
     ) -> super::locks::Answer<()> {
+        let held = self.held_releases.lock().unwrap().clone();
+        if let Some(held) = held {
+            held.wait().await;
+        }
         self.check(ArbiterCall::Release)?;
         self.inner.release(key, who, range).await
     }

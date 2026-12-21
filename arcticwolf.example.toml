@@ -29,6 +29,11 @@ nlm_port = 4045
 # a client it cannot reach gets ENOLCK at its first lock. Without it,
 # locks are off.
 # state_dir = "/var/lib/arcticwolf"
+# With state_dir, the UDP port a client that restarted says so at, which
+# frees the locks it held (NSM; default: 4046, 0 = dynamic). A firewall
+# in front of the server opens it and UDP 111 to the clients. Not taken
+# without state_dir, nor equal to another of the ports.
+# nsm_port = 4046
 
 # Request sizes and the limit on unproven connections are not
 # configuration; they follow Linux nfsd (src/limits.rs and

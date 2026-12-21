@@ -94,7 +94,7 @@ Protocol Middleware (src/protocol/v3/)
     ↓ (wraps XDR with serialization helpers)
 RPC Server (src/rpc/server.rs)
     ↓ (TCP listener, RFC 5531 record marking)
-Protocol Dispatchers (src/nfs/dispatcher.rs; src/portmap, src/mount, src/nlm: mod.rs)
+Protocol Dispatchers (src/nfs/dispatcher.rs; src/portmap, src/mount, src/nlm, src/nsm: mod.rs)
     ↓ (routes by program/procedure number)
 Protocol Handlers (individual operation files)
     ↓ (business logic per NFS operation)
@@ -294,7 +294,7 @@ What clients' handles survive:
   arithmetic is then (… − 8) / 5 − 8 and
   memory / 2 / `CONNECTION_MEMORY` − 8.
 
-### `[server]`: the lock manager's port
+### `[server]`: the ports of the lock manager and the status monitor
 
 - `nlm_port` — the port the lock manager (NLM, program 100021 version 4)
   listens on, registered with the portmapper. Default 4045, so that a
@@ -303,9 +303,16 @@ What clients' handles survive:
   answered "no locks available" (ENOLCK on the client, at once), a cancel
   or an unlock is granted, as nothing is held, and startup says locks are
   off.
+- `nsm_port` — the UDP port the status monitor (NSM, program 100024
+  version 1, `src/nsm/`) listens on, where a client that restarted says
+  so and its old locks are released; registered with the portmapper,
+  which then answers over UDP 111 too. Default 4046; `0` lets the kernel
+  choose. Refused without `state_dir`: with locks off no UDP port is
+  opened.
 
-No two of 111 (the portmapper), `nfs_port`, `mount_port` and `nlm_port` may
-be equal (`0` excepted): the server refuses to start.
+No two of 111 (the portmapper), `nfs_port`, `mount_port`, `nlm_port` and,
+with `state_dir`, `nsm_port` may be equal (`0` excepted): the server
+refuses to start.
 
 ### `[server] state_dir` and `[locks]`: locks between clients
 

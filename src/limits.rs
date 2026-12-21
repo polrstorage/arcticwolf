@@ -98,8 +98,10 @@
 //!   limit (and the machine's): a lower limit set on a cgroup above it is
 //!   not seen, and the budget is then too high for it.
 //! - **Over UDP**, on a server with locks on (`crate::rpc::datagram`): one
-//!   datagram of at most 2 KiB at a time, and one descriptor for the
-//!   socket, bound before the budget counts what startup has opened.
+//!   datagram of at most 2 KiB at a time on each of two sockets, and
+//!   eight notices being seen to (`MOST_NOTICES`). The sockets are bound
+//!   before the budget counts the descriptors startup has opened, so
+//!   they are among them.
 //!
 //! What a hostile host still can do: a host that can prove connections
 //! (any host that reaches MOUNT and NFS can: MNT checks no client address

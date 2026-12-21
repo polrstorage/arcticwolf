@@ -13,6 +13,7 @@ use arcticwolf::config::{self, Config};
 use arcticwolf::fsal;
 use arcticwolf::metrics::Metrics;
 use arcticwolf::portmap;
+use arcticwolf::protocol::v3::nsm::{SM_PROGRAM, SM_VERSION};
 use arcticwolf::protocol::v3::portmap::mapping;
 use arcticwolf::rpc;
 use arcticwolf::shutdown::{self, Signal};
@@ -30,8 +31,10 @@ fn register_services(
     mount_port: u32,
     nfs_port: u32,
     nlm_port: u32,
+    nsm_port: Option<u16>,
 ) {
     const IPPROTO_TCP: u32 = 6;
+    const IPPROTO_UDP: u32 = 17;
 
     println!("Registering services:");
 
@@ -78,9 +81,17 @@ fn register_services(
     registry.set(&nlm_tcp);
     // Whether it grants locks is said once, with the locks' own lines.
     println!("  NLM v4 (TCP) on port {nlm_port}");
-    // No NSM (program 100024) served: GETPORT for it is answered 0. With
-    // locks on, the server calls each client's own status monitor.
-    println!("  NSM (status monitor): not served");
+    // NSM (program 100024), over UDP and with locks on alone: where a
+    // client that restarted says so (`arcticwolf::nsm`).
+    if let Some(port) = nsm_port {
+        registry.set(&mapping {
+            prog: SM_PROGRAM,
+            vers: SM_VERSION,
+            prot: IPPROTO_UDP,
+            port: port.into(),
+        });
+        println!("  NSM v1 (UDP) on port {port}");
+    }
 
     println!();
 }
@@ -455,10 +466,17 @@ async fn serve(
     let nlm_server = locking.with_locks(nlm_server);
     let actual_nlm_port = nlm_server.local_port()? as u32;
 
-    // The UDP listener a client that restarted asks at, with locks on.
+    // The UDP listeners of a server with locks on: a client that
+    // restarted asks the portmapper for the status monitor, and tells it.
     let datagrams = locking
-        .datagrams(&config.bind_addr_for(PORTMAP_PORT), &registry)
+        .datagrams(
+            &config.bind_addr_for(PORTMAP_PORT),
+            &config.bind_addr_for(config.server.nsm_port()),
+            &registry,
+            filesystem.clone(),
+        )
         .await?;
+    let nsm_port = datagrams.as_ref().map(|d| d.nsm.local_port()).transpose()?;
 
     // Register services with their actual ports
     register_services(
@@ -467,6 +485,7 @@ async fn serve(
         actual_mount_port,
         config.server.nfs_port as u32,
         actual_nlm_port,
+        nsm_port,
     );
 
     // Admin Unix-domain-socket server (issue #25).
@@ -611,9 +630,11 @@ async fn serve(
         })
         .collect();
     // A datagram is no connection: the budget has nothing to count.
-    if let Some(Datagrams { portmap }) = datagrams {
-        let serving = portmap.serve(shutdown_token.clone());
-        handles.push(("portmap over UDP", tokio::spawn(serving)));
+    if let Some(Datagrams { portmap, nsm }) = datagrams {
+        for (label, server) in [("portmap over UDP", portmap), ("nsm", nsm)] {
+            let serving = server.serve(shutdown_token.clone(), in_flight.clone());
+            handles.push((label, tokio::spawn(serving)));
+        }
     }
     handles.push(("admin", tokio::spawn(admin_future)));
 
@@ -699,24 +720,28 @@ mod tests {
 
     /// Every listener is registered with the portmapper, at the port it
     /// was given, over TCP: a client finds the lock manager (100021,
-    /// version 4) where it listens, as it finds NFS and MOUNT. A GETPORT
-    /// for the status monitor (100024), not served, is answered 0.
+    /// version 4) where it listens, as it finds NFS and MOUNT. The status
+    /// monitor (100024) is there over UDP alone, with locks on alone: a
+    /// GETPORT for it is answered 0 otherwise.
     #[test]
     fn every_listener_is_registered_with_the_portmapper() {
         let registry = portmap::Registry::new();
-        register_services(&registry, 111, 20048, 2049, 4045);
-        let port = |prog, vers| {
+        register_services(&registry, 111, 20048, 2049, 4045, None);
+        let over = |prot, prog, vers| {
             registry.getport(&mapping {
                 prog,
                 vers,
-                prot: 6,
+                prot,
                 port: 0,
             })
         };
+        let port = |prog, vers| over(6, prog, vers);
         assert_eq!(port(100000, 2), 111);
         assert_eq!(port(100005, 3), 20048);
         assert_eq!(port(100003, 3), 2049);
         assert_eq!(port(100021, 4), 4045);
-        assert_eq!(port(100024, 1), 0);
+        assert_eq!((port(100024, 1), over(17, 100024, 1)), (0, 0));
+        register_services(&registry, 111, 20048, 2049, 4045, Some(4046));
+        assert_eq!((port(100024, 1), over(17, 100024, 1)), (0, 4046));
     }
 }

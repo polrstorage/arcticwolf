@@ -175,6 +175,14 @@ fn owner_bytes(svid: i32, oh: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// The client at `peer` that gives its name as `name`: in a LOCK its
+/// `caller_name`, in a notice that it restarted (`crate::nsm::notify`) and
+/// in a FREE_ALL the same name, a Linux host's `uname -n` (measured, the
+/// first two). `None` for a name the books refuse as too long.
+pub fn client(peer: IpAddr, name: &[u8]) -> Option<ClientName> {
+    ClientName::new(Front::Nlm, &client_bytes(peer, name))
+}
+
 /// The client and the owner of `lock`, sent from `peer`. NLM4_DENIED_NOLOCKS
 /// ([`NotGranted::NoLocks`]) when the books refuse their bytes as too
 /// long (`crate::locks::MOST_NAME_BYTES`): a `caller_name` near NLM's
@@ -183,8 +191,7 @@ fn owner_bytes(svid: i32, oh: &[u8]) -> Vec<u8> {
 /// bytes, an `oh` of "<svid>@<host name>"); nfsd answers a host it cannot
 /// make the same way (svc4proc.c, `nlm4svc_retrieve_args`: `no_locks`).
 pub fn owner(peer: IpAddr, lock: &nlm4_lock) -> Result<Owner, NotGranted> {
-    let client = ClientName::new(Front::Nlm, &client_bytes(peer, &lock.caller_name.0))
-        .ok_or(NotGranted::NoLocks)?;
+    let client = client(peer, &lock.caller_name.0).ok_or(NotGranted::NoLocks)?;
     Owner::new(client, &owner_bytes(lock.svid, &lock.oh.0)).ok_or(NotGranted::NoLocks)
 }
 
