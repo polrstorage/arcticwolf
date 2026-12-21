@@ -14,8 +14,33 @@
 # a URL whose clone lacks the commit counts as failed too. The log names
 # the URL the suite came from; when every URL has failed, the build fails,
 # naming each URL and its last error.
+#
+# Each clone has a time limit, FETCH_CLONE_SECONDS (default 60): a clone
+# still running then is stopped by timeout(1) (coreutils, in the image's
+# debian base), with a KILL 10 seconds later if it lingers, and counts as
+# a failed try. A host that accepts the connection and never answers
+# stalled a clone for an hour on 2026-12-19; git only gives up on a
+# connection that fails. The slowest clone measured took 8 s (nfstest
+# over https, three runs of each URL here, 2026-12-21), so 60 s is about
+# seven times that. With every try stopped, one URL takes at most
+# 4 x 70 s + 90 s of pauses, about 6 minutes, and a suite with two URLs
+# about 12. FETCH_PAUSE_SECONDS (default 15) is the first pause, the
+# others its multiples; the tests (ci/fetch-tests/run.py) set both short.
 
 set -eu
+
+limit="${FETCH_CLONE_SECONDS:-60}"
+pause="${FETCH_PAUSE_SECONDS:-15}"
+for n in "${limit}" "${pause}"; do
+  case "${n}" in
+    *[!0-9]* | "") echo "fetch.sh: ${n}: not a number of seconds" >&2; exit 2 ;;
+  esac
+done
+if [ "${limit}" -eq 0 ]; then
+  # timeout(1) reads 0 as no limit at all.
+  echo "fetch.sh: FETCH_CLONE_SECONDS=0 would be no limit" >&2
+  exit 2
+fi
 
 url="$1"
 commit="$2"
@@ -35,8 +60,11 @@ fi
 fetch_from() {
   try=1
   while :; do
+    # Whatever an earlier try left, a clone stopped by KILL included.
     rm -rf "${dir}"
-    if out=$(git clone --quiet "$1" "${dir}" 2>&1); then
+    rc=0
+    out=$(timeout --kill-after=10 "${limit}" git clone --quiet "$1" "${dir}" 2>&1) || rc=$?
+    if [ "${rc}" -eq 0 ]; then
       if out=$(git -C "${dir}" checkout --quiet --detach "${commit}" 2>&1); then
         return 0
       fi
@@ -45,13 +73,17 @@ fetch_from() {
       rm -rf "${dir}"
       return 1
     fi
-    last=$(printf '%s\n' "${out}" | tail -n 1)
+    # timeout(1): 124 when it stopped the clone, 137 when it had to KILL.
+    case "${rc}" in
+      124 | 137) last="stopped after ${limit} s (FETCH_CLONE_SECONDS)" ;;
+      *) last=$(printf '%s\n' "${out}" | tail -n 1) ;;
+    esac
     echo "fetch.sh: $1: clone ${try} of 4 failed: ${last}" >&2
     rm -rf "${dir}"
     if [ "${try}" -ge 4 ]; then
       return 1
     fi
-    sleep $((try * 15))
+    sleep $((try * pause))
     try=$((try + 1))
   done
 }
