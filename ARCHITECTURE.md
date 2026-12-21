@@ -40,6 +40,8 @@ Beside the layers:
   Linux nfsd.
 - `src/admin/` and `src/bin/arcticwolfctl.rs`: the admin socket and its
   client.
+- `src/build_info.rs`: the version and commit a build says it is, for
+  `--version` and the admin `version` command.
 - `src/metrics.rs`: the counters `arcticwolfctl metrics` shows.
 - `src/shutdown.rs`: stopping on a signal, draining what is in flight.
 - `src/lib.rs`: the crate's modules.
