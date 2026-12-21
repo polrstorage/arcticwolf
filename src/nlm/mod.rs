@@ -85,7 +85,7 @@
 //! | 20 SHARE | NLM4_DENIED_NOLOCKS | DOS share reservations (XNFS chapter 9), sent by PC clients only. nfsd as for TEST |
 //! | 21 UNSHARE | NLM4_GRANTED | No share is held to release: nfsd answers `nlm_granted` when none matches ("X/Open spec says return success even if there was no corresponding share", fs/lockd/svcshare.c, `nlmsvc_unshare_file`) |
 //! | 22 NM_LOCK | NLM4_DENIED_NOLOCKS | LOCK for a client without a status monitor (XNFS chapter 9, "Non-monitored Locks"): answered as LOCK |
-//! | 23 FREE_ALL | void | A client that restarted (XNFS chapter 9): its locks are freed, and it holds none here |
+//! | 23 FREE_ALL | void | A client that restarted (XNFS chapter 14, NLM_FREE_ALL): with locks on, all it holds is released ([`free_all`]); with locks off it holds none |
 //! | 24 and up | PROC_UNAVAIL | Past the version's table, as nfsd (net/sunrpc/svc.c, `svc_generic_init_request`: `vs_nproc`, 24) |
 //!
 //! # Versions 1 and 3
@@ -303,7 +303,9 @@ pub async fn handle_nlm_call(
         Procedure::Share => share::handle(call, &shareargs()?),
         Procedure::Unshare => unshare::handle(call, &shareargs()?),
         Procedure::NmLock => lock::handle_unmonitored(call, &lockargs()?),
-        Procedure::FreeAll => free_all::handle(call, &NlmMessage::deserialize_notify(args)?),
+        Procedure::FreeAll => {
+            free_all::handle(call, &NlmMessage::deserialize_notify(args)?, on).await
+        }
     })
 }
 
