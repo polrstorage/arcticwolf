@@ -218,19 +218,17 @@ async fn a_waiter_behind_them_is_granted() {
 
 crate::test_children::alone_test! {
 crate::test_children::Setup::Plain,
-/// The scenario that made the guard: a client that takes a lock as it
-/// starts, in state 5, and reclaims it from a restarted server before its
-/// notice of state 5 arrives keeps it, for a reclaim carries no state;
-/// and so it does at a notice of 7, whatever that one means. Each is
-/// counted, and one line says why.
-fn a_late_notice_leaves_what_the_client_reclaimed(alone) {
+/// A client whose record has no state (as every record of a build before
+/// 0.1.0) keeps what it reclaimed at any notice: whether it is a late one
+/// cannot be told. Each is counted, and one line says why.
+fn a_notice_leaves_what_a_client_of_no_state_reclaimed(alone) {
     let logged = alone.capture();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let dir = tempfile::TempDir::new().unwrap();
         let mut s = Stage::on_state(dir.path());
         let f = s.file("f", 1000, 0o644).await;
         let a = A.process(0);
-        assert_eq!(s.lock(a, &f, ALL, in_state(5)).await, NLM4_GRANTED);
+        assert_eq!(s.lock(a, &f, ALL, in_state(0)).await, NLM4_GRANTED);
         s.restart();
         assert_eq!(s.lock(a, &f, ALL, RECLAIM).await, NLM4_GRANTED);
         let monitor = monitor(&s, &["*"]);
@@ -243,6 +241,28 @@ fn a_late_notice_leaves_what_the_client_reclaimed(alone) {
         }
     });
 }
+}
+
+/// A client that takes a lock as it starts, in state 5, and reclaims it
+/// from a restarted server before its notice of state 5 arrives keeps it:
+/// the reclaim is of the state its record has. At a notice of 7 it has
+/// started again, and the lock goes.
+#[tokio::test]
+async fn a_late_notice_leaves_what_the_client_reclaimed() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut s = Stage::on_state(dir.path());
+    let f = s.file("f", 1000, 0o644).await;
+    let a = A.process(0);
+    assert_eq!(s.lock(a, &f, ALL, in_state(5)).await, NLM4_GRANTED);
+    s.restart();
+    assert_eq!(s.lock(a, &f, ALL, RECLAIM).await, NLM4_GRANTED);
+    let monitor = monitor(&s, &["*"]);
+    for (state, kept) in [(5, 1), (7, 0)] {
+        says(&monitor, A, state).await;
+        assert_eq!(s.counts().locks, kept, "state {state}");
+    }
+    let expected = counts(&[("not_newer", 1), ("released", 1)]);
+    assert_eq!(counted(&monitor), expected);
 }
 
 /// A release the arbiter fails is not answered, so that the client says

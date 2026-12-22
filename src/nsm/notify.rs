@@ -9,9 +9,12 @@
 //! - A notice sent again (`sm-notify` sends until it is answered: after
 //!   2 s, then twice as long each time, for 15 minutes) releases nothing
 //!   the client took since: that has the state the notice gives.
-//! - A client known by reclaimed locks alone is left as it is. Its
-//!   reclaims carry no state, so a notice of its last restart, arriving
-//!   late, cannot be told from one of a new restart.
+//! - What a client reclaimed after a restart of this server is of the
+//!   state its record keeps: a notice of that state, arriving late,
+//!   releases nothing, and one of a higher state all of it.
+//! - A client known by reclaimed locks alone, whose record has no state
+//!   (`crate::nlm::service`, "Open"), is left as it is: a late notice
+//!   cannot be told from one of a new restart.
 //! - A name or an address the books do not know is common, and no fault:
 //!   `sm-notify` sends a second notice with the short name when the
 //!   host's has a domain (nfs-utils 2.6.4 utils/statd/sm-notify.c).
@@ -73,7 +76,7 @@ pub async fn handle(monitor: &Monitor, notice: Notice) -> Option<BytesMut> {
         Restart::OnlyReclaims => {
             info!(
                 "Locks: {who} says it started again (state {state}): it holds only locks it \
-                 reclaimed, which carry no state to compare, and keeps them"
+                 reclaimed, its record has no state to compare, and it keeps them"
             );
             "only_reclaims"
         }

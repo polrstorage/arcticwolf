@@ -161,13 +161,25 @@ mod cases {
 
         /// [`World::lock`], reaching the server at `contact`.
         async fn lock_at(&self, name: &str, n: u8, reclaim: bool, contact: &str) -> Outcome {
+            self.lock_in(1, name, n, reclaim, contact).await
+        }
+
+        /// [`World::lock_at`], in `epoch`.
+        async fn lock_in(
+            &self,
+            epoch: u64,
+            name: &str,
+            n: u8,
+            reclaim: bool,
+            contact: &str,
+        ) -> Outcome {
             let request = Request {
                 object: LockObject {
                     key: LockKey::new("test", &[n]),
                     arbiter: self.arbiter.clone(),
                 },
                 owner: Owner::new(client(name), &[1]).unwrap(),
-                epoch: Epoch(1),
+                epoch: Epoch(epoch),
                 range: Range::WHOLE,
                 mode: Mode::Exclusive,
                 blocking: false,
@@ -218,6 +230,59 @@ mod cases {
         assert_eq!(writes.load(Ordering::SeqCst), 2);
     }
 
+    /// The epoch `name`'s record has on stable storage.
+    fn epoch_of(w: &World, name: &str) -> u64 {
+        let file = w.path.join("clients").join(World::file_of(name));
+        Record::decoded(&std::fs::read(file).unwrap())
+            .unwrap()
+            .epoch
+    }
+
+    /// A lock in a higher epoch writes the record once, probing nothing;
+    /// one in a lower epoch, or in 0, writes nothing, and a new contact
+    /// then keeps the higher.
+    #[tokio::test]
+    async fn a_higher_epoch_is_written_once_and_a_lower_never() {
+        let w = World::new(Bounds::default());
+        let writes = w.count_writes();
+        for (n, (epoch, contact, written, kept)) in (0..).zip([
+            (5, "s1", 1, 5),
+            (7, "s1", 2, 7),
+            (7, "s1", 2, 7),
+            (5, "s1", 2, 7),
+            (0, "s1", 2, 7),
+            (5, "s2", 3, 7),
+        ]) {
+            let locked = w.lock_in(epoch, "a", n, false, contact).await;
+            assert_eq!(locked, Outcome::Granted);
+            assert_eq!(writes.load(Ordering::SeqCst), written, "lock {n}");
+            assert_eq!(epoch_of(&w, "a"), kept, "lock {n}");
+        }
+        assert_eq!(w.probed.asked(), [at("s1"), at("s2")]);
+        assert_eq!(w.read_back(), vec![(client("a"), vec![at("s1"), at("s2")])]);
+    }
+
+    /// A higher epoch whose write fails after its rename, the disk having
+    /// it already: nothing is granted in it, and the next lock in it
+    /// writes again before it is granted.
+    #[tokio::test]
+    async fn a_failed_epoch_write_is_written_again() {
+        let w = World::new(Bounds::default());
+        let first = w.lock_in(5, "a", 0, false, "s1").await;
+        assert_eq!(first, Outcome::Granted);
+        w.records().store.hook(Some(Box::new(|step| match step {
+            Step::DirSynced => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            _ => Ok(()),
+        })));
+        let failed = w.lock_in(7, "a", 1, false, "s1").await;
+        assert_eq!(failed, Outcome::NoResources);
+        assert_eq!((epoch_of(&w, "a"), w.started.books.counts().locks), (7, 1));
+        let writes = w.count_writes();
+        let again = w.lock_in(7, "a", 1, false, "s1").await;
+        assert_eq!(again, Outcome::Granted);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
+
     /// Forgotten only once it has held nothing and asked for nothing for 300
     /// s: not while it holds a lock, not at 299 s; at 300 s its record goes,
     /// and its next lock writes it again.
@@ -256,7 +321,9 @@ mod cases {
         let w = World::new(Bounds::default());
         let records = Arc::clone(w.records());
         let a = client("a");
-        within(records.record(&a, &at("s1"))).await.unwrap();
+        within(records.record(&a, &at("s1"), Epoch(1)))
+            .await
+            .unwrap();
         w.at(FORGET_AFTER.as_secs());
         let late: Arc<Mutex<Option<tokio::task::JoinHandle<anyhow::Result<Recorded>>>>> =
             Arc::default();
@@ -266,7 +333,9 @@ mod cases {
             Box::pin(async move {
                 let late_client = a.clone();
                 let task =
-                    tokio::spawn(async move { asking.record(&late_client, &at("s1")).await });
+                    tokio::spawn(
+                        async move { asking.record(&late_client, &at("s1"), Epoch(1)).await },
+                    );
                 // On until the late ask waits on the entry, or has ended.
                 within(async {
                     while !(task.is_finished() || old.guards.load(Ordering::SeqCst) == 1) {
@@ -379,7 +448,7 @@ mod cases {
     #[tokio::test]
     async fn loaded_clients_are_kept_through_the_grace() {
         let w = World::new(Bounds::default());
-        within(w.records().record(&client("a"), &at("s1")))
+        within(w.records().record(&client("a"), &at("s1"), Epoch(1)))
             .await
             .unwrap();
         let World {
@@ -408,18 +477,19 @@ mod cases {
         let recalled = crate::locks::restart::Recalled {
             client: client("a"),
             contacts: vec![at("s1")],
+            epoch: Epoch(1),
         };
         assert_eq!(started.clients, vec![recalled]);
         assert!(started.books.in_grace());
         let records = &started.records;
-        let refused = within(records.record(&client("b"), &at("s1"))).await;
+        let refused = within(records.record(&client("b"), &at("s1"), Epoch(1))).await;
         assert!(refused.is_err(), "the table is full and a is kept");
         w.at(100);
         assert!(!started.books.in_grace());
         assert_eq!(within(records.sweep(w.clock.now())).await, 0, "100 s");
         w.at(300);
         assert_eq!(within(records.sweep(w.clock.now())).await, 1);
-        within(records.record(&client("b"), &at("s1")))
+        within(records.record(&client("b"), &at("s1"), Epoch(1)))
             .await
             .unwrap();
         assert_eq!(w.on_disk(), HashSet::from([World::file_of("b")]));
@@ -494,16 +564,21 @@ mod cases {
         }
         let unknown = Record {
             kind: 9,
+            epoch: 0,
             name: b"x".to_vec(),
             extra: Vec::new(),
         };
         assert_eq!(client_of(&unknown), None);
         let four = [at("s1"), at(""), at(&"x".repeat(32)), at("s4")];
-        let record = record_with(&client("a"), &four);
+        let record = record_with(&client("a"), &four, Epoch(5));
+        assert_eq!(record.epoch, 5);
         assert_eq!(record.file_name(), record_of(&client("a")).file_name());
         assert_eq!(contacts_of(&record), Some(four.to_vec()));
         let five = [four.as_slice(), &[at("s5")]].concat();
-        assert_eq!(contacts_of(&record_with(&client("a"), &five)), None);
+        assert_eq!(
+            contacts_of(&record_with(&client("a"), &five, Epoch(5))),
+            None
+        );
         for extra in [vec![2, b'x'], vec![33; 34]] {
             let torn = Record {
                 extra,
@@ -682,7 +757,7 @@ mod cases {
     fn a_restart_finds_the_contacts_and_a_torn_list_is_damaged() {
         let dir = tempfile::TempDir::new().unwrap();
         drop(StateDir::open(dir.path()).unwrap());
-        let good = record_with(&client("a"), &[at("s1"), at("s2")]);
+        let good = record_with(&client("a"), &[at("s1"), at("s2")], Epoch(5));
         let torn = Record {
             extra: vec![9, 1],
             ..record_of(&client("b"))
@@ -704,6 +779,7 @@ mod cases {
         let recalled = crate::locks::restart::Recalled {
             client: client("a"),
             contacts: vec![at("s1"), at("s2")],
+            epoch: Epoch(5),
         };
         assert_eq!(started.clients, vec![recalled]);
         assert_eq!(started.grace.kind(), crate::locks::grace::Kind::Full);

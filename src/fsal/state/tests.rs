@@ -12,6 +12,7 @@ use crate::fsal::durable::{Event, How, record as events};
 fn nlm(name: &str) -> Record {
     Record {
         kind: 1,
+        epoch: 0,
         name: name.as_bytes().to_vec(),
         extra: Vec::new(),
     }
@@ -38,6 +39,7 @@ fn on_disk(dir: &Path) -> HashSet<String> {
 fn a_record_reads_back_as_written() {
     let v4 = Record {
         kind: 2,
+        epoch: u64::MAX,
         name: vec![0, 1, 2, 0xff],
         extra: 7u64.to_be_bytes().to_vec(),
     };
@@ -73,11 +75,35 @@ fn a_torn_or_changed_record_is_never_taken_for_a_whole_one() {
     assert!(Record::decoded(&longer).is_err());
     // Whole, and of another version: refused, saying so.
     let mut body = bytes[..bytes.len() - DIGEST].to_vec();
-    body[4] = 2;
+    body[4] = 3;
     let digest = Sha256::digest(&body);
     body.extend_from_slice(&digest);
     let why = Record::decoded(&body).unwrap_err();
     assert!(why.contains("version"), "{why}");
+}
+
+/// A record's bytes, version 2; and the same client's as a build before
+/// 0.1.0 wrote it, version 1, which is read as one of epoch 0 and left as
+/// it is.
+#[test]
+fn a_record_of_version_1_is_read_at_no_epoch() {
+    let sealed = |body: &[u8]| [body, Sha256::digest(body).as_slice()].concat();
+    let record = Record {
+        epoch: 0x0105,
+        extra: b"\x02s1".to_vec(),
+        ..nlm("ab")
+    };
+    let newer = sealed(b"awcr\x02\x01\0\0\0\0\0\0\x01\x05\0\x02ab\0\x03\x02s1");
+    assert_eq!(record.encoded(), Some(newer));
+    let older = sealed(b"awcr\x01\x01\0\x02ab\0\x03\x02s1");
+    let base = tempfile::TempDir::new().unwrap();
+    drop(StateDir::open(base.path()).unwrap());
+    let file = base.path().join("clients").join(record.file_name());
+    fs::write(&file, &older).unwrap();
+    let opened = StateDir::open(base.path()).unwrap();
+    assert_eq!(opened.records, vec![Record { epoch: 0, ..record }]);
+    assert!(opened.damaged.is_empty(), "{:?}", opened.damaged);
+    assert_eq!(fs::read(&file).unwrap(), older);
 }
 
 /// Records written and forgotten at random, and the directory opened
@@ -303,6 +329,7 @@ fn the_longest_record_reads_back() {
     let opened = StateDir::open(base.path()).unwrap();
     let longest = Record {
         kind: 2,
+        epoch: u64::MAX,
         name: vec![b'n'; MOST_PART_BYTES],
         extra: vec![b'e'; MOST_PART_BYTES],
     };

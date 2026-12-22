@@ -616,7 +616,7 @@ impl NsmMetrics {
         "not_released",
         // Notices from a client that holds nothing older, sent again say.
         "not_newer",
-        // Those from a client known by its reclaims alone.
+        // Those from a client known by its reclaims alone, at no state.
         "only_reclaims",
         // Those from no client the server knows.
         "unknown_client",

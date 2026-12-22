@@ -15,6 +15,23 @@
 //! (NLM4_DENIED_NOLOCKS: ENOLCK to the application), and the next lock
 //! of that client writes it anew.
 //!
+//! # Each client's epoch
+//!
+//! A record keeps the highest [`Epoch`] its client asked for a lock in
+//! (NLM: its NSM state number), and a lock in a higher one is answered
+//! only once the record says it, as a first lock is answered only once
+//! there is a record: one write for each restart of a client. After the
+//! server's restart a reclaim that carries no epoch is of the record's
+//! ([`Recorded`]), so that what says "I restarted" can be compared with
+//! it: a late word of the epoch the client reclaimed in is not newer, one
+//! of a higher epoch is. Were the write not waited for, a crash would
+//! give the lower number back, and the late word would release live
+//! locks. A lower epoch, or 0, is never written over a higher one. A
+//! write that fails may have left either number on the disk; memory keeps
+//! the lower, so that the client's next lock in the higher one writes
+//! again. A client recorded by a build before 0.1.0 has none until it
+//! locks again.
+//!
 //! # Each server address, probed and recorded
 //!
 //! A record keeps, in its `extra`, the [`Contact`]s the client reached
@@ -86,8 +103,8 @@ use async_trait::async_trait;
 use tracing::{info, warn};
 
 use super::{
-    Books, ClientName, ClientRecords, Clock, Contact, Front, MOST_CONTACTS, Probe, Recorded,
-    unpoisoned,
+    Books, ClientName, ClientRecords, Clock, Contact, Epoch, Front, MOST_CONTACTS, Probe, Recorded,
+    restart::Recalled, unpoisoned,
 };
 use crate::fsal::state::{Record, StateDir};
 
@@ -112,14 +129,15 @@ fn kind_of(front: Front) -> u8 {
     }
 }
 
-/// The record of `client` with no contact: its file is the same as with
-/// any (the store names a file by kind and name).
+/// The record of `client` with no contact and no epoch: its file is the
+/// same as with any (the store names a file by kind and name).
 pub fn record_of(client: &ClientName) -> Record {
-    record_with(client, &[])
+    record_with(client, &[], Epoch(0))
 }
 
-/// The record of `client` reached at `contacts` (the module's doc).
-pub fn record_with(client: &ClientName, contacts: &[Contact]) -> Record {
+/// The record of `client` reached at `contacts`, at `epoch` (the module's
+/// doc).
+pub fn record_with(client: &ClientName, contacts: &[Contact], epoch: Epoch) -> Record {
     let mut extra = Vec::new();
     for contact in contacts {
         // A contact is at most `MOST_CONTACT_BYTES` (32), so its length
@@ -129,6 +147,7 @@ pub fn record_with(client: &ClientName, contacts: &[Contact]) -> Record {
     }
     Record {
         kind: kind_of(client.front()),
+        epoch: epoch.0,
         name: client.bytes().to_vec(),
         extra,
     }
@@ -167,6 +186,8 @@ struct State {
     recorded: bool,
     /// The contacts the record on stable storage names.
     contacts: Vec<Contact>,
+    /// The epoch it has: of two it may have, the lower.
+    epoch: Epoch,
     /// When the client last asked, on the books' clock.
     last_use: Duration,
 }
@@ -214,12 +235,12 @@ pub struct DurableRecords {
 }
 
 impl DurableRecords {
-    /// Records kept in `store`, `loaded` at startup at `clock`'s now with
-    /// their contacts, at most `bound` clients besides those; a contact
-    /// new to a client is asked of `probe` first.
+    /// Records kept in `store`, `loaded` at startup at `clock`'s now, at
+    /// most `bound` clients besides those; a contact new to a client is
+    /// asked of `probe` first.
     pub fn new(
         store: StateDir,
-        loaded: &[(ClientName, Vec<Contact>)],
+        loaded: &[Recalled],
         clock: Arc<dyn Clock>,
         namer: Namer,
         bound: usize,
@@ -228,17 +249,18 @@ impl DurableRecords {
         let now = clock.now();
         let clients = loaded
             .iter()
-            .map(|(client, contacts)| {
+            .map(|recalled| {
                 let state = State {
                     recorded: true,
-                    contacts: contacts.clone(),
+                    contacts: recalled.contacts.clone(),
+                    epoch: recalled.epoch,
                     last_use: now,
                 };
                 let entry = Entry {
                     guards: AtomicUsize::new(0),
                     state: tokio::sync::Mutex::new(state),
                 };
-                (client.clone(), Arc::new(entry))
+                (recalled.client.clone(), Arc::new(entry))
             })
             .collect();
         Self {
@@ -289,11 +311,45 @@ impl DurableRecords {
             state: tokio::sync::Mutex::new(State {
                 recorded: false,
                 contacts: Vec::new(),
+                epoch: Epoch(0),
                 last_use: self.clock.now(),
             }),
         });
         clients.insert(client.clone(), Arc::clone(&entry));
         Some(entry)
+    }
+
+    /// The contacts of `client`'s record once it gains `contact`, probed
+    /// first, those `kept` now that are gone left out (the module's doc).
+    async fn gaining(
+        &self,
+        client: &ClientName,
+        contact: &Contact,
+        kept: &[Contact],
+    ) -> anyhow::Result<Vec<Contact>> {
+        let gone = self.probe.gone(kept);
+        let mut contacts: Vec<Contact> = (0..)
+            .zip(kept)
+            .filter(|(n, _)| gone.get(*n) != Some(&true))
+            .map(|(_, kept)| kept.clone())
+            .collect();
+        if contacts.len() >= MOST_CONTACTS {
+            warn!(
+                "{}: reached the server at a {}th address, and its lock is refused: a \
+                 record keeps {MOST_CONTACTS}, and one dropped is an address it would \
+                 never be told of a restart at",
+                (self.namer)(client),
+                MOST_CONTACTS + 1
+            );
+            anyhow::bail!("{MOST_CONTACTS} server addresses recorded already");
+        }
+        // The probe logs its own refusal (once a while per client).
+        self.probe
+            .probe(client, contact)
+            .await
+            .map_err(|why| anyhow::anyhow!("not reachable: {why}"))?;
+        contacts.push(contact.clone());
+        Ok(contacts)
     }
 
     /// Forget every client that has held nothing and asked for nothing
@@ -395,7 +451,12 @@ impl DurableRecords {
 
 #[async_trait]
 impl ClientRecords for DurableRecords {
-    async fn record(&self, client: &ClientName, contact: &Contact) -> anyhow::Result<Recorded> {
+    async fn record(
+        &self,
+        client: &ClientName,
+        contact: &Contact,
+        epoch: Epoch,
+    ) -> anyhow::Result<Recorded> {
         loop {
             let entry = match self.entry(client) {
                 Some(entry) => entry,
@@ -418,45 +479,35 @@ impl ClientRecords for DurableRecords {
                 continue;
             }
             state.last_use = self.clock.now();
-            if state.recorded && state.contacts.contains(contact) {
-                return Ok(Recorded::holding(guard));
+            // A contact is known only of a client recorded.
+            let known = state.contacts.contains(contact);
+            if known && epoch <= state.epoch {
+                return Ok(Recorded::holding(guard, state.epoch));
             }
-            let gone = self.probe.gone(&state.contacts);
-            let mut contacts: Vec<Contact> = (0..)
-                .zip(&state.contacts)
-                .filter(|(n, _)| gone.get(*n) != Some(&true))
-                .map(|(_, kept)| kept.clone())
-                .collect();
-            let left_out = state.contacts.len().saturating_sub(contacts.len());
-            if contacts.len() >= MOST_CONTACTS {
-                warn!(
-                    "{}: reached the server at a {}th address, and its lock is refused: a \
-                     record keeps {MOST_CONTACTS}, and one dropped is an address it would \
-                     never be told of a restart at",
-                    (self.namer)(client),
-                    MOST_CONTACTS + 1
-                );
-                anyhow::bail!("{MOST_CONTACTS} server addresses recorded already");
-            }
-            // The probe logs its own refusal (once a while per client).
-            self.probe
-                .probe(client, contact)
-                .await
-                .map_err(|why| anyhow::anyhow!("not reachable: {why}"))?;
-            contacts.push(contact.clone());
-            if let Err(error) = self.store.record(&record_with(client, &contacts)).await {
+            let contacts = if known {
+                state.contacts.clone()
+            } else {
+                self.gaining(client, contact, &state.contacts).await?
+            };
+            let was = state.contacts.iter();
+            let left_out = was.filter(|was| !contacts.contains(was)).count();
+            let epoch = epoch.max(state.epoch);
+            let record = record_with(client, &contacts, epoch);
+            if let Err(error) = self.store.record(&record).await {
                 warn!(
                     "{}: could not be recorded, and its lock is refused: {error}",
                     (self.namer)(client)
                 );
                 // The old record or the new one is on disk, nobody knows
-                // which: memory keeps only the contacts both name.
+                // which: memory keeps only the contacts both name, and the
+                // lower epoch, the old one.
                 state.contacts.retain(|kept| contacts.contains(kept));
                 return Err(error.into());
             }
             let first = !state.recorded;
             state.recorded = true;
             state.contacts = contacts;
+            state.epoch = epoch;
             if left_out > 0 {
                 info!(
                     "{}: {left_out} server address(es) left out of its record: no longer \
@@ -470,6 +521,12 @@ impl ClientRecords for DurableRecords {
                     "{}: recorded, so that its locks can be reclaimed after a restart",
                     (self.namer)(client)
                 );
+            } else if known {
+                info!(
+                    "{}: recorded in a newer state of its own ({})",
+                    (self.namer)(client),
+                    epoch.0
+                );
             } else {
                 info!(
                     "{}: recorded at a server address more ({} now)",
@@ -477,7 +534,7 @@ impl ClientRecords for DurableRecords {
                     state.contacts.len()
                 );
             }
-            return Ok(Recorded::holding(guard));
+            return Ok(Recorded::holding(guard, epoch));
         }
     }
 }

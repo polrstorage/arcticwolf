@@ -80,12 +80,12 @@ What the locks do not do:
   with `AUTH_SYS` does. Not freed so: the locks of a client that never
   comes back, or comes back with another address or name (until the
   server restarts); those of one that had only locks it kept across the
-  server's last restart and took none since (until it locks twice, or
-  the server restarts); and those of clients that mount an IPv6 address
-  of the server, whose `sm-notify` asks for a service the server does not
-  have (read in its source, not measured: `src/nsm/mod.rs`): they are
-  freed when the client locks again. What became of each notice is
-  counted (`arcticwolfctl metrics`, `nsm`).
+  server's upgrade from a build older than 0.1.0 and took none since
+  (until it locks twice, or the server restarts); and those of clients
+  that mount an IPv6 address of the server, whose `sm-notify` asks for a
+  service the server does not have (read in its source, not measured:
+  `src/nsm/mod.rs`): they are freed when the client locks again. What
+  became of each notice is counted (`arcticwolfctl metrics`, `nsm`).
 - A client that cannot be reached when the server restarts is told for
   15 minutes; if it is told after the 45 s, its locks are lost and its
   applications are not told: its kernel logs "lockd: failed to reclaim

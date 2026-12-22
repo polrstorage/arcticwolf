@@ -52,7 +52,11 @@ fn recalled(n: usize, servers: &[u8]) -> Recalled {
             edge::contact(Peer::new(SocketAddr::new(address(n), 801)).reached_at(server(*at)))
         })
         .collect();
-    Recalled { client, contacts }
+    Recalled {
+        client,
+        contacts,
+        epoch: crate::locks::Epoch(3),
+    }
 }
 
 /// What a test runs: the notices of `clients` to `monitor`, the grace
