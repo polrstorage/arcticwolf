@@ -337,7 +337,8 @@ pub enum Wakeups {
     /// locks there, so nothing comes free that the books did not free.
     OwnReleases,
     /// Not told: what others free shows only when the arbiter is asked
-    /// again, which a waiter's next try does, at this interval at most.
+    /// again: at a waiter's next try, and by the books at this interval
+    /// for each object with a waiter (`crate::locks::offers`).
     Poll(Duration),
 }
 

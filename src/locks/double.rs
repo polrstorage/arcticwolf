@@ -3,7 +3,8 @@
 //! server (answered `Holder::Foreign`), names no owner when asked to (as
 //! CephFS), fails a chosen call with nothing changed (the trait's
 //! contract), holds a call until the test lets it go, panics in one, loses
-//! a lock by itself (told by `revoked()`), and says its locks survive.
+//! a lock by itself (told by `revoked()`), says its locks survive, and
+//! asks to be asked again (`Wakeups::Poll`).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -43,6 +44,7 @@ pub(super) struct Foreign {
     pub(super) calls: AtomicUsize,
     pub(super) lost: Mutex<Vec<Revoked>>,
     pub(super) survival: Mutex<Survival>,
+    pub(super) wakeups: Mutex<Wakeups>,
 }
 
 impl Foreign {
@@ -60,6 +62,7 @@ impl Foreign {
             calls: AtomicUsize::new(0),
             lost: Mutex::default(),
             survival: Mutex::new(Survival::Lost),
+            wakeups: Mutex::new(Wakeups::OwnReleases),
         }
     }
 
@@ -188,7 +191,7 @@ impl LockArbiter for Foreign {
     }
 
     fn wakeups(&self) -> Wakeups {
-        Wakeups::Poll(std::time::Duration::from_secs(1))
+        *self.wakeups.lock().unwrap()
     }
 
     fn survives(&self) -> Survival {
