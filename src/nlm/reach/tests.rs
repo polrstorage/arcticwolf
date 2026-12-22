@@ -12,8 +12,8 @@ use super::*;
 use crate::locks::Front;
 use crate::nlm::stage::*;
 use crate::protocol::v3::nlm::nlm4_stats::*;
-use crate::protocol::v3::nlm::{lm_name, netobj, nlm4_lock, nlm4_testrply};
-use crate::rpc::outbound::tests::{Answer, Stand, portmapper};
+use crate::protocol::v3::nlm::{lm_name, netobj, nlm4_lock, nlm4_stats, nlm4_testrply};
+use crate::rpc::outbound::tests::{Answer, Stand, portmapper, wire};
 use crate::rpc::peer::Peer;
 
 /// What a stand-in status monitor does with a call.
@@ -186,6 +186,46 @@ async fn the_network_calls_the_monitor_from_the_address_reached() {
             .iter()
             .all(|call| call.args[..12] == [0, 1, 0x86, 0xb8, 0, 0, 0, 1, 0, 0, 0, 6])
     );
+}
+
+/// What a client's lock manager replies to GRANTED: its status is what it
+/// says; that its RPC layer did not execute the call is a refusal; and what
+/// leaves open whether it did (SYSTEM_ERR, a result that is none) says as
+/// little as silence.
+#[tokio::test]
+async fn a_lock_managers_reply_is_told_from_a_refusal_and_from_none() {
+    use crate::nlm::grant::Answer as Got;
+    let results: [(&[u32], Option<nlm4_stats>); 2] = [(&[0, 1], Some(NLM4_DENIED)), (&[0], None)];
+    let accept_stats = [(3, true), (5, false)];
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    let called = async |reply: fn(u32, &[u32]) -> Answer, words: &[u32]| {
+        let words = words.to_vec();
+        let service = Stand::new(move |call| reply(call.xid, &words)).await;
+        let pmap = portmapper(service.port).await;
+        let network = Network {
+            portmapper: Some(pmap.port),
+        };
+        let at = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let target = Target {
+            client: at,
+            from: at,
+        };
+        let reached = network.lock_manager(target, deadline()).await;
+        reached.ok().unwrap().granted(b"", deadline()).await
+    };
+    for (words, said) in results {
+        let got = called(|_, words| Answer::Results(wire(words)), words).await;
+        match said {
+            Some(status) => assert_eq!(got, Got::Said(status)),
+            None => assert!(matches!(got, Got::Silent(_)), "{got:?}"),
+        }
+    }
+    for (stat, refused) in accept_stats {
+        let body = |xid, stat: &[u32]| Answer::Body(wire(&[xid, 1, 0, 0, 0, stat[0]]));
+        let got = called(body, &[stat]).await;
+        assert_eq!(matches!(got, Got::Rejected(_)), refused, "{got:?}");
+        assert_eq!(matches!(got, Got::Silent(_)), !refused, "{got:?}");
+    }
 }
 
 /// A client whose monitor does not answer is refused, and refused again

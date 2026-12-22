@@ -480,7 +480,7 @@ pub struct ShutdownConfig {
 
 /// The lock manager's settings, for a server with locks on (`[server]
 /// state_dir`).
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocksConfig {
     /// The name the restart's notices give as `mon_name`, in place of the
@@ -490,13 +490,26 @@ pub struct LocksConfig {
     /// 1024 bytes of printable ASCII, no space and no `/`. Only with a
     /// `state_dir`.
     pub notify_name: Option<String>,
+    /// Whether a client that waits for a lock is told when it comes free
+    /// (`crate::nlm::grant`), rather than granted it when it next asks:
+    /// [`Self::tells_waiters`]. `true` only with a `state_dir`.
+    pub tell_waiters: Option<bool>,
 }
+
+/// `[locks] tell_waiters` left out.
+pub const TELL_WAITERS: bool = true;
 
 /// The most bytes of `[locks] notify_name`: NSM's `SM_MAXSTRLEN`
 /// (`sm_inter.x`), the most a `mon_name` may be.
 pub const MOST_NOTIFY_NAME_BYTES: usize = 1024;
 
 impl LocksConfig {
+    /// `tell_waiters`, or [`TELL_WAITERS`]. Nobody waits, and so nobody is
+    /// told, without a `state_dir`.
+    pub fn tells_waiters(&self) -> bool {
+        self.tell_waiters.unwrap_or(TELL_WAITERS)
+    }
+
     /// Refuses a `notify_name` a client's statd could not take or a log
     /// line could not show as given: empty, longer than
     /// [`MOST_NOTIFY_NAME_BYTES`], or with a byte that is not printable
@@ -743,8 +756,9 @@ impl Config {
 
     /// Refuses what turns locks on wrongly (README.md, "Locks"): a
     /// `notify_name` the restart's notices could not send, one with no
-    /// `state_dir` to send it from and an `nsm_port` with none to listen
-    /// for (keys that would do nothing), and a
+    /// `state_dir` to send it from, an `nsm_port` with none to listen for
+    /// and a `tell_waiters = true` with nobody to tell (keys that would do
+    /// nothing), and a
     /// `state_dir` that is relative, inside an export's path or holding
     /// one, as written: startup compares them again once each is resolved
     /// (`crate::startup::locks`).
@@ -763,6 +777,12 @@ impl Config {
                     "server.nsm_port is set and server.state_dir is not: without a state \
                      directory locks are off and no status monitor listens; set state_dir, or \
                      remove nsm_port"
+                );
+            }
+            if self.locks.tell_waiters == Some(true) {
+                bail!(
+                    "locks.tell_waiters is set and server.state_dir is not: locks are off and \
+                     nobody waits for one; set state_dir, or remove tell_waiters"
                 );
             }
             return Ok(());
@@ -862,7 +882,7 @@ mod tests {
         }
     }
 
-    /// `[server] state_dir` and `[locks] notify_name` are read, through
+    /// `[server] state_dir` and the keys of `[locks]` are read, through
     /// the loader's own path (unknown keys refused), and each wrong value
     /// is refused, one by one, naming the key.
     #[test]
@@ -887,7 +907,19 @@ mod tests {
         assert_eq!(config.locks.notify_name.as_deref(), Some("nfs.example"));
         let off = with("", "").unwrap();
         assert_eq!((off.server.state_dir, off.locks.notify_name), (None, None));
+        // Waiting clients are told unless the key says otherwise; `false`
+        // asks for nothing, and so is taken with locks off.
+        assert_eq!(config.locks.tell_waiters, None);
+        assert!(config.locks.tells_waiters());
         let state = "state_dir = \"/var/lib/arcticwolf\"";
+        for (server, key, tells) in [
+            (state, "true", true),
+            (state, "false", false),
+            ("", "false", false),
+        ] {
+            let read = with(server, &format!("tell_waiters = {key}")).unwrap();
+            assert_eq!(read.locks.tells_waiters(), tells, "{server} {key}");
+        }
         let longest = format!("notify_name = \"{}\"", "n".repeat(MOST_NOTIFY_NAME_BYTES));
         assert!(with(state, &longest).is_ok());
         let too_long = format!(
@@ -924,6 +956,11 @@ mod tests {
                 "nsm_port = 4046",
                 "",
                 "server.nsm_port is set and server.state_dir is not",
+            ),
+            (
+                "",
+                "tell_waiters = true",
+                "locks.tell_waiters is set and server.state_dir is not",
             ),
             (state, "notify_name = \"\"", "locks.notify_name is 0 bytes"),
             (state, &too_long, "locks.notify_name is 1025 bytes"),

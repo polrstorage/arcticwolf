@@ -254,6 +254,11 @@ level = "info"
 # that are no longer the server's (a pod's, before it was started again)
 # are left out when the client locks at a new one; its own are kept.
 # notify_name = "nfs.example.com"
+# Tell a client that waits for a lock when it comes free, by a call to its
+# lock manager (default). false: call no client, and let each find out at
+# its next ask, up to 30 s later. README.md, "Locks", says what the server
+# must reach on a client. true is refused without state_dir.
+# tell_waiters = true
 
 # Graceful shutdown (optional; omit the section to accept the defaults).
 #

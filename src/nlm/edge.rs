@@ -236,6 +236,11 @@ pub fn shown(client: &ClientName) -> String {
     }
 }
 
+/// The `svid` of an NLM owner.
+pub fn svid(owner: &Owner) -> Option<i32> {
+    svid_and_oh(owner).map(|(svid, _)| svid)
+}
+
 /// The `svid` and `oh` an NLM owner was made of; `None` for an owner of
 /// another front end.
 fn svid_and_oh(owner: &Owner) -> Option<(i32, Vec<u8>)> {

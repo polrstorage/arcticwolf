@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::double::{Call, Foreign};
-use super::offers::Offered;
+use super::offers::{Offered, Wait};
 use super::*;
 use crate::fsal::locks::{LockObject, Wakeups};
 use Mode::{Exclusive as X, Shared as S};
@@ -63,6 +63,13 @@ struct Told {
     can: bool,
     cannot: Mutex<HashSet<ClientName>>,
     heard: Mutex<Vec<Offered>>,
+    /// The clients whose waiters ask, and how many of those were dropped.
+    asks: Mutex<HashSet<ClientName>>,
+    lapsed: Mutex<usize>,
+    /// Whether a call to one could be taken by another that waits alike.
+    mistaken: Mutex<bool>,
+    /// No more waiters that ask are remembered.
+    full: Mutex<bool>,
 }
 
 impl Offers for Told {
@@ -72,6 +79,22 @@ impl Offers for Told {
 
     fn offered(&self, offer: &Offered) {
         self.heard.lock().unwrap().push(offer.clone());
+    }
+
+    fn waits(&self, _: &LockKey, _: Range, owner: &Owner, _: &[&Owner]) -> Wait {
+        match self.asks.lock().unwrap().contains(owner.client()) {
+            true if *self.full.lock().unwrap() => Wait::NoRoom,
+            true => Wait::Asking,
+            false => Wait::Told,
+        }
+    }
+
+    fn mistakable(&self, _: &LockKey, _: &Owner, _: Range, waiting: &[&Owner]) -> bool {
+        *self.mistaken.lock().unwrap() && !waiting.is_empty()
+    }
+
+    fn lapsed(&self) {
+        *self.lapsed.lock().unwrap() += 1;
     }
 }
 

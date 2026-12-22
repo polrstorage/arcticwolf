@@ -1,6 +1,7 @@
 //! Reaching a client's status monitor: the probe before a client's first
 //! lock at a server address (design D1, [`Prober`]), and the calls the
-//! restart's notices make (`super::notify`), both through [`Statd`].
+//! restart's notices make (`super::notify`), both through [`Statd`]; and
+//! its lock manager, for GRANTED (`super::grant`), through [`Lockd`].
 //!
 //! # Whom
 //!
@@ -88,10 +89,14 @@ use tracing::{debug, warn};
 use crate::locks::records::Namer;
 use crate::locks::{ClientName, Clock, Contact, Probe};
 use crate::metrics::Metrics;
+use crate::protocol::v3::nlm::NlmMessage;
 use crate::protocol::v3::nsm::{NsmMessage, SM_NOTIFY, SM_NULL, SM_PROGRAM, SM_VERSION};
-use crate::rpc::outbound::{Callee, Owned, call_registered, owned};
+use crate::rpc::outbound::{
+    CallError, Callee, Owned, Registered, call_registered, owned, registered,
+};
 
-use super::edge;
+use super::grant::{Answer, Lockd, Reached};
+use super::{NLM_PROGRAM, NLM_V4, Procedure, edge};
 
 /// How long a probe takes at most (the module's doc).
 pub const PROBE_WITHIN: Duration = Duration::from_secs(5);
@@ -110,13 +115,14 @@ const MOST_REMEMBERED: usize = 4096;
 
 /// The descriptors the server's calls out hold at most at once: one for
 /// each probe and each notice in flight (each call holds one socket at a
-/// time, `crate::rpc::outbound`). What the connection budget is to keep
-/// for them in a server that turns locks on; and one for the question
-/// whether an address is still the server's, asked one at a time.
+/// time, `crate::rpc::outbound`; `super::grant::AT_ONCE` more where
+/// waiting clients are told). What the connection budget is
+/// to keep for them in a server that turns locks on; and one for the
+/// question whether an address is still the server's, asked one at a time.
 pub const DESCRIPTORS: usize = PROBES_AT_ONCE + super::notify::AT_ONCE + 1;
 
-/// A client's status monitor, as a probe or a notice reaches it: its
-/// address and the server address to call it from.
+/// A client's status monitor or lock manager, as a call out reaches it:
+/// its address and the server address to call it from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
     pub client: IpAddr,
@@ -200,6 +206,32 @@ impl Statd for Network {
 
     fn ours(&self, address: IpAddr) -> Owned {
         owned(address)
+    }
+}
+
+#[async_trait]
+impl Lockd for Network {
+    async fn lock_manager(
+        &self,
+        target: Target,
+        deadline: Instant,
+    ) -> Result<Box<dyn Reached>, CallError> {
+        let connected = registered(&self.callee(target), (NLM_PROGRAM, NLM_V4), deadline).await?;
+        Ok(Box::new(connected))
+    }
+}
+
+#[async_trait]
+impl Reached for Registered {
+    async fn granted(self: Box<Self>, args: &[u8], deadline: Instant) -> Answer {
+        match self.call(Procedure::Granted as u32, args, deadline).await {
+            Ok(result) => match NlmMessage::deserialize_res(&result) {
+                Ok(res) => Answer::Said(res.stat.stat),
+                Err(_) => Answer::Silent("a reply that is no nlm4_res".into()),
+            },
+            Err(CallError::Rejected(why)) => Answer::Rejected(why),
+            Err(error) => Answer::Silent(error.to_string()),
+        }
     }
 }
 

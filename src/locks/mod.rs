@@ -29,7 +29,8 @@
 //!   its way, in the order asked, and held for it until the client takes
 //!   it ([`offers`], which has the one timer there can be). Where it
 //!   cannot, it is granted when its client asks again and nothing is in
-//!   its way (design 4.2, D3), whoever asks first. A waiter whose client
+//!   its way (design 4.2, D3), whoever asks first; and so is an asking
+//!   waiter, sooner (5 s, and dropped after 15). A waiter whose client
 //!   does not ask again within [`WAITER_EXPIRY`] is dropped when its
 //!   object is next looked at. A request that does not block is judged by
 //!   the locks held alone, as `F_SETLK` is on Linux: it takes bytes
@@ -47,7 +48,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tracing::warn;
 
-use self::offers::{MOST_TICKET_BYTES, Offer, Offers, Ticket, Watched};
+use self::offers::{ASKING_LAPSE, MOST_TICKET_BYTES, Offer, Offers, Ticket, Watched};
 
 use crate::fsal::locks::{
     Acquired, ArbiterError, Holder, LockArbiter, LockKey, LockObject, Mode, OwnerToken, Range,
@@ -482,9 +483,22 @@ struct Waiter {
     epoch: Epoch,
     asked: Duration,
     ticket: Ticket,
+    /// Never told of a grant: it asks again soon ([`offers`], "Two kinds
+    /// of waiter").
+    asking: bool,
 }
 
 impl Waiter {
+    /// Whether its client stopped asking, at `now`.
+    fn lapsed(&self, now: Duration) -> bool {
+        let within = if self.asking {
+            ASKING_LAPSE
+        } else {
+            WAITER_EXPIRY
+        };
+        now.saturating_sub(self.asked) >= within
+    }
+
     /// Whether it is `owner`'s for `range` in `mode`: one at most is.
     fn is(&self, owner: &Owner, range: Range, mode: Mode) -> bool {
         self.owner == *owner && self.range == range && self.mode == mode
@@ -769,6 +783,12 @@ impl Books {
         unpoisoned(&self.index).clients.contains_key(client)
     }
 
+    /// Whether some client that holds or waits for anything is one `which`
+    /// says. Waits for nothing: [`offers::Offers::can_tell`] may ask it.
+    pub fn any_client(&self, which: impl Fn(&ClientName) -> bool) -> bool {
+        unpoisoned(&self.index).clients.keys().any(which)
+    }
+
     pub fn counts(&self) -> Counts {
         let index = unpoisoned(&self.index);
         Counts {
@@ -847,14 +867,15 @@ impl Books {
     async fn settle(&self, key: &LockKey, slot: &Slot, record: &mut Record) {
         let now = self.clock.now();
         let expired: Vec<Waiter> = {
-            let (gone, kept): (Vec<Waiter>, Vec<Waiter>) = record
-                .waiters
-                .drain(..)
-                .partition(|w| now.saturating_sub(w.asked) >= WAITER_EXPIRY);
+            let (gone, kept): (Vec<Waiter>, Vec<Waiter>) =
+                record.waiters.drain(..).partition(|w| w.lapsed(now));
             record.waiters = kept.into();
             gone
         };
         for waiter in &expired {
+            if waiter.asking {
+                self.offers.lapsed();
+            }
             self.unwait(key, record, waiter);
         }
         let owed = std::mem::take(&mut record.owed);
@@ -1214,6 +1235,9 @@ impl Books {
         } else {
             self.ask(&request, slot, &mut record).await
         };
+        if request.blocking && matches!(outcome, Outcome::Granted | Outcome::Deadlock) {
+            (self.offers).waits_no_more(&object.key, request.range, &request.owner);
+        }
         // A lock in place of an exclusive one may have made it shared, and
         // a waiter gone as a deadlock was in the way of those behind it.
         let freed = matches!(outcome, Outcome::Granted | Outcome::Deadlock);
@@ -1327,7 +1351,8 @@ impl Books {
     }
 
     /// Queue `request` (or keep it queued, at `at`) behind `in_way`,
-    /// unless that closes a cycle or passes the bound of waiters.
+    /// unless that closes a cycle or passes the bound of waiters. An asking
+    /// one is answered "grace period", at each ask.
     fn wait(
         &self,
         record: &mut Record,
@@ -1335,6 +1360,16 @@ impl Books {
         at: Option<usize>,
         in_way: Vec<OwnerToken>,
     ) -> Outcome {
+        let (key, owner) = (&request.object.key, &request.owner);
+        let was = at.and_then(|at| record.waiters.get(at)).map(|w| w.asking);
+        // Asked at each ask of an asking one, which stays what it is.
+        let asking = was != Some(false) && {
+            let told = record.told(owner, request.range);
+            match self.offers.waits(key, request.range, owner, &told) {
+                offers::Wait::NoRoom if was.is_none() => return Outcome::NoResources,
+                wait => was.is_some() || wait == offers::Wait::Asking,
+            }
+        };
         let mut index = unpoisoned(&self.index);
         let token = request.owner.token();
         if index.deadlocks(token, &in_way) {
@@ -1359,16 +1394,23 @@ impl Books {
                 epoch: request.epoch,
                 asked: self.clock.now(),
                 ticket: request.ticket.clone(),
+                asking,
             });
-            self.watch(&request.object.key, request.object.arbiter.as_ref());
+            self.watch(&request.object.key, request.object.arbiter.as_ref(), asking);
         }
         index
             .waits_for
             .insert(token.clone(), in_way.into_iter().collect());
-        Outcome::Queued
+        if asking {
+            Outcome::GracePeriod
+        } else {
+            Outcome::Queued
+        }
     }
 
-    /// UNLOCK of `range` for `owner`.
+    /// UNLOCK of `range` for `owner`; and of its asking waiters there: a
+    /// Linux client whose wait is interrupted after "grace period" sends
+    /// this, and no CANCEL (fs/lockd/clntproc.c, `nlmclnt_lock`, v7.0).
     pub async fn unlock(
         self: &Arc<Self>,
         object: &LockObject,
@@ -1381,6 +1423,12 @@ impl Books {
             let slot = &visit.slot;
             let mut record = slot.record.lock().await;
             books.settle(&object.key, slot, &mut record).await;
+            let given_up = |w: &Waiter| w.asking && w.owner == owner && range.contains(w.range);
+            while let Some(at) = record.waiters.iter().position(given_up) {
+                if let Some(waiter) = record.waiters.remove(at) {
+                    books.unwait(&object.key, &record, &waiter);
+                }
+            }
             let answer = slot
                 .arbiter
                 .release(&object.key, owner.token(), range)
@@ -1428,6 +1476,7 @@ impl Books {
         let visit = self.visit(object);
         let slot = &visit.slot;
         let mut record = slot.record.lock().await;
+        self.offers.waits_no_more(&object.key, range, owner);
         let at = record.waiters.iter().position(|w| w.is(owner, range, mode));
         let waiter = at.and_then(|at| record.waiters.remove(at));
         if let Some(waiter) = &waiter {

@@ -38,7 +38,9 @@ client sees (measured with Linux 6.8 and 7.0 clients, and checked by
 `ci/nfstest.sh verify`):
 
 - A lock another client holds: `F_SETLK` and `flock(LOCK_NB)` fail
-  with EAGAIN; `F_SETLKW` and `flock` wait, and return once it is free.
+  with EAGAIN; `F_SETLKW` and `flock` wait, and return as soon as it is
+  free, in the order asked: the server calls the waiting client ("Waiting
+  for a lock", below, says when it cannot).
 - The server restarts (it crashed, was upgraded, its pod was deleted):
   each client that held a lock is told, and its kernel takes its locks
   again by itself; the application notices nothing. For up to 45 s
@@ -51,6 +53,42 @@ client sees (measured with Linux 6.8 and 7.0 clients, and checked by
   and the server says why in its log: open TCP 111 and statd's port to
   the server (pin statd's port, `[statd] port=` in `/etc/nfs.conf`, so
   that a firewall rule can name it), or mount with `nolock`.
+
+Waiting for a lock:
+
+- The server tells a waiting client that its lock came free by a call to
+  the client's lock manager (NLM's GRANTED). It must reach the client's
+  TCP 111 and the port of that lock manager, which the kernel picks
+  (`sysctl fs.nfs.nlm_tcpport`, set before the client's first mount, pins
+  it), from the address the client mounted. A client it cannot reach
+  still gets its locks, when it next asks: a Linux client does every 30 s.
+- One kernel can take a call for another of its containers' waits: Linux
+  matches it by the file, the range and the `svid`, a number each client
+  counts from 0 for its processes. Of clients that wait alike in all
+  three, the server therefore calls one. The others, and one that asks
+  within 20 s of such a call, are *asking* waiters: answered "grace
+  period", on which Linux asks again every 5 s and the application waits
+  on. They keep their place, get the lock in their turn, and lose the
+  place after 15 s without an ask.
+- That costs time, on separate machines too, whose `svid`s are often
+  equal and which the server cannot tell from containers: the lock can lie
+  free for up to 5 s at an asking client's turn. Measured (Linux 7.0),
+  clients that take one lock in a loop, the `svid`s equal: two that hold
+  it 5 ms got it 24 times each in 120 s, and it lay free 98% of the time;
+  three that hold it 10 s got it 14 times in 150 s, and it lay free for
+  2.8 s. With `svid`s that differ, three that hold it 5 ms got it 7,143
+  times each in 120 s.
+- Three cases are left in which two containers of one machine that mount
+  for themselves could both hold a lock, as they could with Linux's own
+  server: a waiting process whose first request ends in a signal or an
+  RPC error before the server's first answer, just as another is told;
+  one whose first request takes more than 20 s to reach the server, as
+  another is told meanwhile; and one that waits across a restart of the
+  server. Containers that share the machine's mount (volumes the kubelet
+  mounts) are one client, and safe.
+- `[locks] tell_waiters = false` calls no client. Each then gets a lock
+  when it next asks, up to 30 s after it came free, and another may take
+  it first: the same loops got it 1 to 3 times each.
 
 A server with no state directory says so as it starts, and answers
 every lock request "no locks available": on a mount without `nolock`,
@@ -65,11 +103,21 @@ across machines (a SQLite database used from two machines, say).
 
 What the locks do not do:
 
-- A blocking lock is granted when the client next asks, up to 30 s after
-  the lock came free, and not in the order asked: the server does not
-  call back (nor does knfsd on ext4 and XFS in Linux 6.8 and 6.12; in
-  7.0 it does, for a filesystem with no `->lock` of its own; read in
-  their source).
+- Some waiting clients cannot be told. They get the lock when they next
+  ask, up to 30 s later, and another client may take it first:
+  - one whose lock manager the server cannot reach, or that mounted an
+    address the server does not own (a Service, a NAT: a Linux client
+    takes the call only from the address it mounted). The server says
+    so in its log, and calls that client again after 1 to 5 minutes;
+  - clients that share an address (a container behind its host's NAT, and
+    the host): a Linux client knows its lock in the call by the server's
+    address, a number for the process (`svid`), the file and the range,
+    not by the client's name, so one could take the other's for its own;
+  - a process that waits to turn a shared lock it holds into an
+    exclusive one;
+  - every client for the server's first 35 s.
+  `arcticwolfctl metrics`, `nlm_grants`, counts the calls and what came
+  of them.
 - A client that dies holding a lock keeps it until it starts again;
   others wait meanwhile. It says so itself as it starts (its
   `sm-notify`, which `rpc.statd` runs), and its old locks are free at

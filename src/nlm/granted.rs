@@ -1,6 +1,7 @@
 //! GRANTED (procedure 5) and GRANTED_MSG (10): a server telling a client
 //! that a lock it waited for is now its own. This server is a server: it
-//! has asked nobody for a lock, so nothing it waits for can match.
+//! has asked nobody for a lock, so nothing it waits for can match. Its own
+//! calls of GRANTED, to its clients, are `super::grant`.
 
 use bytes::BytesMut;
 

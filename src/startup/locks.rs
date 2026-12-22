@@ -28,11 +28,14 @@
 //! 5. The accept loops, then [`Locking::start`]: the restart's notices
 //!    (`crate::nlm::notify`), which it refuses to send before the lock
 //!    manager is registered (a client told of the restart reclaims at
-//!    once, design 1.3, and must find it); the sweep of idle records every
+//!    once, design 1.3, and must find it); the calls that tell a client
+//!    its lock came free (`crate::nlm::grant`), unless `[locks]
+//!    tell_waiters` is `false`; the sweep of idle records every
 //!    [`SWEEP_EVERY`]; one line when the grace period ends.
-//! 6. At shutdown, [`Running::stop_after`] the drain: the notices and the
-//!    sweep end, and the state directory is given back, its `flock` let go
-//!    once the last listener holding the lock service has ended too.
+//! 6. At shutdown, [`Running::stop_after`] the drain: the notices, those
+//!    calls and the sweep end, and the state directory is given back, its
+//!    `flock` let go once the last listener holding the lock service has
+//!    ended too.
 //!
 //! # NFSv4
 //!
@@ -47,6 +50,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -54,10 +58,11 @@ use crate::config::{BackendConfig, Config, nested};
 use crate::fsal::multi_export::Served;
 use crate::fsal::state::{Opened, StateDir};
 use crate::locks::grace::{GraceClock, Kind};
-use crate::locks::offers::CannotTell;
+use crate::locks::offers::{CannotTell, Offers};
 use crate::locks::restart::{Restarted, restart};
 use crate::locks::{Bounds, Clock, Uptime};
 use crate::metrics::Metrics;
+use crate::nlm::grant::{self, ASKS_WITHIN, Granter, Lockd};
 use crate::nlm::notify::{Notices, notify};
 use crate::nlm::reach::{self, Network, Prober, Statd};
 use crate::nlm::service::LockService;
@@ -92,6 +97,9 @@ pub struct LocksOn {
     dir: PathBuf,
     notify_name: Option<Vec<u8>>,
     statd: Arc<dyn Statd>,
+    lockd: Arc<dyn Lockd>,
+    /// Unless `[locks] tell_waiters` is `false`.
+    granter: Option<Arc<Granter>>,
     clock: Arc<dyn Clock>,
     metrics: Arc<Metrics>,
 }
@@ -104,6 +112,7 @@ pub(crate) struct Ways {
     /// tests' `open` on their tmpfs.
     pub(crate) open: fn(&Path) -> Result<Opened<StateDir>>,
     pub(crate) statd: Arc<dyn Statd>,
+    pub(crate) lockd: Arc<dyn Lockd>,
     pub(crate) clock: Arc<dyn Clock>,
 }
 
@@ -118,6 +127,7 @@ pub fn locking(config: &Config, metrics: Arc<Metrics>) -> Result<Locking> {
         Ways {
             open: StateDir::open_kept,
             statd: Arc::new(Network::default()),
+            lockd: Arc::new(Network::default()),
             clock: Arc::new(Uptime::starting()),
         },
     )
@@ -159,13 +169,21 @@ pub(crate) fn locking_with(config: &Config, metrics: Arc<Metrics>, ways: Ways) -
         Arc::clone(&metrics),
     )
     .naming(config.locks.notify_name.is_some());
+    let granter = config.locks.tells_waiters().then(|| {
+        let host_name = rustix::system::uname().nodename().to_bytes().to_vec();
+        Arc::new(Granter::new(host_name, Arc::clone(&metrics)))
+    });
+    let offers: Arc<dyn Offers> = match &granter {
+        Some(granter) => granter.clone(),
+        None => Arc::new(CannotTell),
+    };
     let restarted = restart(
         opened,
         Bounds::default(),
         Arc::clone(&ways.clock),
         edge::shown,
         Arc::new(prober),
-        Arc::new(CannotTell),
+        offers,
     );
     let service = Arc::new(LockService::new(Arc::clone(&restarted.books)));
     Ok(Locking::On(Box::new(LocksOn {
@@ -174,6 +192,8 @@ pub(crate) fn locking_with(config: &Config, metrics: Arc<Metrics>, ways: Ways) -
         dir,
         notify_name: config.locks.notify_name.clone().map(String::into_bytes),
         statd: ways.statd,
+        lockd: ways.lockd,
+        granter,
         clock: ways.clock,
         metrics,
     })))
@@ -188,11 +208,15 @@ impl Locking {
                 let mut said = vec![format!(
                     "Locks: on, state directory {}: a client is recorded there before its \
                      first lock, and told of a restart{}; the server calls each client's \
-                     rpcbind (TCP 111) and rpc.statd",
+                     rpcbind (TCP 111), rpc.statd{}",
                     on.dir.display(),
                     match &on.notify_name {
                         Some(name) => format!(" as {}", String::from_utf8_lossy(name)),
                         None => String::new(),
+                    },
+                    match on.granter {
+                        Some(_) => " and, when a lock it waits for comes free, lock manager",
+                        None => "",
                     }
                 )];
                 said.extend(on.restarted.said.iter().cloned());
@@ -254,14 +278,18 @@ impl Locking {
     /// The descriptors the lock service opens after startup has counted
     /// what is open, for the connection budget: a record being written,
     /// at most `StateDir::DESCRIPTORS_TO_COME`, and a socket for each call
-    /// out, at most `reach::DESCRIPTORS`; none with locks off. Added to
+    /// out, at most `reach::DESCRIPTORS`, and `grant::AT_ONCE` where
+    /// waiting clients are told; none with locks off. Added to
     /// `exports`, the exports' own still to come
     /// (`MultiExportFilesystem::descriptors_to_come`): what
     /// `super::connection_budget` is given.
     pub fn descriptors_to_come(&self, exports: usize) -> usize {
         let locks = match self {
             Locking::Off => 0,
-            Locking::On(_) => StateDir::DESCRIPTORS_TO_COME + reach::DESCRIPTORS,
+            Locking::On(on) => {
+                let grants = on.granter.as_ref().map_or(0, |_| grant::AT_ONCE);
+                StateDir::DESCRIPTORS_TO_COME + reach::DESCRIPTORS + grants
+            }
         };
         exports.saturating_add(locks)
     }
@@ -275,7 +303,8 @@ impl Locking {
         }
     }
 
-    /// The restart's notices, the sweep and the line at the grace
+    /// The restart's notices, the calls to clients whose locks come free
+    /// (`crate::nlm::grant`), the sweep and the line at the grace
     /// period's end, once the lock manager is registered in `registry`
     /// (the module's doc); with locks off, nothing. Refused, and nothing
     /// sent, before it is registered.
@@ -331,6 +360,12 @@ impl Locking {
                 }
             })
         };
+        let grants = on.granter.clone().map(|granter| {
+            // A client that waits since before the start has asked by then.
+            let begin = Instant::now() + ASKS_WITHIN;
+            let (books, lockd) = (Arc::clone(&restarted.books), Arc::clone(&on.lockd));
+            tokio::spawn(granter.run(books, lockd, begin))
+        });
         let ended = tokio::spawn(grace_ended(
             Arc::clone(&restarted.grace),
             Arc::clone(&on.clock),
@@ -338,7 +373,7 @@ impl Locking {
             restarted.clients.len(),
         ));
         Ok(Running {
-            tasks: vec![notifier, sweep, ended],
+            tasks: [notifier, sweep, ended].into_iter().chain(grants).collect(),
             stop,
             kept: Some(on),
         })
@@ -393,9 +428,9 @@ pub struct Running {
 
 impl Running {
     /// `drain`, the listeners' drain at shutdown, awaited first; then the
-    /// notices, the sweep and the line ended, and the lock service and the
-    /// state directory given back (the module's doc). What `drain` came
-    /// to.
+    /// notices, the grants, the sweep and the line ended, and the lock
+    /// service and the state directory given back (the module's doc). What
+    /// `drain` came to.
     pub async fn stop_after<F: std::future::Future>(mut self, drain: F) -> F::Output {
         let drained = drain.await;
         self.stop.cancel();

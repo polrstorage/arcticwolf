@@ -55,6 +55,8 @@ pub struct Metrics {
     pub nlm_ops: NlmOpsMetrics,
     /// What the lock books hold, and what TEST and LOCK came to.
     pub nlm_locks: NlmLockMetrics,
+    /// What telling waiting clients that a lock came free came to.
+    pub nlm_grants: NlmGrantMetrics,
     /// What a restart came to: notices, reclaims, probes refused.
     pub nlm_restart: NlmRestartMetrics,
     /// What clients' notices that they restarted came to.
@@ -105,6 +107,7 @@ impl Metrics {
     ///   "nfs_ops": { "getattr": .., "read": .., ... },
     ///   "nlm_ops": { "test": .., "lock": .., ... },
     ///   "nlm_locks": { "held": .., "waiters": .., "clients": .., "owed": .., "outcomes": { "granted": .., ... } },
+    ///   "nlm_grants": { "offers": .., "granted": .., "denied": .., ... },
     ///   "nlm_restart": { "notified": .., "given_up": .., "pending": .., "reclaims_granted": .., ... },
     ///   "nsm": { "released": .., "not_newer": .., "unknown_client": .., ... },
     ///   "exports": [ { "uid": .., "name": .., "requests": .., "bytes_read": .., "bytes_written": .., "errors": .., "listing_looks_failed": .., "refused": .. } ],
@@ -150,6 +153,7 @@ impl Metrics {
             "nfs_ops": self.nfs_ops.to_json(),
             "nlm_ops": self.nlm_ops.to_json(),
             "nlm_locks": self.nlm_locks.to_json(),
+            "nlm_grants": self.nlm_grants.to_json(),
             "nlm_restart": self.nlm_restart.to_json(),
             "nsm": self.nsm.to_json(),
             "exports": exports,
@@ -500,6 +504,74 @@ impl NlmLockMetrics {
             "owed": self.owed.load(Ordering::Relaxed),
             "outcomes": outcomes,
         })
+    }
+}
+
+/// The locks that came free and were offered to a waiting client, and what
+/// each attempt to tell it (GRANTED, `crate::nlm::grant`) came to. An offer
+/// may take several attempts. Zero with locks off.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct NlmGrantMetrics {
+    counters: [AtomicU64; NlmGrantMetrics::KINDS.len()],
+}
+
+impl NlmGrantMetrics {
+    /// The counters, in their order.
+    const KINDS: [&'static str; 16] = [
+        // Locks given to a waiter before it asked again.
+        "offers",
+        // Calls the client answered so.
+        "granted",
+        "denied",
+        "grace_period",
+        "other_status",
+        // Calls its RPC layer refused.
+        "rejected",
+        // Calls written and not answered.
+        "no_reply",
+        // No connection to its lock manager.
+        "not_reached",
+        // No call made, for want of a port, a descriptor or memory here.
+        "not_sent",
+        // No call made: no place for it, or the client is not to be told.
+        "not_told",
+        // The client took the lock (or gave it back) before the call.
+        "taken_before_told",
+        // Waiters made to ask rather than be told, as a GRANTED to another
+        // client may have woken them, or would (`crate::nlm::grant::window`);
+        // refused for want of room; dropped as they asked no more.
+        "crossed",
+        "queued_behind",
+        "asking_no_room",
+        "lapsed",
+        // Times two such were to be told all the same, and were not.
+        "guarded",
+    ];
+
+    /// One more of `kind` (one of [`Self::KINDS`]).
+    pub fn add(&self, kind: &str) {
+        for (_, counter) in Self::KINDS
+            .iter()
+            .zip(&self.counters)
+            .filter(|(k, _)| **k == kind)
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The counter `kind` (one of [`Self::KINDS`]).
+    pub fn count(&self, kind: &str) -> u64 {
+        let mut all = Self::KINDS.iter().zip(&self.counters);
+        all.find(|(k, _)| **k == kind)
+            .map_or(0, |(_, counter)| counter.load(Ordering::Relaxed))
+    }
+
+    fn to_json(&self) -> Value {
+        let counts = Self::KINDS
+            .iter()
+            .map(|kind| (kind.to_string(), Value::from(self.count(kind))));
+        Value::Object(counts.collect())
     }
 }
 
@@ -1259,6 +1331,24 @@ mod tests {
                         "no_resources": 0,
                         "failed": 0,
                     },
+                },
+                "nlm_grants": {
+                    "offers": 0,
+                    "granted": 0,
+                    "denied": 0,
+                    "grace_period": 0,
+                    "other_status": 0,
+                    "rejected": 0,
+                    "no_reply": 0,
+                    "not_reached": 0,
+                    "not_sent": 0,
+                    "not_told": 0,
+                    "taken_before_told": 0,
+                    "crossed": 0,
+                    "queued_behind": 0,
+                    "asking_no_room": 0,
+                    "lapsed": 0,
+                    "guarded": 0,
                 },
                 "nlm_restart": {
                     "notified": 0,
