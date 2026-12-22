@@ -268,26 +268,119 @@ async fn a_reply_past_the_bound_is_not_read_whole() {
     assert_eq!(result.unwrap(), vec![0; MOST_REPLY_BYTES - 24]);
 }
 
-/// A reply to another xid, a denied call, an accepted one that is not
-/// SUCCESS, and one that does not decode are refused.
+/// A reply to another xid, one that does not decode, and SYSTEM_ERR (which
+/// does not say whether the call was executed) are refused; a denied call
+/// and any other accepted one that is not SUCCESS, rejected.
 #[tokio::test]
 async fn a_reply_that_is_not_the_answer_is_refused() {
     let from = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let answers: [(fn(u32) -> Vec<u32>, &str); 4] = [
-        (|xid| vec![xid.wrapping_add(1), 1, 0, 0, 0, 0], "where"),
-        (|xid| vec![xid, 1, 1, 1, 5], "denied"),
-        (|xid| vec![xid, 1, 0, 0, 0, 1], "PROG_UNAVAIL"),
-        (|xid| vec![xid, 1, 0], "do not decode"),
+    let answers: [(fn(u32) -> Vec<u32>, &str, bool); 5] = [
+        (
+            |xid| vec![xid.wrapping_add(1), 1, 0, 0, 0, 0],
+            "where",
+            false,
+        ),
+        (|xid| vec![xid, 1, 1, 1, 5], "denied", true),
+        (|xid| vec![xid, 1, 0, 0, 0, 1], "PROG_UNAVAIL", true),
+        (|xid| vec![xid, 1, 0, 0, 0, 5], "SYSTEM_ERR", false),
+        (|xid| vec![xid, 1, 0], "do not decode", false),
     ];
-    for (words, said) in answers {
+    for (words, said, rejected) in answers {
         let service = Stand::new(move |asked| Answer::Body(wire(&words(asked.xid)))).await;
         let pmap = portmapper(service.port).await;
         let result = call_registered(&callee(&pmap, from), STATD, &[], soon()).await;
-        match result {
-            Err(CallError::Refused(why)) => assert!(why.contains(said), "{said}: {why}"),
+        let (why, was) = match result {
+            Err(CallError::Rejected(why)) => (why, true),
+            Err(CallError::Refused(why)) => (why, false),
             other => panic!("{said}: {other:?}"),
-        }
+        };
+        assert!(why.contains(said), "{said}: {why}");
+        assert_eq!(was, rejected, "{said}");
     }
+}
+
+/// In two steps: a call that was not written fails in the first, whatever
+/// failed (GETPORT's silence, port 0, a closed port); one that was fails
+/// in the second. Answered or not, it ends with a reset, which nothing asks
+/// for while the call is on its way (`linger` not set): one that closed the
+/// socket then would discard what was not sent yet.
+#[tokio::test]
+async fn a_call_not_written_is_told_from_one_unanswered() {
+    let from = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mute = Stand::new(|_| Answer::Silent).await;
+    let short = || Instant::now() + Duration::from_millis(300);
+    let first = registered(&callee(&mute, from), (100_021, 4), short()).await;
+    assert!(matches!(first, Err(CallError::Timeout)));
+    let none = portmapper(0).await;
+    let first = registered(&callee(&none, from), (100_021, 4), short()).await;
+    assert!(matches!(first, Err(CallError::NotRegistered)));
+
+    for answers in [false, true] {
+        let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let pmap = portmapper(service.local_addr().unwrap().port()).await;
+        let reached = registered(&callee(&pmap, from), (100_021, 4), soon()).await;
+        let reached = reached.ok().unwrap();
+        let (mut host, _) = service.accept().await.unwrap();
+        let call = tokio::spawn(async move {
+            let deadline = if answers { soon() } else { short() };
+            reached.call(5, b"args", deadline).await
+        });
+        let mut asked = vec![0; 48];
+        host.read_exact(&mut asked).await.unwrap();
+        assert_eq!(asked[16..28], wire(&[100_021, 4, 5]));
+        assert_eq!(asked[44..], *b"args");
+        if answers {
+            let xid = u32::from_be_bytes(asked[4..8].try_into().unwrap());
+            host.write_all(&record(&success_header(xid))).await.unwrap();
+        }
+        let result = tokio::time::timeout(DEADLINE, call).await.unwrap().unwrap();
+        let end = tokio::time::timeout(DEADLINE, host.read(&mut [0]))
+            .await
+            .unwrap();
+        if answers {
+            assert!(result.unwrap().is_empty());
+        } else {
+            assert!(matches!(result, Err(CallError::Timeout)), "{result:?}");
+        }
+        assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    let service = Stand::new(|_| Answer::Results(Vec::new())).await;
+    let mut line = connected(&callee(&service, from), service.port)
+        .await
+        .unwrap();
+    assert_eq!(line.0.linger().unwrap(), None, "before the call");
+    exchange(&mut line, STATD, b"args").await.unwrap();
+    assert_eq!(line.0.linger().unwrap(), None, "until it is dropped");
+}
+
+/// A connect that found no local port, or no memory, failed on this host;
+/// a refusal, no route or no answer is the other's.
+#[test]
+fn a_want_of_our_own_is_told_from_a_host_not_reached() {
+    use io::ErrorKind::{AddrNotAvailable, ConnectionRefused, HostUnreachable, OutOfMemory};
+    for ours in [AddrNotAvailable, OutOfMemory] {
+        assert!(matches!(not_connected(ours.into()), CallError::Own(_)));
+    }
+    for theirs in [ConnectionRefused, HostUnreachable, io::ErrorKind::TimedOut] {
+        assert!(matches!(
+            not_connected(theirs.into()),
+            CallError::Unreachable(_)
+        ));
+    }
+}
+
+crate::test_children::alone_test! {
+crate::test_children::Setup::Plain,
+/// Such a want is said in the log, once however often it is met.
+fn a_want_of_our_own_is_said_once(alone) {
+    let logged = alone.capture();
+    for _ in 0..3 {
+        not_connected(io::ErrorKind::AddrNotAvailable.into());
+    }
+    let said = logged.lines("could not call out to a client");
+    assert_eq!(said.len(), 1, "{said:?}");
+}
 }
 
 /// What a failed call says, which the probe's and the notices' log lines
