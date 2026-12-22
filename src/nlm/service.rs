@@ -67,7 +67,9 @@
 //! A LOCK carries the client's NSM state (fs/lockd/clntproc.c,
 //! `nlmclnt_lock`: `nsm_local_state`, which its statd raises at each of
 //! its restarts: fs/lockd/mon.c, `nsm_monitor`); a reclaim carries 0
-//! (`nlmclnt_reclaim` zeroes the request). A LOCK with a state `s` other
+//! (`nlmclnt_reclaim` zeroes the request) and is taken as of the highest
+//! state the client locked with, which its record keeps across a restart
+//! of the server (`crate::locks::records`). A LOCK with a state `s` other
 //! than 0, from a client the books know at a nonzero epoch `p < s`, first
 //! releases everything that client took at an epoch below `s`: it
 //! restarted, and what it held before is nobody's (design 4.1). The
@@ -75,19 +77,30 @@
 //! the same, by the same function ([`LockService::restarted`]). Nothing
 //! else releases by state: a state of 0 never does, a number that went
 //! down never does (a request of the old incarnation arriving late
-//! changes nothing), and a client whose locks are all reclaims (epoch 0)
-//! keeps them when it sends its first nonzero state.
+//! changes nothing), and a client whose locks are all of epoch 0 keeps
+//! them when it sends its first nonzero state: its reclaims, where its
+//! record has no state.
+//!
+//! The release comes before the higher state is recorded, which is part
+//! of the lock ([`Books::lock`]): if that write fails nothing is granted,
+//! and what went was nobody's all the same.
 //!
 //! # Open
 //!
-//! - A client that restarts while it holds only reclaimed locks keeps
-//!   them, its notice or not, until it locks twice with a higher state or
-//!   the server restarts: a reclaim carries no state, and the client's
-//!   record does not say the one it had before the server's restart, so a
-//!   notice of an earlier restart that arrives late looks the same.
+//! - A client that restarts while it holds only locks it reclaimed, and
+//!   whose record has no state (one written by a build before 0.1.0, or
+//!   by a reclaim that was its first lock here), keeps them, its notice
+//!   or not, until it locks twice with a higher state or the server
+//!   restarts: a notice of an earlier restart that arrives late looks the
+//!   same.
+//! - A client whose statd lost its state counts from the start again. What
+//!   it reclaims is known by the higher number its record keeps, and stays
+//!   if it restarts, until its number has passed that one.
 //! - A lock taken while the client starts, before its statd has raised
 //!   the kernel's state number, carries the old one and goes with the
-//!   notice. knfsd frees it too, with all the client has
+//!   notice, also when the server restarted in between and the client
+//!   reclaimed it: its record says the old number. knfsd frees it too,
+//!   with all the client has
 //!   (fs/lockd/host.c, `nlm_host_rebooted`). It can happen: the
 //!   unit rpc-statd.service only `Wants=rpc-statd-notify.service`, neither
 //!   before nor after it, and `sm-notify` is what raises the number
@@ -149,8 +162,8 @@ impl LockService {
 pub enum Restart {
     /// The books have nothing of the client.
     Unknown,
-    /// They know it by requests of epoch 0 alone, its reclaims: nothing to
-    /// compare the number with.
+    /// They know it by requests of epoch 0 alone, the reclaims of a client
+    /// whose record has no state: nothing to compare the number with.
     OnlyReclaims,
     /// They know it by a state as high, or higher.
     NotNewer,

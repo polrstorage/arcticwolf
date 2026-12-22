@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::config::ExportConfig;
-use crate::locks::{ClientName, ClientRecords, Contact};
+use crate::locks::{ClientName, ClientRecords, Contact, Epoch};
 use crate::nlm::reach::Target;
 use crate::nlm::reach::tests::{Monitor, Says};
 use crate::protocol::v3::nlm::{lm_name, netobj, nlm4_lock};
@@ -325,7 +325,7 @@ async fn no_notice_before_registered_and_notify_name_is_the_mon_name() {
     let first = setup.locking(&config, &monitor, &metrics);
     let (a, contact) = client(7);
     let records = Arc::clone(&on(&first).restarted.records);
-    drop(records.record(&a, &contact).await.unwrap());
+    drop(records.record(&a, &contact, Epoch(3)).await.unwrap());
     drop(records);
     drop(first);
     let again = setup.locking(&config, &monitor, &metrics);
@@ -385,7 +385,9 @@ async fn recorded_at(
     let records = &on(&locking).restarted.records;
     let mut done = Vec::new();
     for server in servers {
-        let recorded = records.record(&client(7).0, &reaching(*server)).await;
+        let recorded = records
+            .record(&client(7).0, &reaching(*server), Epoch(3))
+            .await;
         done.push(recorded.is_ok());
     }
     done
@@ -468,7 +470,7 @@ async fn an_address_that_stays_is_neither_probed_nor_written() {
     })));
     monitor.asked.lock().unwrap().clear();
     let (a, contact) = client(7);
-    drop(records.record(&a, &contact).await.unwrap());
+    drop(records.record(&a, &contact, Epoch(3)).await.unwrap());
     assert!(monitor.asked().is_empty());
     assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
     drop(locking);
@@ -528,7 +530,7 @@ async fn the_sweep_runs_every_minute() {
     let locking = setup.locking(&config, &monitor, &Arc::default());
     let records = Arc::clone(&on(&locking).restarted.records);
     let (a, contact) = client(1);
-    drop(records.record(&a, &contact).await.unwrap());
+    drop(records.record(&a, &contact, Epoch(3)).await.unwrap());
     let files = || {
         std::fs::read_dir(setup.state().join("clients"))
             .unwrap()

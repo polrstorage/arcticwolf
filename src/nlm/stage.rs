@@ -74,6 +74,7 @@ mod tests {
             &self,
             client: &ClientName,
             _contact: &crate::locks::Contact,
+            _epoch: crate::locks::Epoch,
         ) -> anyhow::Result<crate::locks::Recorded> {
             self.0.lock().unwrap().push(client.clone());
             Ok(crate::locks::Recorded::none())

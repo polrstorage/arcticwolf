@@ -326,10 +326,15 @@ pub trait Grace: Send + Sync {
 #[async_trait]
 pub trait ClientRecords: Send + Sync {
     /// Returns once `client` is recorded with `contact` among its
-    /// contacts. What it returns is held by the books until the request
-    /// it was asked for is in their index (or refused): while it is held,
-    /// the record is not forgotten.
-    async fn record(&self, client: &ClientName, contact: &Contact) -> anyhow::Result<Recorded>;
+    /// contacts and at `epoch` or a higher one. What it returns is held by
+    /// the books until the request it was asked for is in their index (or
+    /// refused): while it is held, the record is not forgotten.
+    async fn record(
+        &self,
+        client: &ClientName,
+        contact: &Contact,
+        epoch: Epoch,
+    ) -> anyhow::Result<Recorded>;
 }
 
 /// Whether a client can be told of a restart at a contact: asked before
@@ -370,18 +375,26 @@ impl Probe for Reachable {
 pub struct Recorded {
     /// Never read: held, and dropped with this.
     _held: Option<Box<dyn Send + Sync>>,
+    /// The epoch the client's record has: the highest it locked in; 0 for
+    /// none known.
+    epoch: Epoch,
 }
 
 impl Recorded {
     /// Nothing to hold: records that are never forgotten.
     pub fn none() -> Self {
-        Self { _held: None }
+        Self {
+            _held: None,
+            epoch: Epoch(0),
+        }
     }
 
-    /// `guard`, held until this is dropped.
-    pub fn holding(guard: impl Send + Sync + 'static) -> Self {
+    /// `guard`, held until this is dropped, for a client recorded at
+    /// `epoch`.
+    pub fn holding(guard: impl Send + Sync + 'static, epoch: Epoch) -> Self {
         Self {
             _held: Some(Box::new(guard)),
+            epoch,
         }
     }
 }
@@ -738,8 +751,10 @@ impl Books {
 
     /// The highest epoch other than 0 that `client` was granted or queued
     /// a request in, while it has held or waited for anything without a
-    /// break; `None` when it has nothing, or only requests of epoch 0 (an
-    /// NLM reclaim carries state 0: `nlmclnt_reclaim`, fs/lockd/clntproc.c).
+    /// break; `None` when it has nothing, or only requests of epoch 0. An
+    /// NLM reclaim carries state 0 (`nlmclnt_reclaim`,
+    /// fs/lockd/clntproc.c) and is of the epoch of the client's record; of
+    /// 0 when that has none.
     /// A front end compares a new epoch with it before
     /// [`Books::release_client`].
     pub fn epoch(&self, client: &ClientName) -> Option<Epoch> {
@@ -1168,18 +1183,24 @@ impl Books {
         }
     }
 
-    async fn locked(&self, request: Request) -> Outcome {
-        let Request { object, owner, .. } = &request;
+    async fn locked(&self, mut request: Request) -> Outcome {
+        let (client, contact) = (&request.owner.client, &request.contact);
         // Over a bound its own offer is still the client's to take: it is
         // counted already.
-        let over = self.over_bounds(owner, None);
-        if over && !self.knows(owner.client()) {
+        let over = self.over_bounds(&request.owner, None);
+        if over && !self.knows(client) {
             return Outcome::NoResources;
         }
         // Held to the end, past the books' note of the lock (`ask`).
-        let Ok(_recorded) = self.records.record(&owner.client, &request.contact).await else {
+        let Ok(recorded) = self.records.record(client, contact, request.epoch).await else {
             return Outcome::NoResources;
         };
+        // A reclaim that says no epoch is of a lock taken in the one the
+        // client is recorded at (`records`, "Each client's epoch").
+        if request.reclaim && request.epoch == Epoch(0) {
+            request.epoch = recorded.epoch;
+        }
+        let object = &request.object;
         let visit = self.visit(object);
         let slot = &visit.slot;
         let mut record = slot.record.lock().await;

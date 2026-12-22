@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::grace::{GraceClock, Kind, LONGEST};
 use super::offers::Offers;
 use super::records::{DurableRecords, Namer, client_of, contacts_of};
-use super::{Books, Bounds, ClientName, Clock, Contact, Probe};
+use super::{Books, Bounds, ClientName, Clock, Contact, Epoch, Probe};
 use crate::fsal::state::{Number, Opened, StateNumber};
 
 /// What a start on a state directory made.
@@ -31,11 +31,13 @@ pub struct Restarted {
     pub said: Vec<String>,
 }
 
-/// A client recorded before this start, and where it reached the server.
+/// A client recorded before this start, where it reached the server, and
+/// the highest epoch it locked in (0 for none known).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recalled {
     pub client: ClientName,
     pub contacts: Vec<Contact>,
+    pub epoch: Epoch,
 }
 
 /// The grace period a start has, from what its directory held: the
@@ -117,7 +119,11 @@ pub fn restart(
     let mut clients = Vec::new();
     for record in &records {
         match (client_of(record), contacts_of(record)) {
-            (Some(client), Some(contacts)) => clients.push(Recalled { client, contacts }),
+            (Some(client), Some(contacts)) => clients.push(Recalled {
+                client,
+                contacts,
+                epoch: Epoch(record.epoch),
+            }),
             (Some(_), None) => damaged.push(format!(
                 "{}: its server addresses do not read back",
                 record.file_name()
@@ -131,13 +137,9 @@ pub fn restart(
     }
     let (kind, line) = grace_kind(&found, clients.len(), damaged.len());
     let grace = Arc::new(GraceClock::started(kind, clock.now()));
-    let loaded: Vec<(ClientName, Vec<Contact>)> = clients
-        .iter()
-        .map(|recalled| (recalled.client.clone(), recalled.contacts.clone()))
-        .collect();
     let records = Arc::new(DurableRecords::new(
         dir,
-        &loaded,
+        &clients,
         Arc::clone(&clock),
         namer,
         bounds.clients,

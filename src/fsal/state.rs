@@ -23,15 +23,29 @@
 //!
 //! # The format
 //!
-//! A record, big-endian: `"awcr"`, a version (1), a kind (1 an NLM
-//! client, 2 an NFSv4 client), the name's length (two bytes) and the
-//! name, the extra's length (two bytes) and the extra, then the SHA-256
-//! of everything before. NLM: the name is the client's address and its
-//! `caller_name` (`crate::nlm::edge`), the extra is empty. NFSv4: the
-//! name would be its `co_ownerid` and the extra its boot verifier; the
-//! file is named by kind and name alone, so a new verifier replaces the
-//! file with no change of format. The state file: `"awst"`, a version
-//! (1), the number (four bytes), and the SHA-256 of the nine bytes before.
+//! A record, big-endian: `"awcr"`, a version (2), a kind (1 an NLM
+//! client, 2 an NFSv4 client), the client's epoch (eight bytes, 0 for
+//! none), the name's length (two bytes) and the name, the extra's length
+//! (two bytes) and the extra, then the SHA-256 of everything before. NLM:
+//! the epoch is the NSM state number the client locked with, the name its
+//! address and its `caller_name` (`crate::nlm::edge`), the extra where it
+//! reached the server (`crate::locks::records`). NFSv4: the name would be
+//! its `co_ownerid`, and the extra, of a form of its own, its boot
+//! verifier (which has no order, so it is no epoch) and whether it is
+//! confirmed; the file is named by kind and name alone, so a new verifier
+//! replaces the file with no change of format. The state file: `"awst"`,
+//! a version (1), the number (four bytes), and the SHA-256 of the nine
+//! bytes before.
+//!
+//! Version 1 of a record, which builds before 0.1.0 wrote, has no epoch
+//! and is the same otherwise. It is read as one of epoch 0, and stays as
+//! it is until its client's record is next written. The other way, such a
+//! build does not read version 2: its `open` moves each such record to
+//! `damaged/`, where nothing reads it again, and its start then holds the
+//! full grace period (45 s). Those clients are not told of the restart,
+//! so they reclaim nothing and what they held is lost; each is recorded
+//! anew, in version 1, at its next lock. The state file is the same for
+//! both. No release wrote version 1.
 //!
 //! # What it stands on
 //!
@@ -79,7 +93,12 @@ pub const MOST_PART_BYTES: usize = 1024;
 
 const RECORD_MAGIC: &[u8; 4] = b"awcr";
 const STATE_MAGIC: &[u8; 4] = b"awst";
+/// The state file's version.
 const VERSION: u8 = 1;
+/// The version of the records written.
+const RECORD_VERSION: u8 = 2;
+/// The records' version before they had an epoch: read, never written.
+const RECORD_WITHOUT_EPOCH: u8 = 1;
 const DIGEST: usize = 32;
 const TEMP: &str = ".tmp-";
 
@@ -88,6 +107,9 @@ const TEMP: &str = ".tmp-";
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Record {
     pub kind: u8,
+    /// The client's incarnation, where its front end numbers them; 0 for
+    /// none known.
+    pub epoch: u64,
     pub name: Vec<u8>,
     pub extra: Vec<u8>,
 }
@@ -127,9 +149,10 @@ impl Record {
                 .map(u16::to_be_bytes)
         };
         let (name, extra) = (length(&self.name)?, length(&self.extra)?);
-        let mut bytes = Vec::with_capacity(10 + self.name.len() + self.extra.len() + DIGEST);
+        let mut bytes = Vec::with_capacity(18 + self.name.len() + self.extra.len() + DIGEST);
         bytes.extend_from_slice(RECORD_MAGIC);
-        bytes.extend_from_slice(&[VERSION, self.kind]);
+        bytes.extend_from_slice(&[RECORD_VERSION, self.kind]);
+        bytes.extend_from_slice(&self.epoch.to_be_bytes());
         bytes.extend_from_slice(&name);
         bytes.extend_from_slice(&self.name);
         bytes.extend_from_slice(&extra);
@@ -154,18 +177,29 @@ impl Record {
             return Err("not a client record".into());
         }
         let version = rest.take(1)?;
-        if version != [VERSION] {
+        if version != [RECORD_VERSION] && version != [RECORD_WITHOUT_EPOCH] {
             return Err(format!(
                 "of version {version:?}, which this server does not read"
             ));
         }
         let kind = *rest.take(1)?.first().ok_or("no kind")?;
+        let epoch = if version == [RECORD_WITHOUT_EPOCH] {
+            0
+        } else {
+            let bytes = rest.take(8)?.try_into().map_err(|_| "no epoch")?;
+            u64::from_be_bytes(bytes)
+        };
         let name = rest.part()?;
         let extra = rest.part()?;
         if !rest.0.is_empty() {
             return Err("longer than its lengths say".into());
         }
-        Ok(Record { kind, name, extra })
+        Ok(Record {
+            kind,
+            epoch,
+            name,
+            extra,
+        })
     }
 
     /// The name of its file: the first 16 bytes of the SHA-256 of its kind

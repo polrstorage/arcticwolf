@@ -16,7 +16,7 @@ mod tests {
     use crate::fsal::durable::record as events;
     use crate::fsal::state::{StateDir, Step};
     use crate::locks::records::{record_of, record_with};
-    use crate::locks::{ClientName, Clock};
+    use crate::locks::{ClientName, Clock, Epoch};
     use crate::nlm::edge;
     use crate::nlm::stage::*;
     use crate::protocol::v3::nlm::nlm4_stats::*;
@@ -222,6 +222,48 @@ mod tests {
         assert!(file.exists());
     }
 
+    /// A LOCK in a higher state than the one a client's reclaim is known
+    /// by releases what it reclaimed. Where the record of that state fails
+    /// nothing is granted, and what went is gone; a server that stops
+    /// there, the record written and the lock not granted, knows the
+    /// client by the higher state.
+    #[tokio::test]
+    async fn a_lock_in_a_higher_state_releases_what_was_reclaimed() {
+        let dir = TempDir::new().unwrap();
+        let mut s = Stage::on_state(dir.path());
+        let f = s.file("f", 1000, 0o644).await;
+        let a = A.process(0);
+        let client = client_of(a);
+        let asking = |state, how| Asking { state, ..how };
+        let known = |s: &Stage| s.books.epoch(&client).map(|epoch| epoch.0);
+        assert_eq!(s.lock(a, &f, (0, 1), asking(5, WRITE)).await, NLM4_GRANTED);
+        s.restart();
+        assert_eq!(s.lock(a, &f, (0, 1), RECLAIM).await, NLM4_GRANTED);
+        assert_eq!(known(&s), Some(5));
+        s.at(100);
+        s.on()
+            .records
+            .store()
+            .hook(Some(Box::new(|step| match step {
+                Step::Confirmed => Err(std::io::Error::other("stopped here")),
+                _ => Ok(()),
+            })));
+        let higher = asking(7, WRITE);
+        assert_eq!(s.lock(a, &f, (5, 1), higher).await, NLM4_DENIED_NOLOCKS);
+        assert_eq!(s.counts().locks, 0);
+        s.restart();
+        assert_eq!(s.lock(a, &f, (5, 1), RECLAIM).await, NLM4_GRANTED);
+        assert_eq!(known(&s), Some(7));
+        // A state a reclaim has is its own; a lock of state 0 has none.
+        s.restart();
+        assert_eq!(s.lock(a, &f, ALL, asking(4, RECLAIM)).await, NLM4_GRANTED);
+        assert_eq!(known(&s), Some(4));
+        s.restart();
+        s.at(200);
+        assert_eq!(s.lock(a, &f, ALL, asking(0, WRITE)).await, NLM4_GRANTED);
+        assert_eq!(known(&s), None);
+    }
+
     /// How the power is cut around a LOCK.
     #[derive(Clone, Copy, Debug)]
     enum Cut {
@@ -337,7 +379,7 @@ mod tests {
             if !opened.damaged.is_empty() {
                 wrong.push(format!("{cut:?}: damaged {:?}", opened.damaged));
             }
-            let record = record_with(&client_of(who), &[server_contact()]);
+            let record = record_with(&client_of(who), &[server_contact()], Epoch(3));
             if told && answer == NLM4_GRANTED && !opened.records.contains(&record) {
                 wrong.push(format!("{cut:?}: granted, and not recorded after the cut"));
             }
