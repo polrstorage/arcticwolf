@@ -1821,16 +1821,7 @@ verify_locks() {
   local since
   since="$(date +%s)"
   docker pause "${a}" >/dev/null
-  # The server's process in the pod, by its whole command line (the
-  # image's entrypoint, no argument): the kubelet starts it again.
-  kill_window_open
-  sudo pkill -KILL -x -f './target/release/arcticwolf'
-  for _ in $(seq 120); do
-    rpcinfo -t "${ip}" 100021 4 >/dev/null 2>&1 && break
-    sleep 1
-  done
-  rpcinfo -t "${ip}" 100021 4 | grep -x 'program 100021 version 4 ready and waiting'
-  kill_window_close 1
+  lock_server_killed "${ip}"
   echo "the server serves again $((SECONDS - started)) s after it was killed"
   docker exec "${b}" sh -c 'python3 /ci/nlm-locks.py try /mnt/lock/locks/f 120 > /tmp/tried' &
   local trier=$!
@@ -1891,6 +1882,20 @@ verify_locks() {
   sleep 5
 }
 
+# The server at <ip> killed (SIGKILL), and its lock manager waited for,
+# 120 s at most: its process in the pod, by its whole command line (the
+# image's entrypoint, no argument), which the kubelet starts again.
+lock_server_killed() {
+  kill_window_open
+  sudo pkill -KILL -x -f './target/release/arcticwolf'
+  for _ in $(seq 120); do
+    rpcinfo -t "$1" 100021 4 >/dev/null 2>&1 && break
+    sleep 1
+  done
+  rpcinfo -t "$1" 100021 4 | grep -x 'program 100021 version 4 ready and waiting'
+  kill_window_close 1
+}
+
 # The firewall rule of the silent client <address>, lifted.
 lock_checks_rule_gone() {
   sudo iptables -D INPUT -s "$1" -p tcp --dport 4045 \
@@ -1907,9 +1912,14 @@ lock_checks_rule_gone() {
 # state number would free the old one too. B gets the lock, in 60 s at
 # most (sm-notify sends again after 2, 4, 8 ... s), and the server counts
 # one notice that released something.
+# Then the same again with a lock it only reclaimed: A, started again,
+# takes the lock and the server is killed. A reclaims (one reclaim is
+# counted, and B is EAGAIN once the grace period is over), takes no other
+# lock, and dies as before. The server knows the state number to compare
+# the notice of its third start with from A's record alone.
 verify_lock_client_restart() {
   local ip="$1" a="arcticwolf-lock-c-$$" again="arcticwolf-lock-d-$$" b="arcticwolf-lock-e-$$"
-  local started="${SECONDS}" heard out="" released
+  local third="arcticwolf-lock-f-$$" started="${SECONDS}" reclaims
   log "Verify the lock of a client that died is free once the client starts again"
   lock_checks_gone
   docker network create --subnet "${LOCK_SUBNET}.0/24" "${LOCK_NET}" >/dev/null
@@ -1919,13 +1929,41 @@ verify_lock_client_restart() {
   lock_client "${b}" "${ip}" --network "${LOCK_NET}" --ip "${LOCK_SUBNET}.11"
   docker exec "${a}" sh -c 'mkdir -p /mnt/lock/locks && : > /mnt/lock/locks/restart'
   locks_hold "${a}" locks/restart
+  lock_client_dies_and_starts "${ip}" "${b}" "${a}" "${again}" "${as_a[@]}"
+  echo "a client that starts again gives up what it held: TIME $((SECONDS - started))s"
+
+  log "Verify the same of a lock the client reclaimed from a restarted server"
+  started="${SECONDS}"
+  locks_hold "${again}" locks/restart
+  lock_server_killed "${ip}"
+  locks_said "$(locks_in "${b}" try /mnt/lock/locks/restart 120)" EAGAIN 120 \
+    "B's F_SETLK from the grace period on"
+  reclaims="$(server_locks nlm_restart reclaims_granted)"
+  if [ "${reclaims}" != 1 ]; then
+    echo "FAILURE: the server counts ${reclaims} reclaim(s) granted, not 1" >&2
+    exit 1
+  fi
+  lock_client_dies_and_starts "${ip}" "${b}" "${again}" "${third}" "${as_a[@]}"
+  echo "a client that starts again gives up what it reclaimed: TIME $((SECONDS - started))s"
+  docker exec "${third}" umount -l /mnt/lock
+  docker rm -f "${third}" >/dev/null
+  lock_checks_gone
+  sleep 5
+}
+
+# The lock client <a>, which holds the lock of locks/restart, cut from its
+# network and its holder killed; then <again> started as the same host
+# (docker's arguments after it), after which <b> must get the lock.
+lock_client_dies_and_starts() {
+  local ip="$1" b="$2" a="$3" again="$4" heard out="" released
+  shift 4
   released="$(server_locks nsm released)"
   docker network disconnect "${LOCK_NET}" "${a}"
   locks_let_go "${a}" -KILL
   sleep 3
   locks_said "$(locks_in "${b}" try /mnt/lock/locks/restart 30)" EAGAIN 5 \
     "B's F_SETLK, A dead with the lock"
-  lock_client "${again}" "${ip}" "${as_a[@]}"
+  lock_client "${again}" "${ip}" "$@"
   heard="${SECONDS}"
   while [ $((SECONDS - heard)) -lt 60 ]; do
     out="$(locks_in "${b}" try /mnt/lock/locks/restart 10)"
@@ -1939,11 +1977,6 @@ verify_lock_client_restart() {
     echo "FAILURE: the server counts ${released} notice(s) that released a lock, not 1" >&2
     exit 1
   fi
-  echo "a client that starts again gives up what it held: TIME $((SECONDS - started))s"
-  docker exec "${again}" umount -l /mnt/lock
-  docker rm -f "${again}" >/dev/null
-  lock_checks_gone
-  sleep 5
 }
 
 # A server with no state directory, locks off: what README.md says a
