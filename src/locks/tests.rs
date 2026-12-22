@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::double::{Call, Foreign};
 use super::offers::Offered;
 use super::*;
-use crate::fsal::locks::LockObject;
+use crate::fsal::locks::{LockObject, Wakeups};
 use Mode::{Exclusive as X, Shared as S};
 
 mod offers;

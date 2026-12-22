@@ -27,7 +27,7 @@
 //!   is queued, and granted in one of two ways. Where its front end can
 //!   tell its client, the lock is given to it as soon as nothing is in
 //!   its way, in the order asked, and held for it until the client takes
-//!   it ([`offers`]). Where it
+//!   it ([`offers`], which has the one timer there can be). Where it
 //!   cannot, it is granted when its client asks again and nothing is in
 //!   its way (design 4.2, D3), whoever asks first. A waiter whose client
 //!   does not ask again within [`WAITER_EXPIRY`] is dropped when its
@@ -41,13 +41,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tracing::warn;
 
-use self::offers::{MOST_TICKET_BYTES, Offer, Offers, Ticket};
+use self::offers::{MOST_TICKET_BYTES, Offer, Offers, Ticket, Watched};
 
 use crate::fsal::locks::{
     Acquired, ArbiterError, Holder, LockArbiter, LockKey, LockObject, Mode, OwnerToken, Range,
@@ -646,8 +646,11 @@ pub struct Books {
     grace: Arc<dyn Grace>,
     records: Arc<dyn ClientRecords>,
     offers: Arc<dyn Offers>,
+    /// Themselves, for the task that asks again.
+    me: Weak<Books>,
     slots: Mutex<HashMap<LockKey, Arc<Slot>>>,
     index: Mutex<Index>,
+    watched: Mutex<Watched>,
     in_flight: AtomicUsize,
     granted: AtomicU64,
     revoked: AtomicU64,
@@ -699,14 +702,16 @@ impl Books {
         records: Arc<dyn ClientRecords>,
         offers: Arc<dyn Offers>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
             bounds,
             clock,
             grace,
             records,
             offers,
+            me: me.clone(),
             slots: Mutex::default(),
             index: Mutex::default(),
+            watched: Mutex::default(),
             in_flight: AtomicUsize::new(0),
             granted: AtomicU64::new(0),
             revoked: AtomicU64::new(0),
@@ -1334,6 +1339,7 @@ impl Books {
                 asked: self.clock.now(),
                 ticket: request.ticket.clone(),
             });
+            self.watch(&request.object.key, request.object.arbiter.as_ref());
         }
         index
             .waits_for

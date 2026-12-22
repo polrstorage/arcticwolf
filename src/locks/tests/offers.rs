@@ -593,6 +593,87 @@ async fn a_lock_the_arbiter_loses_goes_to_its_waiter() {
     }
 }
 
+/// An arbiter not told of others' releases is asked again at its
+/// interval: a lock somebody outside frees goes to the first waiter
+/// within it, with no call of its client, though a call to the arbiter
+/// panicked before. The task ends once nobody waits; an offer not taken
+/// is withdrawn with nobody asking.
+#[tokio::test(start_paused = true)]
+async fn a_foreign_release_is_granted_within_the_poll_interval() {
+    let every = Duration::from_secs(5);
+    let interval = || tokio::time::sleep(every + Duration::from_millis(1));
+    let w = telling(Bounds::default());
+    let running = || unpoisoned(&w.books.watched).running;
+    *w.arbiter.wakeups.lock().unwrap() = Wakeups::Poll(every);
+    let (_, b, c) = three();
+    let outside = (w.object(0).key, Range::WHOLE, X);
+    w.arbiter.outside.lock().unwrap().push(outside);
+    assert!(!running());
+    w.waits(0, &b, ALL, X).await;
+    assert!(running());
+    tokio::time::sleep(every / 2).await;
+    let calls = w.arbiter.calls.load(Ordering::SeqCst);
+    assert_eq!(calls, 1, "b's own ask: nothing is due yet");
+    *w.arbiter.panic_on.lock().unwrap() = Some(Call::Acquire);
+    interval().await;
+    *w.arbiter.panic_on.lock().unwrap() = None;
+    interval().await;
+    assert_eq!(w.held_and_waiting(), (0, 1), "still held outside");
+    w.arbiter.outside.lock().unwrap().clear();
+    interval().await;
+    assert_eq!(w.heard(), std::slice::from_ref(&b));
+    w.waits(0, &c, ALL, X).await;
+    assert_eq!(w.lock(0, &b, ALL, X, true).await, Outcome::Granted);
+    w.unlock(0, &b, ALL).await;
+    assert_eq!(w.heard(), [b.clone(), c.clone()]);
+    interval().await;
+    assert!(running(), "for c's offer");
+    w.at(WAITER_EXPIRY.as_secs());
+    interval().await;
+    assert!(!w.holds(0, &c, ALL, X).await, "withdrawn");
+    assert_eq!(w.books.counts().objects, 0);
+    interval().await;
+    assert!(!running());
+    // And begins again with the next waiter; it ends with the books.
+    w.lock(0, &b, ALL, X, false).await;
+    w.waits(0, &c, ALL, X).await;
+    assert!(running());
+    let books = Arc::downgrade(&w.books);
+    drop(w);
+    interval().await;
+    assert!(books.upgrade().is_none());
+}
+
+/// Once a waiter took its offer and nobody else waits, the object is
+/// watched no more, though the lock is still held.
+#[tokio::test(start_paused = true)]
+async fn a_lock_taken_and_held_is_watched_no_more() {
+    let every = Duration::from_secs(5);
+    let w = telling(Bounds::default());
+    *w.arbiter.wakeups.lock().unwrap() = Wakeups::Poll(every);
+    let (a, b, _) = three();
+    w.lock(0, &a, ALL, X, false).await;
+    w.waits(0, &b, ALL, X).await;
+    w.unlock(0, &a, ALL).await;
+    assert_eq!(w.lock(0, &b, ALL, X, true).await, Outcome::Granted);
+    assert!(unpoisoned(&w.books.watched).running);
+    let calls = w.arbiter.calls.load(Ordering::SeqCst);
+    tokio::time::sleep(every + Duration::from_millis(1)).await;
+    assert!(!unpoisoned(&w.books.watched).running);
+    assert_eq!(w.arbiter.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(w.held_and_waiting(), (1, 0));
+}
+
+/// With an arbiter only the books free locks of, no task runs.
+#[tokio::test]
+async fn no_task_asks_again_where_the_books_free_every_lock() {
+    let w = telling(Bounds::default());
+    let (a, b, _) = three();
+    w.lock(0, &a, ALL, X, false).await;
+    w.waits(0, &b, ALL, X).await;
+    assert!(!unpoisoned(&w.books.watched).running);
+}
+
 /// A ticket is kept from its waiter's last ask, and bounded.
 #[tokio::test]
 async fn a_ticket_is_the_last_asks_and_bounded() {

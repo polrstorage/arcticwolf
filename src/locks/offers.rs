@@ -25,7 +25,7 @@
 //! own: a waiter behind it asks again within 30 s, a request or a TEST
 //! that meets it withdraws it first, and so nobody who asks here is told of
 //! it past its time. Whoever asks at the arbiter from outside never comes
-//! here, and is told of it until then.
+//! here: for those the object is watched (below).
 //!
 //! # Who is not offered
 //!
@@ -52,20 +52,34 @@
 //! has no room, ends it with that waiter still queued: the object's next
 //! visit begins with another. What the arbiter lost meanwhile is written
 //! off after it, with no second pass.
+//!
+//! # Watched objects
+//!
+//! An arbiter that is not told what others free ([`Wakeups::Poll`]) is
+//! asked again at its interval for each object with a waiter or an offer
+//! not taken: by one task for the books, which begins with the first
+//! such object and ends with the last. With [`Wakeups::OwnReleases`]
+//! there is none.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use tokio::time::Instant;
 use tracing::warn;
 
 use super::{
     Books, ClientName, Lock, Owner, Record, Slot, Visit, WAITER_EXPIRY, Waiter, unpoisoned,
 };
-use crate::fsal::locks::{Acquired, ArbiterError, LockKey, Mode, Range};
+use crate::fsal::locks::{Acquired, ArbiterError, LockArbiter, LockKey, Mode, Range, Wakeups};
 
 /// The most bytes of a [`Ticket`]: NLM's, a server address (17) and a file
 /// handle (64, `NFS3_FHSIZE`), with room.
 pub const MOST_TICKET_BYTES: usize = 128;
+
+/// The shortest interval an object is asked for again at, whatever its
+/// arbiter says.
+pub const SHORTEST_POLL: Duration = Duration::from_millis(100);
 
 /// What a front end needs of a waiter's request to tell its client of the
 /// grant, beside its owner, range and mode: bytes opaque here, kept with
@@ -150,6 +164,15 @@ pub(super) struct Offer {
     /// When its client last asked.
     asked: Duration,
     may_be_held: bool,
+}
+
+/// The objects asked for again at an interval.
+#[derive(Default)]
+pub(super) struct Watched {
+    /// Whether the task runs: set and cleared with this held.
+    pub(super) running: bool,
+    /// When each is next due, and its interval.
+    due: HashMap<LockKey, (Instant, Duration)>,
 }
 
 impl Record {
@@ -318,7 +341,8 @@ impl Books {
     }
 
     /// A visit of `key`'s object with nothing asked: what is due there
-    /// done, and the queue gone through.
+    /// done, the queue gone through, and the object no longer watched
+    /// once nobody waits there.
     /// First, what is left of offer `refused` is withdrawn.
     pub(super) async fn tend(&self, key: LockKey, slot: Arc<Slot>, refused: Option<OfferId>) {
         let visit = Visit {
@@ -334,7 +358,83 @@ impl Books {
             self.withdraw(key, slot, &mut record, left).await;
         }
         let later = self.finish(key, slot, &mut record, true).await;
+        // With the object held, as `watch` is called: no waiter comes
+        // between the look and the removal.
+        if record.waiters.is_empty() && record.locks.iter().all(|l| l.offer.is_none()) {
+            unpoisoned(&self.watched).due.remove(key);
+        }
         drop(record);
         self.lost_elsewhere(later, &slot.arbiter).await;
+    }
+
+    /// `key`'s object, on which somebody now waits, watched if its
+    /// arbiter is one to ask again. Called with the object held.
+    pub(super) fn watch(&self, key: &LockKey, arbiter: &dyn LockArbiter) {
+        let Wakeups::Poll(every) = arbiter.wakeups() else {
+            return;
+        };
+        let every = every.max(SHORTEST_POLL);
+        let mut watched = unpoisoned(&self.watched);
+        watched
+            .due
+            .entry(key.clone())
+            .or_insert_with(|| (Instant::now() + every, every));
+        if !std::mem::replace(&mut watched.running, true) {
+            tokio::spawn(ask_again(self.me.clone()));
+        }
+    }
+
+    /// When the next watched object is due; with none, the task is over.
+    fn next_due(&self) -> Option<Instant> {
+        let mut watched = unpoisoned(&self.watched);
+        let next = watched.due.values().map(|(due, _)| *due).min();
+        watched.running = next.is_some();
+        next
+    }
+
+    /// The watched objects now due, each due again an interval from now.
+    fn due_now(&self) -> Vec<LockKey> {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (key, (at, every)) in &mut unpoisoned(&self.watched).due {
+            if *at <= now {
+                *at = now + *every;
+                due.push(key.clone());
+            }
+        }
+        due
+    }
+
+    /// `key`'s slot; with none, nobody waits there and it is no longer
+    /// watched (decided with the map of slots held: a waiter needs one).
+    fn watched_slot(&self, key: &LockKey) -> Option<Arc<Slot>> {
+        let slots = unpoisoned(&self.slots);
+        let slot = slots.get(key).cloned();
+        if slot.is_none() {
+            unpoisoned(&self.watched).due.remove(key);
+        }
+        slot
+    }
+}
+
+/// Asks again for each watched object as it is due, one after another,
+/// until none is watched or the books are gone. Each in a task of the
+/// books' own, so that a panic there does not end this one; over the bound
+/// of tasks, an object waits for its next interval.
+async fn ask_again(books: Weak<Books>) {
+    while let Some(due) = books.upgrade().and_then(|books| books.next_due()) {
+        tokio::time::sleep_until(due).await;
+        let Some(books) = books.upgrade() else {
+            return;
+        };
+        for key in books.due_now() {
+            if let Some(slot) = books.watched_slot(&key) {
+                books
+                    .in_task(((), ()), |books| async move {
+                        books.tend(key, slot, None).await
+                    })
+                    .await;
+            }
+        }
     }
 }
