@@ -2,7 +2,7 @@
 //! the order asked, where a front end can tell the client.
 
 use super::*;
-use crate::locks::offers::{Holds, OfferId};
+use crate::locks::offers::{ASKING_LAPSE, Holds, OfferId};
 
 impl World {
     /// `who` waits for `range` of object `n`.
@@ -113,6 +113,125 @@ async fn shared_waiters_are_granted_together_and_an_exclusive_one_waits_its_turn
     assert_eq!(w.holder(0).await, Some(x.clone()));
     w.unlock(0, &x, ALL).await;
     assert_eq!(w.heard(), [s1, s2, x, s3]);
+}
+
+/// The front end is asked of every waiter to be told, and again just
+/// before the call, whether another that waits for that very range could
+/// take the call: such a waiter is not offered the lock.
+#[tokio::test]
+async fn one_whose_call_another_could_take_is_not_offered() {
+    let w = telling(Bounds::default());
+    let (a, b, c) = three();
+    w.lock(0, &a, ALL, X, false).await;
+    w.waits(0, &b, ALL, X).await;
+    w.unlock(0, &a, ALL).await;
+    let offer = w.told.heard.lock().unwrap()[0].clone();
+    *w.told.mistaken.lock().unwrap() = true;
+    w.waits(0, &c, (0, 5), X).await;
+    assert!(!w.books.mistakable(&offer).await, "for another range");
+    w.waits(0, &c, ALL, X).await;
+    assert!(w.books.mistakable(&offer).await);
+    w.waits(0, &a, ALL, X).await;
+    w.cancel(0, &c, X).await;
+    let range = Range::new(0, 5).unwrap();
+    within(w.books.cancel(&w.object(0), &c, range, X)).await;
+    w.waits(0, &c, ALL, X).await;
+    w.unlock(0, &b, ALL).await;
+    assert_eq!((w.heard(), w.held_and_waiting()), (vec![b], (0, 2)));
+}
+
+/// A, who holds object 0; B, who asks for it, and C behind it, told.
+async fn with_one_asking() -> (World, Owner, Owner, Owner) {
+    let w = telling(Bounds::default());
+    let (a, b, c) = three();
+    w.told.asks.lock().unwrap().insert(client("b"));
+    w.lock(0, &a, ALL, X, false).await;
+    assert_eq!(w.lock(0, &b, ALL, X, true).await, Outcome::GracePeriod);
+    w.waits(0, &c, ALL, X).await;
+    (w, a, b, c)
+}
+
+/// An asking waiter has its place: nobody behind it is offered the lock,
+/// nor passes it with a request that blocks, before its own next ask; and
+/// it is not offered it itself.
+#[tokio::test]
+async fn an_asking_waiter_keeps_its_place_and_is_never_offered() {
+    let (w, a, b, c) = with_one_asking().await;
+    w.unlock(0, &a, ALL).await;
+    w.waits(0, &a, ALL, X).await;
+    w.waits(0, &c, ALL, X).await;
+    assert_eq!((w.heard(), w.held_and_waiting()), (vec![], (0, 3)));
+    assert_eq!(w.lock(0, &b, ALL, X, true).await, Outcome::Granted);
+    w.unlock(0, &b, ALL).await;
+    assert_eq!(w.heard(), [c]);
+}
+
+/// One whose client asks no more loses its place after 15 s, with nobody
+/// else visiting the object, and the next is offered the lock; then the
+/// object is looked at no more.
+#[tokio::test(start_paused = true)]
+async fn an_asking_waiter_that_asks_no_more_lapses_by_itself() {
+    let (w, a, _, c) = with_one_asking().await;
+    w.unlock(0, &a, ALL).await;
+    w.at(ASKING_LAPSE.as_secs() - 1);
+    tokio::time::sleep(ASKING_LAPSE * 2).await;
+    assert_eq!((w.heard(), *w.told.lapsed.lock().unwrap()), (vec![], 0));
+    w.at(ASKING_LAPSE.as_secs());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!((w.heard(), *w.told.lapsed.lock().unwrap()), (vec![c], 1));
+    assert_eq!(w.held_and_waiting(), (1, 0));
+    assert!(!w.books.watched.lock().unwrap().running);
+}
+
+/// Its owner's UNLOCK of its range takes it out, not one of a part; so do
+/// a CANCEL and the release of its client. The next has the lock at once.
+#[tokio::test]
+async fn an_asking_waiter_is_given_up_by_unlock_cancel_and_release() {
+    for how in 0..3 {
+        let (w, a, b, c) = with_one_asking().await;
+        w.unlock(0, &a, ALL).await;
+        w.unlock(0, &b, (0, 4)).await;
+        assert_eq!(w.held_and_waiting(), (0, 2));
+        match how {
+            0 => drop(w.unlock(0, &b, ALL).await),
+            1 => assert_eq!(w.cancel(0, &b, X).await, Cancelled::Waiter),
+            _ => drop(w.books.release_client(&client("b"), None).await),
+        }
+        assert_eq!((w.heard(), w.held_and_waiting()), (vec![c], (1, 0)));
+    }
+}
+
+/// With no room to remember one more that asks, one is refused; one that
+/// has its place keeps it.
+#[tokio::test]
+async fn no_room_for_one_that_asks_refuses_only_a_new_one() {
+    let (w, a, b, _) = with_one_asking().await;
+    w.told.asks.lock().unwrap().insert(client("d"));
+    *w.told.full.lock().unwrap() = true;
+    let refused = w.lock(0, &owner("d", 1), ALL, X, true).await;
+    assert_eq!(refused, Outcome::NoResources);
+    assert_eq!(w.lock(0, &b, ALL, X, true).await, Outcome::GracePeriod);
+    w.unlock(0, &a, ALL).await;
+    assert_eq!(w.lock(0, &b, ALL, X, true).await, Outcome::Granted);
+}
+
+/// A deadlock through an asking waiter is found, whoever closes it.
+#[tokio::test]
+async fn an_asking_waiter_is_seen_in_a_deadlock() {
+    for asking_closes in [false, true] {
+        let w = telling(Bounds::default());
+        let (a, b, _) = three();
+        w.told.asks.lock().unwrap().insert(client("b"));
+        w.lock(0, &a, ALL, X, false).await;
+        w.lock(1, &b, ALL, X, false).await;
+        if asking_closes {
+            w.waits(1, &a, ALL, X).await;
+        } else {
+            assert_eq!(w.lock(0, &b, ALL, X, true).await, Outcome::GracePeriod);
+        }
+        let (n, who) = if asking_closes { (0, &b) } else { (1, &a) };
+        assert_eq!(w.lock(n, who, ALL, X, true).await, Outcome::Deadlock);
+    }
 }
 
 /// A waiter whose client cannot be told is given nothing: it keeps its

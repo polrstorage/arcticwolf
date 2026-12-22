@@ -4,16 +4,21 @@
 //! `crate::nlm::reach::tests`. Every wait is bounded.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Mutex;
 
 use tempfile::TempDir;
 
 use super::*;
 use crate::config::ExportConfig;
-use crate::locks::{ClientName, ClientRecords, Contact, Epoch};
+use crate::fsal::locks::{LockKey, LockObject, Mode, Range, memory::MemoryArbiter};
+use crate::locks::offers::Offers;
+use crate::locks::{ClientName, ClientRecords, Contact, Epoch, Outcome, Owner, Released, Request};
+use crate::nlm::grant::Reached;
 use crate::nlm::reach::Target;
 use crate::nlm::reach::tests::{Monitor, Says};
 use crate::protocol::v3::nlm::{lm_name, netobj, nlm4_lock};
 use crate::protocol::v3::nsm::SM_NOTIFY;
+use crate::rpc::outbound::CallError;
 use crate::rpc::outbound::Owned;
 use crate::rpc::peer::Peer;
 
@@ -58,6 +63,7 @@ impl Setup {
         let ways = Ways {
             open: StateDir::open,
             statd: monitor.clone(),
+            lockd: Arc::new(Network::default()),
             clock: Arc::new(Uptime::starting()),
         };
         locking_with(config, metrics.clone(), ways).unwrap()
@@ -110,23 +116,32 @@ async fn within(mut until: impl FnMut() -> bool) {
     panic!("not within 100 s");
 }
 
-/// No `state_dir`: locks are off, said in one line; the NLM listener gets
-/// no lock service, the budget keeps nothing for one, and nothing is
-/// started.
-#[tokio::test]
+/// No `state_dir`: locks are off, said in one line, though `tell_waiters`
+/// left out would tell; the NLM listener gets no lock service, the budget
+/// keeps nothing for one, and nothing is started: no client is called.
+#[tokio::test(start_paused = true)]
 async fn locks_off_without_state_dir() {
     let setup = Setup::new();
-    let metrics = Arc::new(Metrics::new());
-    let locking = locking(&setup.config(None, None), metrics).unwrap();
+    let config = setup.config(None, None);
+    config.validate().unwrap();
+    assert!(config.locks.tells_waiters());
+    let (monitor, lockd) = (Monitor::new(Says::Answers), Arc::new(Closed::default()));
+    let ways = Ways {
+        open: StateDir::open,
+        statd: monitor.clone(),
+        lockd: lockd.clone(),
+        clock: Arc::new(Uptime::starting()),
+    };
+    let locking = locking_with(&config, Arc::default(), ways).unwrap();
     assert!(matches!(locking, Locking::Off));
     assert_eq!(locking.said(), [OFF]);
     assert!(locking.service().is_none());
     assert_eq!((locking.descriptors_to_come(3), locking.memory()), (3, 0));
-    locking
-        .start(&Registry::new())
-        .unwrap()
-        .stop_after(async {})
-        .await;
+    let running = locking.start(&Registry::new()).unwrap();
+    assert!(running.tasks.is_empty());
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    running.stop_after(async {}).await;
+    assert!(monitor.asked().is_empty() && lockd.0.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_dir(setup.state()).unwrap().count(), 0);
 }
 
@@ -289,14 +304,23 @@ fn a_servers_state_dir_on_tmpfs_is_refused() {
 }
 
 /// With locks on, the budget keeps the descriptors of the records being
-/// written (8) and of the calls out (40), and the books' memory.
+/// written (8) and of the calls out (41), and the books' memory; and 16
+/// more to tell waiting clients, unless `tell_waiters` is `false`.
 #[tokio::test]
 async fn the_budget_counts_the_calls_out_and_the_books() {
     let setup = Setup::new();
     let monitor = Monitor::new(Says::Answers);
+    let mut silent = setup.config(Some(setup.state()), None);
+    silent.locks.tell_waiters = Some(false);
+    let locking = setup.locking(&silent, &monitor, &Arc::default());
+    assert_eq!(locking.descriptors_to_come(3), 3 + 8 + 41);
+    assert!(on(&locking).granter.is_none());
+    assert!(locking.said()[0].ends_with("rpc.statd"));
+    drop(locking);
     let config = setup.config(Some(setup.state()), None);
     let locking = setup.locking(&config, &monitor, &Arc::default());
-    assert_eq!(locking.descriptors_to_come(3), 3 + 8 + 41);
+    assert_eq!(locking.descriptors_to_come(3), 3 + 8 + 41 + 16);
+    assert!(locking.said()[0].ends_with("comes free, lock manager"));
     let books = super::super::lock_books_memory(&Bounds::default());
     assert_eq!(locking.memory(), books);
     assert!(books > 0);
@@ -543,6 +567,88 @@ async fn the_sweep_runs_every_minute() {
     within(|| records.count() == 0).await;
     assert_eq!(files(), 0);
     running.stop_after(async {}).await;
+}
+
+/// No client's lock manager can be reached; whom it was asked for.
+#[derive(Default)]
+struct Closed(Mutex<Vec<Target>>);
+
+#[async_trait::async_trait]
+impl Lockd for Closed {
+    async fn lock_manager(
+        &self,
+        target: Target,
+        _: Instant,
+    ) -> Result<Box<dyn Reached>, CallError> {
+        self.0.lock().unwrap().push(target);
+        Err(CallError::NotRegistered)
+    }
+}
+
+/// From 35 s after the start until the stop, a client can be told that its
+/// lock came free; an unlock in the books of the lock service then calls the
+/// waiter's lock manager, from the address its LOCK reached. All of it with
+/// `tell_waiters` left out. That lock manager is closed to the server: the
+/// waiter has the lock at its own next ask.
+#[tokio::test(start_paused = true)]
+async fn waiting_clients_are_told_from_the_start_to_the_stop() {
+    let setup = Setup::new();
+    let metrics = Arc::new(Metrics::new());
+    let config = setup.config(Some(setup.state()), None);
+    let lockd = Arc::new(Closed::default());
+    let ways = Ways {
+        open: StateDir::open,
+        statd: Monitor::new(Says::Answers),
+        lockd: lockd.clone(),
+        clock: Arc::new(Uptime::starting()),
+    };
+    let locking = locking_with(&config, metrics.clone(), ways).unwrap();
+    let (books, granter) = {
+        let on = on(&locking);
+        (Arc::clone(&on.restarted.books), on.granter.clone().unwrap())
+    };
+    let (other, waiter) = (client(3).0, client(2).0);
+    assert!(!granter.can_tell(&other), "before the start");
+    let running = locking.start(&registered()).unwrap();
+    tokio::time::sleep(ASKS_WITHIN - Duration::from_secs(1)).await;
+    assert!(!granter.can_tell(&other), "a wait from before the start");
+    within(|| granter.can_tell(&other)).await;
+
+    let object = LockObject {
+        key: LockKey::new("test", b"f"),
+        arbiter: Arc::new(MemoryArbiter::default()),
+    };
+    let peer = |n| {
+        let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, n));
+        Peer::new(SocketAddr::new(address, 801)).reached_at(SERVER_AT)
+    };
+    let owner = |client: &ClientName| Owner::new(client.clone(), &[0, 0, 0, 1]).unwrap();
+    let asked = |client: &ClientName, n| Request {
+        object: object.clone(),
+        owner: owner(client),
+        epoch: Epoch(1),
+        range: Range::WHOLE,
+        mode: Mode::Exclusive,
+        blocking: true,
+        reclaim: false,
+        contact: edge::contact(peer(n)),
+        ticket: edge::ticket(peer(n), &vec![7; 8]),
+    };
+    assert_eq!(books.lock(asked(&other, 3)).await, Outcome::Granted);
+    assert_eq!(books.lock(asked(&waiter, 2)).await, Outcome::Queued);
+    let freed = books.unlock(&object, &owner(&other), Range::WHOLE).await;
+    assert_eq!(freed, Released::Done);
+    within(|| metrics.nlm_grants.count("not_reached") == 1).await;
+    let called = Target {
+        client: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+        from: SERVER_AT,
+    };
+    assert_eq!(*lockd.0.lock().unwrap(), [called]);
+    assert_eq!(books.lock(asked(&waiter, 2)).await, Outcome::Granted);
+
+    assert!(granter.can_tell(&other));
+    running.stop_after(async {}).await;
+    assert!(!granter.can_tell(&other), "after the stop");
 }
 
 /// The state directory stays held (its `flock`: a second server is

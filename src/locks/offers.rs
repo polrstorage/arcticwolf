@@ -29,7 +29,7 @@
 //!
 //! # Who is not offered
 //!
-//! Two waiters keep their place, and are granted at their own ask once
+//! Three waiters keep their place, and are granted at their own ask once
 //! nothing is in their way; nobody behind them whom they are in the way
 //! of is offered past them:
 //!
@@ -44,6 +44,20 @@
 //!   before, without a word: at a withdrawal, and at a CANCEL, whose
 //!   answer makes a Linux client drop the range (clntproc.c,
 //!   `nlmclnt_lock`: `out_unlock`).
+//! - One whose call another client that waits for the same range could take
+//!   for its own ([`Offers::mistakable`]): two would hold the lock.
+//!
+//! # Two kinds of waiter
+//!
+//! One queued is *told*, or *asking* ([`Wait`]), for as long as it waits.
+//! An asking one is never offered, and its client never told: it is
+//! answered "grace period" at each ask, on which a Linux client asks again
+//! in 5 s (clntproc.c, `nlmclnt_call`), and has its place in the queue. So
+//! a lock that comes free when its turn has come lies free until its next
+//! ask, and a request that blocks does not pass it. One that has not asked
+//! for [`ASKING_LAPSE`] is dropped, by a visit of the object of its own
+//! ([`Books::watch`]) if nobody else makes one, and the next is offered
+//! the lock.
 //!
 //! # That a pass ends
 //!
@@ -76,6 +90,13 @@ use crate::fsal::locks::{Acquired, ArbiterError, LockArbiter, LockKey, Mode, Ran
 /// The most bytes of a [`Ticket`]: NLM's, a server address (17) and a file
 /// handle (64, `NFS3_FHSIZE`), with room.
 pub const MOST_TICKET_BYTES: usize = 128;
+
+/// How long an asking waiter keeps its place without an ask: three of a
+/// Linux client's (`NLMCLNT_GRACE_WAIT`, 5 s, clntproc.c).
+pub const ASKING_LAPSE: Duration = Duration::from_secs(15);
+
+/// How often an object is looked at from then on, while one waits there.
+const LAPSE_LOOK: Duration = Duration::from_secs(1);
 
 /// The shortest interval an object is asked for again at, whatever its
 /// arbiter says.
@@ -118,7 +139,17 @@ pub struct Offered {
     pub ticket: Ticket,
 }
 
-/// The front end's side of an offer. Both are called with the object held:
+/// What becomes of a request about to be queued (the module's doc, "Two
+/// kinds of waiter").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    Told,
+    Asking,
+    /// Not queued, for want of room to remember that it asks.
+    NoRoom,
+}
+
+/// The front end's side of an offer. All are called with the object held:
 /// they wait for nothing, and call the books from a task of their own if
 /// at all.
 pub trait Offers: Send + Sync {
@@ -127,13 +158,34 @@ pub trait Offers: Send + Sync {
     /// the front end has learnt since the client's last ask counts.
     fn can_tell(&self, client: &ClientName) -> bool;
 
+    /// Whether what tells `owner` of a grant of `range` on `key` could be
+    /// taken for its own by another client that waits there: `waiting` are
+    /// the owners that wait for exactly that range, those of its client
+    /// left out.
+    fn mistakable(&self, _: &LockKey, _owner: &Owner, _: Range, _waiting: &[&Owner]) -> bool {
+        false
+    }
+
+    /// What `owner`'s request for `range` on `key`, about to be queued, is.
+    /// `told`: the owners of other clients that are, or are being, told of
+    /// exactly that range. Asked again at each ask of an asking one.
+    fn waits(&self, _: &LockKey, _: Range, _owner: &Owner, _told: &[&Owner]) -> Wait {
+        Wait::Told
+    }
+
+    /// That request was granted, cancelled or refused for good.
+    fn waits_no_more(&self, _: &LockKey, _: Range, _owner: &Owner) {}
+
+    /// An asking waiter was dropped, its client no longer asking.
+    fn lapsed(&self) {}
+
     /// `offer` was made: the client is to be told.
     fn offered(&self, offer: &Offered);
 }
 
-/// A front end that can tell no client: NLM while it does not send
-/// GRANTED, NFSv4.0, whose clients only ask again. Every waiter is granted
-/// at its own ask.
+/// A front end that can tell no client: NLM with `[locks]
+/// tell_waiters = false`, and NFSv4.0, whose clients only ask again. Every waiter
+/// is granted at its own ask.
 pub struct CannotTell;
 
 impl Offers for CannotTell {
@@ -152,7 +204,9 @@ pub enum Holds {
     /// It was told and has not answered: the offer is not withdrawn.
     Maybe,
     /// It certainly does not (it said so, or no call reached it): the offer
-    /// is released now, and the queue gone through. The client may still
+    /// is released now, and the queue gone through. Never once a call that
+    /// may have reached it went unanswered, whatever a later one is told:
+    /// the client may have taken the lock at that call. The client may still
     /// ask, and then waits like any other: a front end that would not have
     /// it offered to again at once says so first ([`Offers::can_tell`]).
     No,
@@ -207,6 +261,18 @@ impl Record {
         self.offers(|lock, _| lock.granted == id.0)
     }
 
+    /// The owners of `owner`'s other clients that a call for exactly `range`
+    /// may be meant for: the told waiters, and those offered it.
+    pub(super) fn told(&self, owner: &Owner, range: Range) -> Vec<&Owner> {
+        let waiting = self.waiters.iter().filter(|w| !w.asking);
+        let offered = self.locks.iter().filter(|l| l.offer.is_some());
+        (waiting.map(|w| (&w.owner, w.range)))
+            .chain(offered.map(|l| (&l.owner, l.range)))
+            .filter(|(other, r)| *r == range && other.client() != owner.client())
+            .map(|(other, _)| other)
+            .collect()
+    }
+
     /// Whether nothing is in the way of `waiter`, one of its own, as far
     /// as the books know: no lock of another, none of its owner's (the
     /// module's doc, "Who is not offered"), no waiter ahead of it.
@@ -233,8 +299,10 @@ impl Books {
         }
         let queue: Vec<Waiter> = record.waiters.iter().cloned().collect();
         for waiter in queue {
-            if !self.offers.can_tell(waiter.owner.client())
+            if waiter.asking
+                || !self.offers.can_tell(waiter.owner.client())
                 || !record.clear_for(&waiter)
+                || self.mistaken(key, record, &waiter.owner, waiter.range)
                 || self.over_bounds(&waiter.owner, Some(record.locks.len()))
             {
                 continue;
@@ -254,6 +322,21 @@ impl Books {
                 }
             }
         }
+    }
+
+    fn mistaken(&self, key: &LockKey, record: &Record, owner: &Owner, range: Range) -> bool {
+        (self.offers).mistakable(key, owner, range, &record.told(owner, range))
+    }
+
+    /// Whether `offer` could be taken for its own by another client that
+    /// waits now ([`Offers::mistakable`]): asked just before it is told.
+    pub async fn mistakable(&self, offer: &Offered) -> bool {
+        let slot = unpoisoned(&self.slots).get(&offer.key).cloned();
+        let Some(slot) = slot else {
+            return false;
+        };
+        let record = slot.record.lock().await;
+        self.mistaken(&offer.key, &record, &offer.owner, offer.range)
     }
 
     /// `waiter` of `record`, whom the arbiter granted its lock, made its
@@ -360,7 +443,9 @@ impl Books {
         let later = self.finish(key, slot, &mut record, true).await;
         // With the object held, as `watch` is called: no waiter comes
         // between the look and the removal.
-        if record.waiters.is_empty() && record.locks.iter().all(|l| l.offer.is_none()) {
+        let nobody = record.waiters.is_empty() && record.locks.iter().all(|l| l.offer.is_none());
+        let polled = matches!(slot.arbiter.wakeups(), Wakeups::Poll(_));
+        if nobody || !(polled || record.waiters.iter().any(|w| w.asking)) {
             unpoisoned(&self.watched).due.remove(key);
         }
         drop(record);
@@ -368,17 +453,23 @@ impl Books {
     }
 
     /// `key`'s object, on which somebody now waits, watched if its
-    /// arbiter is one to ask again. Called with the object held.
-    pub(super) fn watch(&self, key: &LockKey, arbiter: &dyn LockArbiter) {
-        let Wakeups::Poll(every) = arbiter.wakeups() else {
-            return;
+    /// arbiter is one to ask again, or if that waiter is `asking`, for its
+    /// lapse. Called with the object held.
+    pub(super) fn watch(&self, key: &LockKey, arbiter: &dyn LockArbiter, asking: bool) {
+        let poll = match arbiter.wakeups() {
+            Wakeups::Poll(every) => Some(every.max(SHORTEST_POLL)).map(|every| (every, every)),
+            Wakeups::OwnReleases => None,
         };
-        let every = every.max(SHORTEST_POLL);
+        let lapse = asking.then_some((ASKING_LAPSE, LAPSE_LOOK));
+        let now = Instant::now();
         let mut watched = unpoisoned(&self.watched);
-        watched
-            .due
-            .entry(key.clone())
-            .or_insert_with(|| (Instant::now() + every, every));
+        for (first, every) in poll.into_iter().chain(lapse) {
+            let due = (watched.due.entry(key.clone())).or_insert((now + first, every));
+            *due = (due.0.min(now + first), due.1.min(every));
+        }
+        if watched.due.is_empty() {
+            return;
+        }
         if !std::mem::replace(&mut watched.running, true) {
             tokio::spawn(ask_again(self.me.clone()));
         }

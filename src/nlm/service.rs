@@ -41,13 +41,12 @@
 //!
 //! # Waiting
 //!
-//! A blocking LOCK in the way of another lock is NLM4_BLOCKED and queued,
-//! and granted at its client's next ask with nothing in its way: the
-//! server does not send GRANTED yet, so the books are told that no NLM
-//! client can be told (`crate::locks::offers::CannotTell`, given them at
-//! startup), and give no lock to a waiter before it asks. The GRANTED call
-//! turns that on; what it needs of a LOCK is already kept with the waiter
-//! (`super::edge::ticket`).
+//! A blocking LOCK in the way of another lock is NLM4_BLOCKED and queued.
+//! It is granted at its client's next ask with nothing in its way. Unless
+//! `[locks] tell_waiters` is `false`, the books give a lock that comes free
+//! to the first waiter whose client can be told, and the client is told
+//! with GRANTED (`super::grant`, which says who cannot be), made from what
+//! they keep with the waiter (`super::edge::ticket`).
 //!
 //! # Giving up
 //!

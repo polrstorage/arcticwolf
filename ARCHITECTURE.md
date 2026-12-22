@@ -173,6 +173,9 @@ filesystem's identity and the export root's own handle.
 - `src/nlm/notify.rs`: the notices of a restart, SM_NOTIFY to each
   recorded client at each address it reached, on `sm-notify`'s
   schedule; once all are told the grace period ends early.
+- `src/nlm/grant.rs`: GRANTED, called on the client a freed lock is
+  offered to, what its answer makes of the offer, and which clients are
+  not told (`nlm_grants` in the metrics).
 - `src/fsal/locks.rs`: the arbiter, the backend's answer to whether a
   range is free; `src/fsal/state.rs`: the server's state directory
   (`[server] state_dir`), where the books keep what lasts a restart,

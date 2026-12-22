@@ -4,12 +4,13 @@
 // (xdr/v3/nlm4.x), with the decoders of its arguments and the encoders of
 // its replies.
 //
-// The decoders fail only as `GarbageArgs`, and the encoders do not fail:
+// The decoders fail only as `GarbageArgs`, and a reply's encoder does not:
 // a lock call that decodes is answered with an NLM status, never with an
 // RPC-level error (`crate::nlm` says why), and these types are what
 // holds a handler to that.
 
 use bytes::BytesMut;
+use xdr_codec::Pack;
 
 use super::rpc::{GarbageArgs, decode, success_header};
 
@@ -73,6 +74,15 @@ impl NlmMessage {
     /// LOCK_RES, CANCEL_RES, UNLOCK_RES and GRANTED_RES (`nlm4_res`).
     pub fn deserialize_res(data: &[u8]) -> Result<nlm4_res, GarbageArgs> {
         decode(data)
+    }
+
+    /// GRANTED's arguments, for the server's own call to a client
+    /// (`crate::nlm::grant`): the one encoder here that can fail, on a
+    /// string past its bound.
+    pub fn serialize_testargs(args: &nlm4_testargs) -> anyhow::Result<Vec<u8>> {
+        let mut wire = Vec::new();
+        args.pack(&mut wire)?;
+        Ok(wire)
     }
 
     /// The accepted reply to `xid` carrying `nlm4_res`: the call's
@@ -171,7 +181,6 @@ impl Words {
 mod tests {
     use super::*;
     use crate::protocol::v3::rpc::RpcMessage;
-    use xdr_codec::Pack;
 
     /// What the generated encoder makes of `value`, after the header.
     fn encoded<T: Pack<Vec<u8>>>(xid: u32, value: &T) -> BytesMut {

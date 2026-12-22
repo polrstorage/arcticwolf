@@ -121,7 +121,11 @@ spec:
       #   port of its rpc.statd, which is random unless pinned on the
       #   client ([statd] port= in /etc/nfs.conf). A client the server
       #   cannot reach gets ENOLCK at its first lock, and the server logs
-      #   why. A client behind NAT is seen as the NAT host: README.md.
+      #   why. A client behind NAT is seen as the NAT host: README.md;
+      # - and to the port of its lock manager (sysctl
+      #   fs.nfs.nlm_tcpport), to tell it that a lock it waits for came
+      #   free. Closed, it gets the lock when it next asks, up to 30 s
+      #   later ([locks] tell_waiters = false calls no client).
       hostNetwork: true
       # What the server needs for its file handles, which are the kernel's
       # (name_to_handle_at(2) / open_by_handle_at(2)):

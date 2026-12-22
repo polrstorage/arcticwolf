@@ -331,6 +331,11 @@ refuses to start.
   `src/rpc/outbound.rs`, `owned`). 1 to 1024 bytes of
   printable ASCII, no space, no `/`; refused without `state_dir` (it would
   do nothing). `[locks]` carries `deny_unknown_fields`.
+- `[locks] tell_waiters` — whether a client that waits for a lock is told
+  when it comes free (`src/nlm/grant.rs`). Default `true`; `false` calls no
+  client, and each finds out at its next ask, up to 30 s later (README.md,
+  "Locks"). `true` is refused without `state_dir`; left out there, it does
+  nothing.
 
 ### `[[exports]]`
 
@@ -415,7 +420,7 @@ Optional fields:
 - an export without `clients`, or with a list that is none (above)
 - a relative `handle_key_file`
 - `server.max_connections` below 3, or above what the descriptor limit allows
-- a `state_dir` or a `notify_name` as the section on them above says
+- a `state_dir`, a `notify_name` or a `tell_waiters` as the section on them above says
 
 and the server then refuses to start when the handle key cannot be read, an
 export's handles cannot be served, or two exports would report one `fsid`

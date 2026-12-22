@@ -145,9 +145,10 @@ mod tests {
         assert_eq!((s.counts().waiters, s.counts().locks), (0, 1));
     }
 
-    /// NLM cannot tell a client yet that its lock came free, so the unlock
-    /// gives it to nobody: whoever asks next takes it, and the waiter is
-    /// granted at its own next ask.
+    /// Where NLM cannot tell the client that its lock came free
+    /// (`crate::nlm::grant`, "Who is not told"), the unlock gives it to
+    /// nobody: whoever asks next takes it, and the waiter is granted at
+    /// its own next ask.
     #[tokio::test]
     async fn an_unlock_gives_the_lock_to_no_waiter() {
         let s = Stage::new();
