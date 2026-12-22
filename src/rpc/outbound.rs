@@ -36,12 +36,23 @@
 //!   server's (a pod's, after it was started again) cannot be bound: the
 //!   call goes out from the address the kernel picks, said once in the
 //!   log.
+//! - Closed with a reset, not a FIN ([`Line`]). The side that closes first
+//!   keeps the port in TIME_WAIT for a minute, and 28,000 connections (10 s
+//!   of GRANTEDs, measured) left this host none. After a reply nothing is
+//!   lost by it; of a call given up on, what was not received is sent no
+//!   more.
+//! - What this host itself lacks (a local port, a descriptor, memory) is
+//!   [`CallError::Own`], said once in the log.
 //! - One call to a connection, closed after its reply: one descriptor at
 //!   a time for each call in flight, and nothing kept between calls. How
 //!   many calls are in flight at once is the callers' (their bounds are
 //!   counted in `crate::nlm::reach::DESCRIPTORS`).
 //! - Within a deadline the caller gives, for the whole of it (GETPORT and
 //!   the call, connects included).
+//! - In one step ([`call_registered`]), or in two for a caller that must
+//!   know whether its call can have been read: [`registered`], after
+//!   whose failure no byte of the call was sent, then [`Registered::call`],
+//!   after which any may have been.
 //! - A reply record of at most [`MOST_REPLY_BYTES`]: RFC 5531's verifier
 //!   is at most 400 bytes, and the replies asked for here are a header of
 //!   six words and a result of one at most. A longer record is refused
@@ -139,6 +150,8 @@ impl Callee {
 pub enum CallError {
     /// No connection: refused, or no route.
     Unreachable(io::Error),
+    /// No connection, for want of something of this host's.
+    Own(io::Error),
     /// The deadline passed.
     Timeout,
     /// The host's portmapper has no port for the program (GETPORT
@@ -146,17 +159,21 @@ pub enum CallError {
     NotRegistered,
     /// Connected, and the answer was not one: the connection failed
     /// after it was made, the reply was too long, of another xid, did not
-    /// decode, or was not an accepted SUCCESS.
+    /// decode, or was SYSTEM_ERR.
     Refused(String),
+    /// Answered, and not executed: the call was denied, or its program,
+    /// version, procedure or arguments not taken (RFC 5531 section 9).
+    Rejected(String),
 }
 
 impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CallError::Unreachable(error) => write!(f, "could not connect: {error}"),
+            CallError::Own(error) => write!(f, "this server could not call out: {error}"),
             CallError::Timeout => write!(f, "no answer in time"),
             CallError::NotRegistered => write!(f, "its portmapper has no port for the program"),
-            CallError::Refused(why) => write!(f, "{why}"),
+            CallError::Refused(why) | CallError::Rejected(why) => write!(f, "{why}"),
         }
     }
 }
@@ -168,6 +185,9 @@ static NEXT_XID: AtomicU32 = AtomicU32::new(1);
 /// Whether a source address that could not be bound has been said.
 static UNBOUND_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether a call that failed on this host has been said.
+static OWN_SAID: AtomicBool = AtomicBool::new(false);
+
 /// Procedure `procedure` of `program` `version` on `callee`, with `args`
 /// encoded: the port asked of its portmapper, then the call, all before
 /// `deadline`. The result's bytes on SUCCESS.
@@ -178,37 +198,95 @@ pub async fn call_registered(
     deadline: Instant,
 ) -> Result<Vec<u8>, CallError> {
     let called = async {
-        let asked = PortmapMessage::serialize_mapping(&mapping {
-            prog: program,
-            vers: version,
-            prot: IPPROTO_TCP as u32,
-            port: 0,
-        })
-        .map_err(|error| CallError::Refused(error.to_string()))?;
-        let getport = (PMAP_PROGRAM, PMAP_VERSION, PMAPPROC_GETPORT);
-        let answer = call(callee, callee.portmapper, getport, &asked).await?;
-        let port = PortmapMessage::deserialize_port(&answer)
-            .map_err(|error| CallError::Refused(format!("GETPORT's answer: {error}")))?;
-        let port = match u16::try_from(port) {
-            Ok(0) => return Err(CallError::NotRegistered),
-            Ok(port) => port,
-            Err(_) => return Err(CallError::Refused(format!("GETPORT answered {port}"))),
-        };
-        call(callee, port, (program, version, procedure), args).await
+        let mut stream = connected_to(callee, (program, version)).await?;
+        exchange(&mut stream, (program, version, procedure), args).await
     };
     tokio::time::timeout_at(deadline, called)
         .await
         .unwrap_or(Err(CallError::Timeout))
 }
 
-/// One call on a connection of its own to `callee` at `port`.
-async fn call(
+/// A connection to a program of a host, on which nothing was sent yet.
+pub struct Registered {
+    stream: Line,
+    program: (u32, u32),
+}
+
+/// `program`, version `version`, on `callee`, connected to at the port its
+/// portmapper answers, before `deadline`.
+pub async fn registered(
     callee: &Callee,
-    port: u16,
+    (program, version): (u32, u32),
+    deadline: Instant,
+) -> Result<Registered, CallError> {
+    let stream = tokio::time::timeout_at(deadline, connected_to(callee, (program, version)))
+        .await
+        .unwrap_or(Err(CallError::Timeout))?;
+    Ok(Registered {
+        stream,
+        program: (program, version),
+    })
+}
+
+impl Registered {
+    /// Its `procedure`, called with `args` encoded, answered before
+    /// `deadline`: the result's bytes on SUCCESS.
+    pub async fn call(
+        mut self,
+        procedure: u32,
+        args: &[u8],
+        deadline: Instant,
+    ) -> Result<Vec<u8>, CallError> {
+        let (program, version) = self.program;
+        let called = exchange(&mut self.stream, (program, version, procedure), args);
+        tokio::time::timeout_at(deadline, called)
+            .await
+            .unwrap_or(Err(CallError::Timeout))
+    }
+}
+
+/// A connection to `program` on `callee`, at the port its portmapper
+/// answers.
+async fn connected_to(callee: &Callee, (program, version): (u32, u32)) -> Result<Line, CallError> {
+    let asked = PortmapMessage::serialize_mapping(&mapping {
+        prog: program,
+        vers: version,
+        prot: IPPROTO_TCP as u32,
+        port: 0,
+    })
+    .map_err(|error| CallError::Refused(error.to_string()))?;
+    let getport = (PMAP_PROGRAM, PMAP_VERSION, PMAPPROC_GETPORT);
+    let answer = {
+        let mut stream = connected(callee, callee.portmapper).await?;
+        exchange(&mut stream, getport, &asked).await?
+    };
+    let port = PortmapMessage::deserialize_port(&answer)
+        .map_err(|error| CallError::Refused(format!("GETPORT's answer: {error}")))?;
+    match u16::try_from(port) {
+        Ok(0) => Err(CallError::NotRegistered),
+        Ok(port) => connected(callee, port).await,
+        Err(_) => Err(CallError::Refused(format!("GETPORT answered {port}"))),
+    }
+}
+
+/// The connection of one call, closed with a reset. That is asked for here
+/// and nowhere before, for it discards what the socket has not sent yet:
+/// [`exchange`] borrows the line until the reply is read whole, or the call
+/// is given up on.
+struct Line(TcpStream);
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        let _closed_with_a_fin = self.0.set_zero_linger();
+    }
+}
+
+/// One call on a line, and its reply.
+async fn exchange(
+    Line(stream): &mut Line,
     (program, version, procedure): (u32, u32, u32),
     args: &[u8],
 ) -> Result<Vec<u8>, CallError> {
-    let mut stream = connected(callee, port).await?;
     let xid = NEXT_XID.fetch_add(1, Ordering::Relaxed);
     let mut body = serialize_call(xid, program, version, procedure)
         .map_err(|error| CallError::Refused(error.to_string()))?;
@@ -222,19 +300,21 @@ async fn call(
     record.extend_from_slice(&body);
     let lost = |error: io::Error| CallError::Refused(format!("the connection failed: {error}"));
     stream.write_all(&record).await.map_err(lost)?;
-    let reply = read_reply(&mut stream).await?;
+    let reply = read_reply(stream).await?;
     results_of(&reply, xid)
 }
 
 /// A connection to `callee` at `port`, from its source address when that
 /// can be bound (the module's doc).
-async fn connected(callee: &Callee, port: u16) -> Result<TcpStream, CallError> {
+async fn connected(callee: &Callee, port: u16) -> Result<Line, CallError> {
     let to = SocketAddr::new(callee.address, port);
-    let unreachable = CallError::Unreachable;
-    let mut socket = unbound(to).map_err(unreachable)?;
+    let mut socket = unbound(to).map_err(own)?;
     if let Some(from) = callee.from
         && let Err(error) = socket.bind(SocketAddr::new(from, 0))
     {
+        if owned_of(Err(error.kind().into())) != Owned::Gone {
+            return Err(own(error));
+        }
         if !UNBOUND_SAID.swap(true, Ordering::Relaxed) {
             warn!(
                 "a call to {} could not go out from {from} ({error}): it goes from the \
@@ -243,9 +323,26 @@ async fn connected(callee: &Callee, port: u16) -> Result<TcpStream, CallError> {
                 callee.address
             );
         }
-        socket = unbound(to).map_err(unreachable)?;
+        socket = unbound(to).map_err(own)?;
     }
-    socket.connect(to).await.map_err(unreachable)
+    socket.connect(to).await.map(Line).map_err(not_connected)
+}
+
+/// What a connect's error says: that this host has no free local port
+/// (net/ipv4/inet_hashtables.c, `__inet_hash_connect`, v7.0) or no memory,
+/// or something of the host called.
+fn not_connected(error: io::Error) -> CallError {
+    match error.kind() {
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::OutOfMemory => own(error),
+        _ => CallError::Unreachable(error),
+    }
+}
+
+fn own(error: io::Error) -> CallError {
+    if !OWN_SAID.swap(true, Ordering::Relaxed) {
+        warn!("this server could not call out to a client: {error} (said once)");
+    }
+    CallError::Own(error)
 }
 
 /// Whether an address is still this machine's (the module's doc).
@@ -322,9 +419,11 @@ fn results_of(reply: &[u8], xid: u32) -> Result<Vec<u8>, CallError> {
     match reply.header.body {
         reply_body::MSG_ACCEPTED(accepted) => match accepted.reply_data {
             reply_data::SUCCESS => Ok(reply.results),
-            other => Err(CallError::Refused(format!("answered {}", stat_of(&other)))),
+            // Whether it was executed is not said.
+            reply_data::SYSTEM_ERR => Err(CallError::Refused("answered SYSTEM_ERR".into())),
+            other => Err(CallError::Rejected(format!("answered {}", stat_of(&other)))),
         },
-        reply_body::MSG_DENIED(_) => Err(CallError::Refused("the call was denied".into())),
+        reply_body::MSG_DENIED(_) => Err(CallError::Rejected("the call was denied".into())),
     }
 }
 
