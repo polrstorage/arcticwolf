@@ -862,7 +862,7 @@ than are run again (two) fail it, as undecided. It also lists, by function,
 the edits that did not build, and names a function none of whose edits
 builds: about that one the run says nothing, so its tests are yours to
 judge.
-CI runs it in four shards, each mutant in one; `make mutants SHARD=k/n`
+CI runs it in eight shards, each mutant in one; `make mutants SHARD=k/n`
 (k from 0) runs one shard locally.
 
 A change may also edit the checks themselves: a lint level, a new `#[allow]`,

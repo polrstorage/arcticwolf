@@ -30,7 +30,7 @@
 # Round-robin rather than consecutive slices: the mutants of one file
 # sit together in the list, and a slice would give one shard most of a
 # slow file. Every shard builds and tests the unmutated tree first. CI
-# runs four shards side by side.
+# runs eight shards side by side.
 #
 # Each mutant is run against the unit tests, tests/test_server_binary.rs,
 # tests/test_architecture.rs and tests/test_rfc1813_coverage.rs

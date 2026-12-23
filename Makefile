@@ -103,7 +103,7 @@ guards:
 # Mutation testing of the lines changed since BASE (default upstream/main,
 # else origin/main), or of everything in FILES. What it lists is either a
 # missing test or an equivalent mutant. CI runs it on pull requests, in
-# four shards. SHARD=k/n runs one shard, k from 0 to n-1 (cargo-mutants'
+# eight shards. SHARD=k/n runs one shard, k from 0 to n-1 (cargo-mutants'
 # --shard), e.g. `make mutants SHARD=1/4`. See ci/mutants.sh.
 mutants:
 	@MUTANTS_SHARD="$(SHARD)" ./ci/mutants.sh $(FILES) $(BASE)
