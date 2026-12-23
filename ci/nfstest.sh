@@ -2413,6 +2413,12 @@ cmd_cleanup() {
   # Only this run's namespace goes, PVC included; anything deployed from
   # the manifest elsewhere on the cluster is not ours to touch.
   kc_cluster delete namespace "${NS}" --ignore-not-found --wait --timeout=120s || true
+  # The image cmd_deploy loaded goes too, now that no pod runs it. Left
+  # there, the next load takes its name and it stays without one: a host
+  # that runs this again and again (a developer's VM) fills with them
+  # until the kubelet collects images, and that takes the pause image
+  # with them, which the next pod then has to pull.
+  sudo k3s crictl rmi "${IMAGE}" >/dev/null 2>&1 || true
 }
 
 cmd_all() {
