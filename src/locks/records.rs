@@ -87,8 +87,8 @@
 //!   it then finds the entry gone from the map and starts again with a
 //!   new one, whose record it writes anew before it returns.
 //!
-//! A forget syncs nothing (`StateDir::forget`): a crash leaves the record
-//! of a client that holds nothing, which is harmless.
+//! A forget may not outlive a crash (`RecordStore::forget`): what is then
+//! left is the record of a client that holds nothing, which is harmless.
 //!
 //! The log has one line when a record is written and one when it is
 //! forgotten, each naming the client as its front end shows it
@@ -106,7 +106,9 @@ use super::{
     Books, ClientName, ClientRecords, Clock, Contact, Epoch, Front, MOST_CONTACTS, Probe, Recorded,
     restart::Recalled, unpoisoned,
 };
-use crate::fsal::state::{Record, StateDir};
+#[cfg(test)]
+use crate::fsal::state::StateDir;
+use crate::fsal::state::{Record, RecordStore};
 
 /// How long a client that holds nothing is kept recorded: lockd's
 /// `NLM_HOST_EXPIRE` (the module's doc).
@@ -214,7 +216,7 @@ type Between =
 
 /// The server's client records. See the module's doc.
 pub struct DurableRecords {
-    store: StateDir,
+    store: Box<dyn RecordStore>,
     clock: Arc<dyn Clock>,
     namer: Namer,
     probe: Arc<dyn Probe>,
@@ -239,7 +241,7 @@ impl DurableRecords {
     /// most `bound` clients besides those; a contact new to a client is
     /// asked of `probe` first.
     pub fn new(
-        store: StateDir,
+        store: Box<dyn RecordStore>,
         loaded: &[Recalled],
         clock: Arc<dyn Clock>,
         namer: Namer,
@@ -434,10 +436,11 @@ impl DurableRecords {
         *unpoisoned(&self.questions) = Some(between);
     }
 
-    /// For tests: the store, to hook its writes.
+    /// For tests: the store, a state directory, to hook its writes.
     #[cfg(test)]
     pub(crate) fn store(&self) -> &StateDir {
-        &self.store
+        let store: &dyn std::any::Any = self.store.as_ref();
+        store.downcast_ref().expect("a state directory")
     }
 
     /// For tests: the guards held on `client`'s entry.

@@ -102,7 +102,7 @@ pub struct LocksOn {
 pub(crate) struct Ways {
     /// How the state directory is opened: `StateDir::open_kept`, or the
     /// tests' `open` on their tmpfs.
-    pub(crate) open: fn(&Path) -> Result<Opened>,
+    pub(crate) open: fn(&Path) -> Result<Opened<StateDir>>,
     pub(crate) statd: Arc<dyn Statd>,
     pub(crate) clock: Arc<dyn Clock>,
 }

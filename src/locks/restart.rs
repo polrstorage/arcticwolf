@@ -15,7 +15,7 @@ use super::grace::{GraceClock, Kind, LONGEST};
 use super::offers::Offers;
 use super::records::{DurableRecords, Namer, client_of, contacts_of};
 use super::{Books, Bounds, ClientName, Clock, Contact, Epoch, Probe};
-use crate::fsal::state::{Number, Opened, StateNumber};
+use crate::fsal::state::{Number, Opened, RecordStore, StateNumber};
 
 /// What a start on a state directory made.
 pub struct Restarted {
@@ -100,8 +100,8 @@ pub fn grace_kind(found: &Number, recorded: usize, damaged: usize) -> (Kind, Opt
 /// The books of a start on `opened`: its records loaded, the grace
 /// period they give (from the books' `clock` now), and the books with
 /// `bounds`, their records' `namer` and `probe` the front end's.
-pub fn restart(
-    opened: Opened,
+pub fn restart<S: RecordStore>(
+    opened: Opened<S>,
     bounds: Bounds,
     clock: Arc<dyn Clock>,
     namer: Namer,
@@ -138,7 +138,7 @@ pub fn restart(
     let (kind, line) = grace_kind(&found, clients.len(), damaged.len());
     let grace = Arc::new(GraceClock::started(kind, clock.now()));
     let records = Arc::new(DurableRecords::new(
-        dir,
+        Box::new(dir),
         &clients,
         Arc::clone(&clock),
         namer,

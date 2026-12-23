@@ -253,7 +253,7 @@ mod tests {
 
         /// The books, made again as by a server that starts on the stage's
         /// state directory, `opened` (the clock goes on).
-        pub fn start_on(&mut self, dir: &std::path::Path, opened: Opened) {
+        pub fn start_on(&mut self, dir: &std::path::Path, opened: Opened<StateDir>) {
             let Restarted {
                 books,
                 grace,
