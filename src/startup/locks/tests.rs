@@ -4,6 +4,7 @@
 //! `crate::nlm::reach::tests`. Every wait is bounded.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use tempfile::TempDir;
@@ -11,6 +12,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::config::ExportConfig;
 use crate::fsal::locks::{LockKey, LockObject, Mode, Range, memory::MemoryArbiter};
+use crate::fsal::state::kubernetes::tests::FakeApi;
 use crate::locks::offers::Offers;
 use crate::locks::{ClientName, ClientRecords, Contact, Epoch, Outcome, Owner, Released, Request};
 use crate::nlm::grant::Reached;
@@ -59,15 +61,28 @@ impl Setup {
     }
 
     /// The locks of `config`, the stand-in `monitor` for the network.
-    fn locking(&self, config: &Config, monitor: &Arc<Monitor>, metrics: &Arc<Metrics>) -> Locking {
+    async fn locking(
+        &self,
+        config: &Config,
+        monitor: &Arc<Monitor>,
+        metrics: &Arc<Metrics>,
+    ) -> Locking {
         let ways = Ways {
             open: StateDir::open,
+            secret: Box::new(secret_in_pod),
             statd: monitor.clone(),
             lockd: Arc::new(Network::default()),
             clock: Arc::new(Uptime::starting()),
         };
-        locking_with(config, metrics.clone(), ways).unwrap()
+        let stop = CancellationToken::new();
+        let locking = locking_with(config, metrics.clone(), &stop, ways);
+        locking.await.unwrap()
     }
+}
+
+/// The locks of `config` as a server makes them.
+async fn begun(config: &Config) -> Result<Locking> {
+    locking(config, Arc::default(), &CancellationToken::new()).await
 }
 
 /// Client `n`, at 192.0.2.`n`, and the contact of its calls.
@@ -128,11 +143,14 @@ async fn locks_off_without_state_dir() {
     let (monitor, lockd) = (Monitor::new(Says::Answers), Arc::new(Closed::default()));
     let ways = Ways {
         open: StateDir::open,
+        secret: Box::new(secret_in_pod),
         statd: monitor.clone(),
         lockd: lockd.clone(),
         clock: Arc::new(Uptime::starting()),
     };
-    let locking = locking_with(&config, Arc::default(), ways).unwrap();
+    let stop = CancellationToken::new();
+    let locking = locking_with(&config, Arc::default(), &stop, ways);
+    let locking = locking.await.unwrap();
     assert!(matches!(locking, Locking::Off));
     assert_eq!(locking.said(), [OFF]);
     assert!(locking.service().is_none());
@@ -152,7 +170,9 @@ async fn locks_off_bind_no_udp() {
     for state_dir in [None, Some(setup.state())] {
         let on = state_dir.is_some();
         let config = setup.config(state_dir, None);
-        let locking = setup.locking(&config, &Monitor::new(Says::Answers), &Arc::default());
+        let locking = setup
+            .locking(&config, &Monitor::new(Says::Answers), &Arc::default())
+            .await;
         let exports = crate::nsm::tests::exports(config.exports[0].clone(), &["*"]);
         let at = "127.0.0.1:0";
         let bound = locking.datagrams(at, at, &Registry::new(), exports).await;
@@ -182,7 +202,9 @@ async fn a_notice_over_udp_frees_a_lock_taken_over_tcp() {
     let f = crate::fsal::name::checked_lookup("f");
     let handle = backend.lookup(&root, &f).await.unwrap();
 
-    let locking = setup.locking(&config, &Monitor::new(Says::Answers), &Arc::default());
+    let locking = setup
+        .locking(&config, &Monitor::new(Says::Answers), &Arc::default())
+        .await;
     let at = "127.0.0.1:0";
     let nlm = RpcServer::bind(
         at,
@@ -242,12 +264,12 @@ async fn a_notice_over_udp_frees_a_lock_taken_over_tcp() {
 }
 
 /// A `state_dir` that does not exist is refused, and not made.
-#[test]
-fn a_missing_state_dir_is_refused_never_made() {
+#[tokio::test]
+async fn a_missing_state_dir_is_refused_never_made() {
     let setup = Setup::new();
     let missing = setup.base.path().join("missing");
     let config = setup.config(Some(missing.clone()), None);
-    let refused = locking(&config, Arc::default()).err().expect("taken");
+    let refused = begun(&config).await.err().expect("taken");
     let said = format!("{refused:#}");
     assert!(said.contains("it must exist, and is never made"), "{said}");
     assert!(!missing.exists());
@@ -255,8 +277,8 @@ fn a_missing_state_dir_is_refused_never_made() {
 
 /// A `state_dir` that is inside an export, or holds one, once symbolic
 /// links are resolved, is refused though it was not as written.
-#[test]
-fn a_state_dir_inside_an_export_once_resolved_is_refused() {
+#[tokio::test]
+async fn a_state_dir_inside_an_export_once_resolved_is_refused() {
     let setup = Setup::new();
     let inside = setup.base.path().join("export/state");
     std::fs::create_dir(&inside).unwrap();
@@ -264,10 +286,7 @@ fn a_state_dir_inside_an_export_once_resolved_is_refused() {
     std::os::unix::fs::symlink(&inside, &link).unwrap();
     let config = setup.config(Some(link), None);
     config.validate().unwrap();
-    let refused = format!(
-        "{:#}",
-        locking(&config, Arc::default()).err().expect("taken")
-    );
+    let refused = format!("{:#}", begun(&config).await.err().expect("taken"));
     assert!(
         refused.contains("one inside the other once resolved"),
         "{refused}"
@@ -280,10 +299,7 @@ fn a_state_dir_inside_an_export_once_resolved_is_refused() {
     let mut config = setup.config(Some(holder.join("state")), None);
     config.exports = vec![ExportConfig::local("/h", 1, to_holder)];
     config.validate().unwrap();
-    let refused = format!(
-        "{:#}",
-        locking(&config, Arc::default()).err().expect("taken")
-    );
+    let refused = format!("{:#}", begun(&config).await.err().expect("taken"));
     assert!(
         refused.contains("one inside the other once resolved"),
         "{refused}"
@@ -292,14 +308,11 @@ fn a_state_dir_inside_an_export_once_resolved_is_refused() {
 
 /// The server's own open refuses the test's directory, on a tmpfs, saying
 /// so: a server's locks are never on a directory a restart loses.
-#[test]
-fn a_servers_state_dir_on_tmpfs_is_refused() {
+#[tokio::test]
+async fn a_servers_state_dir_on_tmpfs_is_refused() {
     let setup = Setup::new();
     let config = setup.config(Some(setup.state()), None);
-    let refused = format!(
-        "{:#}",
-        locking(&config, Arc::default()).err().expect("taken")
-    );
+    let refused = format!("{:#}", begun(&config).await.err().expect("taken"));
     assert!(refused.contains("it is on tmpfs"), "{refused}");
 }
 
@@ -312,13 +325,13 @@ async fn the_budget_counts_the_calls_out_and_the_books() {
     let monitor = Monitor::new(Says::Answers);
     let mut silent = setup.config(Some(setup.state()), None);
     silent.locks.tell_waiters = Some(false);
-    let locking = setup.locking(&silent, &monitor, &Arc::default());
+    let locking = setup.locking(&silent, &monitor, &Arc::default()).await;
     assert_eq!(locking.descriptors_to_come(3), 3 + 8 + 41);
     assert!(on(&locking).granter.is_none());
     assert!(locking.said()[0].ends_with("rpc.statd"));
     drop(locking);
     let config = setup.config(Some(setup.state()), None);
-    let locking = setup.locking(&config, &monitor, &Arc::default());
+    let locking = setup.locking(&config, &monitor, &Arc::default()).await;
     assert_eq!(locking.descriptors_to_come(3), 3 + 8 + 41 + 16);
     assert!(locking.said()[0].ends_with("comes free, lock manager"));
     let books = super::super::lock_books_memory(&Bounds::default());
@@ -346,20 +359,20 @@ async fn no_notice_before_registered_and_notify_name_is_the_mon_name() {
     let monitor = Monitor::new(Says::Answers);
     let metrics = Arc::new(Metrics::new());
     let config = setup.config(Some(setup.state()), Some("nfs.example"));
-    let first = setup.locking(&config, &monitor, &metrics);
+    let first = setup.locking(&config, &monitor, &metrics).await;
     let (a, contact) = client(7);
     let records = Arc::clone(&on(&first).restarted.records);
     drop(records.record(&a, &contact, Epoch(3)).await.unwrap());
     drop(records);
     drop(first);
-    let again = setup.locking(&config, &monitor, &metrics);
+    let again = setup.locking(&config, &monitor, &metrics).await;
     let number = on(&again).restarted.number.get();
     assert_eq!(on(&again).restarted.clients.len(), 1);
     monitor.asked.lock().unwrap().clear();
     let again = match again.start(&Registry::new()) {
         Err(refused) => {
             assert!(refused.to_string().contains("not registered"), "{refused}");
-            setup.locking(&config, &monitor, &metrics)
+            setup.locking(&config, &monitor, &metrics).await
         }
         Ok(_) => panic!("started before the lock manager was registered"),
     };
@@ -391,8 +404,8 @@ fn reaching(server: IpAddr) -> Contact {
 }
 
 /// The contacts a start on `config`'s directory finds for its client.
-fn recalled(setup: &Setup, config: &Config, monitor: &Arc<Monitor>) -> Vec<Contact> {
-    let locking = setup.locking(config, monitor, &Arc::default());
+async fn recalled(setup: &Setup, config: &Config, monitor: &Arc<Monitor>) -> Vec<Contact> {
+    let locking = setup.locking(config, monitor, &Arc::default()).await;
     let first = on(&locking).restarted.clients.first();
     first.map(|r| r.contacts.clone()).unwrap_or_default()
 }
@@ -405,7 +418,7 @@ async fn recorded_at(
     monitor: &Arc<Monitor>,
     servers: &[IpAddr],
 ) -> Vec<bool> {
-    let locking = setup.locking(config, monitor, &Arc::default());
+    let locking = setup.locking(config, monitor, &Arc::default()).await;
     let records = &on(&locking).restarted.records;
     let mut done = Vec::new();
     for server in servers {
@@ -439,7 +452,7 @@ async fn a_named_server_reclaims_at_ten_pod_addresses_from_a_full_record() {
     assert_eq!(done, [true; 4]);
     let a = client(7).0;
     for n in 5..=14 {
-        let locking = setup.locking(&named, &monitor, &Arc::default());
+        let locking = setup.locking(&named, &monitor, &Arc::default()).await;
         let started = &on(&locking).restarted;
         monitor.asked.lock().unwrap().clear();
         let arbiter = Arc::new(MemoryArbiter::default());
@@ -468,7 +481,7 @@ async fn a_named_server_reclaims_at_ten_pod_addresses_from_a_full_record() {
         };
         assert_eq!(monitor.asked(), [(target, SM_NULL, vec![], 0)]);
         drop(locking);
-        assert_eq!(recalled(&setup, &named, &monitor), [reaching(pod(n))]);
+        assert_eq!(recalled(&setup, &named, &monitor).await, [reaching(pod(n))]);
     }
 }
 
@@ -484,7 +497,7 @@ async fn an_address_that_stays_is_neither_probed_nor_written() {
     let done = recorded_at(&setup, &named, &monitor, &both).await;
     assert_eq!(done, [true; 2]);
     monitor.own(pod(1), Owned::Gone);
-    let locking = setup.locking(&named, &monitor, &Arc::default());
+    let locking = setup.locking(&named, &monitor, &Arc::default()).await;
     let records = &on(&locking).restarted.records;
     let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::clone(&writes);
@@ -499,7 +512,7 @@ async fn an_address_that_stays_is_neither_probed_nor_written() {
     assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
     drop(locking);
     let kept: Vec<Contact> = both.iter().map(|at| reaching(*at)).collect();
-    assert_eq!(recalled(&setup, &named, &monitor), kept);
+    assert_eq!(recalled(&setup, &named, &monitor).await, kept);
 }
 
 /// A name set and two addresses that are still the server's: a lock at a
@@ -517,11 +530,11 @@ async fn a_named_server_never_leaves_out_an_address_still_its_own() {
     let done = recorded_at(&setup, &named, &monitor, &[third]).await;
     assert_eq!(done, [true]);
     let three: Vec<Contact> = ours[..3].iter().map(|at| reaching(*at)).collect();
-    assert_eq!(recalled(&setup, &named, &monitor), three);
+    assert_eq!(recalled(&setup, &named, &monitor).await, three);
     let done = recorded_at(&setup, &named, &monitor, &ours[3..]).await;
     assert_eq!(done, [true, false]);
     let four: Vec<Contact> = ours[..4].iter().map(|at| reaching(*at)).collect();
-    assert_eq!(recalled(&setup, &named, &monitor), four);
+    assert_eq!(recalled(&setup, &named, &monitor).await, four);
 }
 
 /// Without a name nothing is left out, whatever became of the addresses:
@@ -540,7 +553,7 @@ async fn without_a_name_nothing_is_left_out() {
     let done = recorded_at(&setup, &plain, &monitor, &five[4..]).await;
     assert_eq!(done, [false]);
     let four: Vec<Contact> = five[..4].iter().map(|at| reaching(*at)).collect();
-    assert_eq!(recalled(&setup, &plain, &monitor), four);
+    assert_eq!(recalled(&setup, &plain, &monitor).await, four);
 }
 
 /// The records of clients that hold nothing are swept every minute: one
@@ -551,7 +564,7 @@ async fn the_sweep_runs_every_minute() {
     let setup = Setup::new();
     let monitor = Monitor::new(Says::Answers);
     let config = setup.config(Some(setup.state()), None);
-    let locking = setup.locking(&config, &monitor, &Arc::default());
+    let locking = setup.locking(&config, &monitor, &Arc::default()).await;
     let records = Arc::clone(&on(&locking).restarted.records);
     let (a, contact) = client(1);
     drop(records.record(&a, &contact, Epoch(3)).await.unwrap());
@@ -598,11 +611,14 @@ async fn waiting_clients_are_told_from_the_start_to_the_stop() {
     let lockd = Arc::new(Closed::default());
     let ways = Ways {
         open: StateDir::open,
+        secret: Box::new(secret_in_pod),
         statd: Monitor::new(Says::Answers),
         lockd: lockd.clone(),
         clock: Arc::new(Uptime::starting()),
     };
-    let locking = locking_with(&config, metrics.clone(), ways).unwrap();
+    let stop = CancellationToken::new();
+    let locking = locking_with(&config, metrics.clone(), &stop, ways);
+    let locking = locking.await.unwrap();
     let (books, granter) = {
         let on = on(&locking);
         (Arc::clone(&on.restarted.books), on.granter.clone().unwrap())
@@ -665,7 +681,7 @@ async fn the_state_directory_is_held_through_the_drain() {
         assert!(second.is_err(), "let go {what}");
         format!("{:#}", second.err().unwrap())
     };
-    let locking = setup.locking(&config, &monitor, &Arc::default());
+    let locking = setup.locking(&config, &monitor, &Arc::default()).await;
     let running = locking.start(&registered()).unwrap();
     assert!(held("while serving").contains("held by another server"));
     tokio::time::sleep(Duration::from_secs(120)).await;
@@ -681,13 +697,102 @@ async fn the_state_directory_is_held_through_the_drain() {
         "held after the drain"
     );
 
-    let locking = setup.locking(&config, &monitor, &Arc::default());
+    let locking = setup.locking(&config, &monitor, &Arc::default()).await;
     let listener = locking.service().unwrap();
     let running = locking.start(&registered()).unwrap();
     running.stop_after(async {}).await;
     held("while a listener still holds the lock service");
     drop(listener);
     assert!(StateDir::open(&setup.state()).is_ok());
+}
+
+/// The locks of `setup` with a state Secret in `api`; `stop` is cancelled
+/// when this server is no longer its holder.
+async fn on_secret(setup: &Setup, api: &Arc<FakeApi>, stop: &CancellationToken) -> Locking {
+    let mut config = setup.config(None, None);
+    config.server.state_secret = Some("state".into());
+    config.server.state_namespace = Some("nfs".into());
+    let api = Arc::clone(api);
+    let ways = Ways {
+        open: |_| panic!("no directory is configured"),
+        secret: Box::new(move |name, namespace| {
+            assert_eq!((name, namespace), ("state", Some("nfs")));
+            Ok((Arc::clone(&api) as Arc<dyn SecretApi>, "nfs/state".into()))
+        }),
+        statd: Monitor::new(Says::Answers),
+        lockd: Arc::new(Network::default()),
+        clock: Arc::new(Uptime::starting()),
+    };
+    let locking = locking_with(&config, Arc::default(), stop, ways);
+    locking.await.unwrap()
+}
+
+/// With a state Secret locks are on: a client is recorded there and
+/// recalled by the next start, which a clean stop lets begin at once. The
+/// holder goes on reading through the drain, and the Secret is given back
+/// only after it.
+#[tokio::test(start_paused = true)]
+async fn a_state_secret_keeps_the_records_and_is_given_back_after_the_drain() {
+    let setup = Setup::new();
+    let (api, stop) = (FakeApi::new(), CancellationToken::new());
+    let locking = on_secret(&setup, &api, &stop).await;
+    let said = locking.said();
+    assert!(
+        said[0].starts_with("Locks: on, Kubernetes Secret nfs/state: a client is recorded"),
+        "{said:?}"
+    );
+    assert_eq!(locking.descriptors_to_come(3), 3 + 3 + 41 + 16);
+    let (a, contact) = client(7);
+    let records = Arc::clone(&on(&locking).restarted.records);
+    drop(records.record(&a, &contact, Epoch(3)).await.unwrap());
+    let running = locking.start(&registered()).unwrap();
+    let drain = async {
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert!(!api.given_back());
+    };
+    running.stop_after(drain).await;
+    assert!(api.given_back());
+    assert!(!stop.is_cancelled(), "the holder all along");
+    let before = tokio::time::Instant::now();
+    let again = on_secret(&setup, &api, &stop).await;
+    assert_eq!(before.elapsed(), Duration::ZERO);
+    assert_eq!(on(&again).restarted.clients[0].client, a);
+}
+
+/// A listener that outlives the drain can still grant a lock: the Secret
+/// is not given back, and the next server waits.
+#[tokio::test(start_paused = true)]
+async fn a_state_secret_is_not_given_back_while_a_listener_is_left() {
+    let setup = Setup::new();
+    let (api, stop) = (FakeApi::new(), CancellationToken::new());
+    let locking = on_secret(&setup, &api, &stop).await;
+    let listener = locking.service().unwrap();
+    let running = locking.start(&registered()).unwrap();
+    running.stop_after(async {}).await;
+    assert!(!api.given_back());
+    drop(listener);
+}
+
+/// A server no longer shown to be the holder of its Secret is shut down
+/// as by a signal: from its start on, and not once it is let go.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_loses_its_secret_is_shut_down() {
+    let setup = Setup::new();
+    let (api, stop) = (FakeApi::new(), CancellationToken::new());
+    let locking = on_secret(&setup, &api, &stop).await;
+    api.down(true);
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    assert!(!stop.is_cancelled());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(stop.is_cancelled());
+    drop(locking);
+
+    api.down(false);
+    let stop = CancellationToken::new();
+    drop(on_secret(&setup, &api, &stop).await);
+    api.down(true);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(!stop.is_cancelled(), "watched by nobody any more");
 }
 
 crate::test_children::alone_test! {

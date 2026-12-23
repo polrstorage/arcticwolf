@@ -10,7 +10,7 @@ nfs_port = 2049
 # Portmapper is always on port 111 (RFC 1833)
 mount_port = 0
 # Lock manager (NLM v4) port (default: 4045, the port Solaris and illumos
-# give lockd; 0 = dynamic). Without state_dir (below) it answers every
+# give lockd; 0 = dynamic). Without the server's state (below) it answers every
 # request for a lock "no locks available", which a client's application
 # sees as ENOLCK at once. A firewall in front of the server opens it
 # beside 111, 2049 and mount_port. No two of the ports may be the same.
@@ -26,13 +26,21 @@ nlm_port = 4045
 # server never makes it), on a disk that outlives the server: tmpfs,
 # ramfs and overlayfs are refused at startup. One server per directory.
 # The server then calls each client's rpcbind (TCP 111) and rpc.statd:
-# a client it cannot reach gets ENOLCK at its first lock. Without it,
-# locks are off.
+# a client it cannot reach gets ENOLCK at its first lock. Without it and
+# without state_secret, locks are off.
 # state_dir = "/var/lib/arcticwolf"
-# With state_dir, the UDP port a client that restarted says so at, which
+# In a Kubernetes pod, in place of state_dir: the Secret the same state is
+# kept in, by its name, with no volume. Made by you (the server never makes
+# it), empty: kubectl create secret generic <name>. The pod's service
+# account may get and update it, by that name, and needs nothing more. One
+# server per Secret. Only one of state_dir and state_secret.
+# state_secret = "arcticwolf-state"
+# The namespace that Secret is in (default: the pod's own).
+# state_namespace = "nfs"
+# With either, the UDP port a client that restarted says so at, which
 # frees the locks it held (NSM; default: 4046, 0 = dynamic). A firewall
 # in front of the server opens it and UDP 111 to the clients. Not taken
-# without state_dir, nor equal to another of the ports.
+# without either, nor equal to another of the ports.
 # nsm_port = 4046
 
 # Request sizes and the limit on unproven connections are not
@@ -242,7 +250,7 @@ handles = "kernel"
 # Log level: "error", "warn", "info", "debug", "trace" (default: "info")
 level = "info"
 
-# The lock manager, with [server] state_dir set (optional).
+# The lock manager, with [server] state_dir or state_secret set (optional).
 [locks]
 # The name the notices of a restart give the server (NSM's mon_name), in
 # place of the address each client reached it at. A Linux client acts on
@@ -250,14 +258,16 @@ level = "info"
 # where clients mount an address the server does not own (a Kubernetes
 # Service's ClusterIP, a load balancer, a NAT, a DNS name), to what they
 # mount. 1 to 1024 bytes of printable ASCII, no space, no '/'. Only with
-# state_dir. With it set, the server addresses a client's record names
-# that are no longer the server's (a pod's, before it was started again)
-# are left out when the client locks at a new one; its own are kept.
+# state_dir or state_secret. With it set, the server addresses a client's
+# record names that are no longer the server's (a pod's, before it was
+# started again) are left out when the client locks at a new one; its own
+# are kept.
 # notify_name = "nfs.example.com"
 # Tell a client that waits for a lock when it comes free, by a call to its
 # lock manager (default). false: call no client, and let each find out at
 # its next ask, up to 30 s later. README.md, "Locks", says what the server
-# must reach on a client. true is refused without state_dir.
+# must reach on a client. true is refused without state_dir or
+# state_secret.
 # tell_waiters = true
 
 # Graceful shutdown (optional; omit the section to accept the defaults).

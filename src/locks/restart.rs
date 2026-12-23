@@ -1,12 +1,13 @@
-//! The lock books of a server that starts on its state directory: the
+//! The lock books of a server that starts on its kept state: the
 //! records loaded, the grace period that follows from them, and the
 //! server's state number, all made before anything is served. The one
 //! place a server that turns locks on calls (`crate::startup::locks`):
-//! `crate::fsal::state::StateDir::open_kept`, then [`restart`].
+//! the store opened (`crate::fsal::state::StateDir::open_kept`, or
+//! `crate::fsal::state::kubernetes::SecretStore::open`), then [`restart`].
 //! The budget it then keeps is `crate::startup::lock_books_memory`, and
 //! the descriptors still to come `StateDir::DESCRIPTORS_TO_COME`.
 //!
-//! What an empty directory means is decided in one place, [`grace_kind`]:
+//! What an empty store means is decided in one place, [`grace_kind`]:
 //! see there.
 
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use super::records::{DurableRecords, Namer, client_of, contacts_of};
 use super::{Books, Bounds, ClientName, Clock, Contact, Epoch, Probe};
 use crate::fsal::state::{Number, Opened, RecordStore, StateNumber};
 
-/// What a start on a state directory made.
+/// What a start on a store made.
 pub struct Restarted {
     pub books: Arc<Books>,
     pub grace: Arc<GraceClock>,
@@ -40,7 +41,7 @@ pub struct Recalled {
     pub epoch: Epoch,
 }
 
-/// The grace period a start has, from what its directory held: the
+/// The grace period a start has, from what its store held: the
 /// server's number as it was `found`, how many clients were `recorded`,
 /// how many records were `damaged`; and the line to say of it.
 ///
@@ -50,13 +51,13 @@ pub struct Recalled {
 /// - Clients recorded: a grace period (D8).
 /// - No client recorded and the number read back: nobody held a lock, no
 ///   grace period.
-/// - No client recorded and no number: a directory that is new, or one
+/// - No client recorded and no number: a store that is new, or one
 ///   that lost everything, which cannot be told apart. Taken as a first
 ///   start: no grace period, and the line says what is lost if it was not
 ///   one. A grace period would save no lock there: a Linux client
 ///   reclaims only when it is notified (`nlmclnt_recovery`, fs/lockd/
 ///   clntlock.c, called only from `nlm_host_rebooted`, host.c; v6.12 and
-///   v7.0), and a directory without records has nobody to notify.
+///   v7.0), and a store without records has nobody to notify.
 ///   The other way, the full grace period for it too, is a change of
 ///   this arm alone.
 pub fn grace_kind(found: &Number, recorded: usize, damaged: usize) -> (Kind, Option<String>) {
@@ -72,7 +73,7 @@ pub fn grace_kind(found: &Number, recorded: usize, damaged: usize) -> (Kind, Opt
         _ if damaged > 0 => (
             Kind::Full,
             Some(format!(
-                "Locks: {damaged} client record(s) did not read back (moved to damaged/): \
+                "Locks: {damaged} client record(s) did not read back (set aside): \
                  those clients cannot be told of this restart, so for {longest} s only \
                  reclaims are granted"
             )),
@@ -88,8 +89,8 @@ pub fn grace_kind(found: &Number, recorded: usize, damaged: usize) -> (Kind, Opt
         Number::Absent => (
             Kind::None,
             Some(
-                "Locks: the state directory has no server state number, and is taken as a \
-                 first start: no grace period. If it held this server's state before, the \
+                "Locks: no server state number is kept, and this is taken as a first \
+                 start: no grace period. If this server's state was kept there before, the \
                  locks its clients held are lost and nobody is told"
                     .to_string(),
             ),
@@ -109,7 +110,7 @@ pub fn restart<S: RecordStore>(
     offers: Arc<dyn Offers>,
 ) -> Restarted {
     let Opened {
-        dir,
+        store,
         number,
         found,
         records,
@@ -138,7 +139,7 @@ pub fn restart<S: RecordStore>(
     let (kind, line) = grace_kind(&found, clients.len(), damaged.len());
     let grace = Arc::new(GraceClock::started(kind, clock.now()));
     let records = Arc::new(DurableRecords::new(
-        Box::new(dir),
+        Box::new(store),
         &clients,
         Arc::clone(&clock),
         namer,
@@ -149,7 +150,7 @@ pub fn restart<S: RecordStore>(
     records.serve(&books);
     let mut said: Vec<String> = warnings
         .into_iter()
-        .map(|warning| format!("Warning: the state directory: {warning}"))
+        .map(|warning| format!("Warning: the server's state: {warning}"))
         .collect();
     said.extend(
         damaged

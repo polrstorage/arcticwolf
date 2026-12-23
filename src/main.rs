@@ -278,8 +278,9 @@ async fn serve(
     // leave half-bound listeners and possibly an orphaned admin socket file
     // behind. (Fix 3)
     //
-    // We deliberately do *not* try to abort init when a signal lands mid-init:
-    // init runs to completion, the five server tasks are spawned as usual, and
+    // We deliberately do *not* try to abort init when a signal lands mid-init
+    // (but for the claim of the server's state, below, which may wait): init
+    // runs to completion, the five server tasks are spawned as usual, and
     // each one observes the already-cancelled token on its first select! and
     // breaks out of its accept loop before taking a single connection. The
     // drain then joins them immediately (0 in-flight), and the normal
@@ -391,9 +392,18 @@ async fn serve(
 
     // The locks, before any listener is bound: with `[server] state_dir`,
     // the state directory opened (its `flock` taken, the server's number
-    // synced) and the books made from it; without, locks off. Said here,
-    // one line each (`startup::locks`).
-    let locking = arcticwolf::startup::locks::locking(&config, metrics.clone())?;
+    // synced) and the books made from it; with `state_secret`, the Secret
+    // claimed; without either, locks off. Said here, one line each
+    // (`startup::locks`). The one step of init that may wait long (for the
+    // Kubernetes API, or for the server before this one to stop), so the
+    // one a signal ends: nothing is bound yet, and nothing is there to
+    // clean up.
+    let locking = arcticwolf::startup::locks::locking(&config, metrics.clone(), &shutdown_token);
+    let Some(locking) = shutdown_token.run_until_cancelled(locking).await else {
+        tracing::info!("shutdown before anything was served");
+        return Ok(());
+    };
+    let locking = locking?;
     for line in locking.said() {
         println!("{line}");
     }
@@ -644,10 +654,12 @@ async fn serve(
     let locks_running = locking.start(&registry)?;
 
     // Block until the shutdown signal fires (the signal task cancels the
-    // token). Until then every server is busy in its own task.
+    // token), or this server is no longer the holder of its state Secret
+    // (`startup::locks` cancels it, having said why). Until then every
+    // server is busy in its own task.
     shutdown_token.cancelled().await;
     let drain_start_instant = Instant::now();
-    tracing::info!("shutdown signal received, draining in-flight requests");
+    tracing::info!("shutting down, draining in-flight requests");
 
     // Drain every server, bounded by the configured timeout. The wait
     // collects each server's exit status; errors are logged (not
@@ -677,8 +689,9 @@ async fn serve(
         }
     };
     // Once the drain is over and no lock call is decided any more, the
-    // notices and the sweep end and the state directory is given back, its
-    // `flock` let go once no listener's task holds the lock service.
+    // notices and the sweep end and the state is given back: a directory's
+    // `flock` let go once no listener's task holds the lock service, a
+    // Secret marked given back.
     let drain = shutdown::drain_with_timeout(drain, drain_timeout, &in_flight);
     let _ = locks_running.stop_after(drain).await;
 

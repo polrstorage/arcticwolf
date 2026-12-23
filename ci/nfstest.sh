@@ -2112,7 +2112,7 @@ verify_locks_off() {
     sleep 1
   done
   rpcinfo -t "${server}" 100021 4 | grep -x 'program 100021 version 4 ready and waiting'
-  if ! docker logs "${name}" 2>&1 | grep -F 'Locks: off (no [server] state_dir)'; then
+  if ! docker logs "${name}" 2>&1 | grep -F 'Locks: off (no [server] state_dir or state_secret)'; then
     docker logs "${name}" >&2 || true
     echo "FAILURE: the server without a state directory does not say its locks are off" >&2
     exit 1

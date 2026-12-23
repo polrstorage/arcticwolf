@@ -299,22 +299,22 @@ What clients' handles survive:
 - `nlm_port` — the port the lock manager (NLM, program 100021 version 4)
   listens on, registered with the portmapper. Default 4045, so that a
   firewall rule can name it; `0` lets the kernel choose, as `mount_port = 0`
-  does. Without `state_dir` it grants no lock: a request for a lock is
-  answered "no locks available" (ENOLCK on the client, at once), a cancel
-  or an unlock is granted, as nothing is held, and startup says locks are
-  off.
+  does. Without `state_dir` or `state_secret` it grants no lock: a request
+  for a lock is answered "no locks available" (ENOLCK on the client, at
+  once), a cancel or an unlock is granted, as nothing is held, and startup
+  says locks are off.
 - `nsm_port` — the UDP port the status monitor (NSM, program 100024
   version 1, `src/nsm/`) listens on, where a client that restarted says
   so and its old locks are released; registered with the portmapper,
   which then answers over UDP 111 too. Default 4046; `0` lets the kernel
-  choose. Refused without `state_dir`: with locks off no UDP port is
-  opened.
+  choose. Refused without `state_dir` or `state_secret`: with locks off no
+  UDP port is opened.
 
 No two of 111 (the portmapper), `nfs_port`, `mount_port`, `nlm_port` and,
-with `state_dir`, `nsm_port` may be equal (`0` excepted): the server
+with locks on, `nsm_port` may be equal (`0` excepted): the server
 refuses to start.
 
-### `[server] state_dir` and `[locks]`: locks between clients
+### `[server] state_dir`, `state_secret` and `[locks]`: locks between clients
 
 - `state_dir` — the server's own state directory, which turns NLM locks
   on (`src/startup/locks.rs`, `src/fsal/state.rs`): each client is
@@ -324,18 +324,29 @@ refuses to start.
   again once resolved, and refuses a directory that does not exist (it
   is never made), one on tmpfs, ramfs or overlayfs, and one another
   server holds (`flock`).
+- `state_secret` — in place of `state_dir`, exactly one of the two: the
+  name of the Kubernetes Secret the same state is kept in, for a server in
+  a pod (`src/fsal/state/kubernetes.rs`). It must exist (it is never
+  made), and the pod's service account may `get` and `update` it. Every
+  write names the version it was made from. The holder reads it every 5 s
+  and shuts down when it is superseded or has not been shown the holder
+  for 15 s; a start after an unclean stop waits 20 s. `validate()` refuses
+  a name Kubernetes would not give.
+- `state_namespace` — the namespace of `state_secret`; default the pod's
+  own. Refused without `state_secret`.
 - `[locks] notify_name` — what the notices of a restart give as
   `mon_name` in place of the address each client reached: needed where
   clients mount an address the server does not own; with it, a client's
   record leaves out addresses no longer the server's (`src/locks/records.rs`,
   `src/rpc/outbound.rs`, `owned`). 1 to 1024 bytes of
-  printable ASCII, no space, no `/`; refused without `state_dir` (it would
-  do nothing). `[locks]` carries `deny_unknown_fields`.
+  printable ASCII, no space, no `/`; refused without `state_dir` or
+  `state_secret` (it would do nothing). `[locks]` carries
+  `deny_unknown_fields`.
 - `[locks] tell_waiters` — whether a client that waits for a lock is told
   when it comes free (`src/nlm/grant.rs`). Default `true`; `false` calls no
   client, and each finds out at its next ask, up to 30 s later (README.md,
-  "Locks"). `true` is refused without `state_dir`; left out there, it does
-  nothing.
+  "Locks"). `true` is refused without `state_dir` or `state_secret`; left
+  out there, it does nothing.
 
 ### `[[exports]]`
 
@@ -420,7 +431,8 @@ Optional fields:
 - an export without `clients`, or with a list that is none (above)
 - a relative `handle_key_file`
 - `server.max_connections` below 3, or above what the descriptor limit allows
-- a `state_dir`, a `notify_name` or a `tell_waiters` as the section on them above says
+- a `state_dir`, a `state_secret`, a `state_namespace`, a `notify_name` or
+  a `tell_waiters` as the section on them above says
 
 and the server then refuses to start when the handle key cannot be read, an
 export's handles cannot be served, or two exports would report one `fsid`

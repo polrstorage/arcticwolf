@@ -8,8 +8,8 @@
 //! UNLOCK are decided by the lock books (`crate::locks`), as
 //! `service`'s doc says; SHARE, UNSHARE and NM_LOCK are answered as with
 //! locks off (NM_LOCK is a lock nobody would be told of at a restart).
-//! A server builds a service only on a state directory (`[server]
-//! state_dir`, `crate::startup::locks`; `service`, "No half NLM"); every
+//! A server builds a service only on state it keeps (`[server] state_dir`
+//! or `state_secret`, `crate::startup::locks`; `service`, "No half NLM"); every
 //! listener of one without has locks off, which this doc goes on to
 //! describe.
 //!

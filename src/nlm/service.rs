@@ -4,10 +4,10 @@
 //! A [`LockService`] is built around books, and books need a place that
 //! records a client before its first lock (`crate::locks::ClientRecords`)
 //! and a grace period (`crate::locks::Grace`); their durable forms are
-//! `crate::locks::restart`'s, on a state directory, with the probe of
-//! `super::reach`. A server builds one only on a state directory, with
-//! the notices of `super::notify` at startup (`crate::startup::locks`,
-//! `[server] state_dir`); without one every listener has
+//! `crate::locks::restart`'s, on the server's kept state, with the probe of
+//! `super::reach`. A server builds one only on such state, with the
+//! notices of `super::notify` at startup (`crate::startup::locks`,
+//! `[server] state_dir` or `state_secret`); without one every listener has
 //! `super::Locks::Off`. "No half NLM": a server that grants locks and
 //! forgets them at a restart without telling anyone is worse than one
 //! that refuses.

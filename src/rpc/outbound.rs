@@ -1,9 +1,11 @@
 //! The server's calls out: the one place in the server that opens a
-//! socket towards another host (`tests/test_architecture.rs`,
-//! `only_the_outbound_client_connects_out`). Its callers are the lock
-//! manager's: the probe of a client before its first lock (design D1),
-//! the notices of a restart (`crate::nlm::reach`, `crate::nlm::notify`),
-//! and GRANTED to a client whose lock came free (`crate::nlm::grant`).
+//! socket towards a client's host (`tests/test_architecture.rs`,
+//! `only_the_outbound_client_connects_out`; the other connection out is
+//! the Kubernetes API's, `crate::fsal::state::kubernetes::api`). Its
+//! callers are the lock manager's: the probe of a client before its first
+//! lock (design D1), the notices of a restart (`crate::nlm::reach`,
+//! `crate::nlm::notify`), and GRANTED to a client whose lock came free
+//! (`crate::nlm::grant`).
 //!
 //! # Whom it calls
 //!

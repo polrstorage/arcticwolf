@@ -74,6 +74,20 @@ rustix = { version = "1.1", features = ["fs", "process", "rand", "system"] }
 # `store(Arc::new(new_snapshot))`.
 arc-swap = "1"
 
+# The server's state in a Kubernetes Secret (`fsal::state::kubernetes`):
+# two requests of the API over HTTPS, from `fsal::state::kubernetes::api`
+# alone. hyper with rustls and ring, HTTP/1.1 only, trusting nothing but
+# the pod's CA bundle: no other certificates, no proxy, no HTTP/2. A whole
+# client library of Kubernetes, or reqwest, is two to three times as many
+# crates.
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+http-body-util = "0.1"
+# A Secret's values are base64. Without `simd-unsafe`, its only unsafe code.
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+
 # XDR serialization (runtime)
 xdr-codec = "0.4"
 
@@ -93,6 +107,10 @@ test-util = ["dep:tempfile"]
 [dev-dependencies]
 turmoil = "0.7.2"
 tempfile = "3"
+# The API server the Kubernetes client's tests stand in for
+# (src/fsal/state/kubernetes/api/tests.rs): the server's half of TLS,
+# already in the tree through hyper-rustls.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # Re-link this crate with the `test-util` feature enabled so integration
 # tests in tests/ can call the in-crate test helpers (AdminContext::for_test)
 # without duplicating the fixtures.

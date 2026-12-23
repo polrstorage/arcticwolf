@@ -47,14 +47,16 @@ pub struct ServerConfig {
     /// The port the lock manager (NLM, program 100021 version 4) listens
     /// on, registered with the portmapper: [`crate::nlm::DEFAULT_NLM_PORT`]
     /// unless set, so that a firewall rule can name it; `0` lets the
-    /// kernel choose, as `mount_port = 0` does. Without a `state_dir` it
-    /// answers every request for a lock "no locks available" (`crate::nlm`).
+    /// kernel choose, as `mount_port = 0` does. Without a `state_dir` or a
+    /// `state_secret` it answers every request for a lock "no locks
+    /// available" (`crate::nlm`).
     pub nlm_port: u16,
     /// The UDP port the status monitor (NSM, program 100024 version 1)
     /// listens on, registered with the portmapper, where a client that
     /// restarted says so (`crate::nsm`): [`crate::nsm::DEFAULT_NSM_PORT`]
     /// unless set ([`Self::nsm_port`]); `0` lets the kernel choose. Only
-    /// a server with a `state_dir` listens there: refused without one.
+    /// a server with a `state_dir` or a `state_secret` listens there:
+    /// refused without either.
     pub nsm_port: Option<u16>,
     /// The server's own state directory, which turns NLM locks on: the
     /// clients that hold locks are recorded there before their first lock
@@ -62,8 +64,17 @@ pub struct ServerConfig {
     /// (`crate::fsal::state`). Absolute, never inside an export's path
     /// nor holding one, and it must exist (it is never made). A directory
     /// on tmpfs, ramfs or overlayfs is refused at startup: a restart loses
-    /// it. Without one, locks are off.
+    /// it. Without one and without a `state_secret`, locks are off.
     pub state_dir: Option<PathBuf>,
+    /// The Kubernetes Secret that keeps the server's state in place of a
+    /// `state_dir`, for a server in a pod
+    /// (`crate::fsal::state::kubernetes`): its name. It turns locks on as
+    /// a `state_dir` does, exactly one of the two is given, and it must
+    /// exist (it is never made).
+    pub state_secret: Option<String>,
+    /// The namespace `state_secret` is in: the pod's own unless given.
+    /// Refused without a `state_secret`.
+    pub state_namespace: Option<String>,
     /// The file the key every file handle is signed with is read from, at
     /// startup: [`DEFAULT_HANDLE_KEY_FILE`] when not given. Every handle is
     /// signed: the server does not start without the key.
@@ -103,7 +114,11 @@ impl ServerConfig {
             ("server.nlm_port", self.nlm_port),
             (
                 "server.nsm_port",
-                self.state_dir.as_ref().map_or(0, |_| self.nsm_port()),
+                if self.keeps_state() {
+                    self.nsm_port()
+                } else {
+                    0
+                },
             ),
         ] {
             if port == 0 {
@@ -113,6 +128,49 @@ impl ServerConfig {
                 bail!("{key} = {port} is the port of {other}: each listener needs its own");
             }
             taken.push((key, port));
+        }
+        Ok(())
+    }
+
+    /// Whether the server keeps its state across a restart, in a
+    /// directory or in a Secret: locks are on.
+    pub fn keeps_state(&self) -> bool {
+        self.state_dir.is_some() || self.state_secret.is_some()
+    }
+
+    /// Refuses a `state_secret` beside a `state_dir`, a `state_namespace`
+    /// without one, and names no Secret or namespace can have.
+    fn validate_state_secret(&self) -> anyhow::Result<()> {
+        use crate::fsal::state::kubernetes::{is_namespace, is_secret_name};
+        let Some(name) = &self.state_secret else {
+            if self.state_namespace.is_some() {
+                bail!(
+                    "server.state_namespace is set and server.state_secret is not: it says \
+                     where that Secret is; set state_secret, or remove state_namespace"
+                );
+            }
+            return Ok(());
+        };
+        if self.state_dir.is_some() {
+            bail!(
+                "server.state_dir and server.state_secret are both set: the server keeps its \
+                 state in one place, a directory or a Kubernetes Secret; remove one"
+            );
+        }
+        if !is_secret_name(name) {
+            bail!(
+                "server.state_secret {name:?} is no Secret's name: lower case letters, digits, \
+                 '-' and '.', 253 at most, each part between dots with a letter or a digit at \
+                 both ends"
+            );
+        }
+        if let Some(namespace) = &self.state_namespace
+            && !is_namespace(namespace)
+        {
+            bail!(
+                "server.state_namespace {namespace:?} is no namespace's name: lower case \
+                 letters, digits and '-', 63 at most, a letter or a digit at both ends"
+            );
         }
         Ok(())
     }
@@ -479,7 +537,7 @@ pub struct ShutdownConfig {
 }
 
 /// The lock manager's settings, for a server with locks on (`[server]
-/// state_dir`).
+/// state_dir` or `state_secret`).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocksConfig {
@@ -488,11 +546,12 @@ pub struct LocksConfig {
     /// where clients mount an address that is not the server's own (a
     /// Kubernetes Service, a NAT), the address or name they mount. 1 to
     /// 1024 bytes of printable ASCII, no space and no `/`. Only with a
-    /// `state_dir`.
+    /// `state_dir` or a `state_secret`.
     pub notify_name: Option<String>,
     /// Whether a client that waits for a lock is told when it comes free
     /// (`crate::nlm::grant`), rather than granted it when it next asks:
-    /// [`Self::tells_waiters`]. `true` only with a `state_dir`.
+    /// [`Self::tells_waiters`]. `true` only with a `state_dir` or a
+    /// `state_secret`.
     pub tell_waiters: Option<bool>,
 }
 
@@ -559,6 +618,8 @@ impl Default for ServerConfig {
             nlm_port: crate::nlm::DEFAULT_NLM_PORT,
             nsm_port: None,
             state_dir: None,
+            state_secret: None,
+            state_namespace: None,
             handle_key_file: None,
             max_connections: None,
             max_shared_requests: None,
@@ -755,36 +816,42 @@ impl Config {
     }
 
     /// Refuses what turns locks on wrongly (README.md, "Locks"): a
-    /// `notify_name` the restart's notices could not send, one with no
-    /// `state_dir` to send it from, an `nsm_port` with none to listen for
-    /// and a `tell_waiters = true` with nobody to tell (keys that would do
-    /// nothing), and a
-    /// `state_dir` that is relative, inside an export's path or holding
+    /// `notify_name` the restart's notices could not send, one with
+    /// neither a `state_dir` nor a `state_secret` to send it from, an
+    /// `nsm_port` with neither to listen for and a `tell_waiters = true`
+    /// with nobody to tell, a `state_namespace` with no `state_secret` in
+    /// it (keys that would do nothing), the two stores at once, a name
+    /// Kubernetes would not give, and a `state_dir` that is relative,
+    /// inside an export's path or holding
     /// one, as written: startup compares them again once each is resolved
     /// (`crate::startup::locks`).
     fn validate_locks(&self) -> anyhow::Result<()> {
         self.locks.validate()?;
-        let Some(state) = &self.server.state_dir else {
+        self.server.validate_state_secret()?;
+        if !self.server.keeps_state() {
             if self.locks.notify_name.is_some() {
                 bail!(
-                    "locks.notify_name is set and server.state_dir is not: without a state \
-                     directory locks are off and no notice is sent; set state_dir, or remove \
-                     notify_name"
+                    "locks.notify_name is set and neither server.state_dir nor \
+                     server.state_secret is: without either locks are off and no notice is \
+                     sent; set one, or remove notify_name"
                 );
             }
             if self.server.nsm_port.is_some() {
                 bail!(
-                    "server.nsm_port is set and server.state_dir is not: without a state \
-                     directory locks are off and no status monitor listens; set state_dir, or \
-                     remove nsm_port"
+                    "server.nsm_port is set and neither server.state_dir nor \
+                     server.state_secret is: without either locks are off and no status \
+                     monitor listens; set one, or remove nsm_port"
                 );
             }
             if self.locks.tell_waiters == Some(true) {
                 bail!(
-                    "locks.tell_waiters is set and server.state_dir is not: locks are off and \
-                     nobody waits for one; set state_dir, or remove tell_waiters"
+                    "locks.tell_waiters is set and neither server.state_dir nor \
+                     server.state_secret is: locks are off and nobody waits for one; \
+                     set one, or remove tell_waiters"
                 );
             }
+        }
+        let Some(state) = &self.server.state_dir else {
             return Ok(());
         };
         if !state.is_absolute() {
@@ -950,17 +1017,18 @@ mod tests {
             (
                 "",
                 "notify_name = \"nfs.example\"",
-                "locks.notify_name is set and server.state_dir is not",
+                "locks.notify_name is set and neither server.state_dir nor server.state_secret is",
             ),
             (
                 "nsm_port = 4046",
                 "",
-                "server.nsm_port is set and server.state_dir is not",
+                "server.nsm_port is set and neither server.state_dir nor server.state_secret is",
             ),
             (
                 "",
                 "tell_waiters = true",
-                "locks.tell_waiters is set and server.state_dir is not",
+                "locks.tell_waiters is set and neither server.state_dir nor \
+                 server.state_secret is",
             ),
             (state, "notify_name = \"\"", "locks.notify_name is 0 bytes"),
             (state, &too_long, "locks.notify_name is 1025 bytes"),
@@ -979,6 +1047,72 @@ mod tests {
         }
         // A path that only shares a prefix of its name is not inside.
         assert!(with("state_dir = \"/srv/data-state\"", "").is_ok());
+    }
+
+    /// `[server] state_secret` and `state_namespace` are read and turn
+    /// locks on as a `state_dir` does (`notify_name` and `nsm_port` are
+    /// taken, the status monitor's port is held apart from the others);
+    /// each wrong value, and each key that would do nothing, is refused.
+    #[test]
+    fn the_state_secret_keys_are_read_and_each_wrong_value_refused() {
+        let with = |server: &str| -> anyhow::Result<Config> {
+            let toml = format!(
+                "{server}\n[[exports]]\nclients = [\"*\"]\nname = \"/data\"\nuid = 1\n\
+                 backend = \"local\"\npath = \"/srv/data\"\n"
+            );
+            let config = load_from_str(&toml)?;
+            config.validate().map(|()| config)
+        };
+        let config = with(
+            "[server]\nstate_secret = \"nfs.state-1\"\nstate_namespace = \"nfs\"\n\
+             nsm_port = 4050\n[locks]\nnotify_name = \"nfs.example\"",
+        )
+        .unwrap();
+        assert!(config.server.keeps_state());
+        assert_eq!(config.server.state_secret.as_deref(), Some("nfs.state-1"));
+        assert_eq!(config.server.state_namespace.as_deref(), Some("nfs"));
+        let alone = with("[server]\nstate_secret = \"s\"").unwrap();
+        assert_eq!(alone.server.state_namespace, None);
+        assert!(!with("").unwrap().server.keeps_state());
+        let long = |n: usize| "n".repeat(n);
+        let named = |name: &str| format!("[server]\nstate_secret = \"{name}\"");
+        let within = |name: &str| format!("{}\nstate_namespace = \"{name}\"", named("s"));
+        assert!(with(&named(&long(253))).is_ok());
+        assert!(with(&within(&long(63))).is_ok());
+        let (no_name, no_namespace) = ("is no Secret's name", "is no namespace's name");
+        for (server, said) in [
+            (
+                "[server]\nstate_dir = \"/s\"\nstate_secret = \"s\"".to_string(),
+                "server.state_dir and server.state_secret are both set",
+            ),
+            (
+                "[server]\nstate_namespace = \"nfs\"".to_string(),
+                "server.state_namespace is set and server.state_secret is not",
+            ),
+            (
+                "[server]\nstate_dir = \"/s\"\nstate_namespace = \"nfs\"".to_string(),
+                "server.state_namespace is set and server.state_secret is not",
+            ),
+            (
+                format!("{}\nmount_port = 4046", named("s")),
+                "server.nsm_port = 4046 is the port of server.mount_port",
+            ),
+            (named(""), no_name),
+            (named("State"), no_name),
+            (named("a/b"), no_name),
+            (named("-a"), no_name),
+            (named("a-"), no_name),
+            (named("a..b"), no_name),
+            (named("a.b-"), no_name),
+            (named(&long(254)), no_name),
+            (within(""), no_namespace),
+            (within("a.b"), no_namespace),
+            (within("a_b"), no_namespace),
+            (within(&long(64)), no_namespace),
+        ] {
+            let refused = format!("{:#}", with(&server).err().expect(&server));
+            assert!(refused.contains(said), "{server}: {refused}");
+        }
     }
 
     #[test]
