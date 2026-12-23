@@ -1602,6 +1602,7 @@ with open(sys.argv[2], "wb") as out:
   verify_locks "${ip}"
   verify_lock_client_restart "${ip}"
   verify_locks_off
+  verify_locks_untold
 
   # The shipped binary runs its read-only backend calls on the runtime
   # worker that asks (src/fsal/local/pool.rs, the door): after the checks
@@ -1668,7 +1669,7 @@ for key in sys.argv[1:]:
 print(v)' "$@"
 }
 
-# The containers, the network, the volume and the firewall rule the lock
+# The containers, the network, the volume and the firewall rules the lock
 # checks make, all named arcticwolf-lock-*: gone, whatever became of the
 # checks (cmd_cleanup calls this too). A client's mount is let go first,
 # and a client cut from its network is given it back before: removing one
@@ -1678,12 +1679,12 @@ lock_checks_gone() {
   for name in $(docker ps -aq --filter 'name=^arcticwolf-lock'); do
     docker network connect "${LOCK_NET}" "${name}" >/dev/null 2>&1 || true
     docker exec "${name}" umount -l /mnt/lock >/dev/null 2>&1 || true
-    docker rm -f "${name}" >/dev/null 2>&1 || true
+    docker rm -fv "${name}" >/dev/null 2>&1 || true
   done
   docker network rm "${LOCK_NET}" >/dev/null 2>&1 || true
   docker volume rm "${LOCK_NET}" >/dev/null 2>&1 || true
   local rules
-  rules="$(sudo iptables -S INPUT 2>/dev/null | grep -F 'arcticwolf-lock-check' || true)"
+  rules="$(sudo iptables -S 2>/dev/null | grep -F 'arcticwolf-lock-check' || true)"
   while read -r rule; do
     # shellcheck disable=SC2086 # the rule's words, as iptables -S prints them
     [ -z "${rule}" ] || sudo iptables ${rule/-A /-D } || true
@@ -1743,6 +1744,39 @@ locks_hold() {
 }
 locks_let_go() { docker exec "${1}" pkill "${2:--TERM}" -f 'nlm-locks.py hold'; }
 
+# Waits, 60 s at most, until <n> requests wait for a lock at the server,
+# and it is 40 s old: before 35 s it tells no client of a lock
+# (src/nlm/grant.rs, `ASKS_WITHIN`).
+locks_waiting() {
+  for _ in $(seq 60); do
+    [ "$(ps -o etimes= -p "$(pgrep -x -f './target/release/arcticwolf')")" -ge 40 ] &&
+      [ "$(server_locks nlm_locks waiters)" = "$1" ] && return 0
+    sleep 1
+  done
+  echo "FAILURE: the server has not $1 waiting request(s), or is not 40 s old, after 60 s" >&2
+  exit 1
+}
+
+# <holder> locks a new file, the clients <name>... wait for it in turn, a
+# second apart, and <holder> lets go: the clients' letters in the order
+# each held the lock, alone (`turn`), and the seconds until all had it.
+locks_in_turn() {
+  local holder="$1" name turns=() freed
+  shift
+  docker exec "${holder}" sh -c 'rm -f /mnt/lock/locks/turns.held; : > /mnt/lock/locks/turns'
+  locks_hold "${holder}" locks/turns
+  for name in "$@"; do
+    docker exec "${name}" python3 /ci/nlm-locks.py turn /mnt/lock/locks/turns 100 "${name:16:1}" >&2 &
+    turns+=("$!")
+    locks_waiting "${#turns[@]}"
+    sleep 1
+  done
+  freed="${SECONDS}"
+  locks_let_go "${holder}"
+  wait "${turns[@]}" || true
+  echo "$(docker exec "${holder}" cat /mnt/lock/locks/turns) $((SECONDS - freed))"
+}
+
 # What `try` or `wait` said (`<command> <said> after <seconds> s`) is
 # <said>, in at most <seconds>; fails, saying <what>, otherwise.
 locks_said() {
@@ -1761,9 +1795,10 @@ locks_said() {
 # B, each a lock manager and a status monitor of its own. Every wait is
 # bounded (ci/nlm-locks.py, and the loops here).
 # - Two clients contend: B's F_SETLK is EAGAIN while A holds the lock;
-#   B's F_SETLKW returns once A lets go, within the client's poll of 30 s
-#   (the server does not call back); 300 increments of one counter from
-#   each at once, under the lock, end at 600 (below 600 with nolock).
+#   B's F_SETLKW returns within 2 s of A letting go (the server calls B's
+#   lock manager, GRANTED; B's own poll comes at 30 s); 300 increments of
+#   one counter from each at once, under the lock, end at 600 (below 600
+#   with nolock).
 # - The server is killed (SIGKILL) under A's lock, A's status monitor
 #   frozen (docker pause) so that A cannot reclaim at once. B, which asks
 #   while the grace period lasts, is answered "grace" (counted) and asks
@@ -1778,6 +1813,15 @@ locks_said() {
 #   dropped, so its UNLOCK does not arrive, and the server keeps the lock:
 #   B is EAGAIN. Once A reaches the server again, its kernel sends the
 #   UNLOCK again and B gets the lock.
+# - B, C and D wait in turn while A holds the lock: once A lets go, each
+#   gets it in that order, all before a poll could bring it, by a GRANTED
+#   its kernel answered "granted" (counted).
+# - C, D and E wait under one `svid`, on this one kernel: a GRANTED to one
+#   would wake all three. C is told, D and E ask (every 5 s), and each
+#   holds it in its turn, alone: the file it makes under the lock, for
+#   0.3 s, is not there yet.
+# - The server's packets to C's lock manager are dropped: C still gets the
+#   lock, at its poll, and the server counts that it was not reached.
 verify_locks() {
   local ip="$1" a="arcticwolf-lock-a-$$" b="arcticwolf-lock-b-$$"
   local started a_ip kernel_log counted
@@ -1790,6 +1834,7 @@ verify_locks() {
   lock_client "${b}" "${ip}"
   docker exec "${a}" sh -c 'mkdir -p /mnt/lock/locks && : > /mnt/lock/locks/f \
     && : > /mnt/lock/locks/counter'
+  locks_waiting 0
 
   locks_hold "${a}" locks/f
   locks_said "$(locks_in "${b}" try /mnt/lock/locks/f 30)" EAGAIN 5 "B's F_SETLK while A holds"
@@ -1798,7 +1843,7 @@ verify_locks() {
   sleep 2
   locks_let_go "${a}"
   wait "${waiter}" || true
-  locks_said "$(docker exec "${b}" cat /tmp/waited)" OK 40 "B's F_SETLKW, A letting go 2 s in"
+  locks_said "$(docker exec "${b}" cat /tmp/waited)" OK 4 "B's F_SETLKW, A letting go 2 s in"
   docker exec "${a}" python3 /ci/nlm-locks.py count /mnt/lock/locks/counter 300 120 &
   local count_a=$!
   docker exec "${b}" python3 /ci/nlm-locks.py count /mnt/lock/locks/counter 300 120 &
@@ -1875,6 +1920,61 @@ verify_locks() {
   done
   locks_said "${out}" OK 10 "B's F_SETLK $((SECONDS - heard)) s after A reaches the server again"
   echo "a client gone silent keeps its lock until it is heard: TIME $((SECONDS - started))s"
+
+  log "Verify waiting clients are told in turn that the lock came free"
+  started="${SECONDS}"
+  local c="arcticwolf-lock-c-$$" d="arcticwolf-lock-d-$$" e="arcticwolf-lock-e-$$" turns
+  for turns in "${c}" "${d}" "${e}"; do lock_client "${turns}" "${ip}"; done
+  # A client's first process to lock has `svid` 0, its next 1 (fs/lockd/
+  # clntproc.c, `__nlm_alloc_pid`): D's now waits as 1, C's as 0, and B,
+  # which locked many times, as a higher one.
+  locks_in "${d}" try /mnt/lock/locks/f 10
+  locks_waiting 0
+  counted="$(server_locks nlm_grants granted)"
+  turns="$(locks_in_turn "${a}" "${b}" "${c}" "${d}")"
+  counted="$(($(server_locks nlm_grants granted) - counted))"
+  echo "the lock went to ${turns% *} in ${turns#* } s; GRANTED answered granted: ${counted}"
+  if [ "${turns% *}" != bcd ] || [ "${turns#* }" -gt 6 ] || [ "${counted}" != 3 ]; then
+    echo "FAILURE: three waiting clients did not get the lock in the order asked (bcd), told by the server, in 6 s" >&2
+    exit 1
+  fi
+
+  log "Verify clients on one kernel that wait under one svid never hold the lock together"
+  # C, D and E wait as `svid` 2 now.
+  for turns in "${c}" "${e}" "${e}"; do locks_in "${turns}" try /mnt/lock/locks/f 10; done
+  local asking
+  counted="$(server_locks nlm_grants offers)"
+  asking="$(server_locks nlm_grants queued_behind)"
+  turns="$(locks_in_turn "${a}" "${c}" "${d}" "${e}")"
+  counted="$(($(server_locks nlm_grants offers) - counted))"
+  asking="$(($(server_locks nlm_grants queued_behind) - asking))"
+  echo "the lock went to ${turns% *} in ${turns#* } s; offers: ${counted}, made to ask: ${asking}"
+  # 5 s at most for each of the two that ask, and room.
+  if [ "${turns% *}" != cde ] || [ "${turns#* }" -gt 20 ] || [ "${counted}" != 1 ] || [ "${asking}" != 2 ]; then
+    echo "FAILURE: three clients waiting under one svid did not each hold the lock alone, in the order asked (cde) and within 20 s, one of them told and two asking" >&2
+    exit 1
+  fi
+
+  log "Verify a client whose lock manager is closed to the server gets its lock at its poll"
+  local c_ip c_port
+  c_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${c}")"
+  c_port="$(docker exec "${c}" rpcinfo -p | awk '$1 == 100021 && $2 == 4 && $3 == "tcp" { print $4; exit }')"
+  sudo iptables -I OUTPUT -d "${c_ip}" -p tcp --dport "${c_port}" \
+    -m comment --comment arcticwolf-lock-check -j DROP
+  counted="$(server_locks nlm_grants not_reached)"
+  locks_hold "${a}" locks/turns
+  docker exec "${c}" sh -c 'python3 /ci/nlm-locks.py wait /mnt/lock/locks/turns 45 > /tmp/waited' &
+  waiter=$!
+  locks_waiting 1
+  locks_let_go "${a}"
+  wait "${waiter}" || true
+  locks_said "$(docker exec "${c}" cat /tmp/waited)" OK 40 "C's F_SETLKW, its lock manager closed to the server"
+  counted="$(($(server_locks nlm_grants not_reached) - counted))"
+  if [ "${counted}" != 1 ]; then
+    echo "FAILURE: the server counts ${counted} client(s) not reached, 1 expected" >&2
+    exit 1
+  fi
+  echo "not reached: ${counted}; waiting clients are told in turn: TIME $((SECONDS - started))s"
   lock_checks_gone
   # A client's network namespace is taken down after its container, and
   # lockd's complaints, if any, come then: before the next check reads the
@@ -2060,6 +2160,39 @@ verify_locks_off() {
     exit 1
   fi
   echo "with locks off, a lock without nolock fails at once with ENOLCK and leaves nothing behind, as README.md says"
+}
+
+# A server with `[locks] tell_waiters = false`: a waiting client gets its
+# lock at its poll, 30 s after it asked, and nobody is told.
+verify_locks_untold() {
+  local a="arcticwolf-lock-a-$$" b="arcticwolf-lock-b-$$" s="arcticwolf-lock-server-untold-$$"
+  local config server name waited offers
+  log "Verify a waiting client is not told with tell_waiters = false"
+  config="$(mktemp -d)"
+  head -c 32 /dev/urandom > "${config}/handle.key" && chmod 0400 "${config}/handle.key"
+  printf '%s\n' '[server]' 'handle_key_file = "/cfg/handle.key"' 'state_dir = "/state"' \
+    '[admin]' 'enabled = true' 'socket_path = "/state/admin.sock"' \
+    '[locks]' 'tell_waiters = false' '[[exports]]' \
+    'name = "/data"' 'clients = ["*"]' 'uid = 1' 'squash = "none"' 'backend = "local"' \
+    'path = "/export"' 'handles = "kernel"' > "${config}/config.toml"
+  docker run -d --name "${s}" --cap-add DAC_READ_SEARCH --tmpfs /export:mode=0777 -v /state \
+    -v "${config}:/cfg:ro" "${IMAGE}" --config /cfg/config.toml >/dev/null
+  server="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${s}")"
+  sleep 40 # past the time in which nobody is told anyway (`ASKS_WITHIN`)
+  for name in "${a}" "${b}"; do lock_client "${name}" "${server}"; done
+  docker exec "${a}" sh -c ': > /mnt/lock/f'
+  locks_hold "${a}" f
+  { sleep 2; locks_let_go "${a}"; } &
+  waited="$(locks_in "${b}" wait /mnt/lock/f 45)"
+  offers="$(docker exec "${s}" ./target/release/arcticwolfctl --socket /state/admin.sock --json metrics |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["nlm_grants"]["offers"])')"
+  lock_checks_gone
+  rm -rf "${config}"
+  locks_said "${waited}" OK 40 "B's F_SETLKW, B not told (offers: ${offers})"
+  if [ "${offers}" != 0 ] || awk '{ exit !($4 < 20) }' <<<"${waited}"; then
+    echo "FAILURE: a server with tell_waiters = false told a waiting client of its lock" >&2
+    exit 1
+  fi
 }
 
 # The client image is built here instead of pulled: its recipe is in this
