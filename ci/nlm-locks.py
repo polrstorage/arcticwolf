@@ -14,6 +14,11 @@ when it has not returned by its deadline: no wait is unbounded.
                              waiting" at <deadline> seconds; then the
                              seconds it took. The lock is let go at once.
   wait <file> <deadline>     F_SETLKW, the same
+  turn <file> <deadline> <name>
+                             F_SETLKW, the same; under the lock, <file>.held
+                             made for 0.3 s ("EEXIST" when another that
+                             holds the lock has made it), then <name> added
+                             to the file's end
   count <file> <n> <deadline>
                              <n> times: the lock (F_SETLK, again every 10 ms
                              while another holds it), the number in the
@@ -64,6 +69,17 @@ def bounded(lock, path, deadline):
     return said, took
 
 
+def turn(path, name):
+    def lock(fd):
+        fcntl.lockf(fd, fcntl.LOCK_EX)
+        os.close(os.open(path + ".held", os.O_CREAT | os.O_EXCL))
+        time.sleep(0.3)
+        os.lseek(fd, 0, os.SEEK_END)
+        os.write(fd, name.encode())
+        os.unlink(path + ".held")
+    return lock
+
+
 def hold(path, ready):
     fd = os.open(path, os.O_RDWR)
     fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -107,6 +123,9 @@ def main():
         how = fcntl.LOCK_EX | (fcntl.LOCK_NB if command == "try" else 0)
         said, took = bounded(lambda fd: fcntl.lockf(fd, how), path, float(sys.argv[3]))
         print("%s %s after %.1f s" % (command, said, took), flush=True)
+    elif command == "turn":
+        said, took = bounded(turn(path, sys.argv[4]), path, float(sys.argv[3]))
+        print("turn %s after %.1f s" % (said, took), flush=True)
     elif command == "count":
         count(path, int(sys.argv[3]), float(sys.argv[4]))
     else:
