@@ -203,7 +203,7 @@ mod cases {
         fn count_writes(&self) -> Arc<AtomicUsize> {
             let writes = Arc::new(AtomicUsize::new(0));
             let seen = Arc::clone(&writes);
-            self.records().store.hook(Some(Box::new(move |step| {
+            self.records().store().hook(Some(Box::new(move |step| {
                 if step == Step::Written {
                     seen.fetch_add(1, Ordering::SeqCst);
                 }
@@ -270,7 +270,7 @@ mod cases {
         let w = World::new(Bounds::default());
         let first = w.lock_in(5, "a", 0, false, "s1").await;
         assert_eq!(first, Outcome::Granted);
-        w.records().store.hook(Some(Box::new(|step| match step {
+        w.records().store().hook(Some(Box::new(|step| match step {
             Step::DirSynced => Err(std::io::Error::from_raw_os_error(libc::EIO)),
             _ => Ok(()),
         })));
@@ -540,14 +540,14 @@ mod cases {
     #[tokio::test]
     async fn a_failed_write_is_no_resources_and_the_next_lock_writes_it() {
         let w = World::new(Bounds::default());
-        w.records().store.hook(Some(Box::new(|step| match step {
+        w.records().store().hook(Some(Box::new(|step| match step {
             Step::DirSynced => Err(std::io::Error::from_raw_os_error(libc::EIO)),
             _ => Ok(()),
         })));
         assert_eq!(w.lock("a", 0, false).await, Outcome::NoResources);
         assert_eq!(w.started.books.counts().locks, 0);
         assert!(!w.started.books.knows(&client("a")));
-        w.records().store.hook(None);
+        w.records().store().hook(None);
         assert_eq!(w.lock("a", 0, false).await, Outcome::Granted);
         assert_eq!(w.on_disk(), HashSet::from([World::file_of("a")]));
     }
@@ -665,7 +665,7 @@ mod cases {
     async fn a_failed_rewrite_refuses_the_new_address() {
         let w = World::new(Bounds::default());
         assert_eq!(w.lock_at("a", 0, false, "s1").await, Outcome::Granted);
-        w.records().store.hook(Some(Box::new(|step| match step {
+        w.records().store().hook(Some(Box::new(|step| match step {
             Step::DirSynced => Err(std::io::Error::from_raw_os_error(libc::EIO)),
             _ => Ok(()),
         })));
@@ -674,7 +674,7 @@ mod cases {
         let writes = w.count_writes();
         assert_eq!(w.lock_at("a", 3, false, "s1").await, Outcome::Granted);
         assert_eq!(writes.load(Ordering::SeqCst), 0);
-        w.records().store.hook(None);
+        w.records().store().hook(None);
         assert_eq!(w.lock_at("a", 1, false, "s2").await, Outcome::Granted);
         assert_eq!(w.read_back(), vec![(client("a"), vec![at("s1"), at("s2")])]);
     }
@@ -716,7 +716,7 @@ mod cases {
         assert_eq!(writes.load(Ordering::SeqCst), 0, "s1 is still in memory");
         unpoisoned(&w.probed.silent).clear();
         // Before the rename: the old record stays the one on disk.
-        w.records().store.hook(Some(Box::new(|step| match step {
+        w.records().store().hook(Some(Box::new(|step| match step {
             Step::FileSynced => Err(std::io::Error::from_raw_os_error(libc::EIO)),
             _ => Ok(()),
         })));
@@ -738,7 +738,7 @@ mod cases {
         let w = World::new(Bounds::default());
         assert_eq!(w.lock_at("a", 0, false, "s1").await, Outcome::Granted);
         unpoisoned(&w.probed.gone).insert(at("s1"));
-        w.records().store.hook(Some(Box::new(|step| match step {
+        w.records().store().hook(Some(Box::new(|step| match step {
             Step::DirSynced => Err(std::io::Error::from_raw_os_error(libc::EIO)),
             _ => Ok(()),
         })));

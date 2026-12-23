@@ -9,6 +9,8 @@
 //! still commit (an ext4 directory's fsync answers 0 after another sync
 //! took a failed commit: see `Canary`).
 //!
+//! The lock books hold it as a [`RecordStore`], and know no more of it.
+//!
 //! # What is in it
 //!
 //! - `state`: the server's state number ([`StateNumber`]), made new at
@@ -17,7 +19,7 @@
 //!   ([`Record`]), named by the first 16 bytes of the SHA-256 of its kind
 //!   and name, so that one client is always one file. Written as
 //!   `clients/.tmp-<hex>-<n>`, synced, renamed, and the directory synced
-//!   ([`StateDir::record`]): a final name is never a torn file.
+//!   ([`RecordStore::record`]): a final name is never a torn file.
 //! - `damaged/`: records that did not read back whole, moved aside at
 //!   [`StateDir::open`] and named in what it returns.
 //!
@@ -73,6 +75,7 @@
 //! NFSv4 uses all of it as it stands: its client records by client id,
 //! and the number as its boot epoch.
 
+use std::any::Any;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -80,6 +83,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use async_trait::async_trait;
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use sha2::{Digest, Sha256};
 
@@ -286,6 +290,28 @@ enum Kept {
     Unasked,
 }
 
+/// Where the lock books keep their clients' records, once it is open. How
+/// a store is opened is its own ([`StateDir::open_kept`]); what opening
+/// gives is [`Opened`].
+///
+/// `Any`, so that a test that holds the trait object reaches the store it
+/// opened (`crate::locks::records`, `DurableRecords::store`).
+#[async_trait]
+pub trait RecordStore: Any + Send + Sync {
+    /// `record` on stable storage, in place of the one of the same kind
+    /// and name: returns once it is. After an error nothing is taken for
+    /// written (the old record or the new one may be there), so the lock
+    /// it was asked for is refused, and the next call writes everything
+    /// anew.
+    async fn record(&self, record: &Record) -> io::Result<()>;
+
+    /// The record of `record`'s kind and name removed; one that is not
+    /// there is no error. It may be back after a crash: a record of a
+    /// client that holds nothing costs a notification and a grace period
+    /// and loses nobody's lock (design 4.1).
+    async fn forget(&self, record: &Record) -> io::Result<()>;
+}
+
 /// The steps of a write, which the tests hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -335,9 +361,10 @@ pub struct StateDir {
     writers: Arc<tokio::sync::Semaphore>,
 }
 
-/// What [`StateDir::open`] found and made.
-pub struct Opened {
-    pub dir: StateDir,
+/// What opening a store `S` found and made.
+pub struct Opened<S> {
+    /// The store, open.
+    pub dir: S,
     /// The number made for this start, on stable storage.
     pub number: StateNumber,
     pub found: Number,
@@ -416,7 +443,7 @@ impl StateDir {
     /// `flock`, check what it stands on, read its records, and make the
     /// server's number for this start and put it on stable storage. The
     /// error says why, for the server not to start.
-    pub fn open(path: &Path) -> anyhow::Result<Opened> {
+    pub fn open(path: &Path) -> anyhow::Result<Opened<Self>> {
         Self::opening(
             path,
             Kept::Unasked,
@@ -428,7 +455,7 @@ impl StateDir {
     /// [`open`](Self::open) for a server: a directory on a filesystem
     /// whose files a restart loses (tmpfs, ramfs, overlayfs) is refused
     /// first, saying why (the top of this file, "What it stands on").
-    pub fn open_kept(path: &Path) -> anyhow::Result<Opened> {
+    pub fn open_kept(path: &Path) -> anyhow::Result<Opened<Self>> {
         Self::opening(
             path,
             Kept::Required,
@@ -440,11 +467,15 @@ impl StateDir {
     /// [`open`](Self::open), with `hook` at each step of the number's
     /// write and of every record's write after.
     #[cfg(test)]
-    pub(crate) fn open_hooked(path: &Path, hook: Hook) -> anyhow::Result<Opened> {
+    pub(crate) fn open_hooked(path: &Path, hook: Hook) -> anyhow::Result<Opened<Self>> {
         Self::opening(path, Kept::Unasked, Some(hook))
     }
 
-    fn opening(path: &Path, kept: Kept, #[cfg(test)] hook: Option<Hook>) -> anyhow::Result<Opened> {
+    fn opening(
+        path: &Path,
+        kept: Kept,
+        #[cfg(test)] hook: Option<Hook>,
+    ) -> anyhow::Result<Opened<Self>> {
         use anyhow::Context;
         let shown = path.display();
         durable::waiting(|| {
@@ -599,12 +630,26 @@ impl StateDir {
         done
     }
 
-    /// `record` on stable storage: returns once it is (the top of this
-    /// file). One that fails leaves nothing taken for written, and the
-    /// next writes everything anew through a new file: a failed sync's
-    /// descriptor is never synced again and its 0 believed
-    /// (`super::durable`, "The write verifier").
-    pub async fn record(&self, record: &Record) -> io::Result<()> {
+    /// For tests: `hook` at each step of the next records' writes.
+    #[cfg(test)]
+    pub(crate) fn hook(&self, hook: Option<Hook>) {
+        *self.inner.hook.lock().unwrap() = hook;
+    }
+
+    /// For tests: how many confirmations the directory's canary has given.
+    #[cfg(test)]
+    pub(crate) fn confirms(&self) -> u64 {
+        self.inner.canary.confirms()
+    }
+}
+
+#[async_trait]
+impl RecordStore for StateDir {
+    /// Written by the rules at the top of this file. The next write after
+    /// one that failed goes through a new file: a failed sync's descriptor
+    /// is never synced again and its 0 believed (`super::durable`, "The
+    /// write verifier").
+    async fn record(&self, record: &Record) -> io::Result<()> {
         let bytes = record
             .encoded()
             .ok_or_else(|| io::Error::other("a record longer than a record may be"))?;
@@ -626,28 +671,14 @@ impl StateDir {
         .map_err(|_| io::Error::other("the write of a record did not end"))?
     }
 
-    /// `record` removed, with nothing synced: a record left by a crash
-    /// before the next sync of the directory is one of a client that
-    /// holds nothing, which costs a notification and a grace period and
-    /// loses nobody's lock (design 4.1).
-    pub async fn forget(&self, record: &Record) -> io::Result<()> {
+    /// Unlinked, with nothing synced: the record may be back after a crash
+    /// before the next sync of the directory.
+    async fn forget(&self, record: &Record) -> io::Result<()> {
         let inner = Arc::clone(&self.inner);
         let name = record.file_name();
         tokio::task::spawn_blocking(move || unlinked(&inner.clients, &name))
             .await
             .map_err(|_| io::Error::other("the removal of a record did not end"))?
-    }
-
-    /// For tests: `hook` at each step of the next records' writes.
-    #[cfg(test)]
-    pub(crate) fn hook(&self, hook: Option<Hook>) {
-        *self.inner.hook.lock().unwrap() = hook;
-    }
-
-    /// For tests: how many confirmations the directory's canary has given.
-    #[cfg(test)]
-    pub(crate) fn confirms(&self) -> u64 {
-        self.inner.canary.confirms()
     }
 }
 
