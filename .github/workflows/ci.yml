@@ -66,10 +66,12 @@ jobs:
 
   # Breaks each line the pull request touched and fails when a break gets
   # past every unit test. An edit that changes nothing is recorded, with
-  # its reason, in .cargo/mutants.toml. In four shards side by side
+  # its reason, in .cargo/mutants.toml. In eight shards side by side
   # (ci/mutants.sh: cargo-mutants' --shard k/n, round-robin), each mutant
   # in exactly one, each shard with its own time limit and its own list of
-  # what it missed.
+  # what it missed. Eight, since four were too few for a large pull
+  # request: about a minute for each mutant a test catches, and 59 of them
+  # in a shard took 37 to 57 minutes, and over the 60 in one (#132).
   run-mutants-shard:
     name: Mutants (${{ matrix.name }})
     if: github.event_name == 'pull_request'
@@ -79,10 +81,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { shard: 0/4, name: 1/4 }
-          - { shard: 1/4, name: 2/4 }
-          - { shard: 2/4, name: 3/4 }
-          - { shard: 3/4, name: 4/4 }
+          - { shard: 0/8, name: 1/8 }
+          - { shard: 1/8, name: 2/8 }
+          - { shard: 2/8, name: 3/8 }
+          - { shard: 3/8, name: 4/8 }
+          - { shard: 4/8, name: 5/8 }
+          - { shard: 5/8, name: 6/8 }
+          - { shard: 6/8, name: 7/8 }
+          - { shard: 7/8, name: 8/8 }
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -137,7 +143,7 @@ jobs:
             printf '%s\n' "${failed}" >&2
             exit 1
           fi
-          echo "Mutants: all four shards succeeded"
+          echo "Mutants: every shard succeeded"
 
   run-nfstest:
     name: NFS Integration Test
