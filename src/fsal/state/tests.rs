@@ -128,6 +128,7 @@ fn records_match_a_model_across_writes_forgets_and_reloads() {
         match next(10) {
             0 => {
                 let before = opened.number.get();
+                runtime.block_on(opened.store.give_back()).unwrap();
                 drop(opened);
                 opened = StateDir::open(base.path()).unwrap();
                 assert_eq!(opened.found, Number::Kept);
@@ -137,11 +138,11 @@ fn records_match_a_model_across_writes_forgets_and_reloads() {
                 assert!(opened.damaged.is_empty());
             }
             1..=5 => {
-                runtime.block_on(opened.dir.record(&record)).unwrap();
+                runtime.block_on(opened.store.record(&record)).unwrap();
                 model.insert(record);
             }
             _ => {
-                runtime.block_on(opened.dir.forget(&record)).unwrap();
+                runtime.block_on(opened.store.forget(&record)).unwrap();
                 model.remove(&record);
             }
         }
@@ -158,7 +159,7 @@ fn a_torn_temp_file_is_removed_and_a_damaged_record_moved_aside() {
     let base = tempfile::TempDir::new().unwrap();
     let opened = StateDir::open(base.path()).unwrap();
     let whole = nlm("whole");
-    runtime().block_on(opened.dir.record(&whole)).unwrap();
+    runtime().block_on(opened.store.record(&whole)).unwrap();
     drop(opened);
     let clients = base.path().join("clients");
     let torn = nlm("torn").encoded().unwrap();
@@ -214,7 +215,7 @@ fn a_name_that_is_not_utf8_is_moved_aside() {
     let base = tempfile::TempDir::new().unwrap();
     let opened = StateDir::open(base.path()).unwrap();
     let whole = nlm("whole");
-    runtime().block_on(opened.dir.record(&whole)).unwrap();
+    runtime().block_on(opened.store.record(&whole)).unwrap();
     drop(opened);
     let stray = std::ffi::OsStr::from_bytes(b"stray-\xff\xfe");
     fs::write(base.path().join("clients").join(stray), b"anything").unwrap();
@@ -333,7 +334,7 @@ fn the_longest_record_reads_back() {
         name: vec![b'n'; MOST_PART_BYTES],
         extra: vec![b'e'; MOST_PART_BYTES],
     };
-    runtime().block_on(opened.dir.record(&longest)).unwrap();
+    runtime().block_on(opened.store.record(&longest)).unwrap();
     drop(opened);
     let again = StateDir::open(base.path()).unwrap();
     assert_eq!(again.records, vec![longest]);
@@ -437,12 +438,12 @@ fn a_record_syncs_the_file_then_the_directory_then_confirms() {
     );
     // The canary's own count, not the store's markers: the confirmation
     // was given (`Canary::confirm`).
-    assert_eq!(opened.dir.confirms(), 1, "the number's confirmed");
+    assert_eq!(opened.store.confirms(), 1, "the number's confirmed");
 
     steps.lock().unwrap().clear();
     let mark = events::mark();
     let record = nlm("client");
-    runtime().block_on(opened.dir.record(&record)).unwrap();
+    runtime().block_on(opened.store.record(&record)).unwrap();
     assert_eq!(*steps.lock().unwrap(), all, "the record's");
     let file = events::at(&base.path().join("clients").join(record.file_name()));
     let clients = events::at(&base.path().join("clients"));
@@ -450,7 +451,7 @@ fn a_record_syncs_the_file_then_the_directory_then_confirms() {
         events::since(mark, &[file, clients]),
         vec![(file, synced), (clients, synced)]
     );
-    assert_eq!(opened.dir.confirms(), 2, "the record's confirmed");
+    assert_eq!(opened.store.confirms(), 2, "the record's confirmed");
 }
 
 /// A sync of the directory that fails: the record is refused; written
@@ -464,11 +465,11 @@ fn a_failed_sync_records_nothing_and_the_next_writes_anew() {
     let record = nlm("client");
     let path = base.path().join("clients").join(record.file_name());
     let failing = events::fail_syncs_of(events::at(&base.path().join("clients")));
-    let refused = runtime.block_on(opened.dir.record(&record));
+    let refused = runtime.block_on(opened.store.record(&record));
     assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EIO));
     let first = fs::metadata(&path).unwrap().ino();
     drop(failing);
-    runtime.block_on(opened.dir.record(&record)).unwrap();
+    runtime.block_on(opened.store.record(&record)).unwrap();
     assert_ne!(fs::metadata(&path).unwrap().ino(), first, "a new file");
     assert_eq!(on_disk(base.path()), HashSet::from([record.file_name()]));
 }
@@ -481,14 +482,14 @@ fn a_write_that_fails_leaves_nothing_behind() {
     let opened = StateDir::open(base.path()).unwrap();
     let runtime = runtime();
     let record = nlm("client");
-    opened.dir.hook(Some(Box::new(|step| match step {
+    opened.store.hook(Some(Box::new(|step| match step {
         Step::FileSynced => Err(io::Error::from_raw_os_error(libc::EIO)),
         _ => Ok(()),
     })));
-    assert!(runtime.block_on(opened.dir.record(&record)).is_err());
+    assert!(runtime.block_on(opened.store.record(&record)).is_err());
     assert!(on_disk(base.path()).is_empty());
-    opened.dir.hook(None);
-    runtime.block_on(opened.dir.record(&record)).unwrap();
+    opened.store.hook(None);
+    runtime.block_on(opened.store.record(&record)).unwrap();
     assert_eq!(on_disk(base.path()), HashSet::from([record.file_name()]));
 }
 

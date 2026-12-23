@@ -727,11 +727,15 @@ fn the_daemon_runs_on_the_runtime_made_in_one_place() {
 
 /// The server connects out from one place, src/rpc/outbound.rs, which
 /// calls a host only on an address a connection or a record gave
-/// (its doc): no other shipping code opens a socket towards another host
-/// (`TcpStream::connect`, a `TcpSocket`'s `.connect(`, a `connect` of
-/// rustix or socket2), and a host to call (`Callee::new(`) is made only
-/// in src/nlm/reach.rs, from a client's own address and the server
-/// address it reached, never from a request's body. A `UdpSocket` is
+/// (its doc), and to one place more, the Kubernetes API of a server whose
+/// state is in a Secret, from src/fsal/state/kubernetes/api.rs: its
+/// address is the pod's environment's, never a client's to choose, and
+/// the connection is made inside hyper-util, so what is looked for is that
+/// crate's name (and hyper-rustls'). No other shipping code opens a socket
+/// towards another host (`TcpStream::connect`, a `TcpSocket`'s
+/// `.connect(`, a `connect` of rustix or socket2), and a host to call
+/// (`Callee::new(`) is made only in src/nlm/reach.rs, from a client's own
+/// address and the server address it reached, never from a request's body. A `UdpSocket` is
 /// named in src/rpc/datagram.rs alone, which answers and never calls: it
 /// sends in one place, `Datagram::answer`, to a request's own source.
 #[test]
@@ -749,13 +753,21 @@ fn only_the_outbound_client_connects_out() {
         "UdpSocket",
         "socket2",
         "net::connect",
+        "hyper_util",
+        "hyper_rustls",
     ];
+    let api = "src/fsal/state/kubernetes/api.rs";
+    let mut api_connects = false;
     let mut wrong = Vec::new();
     for file in files.iter().filter(|file| !test_files.contains(file)) {
         let shown = file.strip_prefix(root).unwrap().display().to_string();
         let code = code_of(&fs::read_to_string(file).unwrap());
         for (number, line) in production_lines(&code) {
             let connecting = connects.iter().find(|word| line.contains(*word));
+            if shown == api && connecting.is_some_and(|word| word.starts_with("hyper_")) {
+                api_connects = true;
+                continue;
+            }
             if let Some(word) = connecting
                 && shown != "src/rpc/outbound.rs"
                 && (*word, shown.as_str()) != ("UdpSocket", "src/rpc/datagram.rs")
@@ -770,8 +782,12 @@ fn only_the_outbound_client_connects_out() {
     assert!(
         wrong.is_empty(),
         "\nconnecting out, or a host to call made, outside src/rpc/outbound.rs and \
-         src/nlm/reach.rs:\n{}\n",
+         src/nlm/reach.rs (and {api} for the Kubernetes API):\n{}\n",
         wrong.join("\n")
+    );
+    assert!(
+        api_connects,
+        "{api} no longer names hyper-util: update this test"
     );
     let outbound = code_of(&fs::read_to_string(root.join("src/rpc/outbound.rs")).unwrap());
     assert!(

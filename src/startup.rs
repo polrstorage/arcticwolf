@@ -423,7 +423,7 @@ fn arenas_set_by_operator(
 /// counted as open; with locks on, the records being written and the
 /// calls out besides (`locks::Locking::descriptors_to_come`: the state
 /// directory, `clients/` and its canary are open by then, and counted
-/// as such). `open_files`: the files the exports keep open at most
+/// as such; a state Secret's connection may be, and is counted again). `open_files`: the files the exports keep open at most
 /// (`MultiExportFilesystem::open_files`), counted as taken whether or not
 /// they are open yet, so that a full table never takes a descriptor a
 /// connection or a request was counted on.

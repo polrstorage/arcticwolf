@@ -27,11 +27,12 @@ answers that it serves version 3 only, and the client mounts with NFSv3.
 
 ### Locks
 
-A server with a state directory (`[server] state_dir`, a directory on a
-disk of its own; `CLAUDE.md` and `arcticwolf.example.toml` say how)
-serves `flock` and `fcntl` locks between clients through its lock
+A server that keeps its state, in a directory on a disk of its own
+(`[server] state_dir`) or, in Kubernetes, in a Secret (`state_secret`,
+below), serves `flock` and `fcntl` locks between clients through its lock
 manager (NLM, on port 4045 unless `nlm_port` says otherwise), and keeps
-them across a restart of its own. The client runs `rpcbind` and
+them across a restart of its own (`CLAUDE.md` and
+`arcticwolf.example.toml` describe the keys). The client runs `rpcbind` and
 `rpc.statd` (Debian and Ubuntu: `nfs-common`); without `rpc.statd`,
 `mount.nfs` refuses a mount without `nolock` and says so. What a Linux
 client sees (measured with Linux 6.8 and 7.0 clients, and checked by
@@ -90,7 +91,8 @@ Waiting for a lock:
   when it next asks, up to 30 s after it came free, and another may take
   it first: the same loops got it 1 to 3 times each.
 
-A server with no state directory says so as it starts, and answers
+A server with neither a state directory nor a state Secret says so as
+it starts, and answers
 every lock request "no locks available": on a mount without `nolock`,
 `flock` and `fcntl`'s `F_SETLK`, `F_SETLKW` and `F_GETLK` fail at once
 with ENOLCK, and the client sends nothing more for it. Mount with
@@ -184,6 +186,24 @@ What the locks do not do:
   every start there is a first one, and the locks clients held are lost
   without a word. One server per directory (a second is refused): with
   Kubernetes, a `Recreate` deployment.
+- With `state_secret` the state is in one Kubernetes Secret, and needs no
+  volume. You make it, empty (`kubectl create secret generic <name>`); the
+  pod's service account needs a Role that allows `get` and `update` on
+  that name, and nothing else. `state_namespace` names a namespace other
+  than the pod's. What is different from a directory:
+  - One server at a time is kept by time, not by a lock on a disk. The
+    server reads the Secret every 5 s. When another server has taken it
+    over, or the API has not answered for 15 s, the server stops, NFS and
+    all, says why in its log, and is started again by Kubernetes: a
+    control plane that is away for longer takes the server down with it.
+  - After a server that did not stop cleanly (a crash, a lost node) the
+    next one waits 20 s before it serves anything; after a clean stop it
+    does not wait. It does not start without the API.
+  - A client's first lock waits for one write of the Secret, and is
+    refused (ENOLCK) if that fails.
+  - This rests on the two machines' clocks running at about the same
+    rate, and a server frozen whole (a suspended machine) and thawed later
+    can answer for a moment before it notices that it was replaced.
 - macOS clients mount with local locks until the server answers NLM's
   asynchronous calls: the macOS lock manager sends only those and waits
   for their answer (read in Apple's sources, not measured). SHARE and
@@ -316,7 +336,7 @@ not measured. `ARCHITECTURE.md` says where each thing lives in the code.
   `net/sunrpc/auth_unix.c`, `unx_marshal`), and the server does not look
   a user's groups up itself. So a permission a user has only through a
   17th group is refused (inferred, not measured).
-- File locking between clients, with a state directory: see "Locks"
+- File locking between clients, with a state directory or Secret: see "Locks"
   above.
 
 ### Mounting

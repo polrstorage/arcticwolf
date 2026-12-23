@@ -348,7 +348,7 @@ fn a_server_started_under_a_umask_runs_with_none() {
     assert!(status.success(), "{status:?}\n{stderr}");
 }
 
-/// Without `[server] state_dir` the server serves with locks off, and
+/// Without `[server] state_dir` or `state_secret` the server serves with locks off, and
 /// says so once, as it starts.
 #[test]
 fn a_server_without_a_state_dir_says_its_locks_are_off() {
@@ -391,4 +391,18 @@ fn a_state_dir_missing_or_on_tmpfs_stops_the_server() {
     assert!(!status.success(), "{status:?}\n{said}");
     assert!(said.contains("it is on tmpfs"), "{said}");
     assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+}
+
+/// A `state_secret` outside a pod stops the server before it serves,
+/// saying that it takes one.
+#[test]
+fn a_state_secret_outside_a_pod_stops_the_server() {
+    let setup = Setup::new().with_key();
+    let config = setup.config_with("state_secret = \"state\"");
+    let (status, said) = Server::start(&config).exit();
+    assert!(!status.success(), "{status:?}\n{said}");
+    assert!(
+        said.contains("from inside a Kubernetes pod") && said.contains("KUBERNETES_SERVICE_HOST"),
+        "{said}"
+    );
 }

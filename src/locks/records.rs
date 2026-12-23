@@ -354,6 +354,12 @@ impl DurableRecords {
         Ok(contacts)
     }
 
+    /// The store given back at a clean stop (`RecordStore::give_back`),
+    /// once no request that could record a client is left.
+    pub async fn give_back(&self) -> std::io::Result<()> {
+        self.store.give_back().await
+    }
+
     /// Forget every client that has held nothing and asked for nothing
     /// for [`FORGET_AFTER`] at `now`, on the books' clock: how many.
     pub async fn sweep(&self, now: Duration) -> usize {

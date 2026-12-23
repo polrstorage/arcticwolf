@@ -141,14 +141,15 @@ filesystem's identity and the export root's own handle.
 
 ## Locks
 
-- `src/startup/locks.rs`: locks on or off, from `[server] state_dir`:
-  the state directory checked and opened before any listener is bound,
-  the lock service given to the NLM listener, what the connection budget
-  keeps for it, and, once the lock manager is registered, the notices,
-  the sweep of idle records and their end at shutdown.
+- `src/startup/locks.rs`: locks on or off, from `[server] state_dir` or
+  `state_secret`: the state directory checked and opened, or the Secret
+  claimed, before any listener is bound, the lock service given to the
+  NLM listener, what the connection budget keeps for it, and, once the
+  lock manager is registered, the notices, the sweep of idle records and
+  their end at shutdown.
 - `src/nlm/`: the NLM front end. With locks on, TEST, LOCK, CANCEL and
   UNLOCK are decided by the lock service of `src/nlm/service.rs`; with
-  locks off (no state directory) a lock is answered "no locks
+  locks off (no state kept) a lock is answered "no locks
   available" (`src/nlm/arbiter.rs`).
 - `src/locks/`: the lock books, who holds and who waits, for NLM and
   for NFSv4, with no protocol type and no system call. `records.rs`,
@@ -159,7 +160,8 @@ filesystem's identity and the export root's own handle.
 - `src/rpc/outbound.rs`: the server's calls out to a client, over TCP,
   to the port the client's own portmapper answers, within a deadline.
   The one place that connects to another host
-  (`only_the_outbound_client_connects_out`); only a server with locks on
+  (`only_the_outbound_client_connects_out`), but for the Kubernetes API,
+  below; only a server with locks on
   calls it.
 - `src/rpc/datagram.rs`: the one place that listens on UDP, on a server
   with locks on: the portmapper's GETPORT and the status monitor, for a
@@ -180,6 +182,11 @@ filesystem's identity and the export root's own handle.
   range is free; `src/fsal/state.rs`: the server's state directory
   (`[server] state_dir`), where the books keep what lasts a restart,
   refused on a filesystem a restart loses.
+- `src/fsal/state/kubernetes.rs`: the same state in one Kubernetes Secret
+  (`[server] state_secret`), every write conditional on the version it was
+  made from, and how one server at a time holds it;
+  `src/fsal/state/kubernetes/api.rs`: its two requests of the API, from
+  inside a pod.
 - What a restart came to is counted in `src/metrics.rs`
   (`nlm_restart`: clients told and given up on, reclaims, probes
   refused).
@@ -217,7 +224,7 @@ What is written here is intended, not built.
 - Shared as they are: the FSAL's types (`EntryName`, `Caller`,
   `DirCookie`, the write verifier, `Durable`), the permission decision of
   `src/fsal/access.rs`, the lock books of `src/locks/` (their records
-  already have a kind for an NFSv4 client), the state directory, and
+  already have a kind for an NFSv4 client), the server's kept state, and
   `src/rpc/outbound.rs` for NFSv4.0's callbacks (4.1's go back on the
   client's own connection).
 - To change: `src/nfs/stale.rs` rewrites NFSv3 statuses by place, which

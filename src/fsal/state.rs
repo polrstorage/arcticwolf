@@ -10,6 +10,9 @@
 //! took a failed commit: see `Canary`).
 //!
 //! The lock books hold it as a [`RecordStore`], and know no more of it.
+//! The other store, for a server in a Kubernetes pod, is a Secret
+//! ([`kubernetes`]), which keeps the same records and the same number in
+//! the formats below.
 //!
 //! # What is in it
 //!
@@ -88,6 +91,8 @@ use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use sha2::{Digest, Sha256};
 
 use super::durable::{self, Canary, WriteVerifier};
+
+pub mod kubernetes;
 
 /// The most records written at once: each holds a descriptor while it is.
 pub const WRITERS: usize = 8;
@@ -270,10 +275,10 @@ impl StateNumber {
     }
 }
 
-/// What the directory said of the server's number at `open`.
+/// What the store said of the server's number at `open`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Number {
-    /// There was none: a new directory, or one that lost everything.
+    /// There was none: a new store, or one that lost everything.
     Absent,
     /// It read back whole.
     Kept,
@@ -310,6 +315,12 @@ pub trait RecordStore: Any + Send + Sync {
     /// client that holds nothing costs a notification and a grace period
     /// and loses nobody's lock (design 4.1).
     async fn forget(&self, record: &Record) -> io::Result<()>;
+
+    /// The store given back at a clean stop, once no lock is granted any
+    /// more: the next server need not wait for this one. Nothing is
+    /// recorded after it. A store that is not given back (a crash) is
+    /// opened all the same, in its own way.
+    async fn give_back(&self) -> io::Result<()>;
 }
 
 /// The steps of a write, which the tests hook.
@@ -364,13 +375,13 @@ pub struct StateDir {
 /// What opening a store `S` found and made.
 pub struct Opened<S> {
     /// The store, open.
-    pub dir: S,
+    pub store: S,
     /// The number made for this start, on stable storage.
     pub number: StateNumber,
     pub found: Number,
     /// The records that read back whole.
     pub records: Vec<Record>,
-    /// The records that did not, each with why, moved to `damaged/`.
+    /// The records that did not, each with why, set aside.
     pub damaged: Vec<String>,
     /// What to warn of: a check that could not be made.
     pub warnings: Vec<String>,
@@ -533,10 +544,7 @@ impl StateDir {
                     (Number::Absent, StateNumber::drawn()?)
                 }
                 Err(error) => (Number::Unreadable(error.to_string()), StateNumber::drawn()?),
-                Ok(bytes) => match state_decoded(&bytes) {
-                    Ok(stored) => (Number::Kept, StateNumber::after(stored)),
-                    Err(why) => (Number::Unreadable(why), StateNumber::drawn()?),
-                },
+                Ok(bytes) => number_after(&bytes)?,
             };
             let dir_file = fs::File::from(dir.try_clone()?);
             // Left by a start that stopped while it wrote the number.
@@ -550,7 +558,7 @@ impl StateDir {
             )
             .with_context(|| format!("writing the server's state number to {shown}/state"))?;
             Ok(Opened {
-                dir: StateDir {
+                store: StateDir {
                     inner,
                     writers: Arc::new(tokio::sync::Semaphore::new(WRITERS)),
                 },
@@ -680,6 +688,21 @@ impl RecordStore for StateDir {
             .await
             .map_err(|_| io::Error::other("the removal of a record did not end"))?
     }
+
+    /// Nothing to write: the directory is held until this is dropped, and
+    /// its `flock` with it.
+    async fn give_back(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The number for a start whose store holds `stored`, a state file's
+/// bytes, and what they said.
+fn number_after(stored: &[u8]) -> io::Result<(Number, StateNumber)> {
+    Ok(match state_decoded(stored) {
+        Ok(stored) => (Number::Kept, StateNumber::after(stored)),
+        Err(why) => (Number::Unreadable(why), StateNumber::drawn()?),
+    })
 }
 
 fn state_encoded(number: StateNumber) -> Vec<u8> {
