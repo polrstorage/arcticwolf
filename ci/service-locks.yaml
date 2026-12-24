@@ -1,0 +1,65 @@
+# What `ci/nfstest.sh verify` puts in front of the server for the locks
+# behind a Kubernetes Service (service_up): the Service, as an operator
+# would write it, with every port a client reaches. The portmapper tells
+# the client the others' numbers, so each must be here, and the MOUNT port
+# is pinned for it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: arcticwolf
+spec:
+  selector:
+    app: arcticwolf
+  ports:
+    - {name: portmap, port: 111}
+    - {name: nfs, port: 2049}
+    - {name: mount, port: 20048}
+    - {name: nlm, port: 4045}
+    # Where a client that restarted says so.
+    - {name: portmap-udp, port: 111, protocol: UDP}
+    - {name: nsm, port: 4046, protocol: UDP}
+---
+# The clients: each a pod with an address, an rpcbind and an rpc.statd of
+# its own, which mounts the Service's address without nolock. (A client on
+# the node's network, or behind docker's bridge, is seen as the node:
+# README.md, "Locks".) Each asks for the lock manager until it answers, 5 s
+# at most each time: a connection made while the Service has no pod may
+# never be answered (service_up), and the next one is. (SIGKILL: rpcinfo
+# holds SIGTERM back while it connects, measured.)
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: lock-client
+spec:
+  serviceName: lock-client
+  podManagementPolicy: Parallel
+  replicas: 3
+  selector:
+    matchLabels: {app: lock-client}
+  template:
+    metadata:
+      labels: {app: lock-client}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: client
+          image: CLIENT_IMAGE
+          imagePullPolicy: Never
+          securityContext: {privileged: true}
+          command:
+            - sh
+            - -c
+            - >-
+              mkdir -p /run/rpcbind /mnt/lock && rpcbind -w && rpc.statd
+              && until timeout -s KILL 5 rpcinfo -t SERVICE_IP 100021 4;
+              do echo "no lock manager at SERVICE_IP yet"; sleep 1; done
+              && mount -t nfs -o nfsvers=3,tcp SERVICE_IP:/data /mnt/lock
+              && : > /tmp/mounted && exec sleep 3600
+          readinessProbe:
+            exec: {command: [test, -e, /tmp/mounted]}
+            periodSeconds: 1
+          volumeMounts:
+            - {name: tools, mountPath: /ci}
+      volumes:
+        - name: tools
+          configMap: {name: lock-tools}
