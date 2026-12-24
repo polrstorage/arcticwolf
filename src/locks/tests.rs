@@ -42,12 +42,14 @@ impl Grace for GraceUntil {
 }
 
 /// The clients recorded; and whether the books are frozen, which the test
-/// says, or has the next record's write do, as it ends well or not.
+/// says, or has the next record's write do, as it ends well or not; and
+/// why nobody is recorded, `true` for not yet.
 #[derive(Default)]
 struct Remembered {
     clients: Mutex<Vec<ClientName>>,
     frozen: AtomicBool,
     freezes: Mutex<Option<bool>>,
+    refuses: Mutex<Option<bool>>,
 }
 
 #[async_trait]
@@ -57,10 +59,17 @@ impl ClientRecords for Remembered {
         client: &ClientName,
         _contact: &Contact,
         _epoch: Epoch,
-    ) -> anyhow::Result<Recorded> {
+    ) -> Result<Recorded, NotRecorded> {
         if let Some(well) = self.freezes.lock().unwrap().take() {
             self.frozen.store(true, Ordering::SeqCst);
-            anyhow::ensure!(well, "not written");
+            if !well {
+                return Err(anyhow::anyhow!("not written").into());
+            }
+        }
+        match *self.refuses.lock().unwrap() {
+            Some(true) => return Err(NotRecorded::Later(std::io::Error::other("away"))),
+            Some(false) => return Err(anyhow::anyhow!("full").into()),
+            None => {}
         }
         self.clients.lock().unwrap().push(client.clone());
         Ok(Recorded::none())

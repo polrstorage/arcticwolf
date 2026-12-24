@@ -223,8 +223,10 @@ What the locks do not do:
     that was stopped while the API was away, the next one waits 20 s before
     it serves anything; after a clean stop it does not wait. It does not
     start without the API.
-  - A client's first lock waits for one write of the Secret, and is
-    refused (ENOLCK) if that fails.
+  - A client's first lock waits for one write of the Secret. While the API
+    does not answer it waits as when the locks are frozen, without those
+    15 s; it is refused (ENOLCK) if the API refuses the write, or the
+    Secret is full.
   - This rests on the two machines' clocks running at about the same
     rate, and a server frozen whole (a suspended machine) and thawed later
     can answer for a moment before it notices that it was replaced.

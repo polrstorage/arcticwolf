@@ -296,6 +296,23 @@ enum Kept {
     Unasked,
 }
 
+/// Why a client was not recorded, so that no lock is granted to it.
+#[derive(Debug, thiserror::Error)]
+pub enum NotRecorded {
+    /// The store cannot be reached: to be asked for again.
+    #[error("{0}")]
+    Later(io::Error),
+    /// Asking again is not known to change it.
+    #[error("{0:#}")]
+    Refused(#[from] anyhow::Error),
+}
+
+impl From<io::Error> for NotRecorded {
+    fn from(error: io::Error) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
 /// Where the lock books keep their clients' records, once it is open. How
 /// a store is opened is its own ([`StateDir::open_kept`]); what opening
 /// gives is [`Opened`].
@@ -307,9 +324,9 @@ pub trait RecordStore: Any + Send + Sync {
     /// `record` on stable storage, in place of the one of the same kind
     /// and name: returns once it is. After an error nothing is taken for
     /// written (the old record or the new one may be there), so the lock
-    /// it was asked for is refused, and the next call writes everything
-    /// anew.
-    async fn record(&self, record: &Record) -> io::Result<()>;
+    /// it was asked for is not granted, and the next call writes
+    /// everything anew.
+    async fn record(&self, record: &Record) -> Result<(), NotRecorded>;
 
     /// The record of `record`'s kind and name removed; one that is not
     /// there is no error. It may be back after a crash: a record of a
@@ -668,7 +685,7 @@ impl RecordStore for StateDir {
     /// one that failed goes through a new file: a failed sync's descriptor
     /// is never synced again and its 0 believed (`super::durable`, "The
     /// write verifier").
-    async fn record(&self, record: &Record) -> io::Result<()> {
+    async fn record(&self, record: &Record) -> Result<(), NotRecorded> {
         let bytes = record
             .encoded()
             .ok_or_else(|| io::Error::other("a record longer than a record may be"))?;
@@ -687,7 +704,8 @@ impl RecordStore for StateDir {
             })
         })
         .await
-        .map_err(|_| io::Error::other("the write of a record did not end"))?
+        .map_err(|_| io::Error::other("the write of a record did not end"))??;
+        Ok(())
     }
 
     /// Unlinked, with nothing synced: the record may be back after a crash

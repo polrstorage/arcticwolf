@@ -109,7 +109,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::fsal::state::StateDir;
-use crate::fsal::state::{Record, RecordStore};
+use crate::fsal::state::{NotRecorded, Record, RecordStore};
 
 /// How long a client that holds nothing is kept recorded: lockd's
 /// `NLM_HOST_EXPIRE` (the module's doc).
@@ -509,7 +509,7 @@ impl ClientRecords for DurableRecords {
         client: &ClientName,
         contact: &Contact,
         epoch: Epoch,
-    ) -> anyhow::Result<Recorded> {
+    ) -> Result<Recorded, NotRecorded> {
         loop {
             let entry = match self.entry(client) {
                 Some(entry) => entry,
@@ -548,14 +548,18 @@ impl ClientRecords for DurableRecords {
             let record = record_with(client, &contacts, epoch);
             if let Err(error) = self.store.record(&record).await {
                 warn!(
-                    "{}: could not be recorded, and its lock is refused: {error}",
-                    (self.namer)(client)
+                    "{}: could not be recorded, and its lock is {}: {error}",
+                    (self.namer)(client),
+                    match error {
+                        NotRecorded::Later(_) => "put off",
+                        NotRecorded::Refused(_) => "refused",
+                    }
                 );
                 // The old record or the new one is on disk, nobody knows
                 // which: memory keeps only the contacts both name, and the
                 // lower epoch, the old one.
                 state.contacts.retain(|kept| contacts.contains(kept));
-                return Err(error.into());
+                return Err(error);
             }
             let first = !state.recorded;
             state.recorded = true;

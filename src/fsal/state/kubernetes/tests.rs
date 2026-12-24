@@ -435,6 +435,35 @@ async fn without_the_api_the_proof_lasts_15_s() {
     assert!(store.record(&client("b")).await.is_err());
 }
 
+/// What a record that is not written says: "later" while the API does not
+/// answer, whichever request it is, and once nothing shows this server the
+/// holder; not when it answers and refuses.
+#[tokio::test(start_paused = true)]
+async fn a_record_waits_only_for_an_api_that_does_not_answer() {
+    let api = FakeApi::new();
+    let store = opened(&api).await.store;
+    let later = async || match store.record(&client("a")).await {
+        Err(NotRecorded::Later(_)) => true,
+        Err(NotRecorded::Refused(_)) => false,
+        Ok(()) => panic!("written"),
+    };
+    for (puts, get, expected) in [
+        (vec![Fault::Unavailable], None, true),
+        (vec![Fault::Conflict], Some(Fault::Unavailable), true),
+        (vec![Fault::Refused], None, false),
+        (vec![Fault::Conflict], Some(Fault::Refused), false),
+        (vec![Fault::Conflict, Fault::Conflict], None, false),
+        (vec![Fault::AnswerLost], None, true),
+    ] {
+        api.fail_puts(puts.clone());
+        api.fail_gets(get);
+        assert_eq!(later().await, expected, "{puts:?} {get:?}");
+    }
+    after(20).await;
+    assert!(!store.is_ours());
+    assert!(later().await);
+}
+
 /// A server stopped while frozen cannot give the Secret back, and the next
 /// one waits; with the API there again and nobody else, it can.
 #[tokio::test(start_paused = true)]
