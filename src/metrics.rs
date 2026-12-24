@@ -35,11 +35,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::admin::request::{KNOWN_ADMIN_COMMAND_TAGS, UNKNOWN_ADMIN_COMMAND_TAG};
 
@@ -434,7 +436,8 @@ impl NlmOpsMetrics {
 /// kept by `crate::nlm::service` after each call: zero while locks are
 /// off), and what TEST and LOCK came to, by kind (`crate::locks::Outcome`);
 /// and whether the locks are frozen (1) or not (0), as the task that reads
-/// the state Secret last said (`crate::startup::locks`).
+/// the state Secret last said (`crate::startup::locks`), which
+/// `arcticwolfctl status` shows with the time since.
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct NlmLockMetrics {
@@ -442,7 +445,8 @@ pub struct NlmLockMetrics {
     waiters: AtomicU64,
     clients: AtomicU64,
     owed: AtomicU64,
-    frozen: AtomicU64,
+    /// Since when the locks are frozen.
+    frozen: Mutex<Option<Instant>>,
     outcomes: [AtomicU64; NlmLockMetrics::KINDS.len()],
 }
 
@@ -491,7 +495,13 @@ impl NlmLockMetrics {
 
     /// The locks are frozen from now on, or no more.
     pub fn freeze(&self, frozen: bool) {
-        self.frozen.store(u64::from(frozen), Ordering::Relaxed);
+        *self.frozen.lock().unwrap_or_else(PoisonError::into_inner) = frozen.then(Instant::now);
+    }
+
+    /// For how long the locks have been frozen; `None` when they are not.
+    pub fn frozen_for(&self) -> Option<Duration> {
+        let since = *self.frozen.lock().unwrap_or_else(PoisonError::into_inner);
+        since.map(|since| since.elapsed())
     }
 
     /// How many outcomes of `kind` (one of [`Self::KINDS`]) were counted.
@@ -513,7 +523,7 @@ impl NlmLockMetrics {
             "waiters": self.waiters.load(Ordering::Relaxed),
             "clients": self.clients.load(Ordering::Relaxed),
             "owed": self.owed.load(Ordering::Relaxed),
-            "frozen": self.frozen.load(Ordering::Relaxed),
+            "frozen": u64::from(self.frozen_for().is_some()),
             "outcomes": outcomes,
         })
     }

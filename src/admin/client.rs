@@ -158,6 +158,14 @@ pub fn render_status(data: &Value, json: bool) -> Result<String> {
     writeln!(out, "Mount port:     {}", field(data, "mount_port"))?;
     writeln!(out, "Portmap port:   {}", field(data, "portmap_port"))?;
     writeln!(out, "Log level:      {}", field(data, "log_level"))?;
+    let frozen_for = data.get("locks_frozen_seconds").and_then(Value::as_u64);
+    match frozen_for {
+        None => writeln!(out, "Locks:          {}", field(data, "locks"))?,
+        Some(seconds) => writeln!(
+            out,
+            "Locks:          frozen for {seconds}s: none is granted, those held stay"
+        )?,
+    }
     write!(out, "Exports:        {}", field(data, "export_count"))?;
     Ok(out)
 }
@@ -501,6 +509,8 @@ mod tests {
             "mount_port": 20048,
             "portmap_port": 111,
             "log_level": "info",
+            "locks": "on",
+            "locks_frozen_seconds": null,
             "export_count": 2,
         })
     }
@@ -520,6 +530,23 @@ mod tests {
         assert!(rendered.contains("Exports:        2"));
         // The human form must not leak JSON quoting around string values.
         assert!(!rendered.contains("\"0.1.0\""));
+    }
+
+    #[test]
+    fn render_status_human_says_how_the_locks_are() {
+        let line = |data: &Value| {
+            let rendered = render_status(data, false).expect("render human");
+            let of_locks = rendered.lines().find(|line| line.starts_with("Locks:"));
+            of_locks.expect("a line for the locks").to_string()
+        };
+        let mut status = sample_status();
+        assert_eq!(line(&status), "Locks:          on");
+        status["locks"] = json!("frozen");
+        status["locks_frozen_seconds"] = json!(42);
+        assert_eq!(
+            line(&status),
+            "Locks:          frozen for 42s: none is granted, those held stay"
+        );
     }
 
     #[test]

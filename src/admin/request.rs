@@ -22,7 +22,7 @@ use crate::fsal::multi_export::ExportSelector;
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum AdminRequest {
     /// `arcticwolfctl status` — daemon health snapshot (uptime, ports,
-    /// log level, export count).
+    /// log level, whether the locks are on, off or frozen, export count).
     Status,
     /// `arcticwolfctl version` — daemon build/version metadata
     /// (`CARGO_PKG_VERSION`, git commit, rustc version, build profile).

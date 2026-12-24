@@ -125,7 +125,8 @@ pub struct AdminContext {
     /// bound (it counts that descriptor). Unset, as in tests that do not
     /// set it, exports are added and removed with no budget to keep.
     pub connection_plan: std::sync::OnceLock<crate::startup::ConnectionPlan>,
-    /// The locks, for `locks list` and `locks clear`: set by `main.rs`
+    /// The locks, for `locks list` and `locks clear`, and for `status`
+    /// whether they are on: set by `main.rs`
     /// with locks on, unset with locks off
     /// (`crate::startup::locks::Locking::admin`).
     pub locks: std::sync::OnceLock<Weak<LockAdmin>>,
