@@ -1657,11 +1657,15 @@ with open(sys.argv[2], "wb") as out:
 LOCK_NET="arcticwolf-lock-net"
 LOCK_SUBNET="172.31.77"
 
+# arcticwolfctl <arguments> at the server under test.
+server_ctl() {
+  kc exec deploy/arcticwolf -- ./target/release/arcticwolfctl --socket "${ADMIN_SOCKET}" "$@"
+}
+
 # What the server under test counts of its locks: `<section> <key>` of its
 # counters (`nlm_restart <key>`, `nlm_locks outcomes <kind>`).
 server_locks() {
-  kc exec deploy/arcticwolf -- ./target/release/arcticwolfctl \
-      --socket "${ADMIN_SOCKET}" --json metrics |
+  server_ctl --json metrics |
     python3 -c 'import json, sys
 v = json.load(sys.stdin)
 for key in sys.argv[1:]:
@@ -1813,6 +1817,10 @@ locks_said() {
 #   dropped, so its UNLOCK does not arrive, and the server keeps the lock:
 #   B is EAGAIN. Once A reaches the server again, its kernel sends the
 #   UNLOCK again and B gets the lock.
+# - An operator lists the locks and clears A, which holds one, by the name
+#   the list shows: B, which waits, gets the lock within 5 s. A, alive
+#   after all, lets go of what it no longer has: its kernel logs nothing,
+#   B's new lock stays, and A can lock again.
 # - B, C and D wait in turn while A holds the lock: once A lets go, each
 #   gets it in that order, all before a poll could bring it, by a GRANTED
 #   its kernel answered "granted" (counted).
@@ -1920,6 +1928,49 @@ verify_locks() {
   done
   locks_said "${out}" OK 10 "B's F_SETLK $((SECONDS - heard)) s after A reaches the server again"
   echo "a client gone silent keeps its lock until it is heard: TIME $((SECONDS - started))s"
+
+  log "Verify an operator frees the locks of one client"
+  started="${SECONDS}"
+  since="$(date +%s)"
+  local listed named cleared
+  locks_hold "${a}" locks/f
+  docker exec "${b}" sh -c 'python3 /ci/nlm-locks.py wait /mnt/lock/locks/f 45 > /tmp/waited' &
+  waiter=$!
+  locks_waiting 1
+  listed="$(server_ctl locks list)"
+  echo "${listed}"
+  named="$(awk '$NF == "held" { print $1 }' <<<"${listed}")"
+  if [ "${named%%/*}" != "${a_ip}" ] || ! grep -q ' waiting$' <<<"${listed}"; then
+    echo "FAILURE: locks list does not show A (${a_ip}) holding and B waiting" >&2
+    exit 1
+  fi
+  server_ctl locks clear "${named}" --dry-run
+  server_ctl locks clear "${named}"
+  cleared="${SECONDS}"
+  wait "${waiter}" || true
+  cleared="$((SECONDS - cleared))"
+  locks_said "$(docker exec "${b}" cat /tmp/waited)" OK 45 \
+    "B's F_SETLKW, ${cleared} s after an operator cleared A"
+  if [ "${cleared}" -gt 5 ]; then
+    echo "FAILURE: B got the lock ${cleared} s after the clear, not within 5 s: it was not told" >&2
+    exit 1
+  fi
+  locks_hold "${b}" locks/f
+  locks_let_go "${a}"
+  sleep 2
+  locks_said "$(locks_in "${a}" try /mnt/lock/locks/f 30)" EAGAIN 5 \
+    "A's F_SETLK while B holds, A having let go of the lock it lost"
+  locks_let_go "${b}"
+  locks_said "$(locks_in "${a}" wait /mnt/lock/locks/f 45)" OK 40 "A's F_SETLKW once B lets go"
+  if ! kernel_log="$(sudo journalctl -k --no-pager --since "@${since}")"; then
+    echo "FAILURE: the kernel log could not be read" >&2
+    exit 1
+  fi
+  if grep 'lockd' <<<"${kernel_log}"; then
+    echo "FAILURE: a client's lock manager complained of an unlock after the clear" >&2
+    exit 1
+  fi
+  echo "an operator frees the locks of one client: TIME $((SECONDS - started))s"
 
   log "Verify waiting clients are told in turn that the lock came free"
   started="${SECONDS}"
