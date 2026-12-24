@@ -46,6 +46,8 @@ async fn status_and_version_round_trip_over_the_socket() {
         "mount_port",
         "portmap_port",
         "log_level",
+        "locks",
+        "locks_frozen_seconds",
         "export_count",
     ] {
         assert!(
@@ -59,6 +61,7 @@ async fn status_and_version_round_trip_over_the_socket() {
     assert_eq!(status["mount_port"], 20048);
     assert_eq!(status["portmap_port"], 111);
     assert_eq!(status["log_level"], "info");
+    assert_eq!(status["locks"], "off");
     assert!(status["uptime_seconds"].is_u64());
 
     // --- version ---

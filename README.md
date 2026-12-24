@@ -216,9 +216,10 @@ What the locks do not do:
     within 5 s or so, and a client asks again every 5 s. After a restart no
     client is told of it meanwhile, and the time in which clients take
     their locks again stands still. The log has a line for the freeze and
-    one for its end, and `arcticwolfctl metrics` shows `nlm_locks.frozen` 1
-    in it. `arcticwolfctl locks clear` works, and others get the locks at
-    its end. The pod stays ready.
+    one for its end; in it `arcticwolfctl status` shows the locks frozen
+    and for how long, and `arcticwolfctl metrics` `nlm_locks.frozen` 1.
+    `arcticwolfctl locks clear` works, and others get the locks at its
+    end. The pod stays ready.
   - After a server that did not stop cleanly (a crash, a lost node), or
     that was stopped while the API was away, the next one waits 20 s before
     it serves anything; after a clean stop it does not wait. It does not

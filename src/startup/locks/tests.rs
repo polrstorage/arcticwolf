@@ -889,6 +889,8 @@ async fn a_server_without_the_api_is_frozen_and_thaws() {
     assert_eq!((books.frozen(), gauge()), (false, 0.into()));
     tokio::time::sleep(Duration::from_secs(400)).await;
     assert_eq!((books.frozen(), gauge()), (true, 1.into()));
+    let frozen_for = metrics.nlm_locks.frozen_for().unwrap().as_secs();
+    assert!((398..=404).contains(&frozen_for), "{frozen_for}");
     for n in [1, 2] {
         assert_eq!(books.lock(asked(n, b"h")).await, Outcome::Frozen);
     }
