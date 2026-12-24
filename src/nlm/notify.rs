@@ -26,11 +26,10 @@
 //!   same number after the first are ignored, so trying again is safe.
 //!
 //! A client is told once SM_NOTIFY is answered SUCCESS at every one of
-//! its targets. Once every recorded client is told, the grace period
-//! ends [`crate::locks::grace::AFTER_NOTIFIED`] later
-//! ([`GraceClock::all_notified`]); a client with no target that can be
-//! called (a record whose contact is not an address) is never told, and
-//! the grace period runs its full length.
+//! its targets. From then on the grace period waits for its reclaims
+//! (`crate::locks::grace`, [`GraceClock::told`]). A client with no target
+//! that can be called (a record whose contact is not an address) is never
+//! told, and the grace period runs its full length.
 //!
 //! # When
 //!
@@ -290,13 +289,6 @@ pub async fn notify(notices: Notices, serving: oneshot::Receiver<()>) -> Told {
         }
     }
     restart.notifying(left.iter().filter(|n| **n > 0).count());
-    let mut all_told_once = false;
-    let all_told =
-        |left: &[usize], failed: &[bool]| left.iter().all(|n| *n == 0) && failed.iter().all(|f| !f);
-    if all_told(&left, &failed) {
-        notices.grace.all_notified(notices.unfrozen.now());
-        all_told_once = true;
-    }
     while let Some(done) = tasks.join_next().await {
         let Ok((index, told)) = done else {
             continue;
@@ -307,12 +299,13 @@ pub async fn notify(notices: Notices, serving: oneshot::Receiver<()>) -> Told {
         if let Some(tried) = left.get_mut(index) {
             *tried = tried.saturating_sub(1);
             if *tried == 0 {
-                restart.concluded(failed.get(index) == Some(&false));
+                let told = failed.get(index) == Some(&false);
+                restart.concluded(told);
+                if told && let Some(recalled) = notices.clients.get(index) {
+                    let now = notices.unfrozen.now();
+                    notices.grace.told(&recalled.client, now);
+                }
             }
-        }
-        if !all_told_once && all_told(&left, &failed) {
-            notices.grace.all_notified(notices.unfrozen.now());
-            all_told_once = true;
         }
     }
     let not_told = failed.iter().filter(|failure| **failure).count();

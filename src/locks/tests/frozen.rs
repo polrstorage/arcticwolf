@@ -100,9 +100,9 @@ async fn a_grant_at_15_s_is_refused_with_no_task_run() {
 
 /// The grace period stands still in a freeze, and waits for a reclaim it
 /// left without an answer: its client told at 2 s, a freeze from there to
-/// 100 s, the reclaim sent again 8 s after the thaw is granted, though 5 s
-/// of the grace period were left; and it lasts 5 s more. Without such a
-/// reclaim those 5 s are all.
+/// 100 s, the reclaim sent again 30 s after the thaw is granted, though a
+/// client that sent none is waited for 25 s; and it lasts 5 s more. Without
+/// such a reclaim those 25 s are all, none of them spent in the freeze.
 #[tokio::test]
 async fn the_grace_period_waits_for_a_reclaim_left_unanswered() {
     let (a, b) = (owner("a", 1), owner("b", 1));
@@ -110,7 +110,9 @@ async fn the_grace_period_waits_for_a_reclaim_left_unanswered() {
         let clock = Arc::new(TestClock::default());
         let at = |seconds| clock.0.store(seconds, Ordering::SeqCst);
         let records = Freezes::on(clock.clone());
-        let grace = Arc::new(GraceClock::started(Kind::Notifiable, clock.now()));
+        let recorded = [a.client().clone()];
+        let grace = GraceClock::started(Kind::Notifiable, clock.now(), recorded);
+        let grace = Arc::new(grace);
         let books = Books::new(
             Bounds::default(),
             clock.clone(),
@@ -125,7 +127,7 @@ async fn the_grace_period_waits_for_a_reclaim_left_unanswered() {
             within(books.lock(request)).await
         };
         at(2);
-        grace.all_notified(books.unfrozen().now());
+        grace.told(a.client(), books.unfrozen().now());
         records.freeze(true);
         if reclaims {
             assert_eq!(asked(&a, true).await, Outcome::Frozen);
@@ -133,19 +135,19 @@ async fn the_grace_period_waits_for_a_reclaim_left_unanswered() {
         at(100);
         assert!(books.in_grace());
         records.freeze(false);
-        at(104);
+        at(124);
         assert_eq!(asked(&b, false).await, Outcome::GracePeriod);
         if !reclaims {
-            at(105);
+            at(125);
             assert_eq!(asked(&b, false).await, Outcome::Granted);
             continue;
         }
-        at(108);
+        at(130);
         assert_eq!(asked(&b, false).await, Outcome::GracePeriod);
         assert_eq!(asked(&a, true).await, Outcome::Granted);
-        at(112);
+        at(134);
         assert_eq!(asked(&b, false).await, Outcome::GracePeriod);
-        at(113);
+        at(135);
         assert!(matches!(asked(&b, false).await, Outcome::Denied(_)));
     }
 }

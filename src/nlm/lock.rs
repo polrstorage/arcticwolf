@@ -58,7 +58,11 @@ async fn decide(on: &On<'_>, args: &nlm4_lockargs) -> Result<Outcome, NotGranted
     let mode = edge::mode(args.exclusive);
     let handle = &args.alock.fh.0;
     let gate = lock_gate(mode, on.backend.is_read_only(handle), on, handle);
-    let (object, file) = on.looked(handle, &gate).await?;
+    let looked = on.looked(handle, &gate).await;
+    if args.reclaim && looked.is_err() {
+        on.service.books().reclaim_refused(owner.client());
+    }
+    let (object, file) = looked?;
     let epoch = on.epoch(&owner, args.state).await;
     let request = Request {
         object,

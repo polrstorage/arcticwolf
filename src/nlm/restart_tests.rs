@@ -79,6 +79,66 @@ mod tests {
         assert_eq!(restart.count("late_reclaims_granted"), 0);
     }
 
+    /// The grace period waits for the reclaim of a client that was told:
+    /// one that arrives 12 s after the notice, as behind a Kubernetes
+    /// Service, is granted. Its arrival is what ends it, 5 s later, also
+    /// when it is refused (a handle that names nothing), and another
+    /// client's LOCK that is no reclaim does not.
+    #[tokio::test]
+    async fn a_reclaim_12_s_after_the_notice_is_granted_and_ends_the_grace() {
+        let dir = TempDir::new().unwrap();
+        let mut s = Stage::on_state(dir.path());
+        let (f, g) = (
+            s.file("f", 1000, 0o644).await,
+            s.file("g", 1000, 0o644).await,
+        );
+        let (a, b) = (A.process(0), B.process(0));
+        assert_eq!(s.lock(a, &f, ALL, WRITE).await, NLM4_GRANTED);
+        assert_eq!(s.lock(b, &g, ALL, WRITE).await, NLM4_GRANTED);
+        s.restart();
+        let end = |s: &Stage| s.on().grace.end().as_secs();
+        s.at(1);
+        s.on().grace.told(&client_of(a), s.books.unfrozen().now());
+        s.on().grace.told(&client_of(b), s.books.unfrozen().now());
+        s.at(7);
+        assert_eq!(s.lock(a, &f, ALL, WRITE).await, NLM4_DENIED_GRACE_PERIOD);
+        assert_eq!(end(&s), 26, "asked for a lock, reclaimed none");
+        s.at(13);
+        assert_eq!(s.lock(a, &f, ALL, RECLAIM).await, NLM4_GRANTED);
+        assert_eq!(end(&s), 26, "b is waited for");
+        let mut forged = g.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        assert_eq!(s.lock(b, &forged, ALL, RECLAIM).await, NLM4_STALE_FH);
+        assert_eq!(end(&s), 18);
+        s.at(17);
+        assert_eq!(s.lock(b, &g, ALL, RECLAIM).await, NLM4_GRANTED);
+        assert_eq!(end(&s), 22);
+        s.at(22);
+        assert_eq!(s.lock(b, &f, ALL, WRITE).await, NLM4_DENIED);
+        assert_eq!(s.lock(a, &g, ALL, WRITE).await, NLM4_DENIED);
+    }
+
+    /// What ends the wait for a client is a reclaim: its LOCK that is no
+    /// reclaim, refused for its handle, does not.
+    #[tokio::test]
+    async fn a_lock_refused_for_its_handle_is_no_reclaim() {
+        let dir = TempDir::new().unwrap();
+        let mut s = Stage::on_state(dir.path());
+        let f = s.file("f", 1000, 0o644).await;
+        let a = A.process(0);
+        assert_eq!(s.lock(a, &f, ALL, WRITE).await, NLM4_GRANTED);
+        s.restart();
+        s.at(1);
+        s.on().grace.told(&client_of(a), s.books.unfrozen().now());
+        let mut forged = f.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        s.at(7);
+        assert_eq!(s.lock(a, &forged, ALL, WRITE).await, NLM4_STALE_FH);
+        assert_eq!(s.on().grace.end().as_secs(), 26, "still waited for");
+        assert_eq!(s.lock(a, &forged, ALL, RECLAIM).await, NLM4_STALE_FH);
+        assert_eq!(s.on().grace.end().as_secs(), 12);
+    }
+
     /// Change A: a notice after the grace period makes a Linux client
     /// reclaim every lock it holds (fs/lockd/clntlock.c, `reclaimer`):
     /// the one it took after the restart is answered GRANTED, so it stays

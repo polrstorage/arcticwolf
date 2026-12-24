@@ -16,7 +16,7 @@ use crate::fsal::state::kubernetes::tests::FakeApi;
 use crate::locks::frozen::double::Freezes;
 use crate::locks::offers::Offers;
 use crate::locks::{
-    ClientName, ClientRecords, Contact, Epoch, File, Outcome, Owner, Released, Request,
+    ClientName, ClientRecords, Contact, Epoch, File, Front, Outcome, Owner, Released, Request,
 };
 use crate::nlm::grant::Reached;
 use crate::nlm::reach::Target;
@@ -1005,10 +1005,11 @@ async fn a_server_that_loses_its_secret_is_shut_down() {
 
 crate::test_children::alone_test! {
 crate::test_children::Setup::Plain,
-/// One line when the grace period ends, once it has: its end moved nearer
-/// when every client is told (at 3 s, so over at 8 s, and 20 s of a freeze
-/// later), with what the notices and reclaims came to. A start with no
-/// grace period says nothing.
+/// One line when the grace period ends, once it has: its end moves nearer
+/// (the client told at 3 s), stands still for a freeze of 20 s, moves
+/// further (a reclaim put off at 33 s) and nearer again (decided at 35 s,
+/// so over at 40 s), and the line, with what the notices and reclaims came
+/// to, follows it. A start with no grace period says nothing.
 fn the_end_of_the_grace_period_is_said_once(alone) {
     let logged = alone.capture();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1023,18 +1024,24 @@ fn the_end_of_the_grace_period_is_said_once(alone) {
         metrics.nlm_restart.reclaimed(&crate::locks::Outcome::Granted, false);
         let freezes = Freezes::on(clock.clone());
         let unfrozen = Unfrozen::new(clock.clone(), freezes.clone());
-        let none = Arc::new(GraceClock::started(Kind::None, clock.now()));
+        let none = Arc::new(GraceClock::started(Kind::None, clock.now(), []));
         grace_ended(none, unfrozen.clone(), metrics.clone(), 0).await;
-        let grace = Arc::new(GraceClock::started(Kind::Notifiable, clock.now()));
-        let ended = tokio::spawn(grace_ended(grace.clone(), unfrozen, metrics, 2));
+        let client = ClientName::new(Front::Nlm, b"client-a").unwrap();
+        let recorded = [client.clone()];
+        let grace = Arc::new(GraceClock::started(Kind::Notifiable, clock.now(), recorded));
+        let ended = tokio::spawn(grace_ended(grace.clone(), unfrozen.clone(), metrics, 2));
         tokio::time::sleep(Duration::from_secs(3)).await;
-        grace.all_notified(clock.now());
+        grace.told(&client, unfrozen.now());
         freezes.freeze(true);
         tokio::time::sleep(Duration::from_secs(20)).await;
         freezes.freeze(false);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        grace.put_off(&client, unfrozen.now());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        grace.decided(&client, unfrozen.now());
         let within = tokio::time::timeout(Duration::from_secs(60), ended).await;
         within.expect("ended within 60 s").unwrap();
-        assert_eq!(clock.now().as_secs(), 28);
+        assert_eq!(clock.now().as_secs(), 40);
     });
     let said = logged.lines("the grace period is over");
     assert_eq!(
