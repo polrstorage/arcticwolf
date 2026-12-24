@@ -112,7 +112,9 @@ use tracing::{debug, info, warn};
 
 use self::api::{Failure, SecretApi};
 use self::object::Object;
-use super::{Number, Opened, Record, RecordStore, drawn_u64, number_after, state_encoded};
+use super::{
+    NotRecorded, Number, Opened, Record, RecordStore, drawn_u64, number_after, state_encoded,
+};
 
 /// How often the holder reads the Secret. Three reads fall in
 /// [`VALID_FOR`], so one or two may fail; and one small read each 5 s is
@@ -669,9 +671,9 @@ impl Inner {
     async fn writing(&self) -> io::Result<tokio::sync::MutexGuard<'_, Held>> {
         let held = self.held.lock().await;
         if held.given_back || self.proof.left().is_zero() {
-            return Err(io::Error::other(
-                "nothing shows this server to be the holder of its state now",
-            ));
+            return Err(io::Error::other(Failure::Unavailable(
+                "nothing shows this server to be the holder of its state now".into(),
+            )));
         }
         Ok(held)
     }
@@ -690,6 +692,16 @@ fn edited(unsure: bool) {
     }
 }
 
+/// `error` of a write: the API not there, or what it, or this server,
+/// refuses.
+fn not_recorded(error: io::Error) -> NotRecorded {
+    let failure = error.get_ref().and_then(|error| error.downcast_ref());
+    match failure {
+        Some(Failure::Unavailable(_)) => NotRecorded::Later(error),
+        _ => error.into(),
+    }
+}
+
 /// The key of `record`.
 fn key_of(record: &Record) -> String {
     format!("{CLIENT}{}", record.file_name())
@@ -700,20 +712,22 @@ impl RecordStore for SecretStore {
     /// One conditional write of the Secret (the top of this file), one at a
     /// time. After an error memory keeps the old record, and a write that
     /// was taken all the same is undone by the next read.
-    async fn record(&self, record: &Record) -> io::Result<()> {
+    async fn record(&self, record: &Record) -> Result<(), NotRecorded> {
         let bytes = record
             .encoded()
             .ok_or_else(|| io::Error::other("a record longer than a record may be"))?;
-        let mut held = self.inner.writing().await?;
+        let mut held = self.inner.writing().await.map_err(not_recorded)?;
         let mut keys = held.keys.clone();
         keys.insert(key_of(record), STANDARD.encode(bytes));
         let size = bytes_of(&with_ours(&held.last, &keys));
         if size > MOST_BYTES {
             return Err(io::Error::other(format!(
                 "the Secret is full: it would hold {size} bytes, of {MOST_BYTES} at most"
-            )));
+            ))
+            .into());
         }
-        self.inner.write(&mut held, &keys).await
+        let written = self.inner.write(&mut held, &keys).await;
+        written.map_err(not_recorded)
     }
 
     /// Out of memory first: a removal that fails goes out with the next

@@ -19,6 +19,13 @@
 //! | Unlock, cancel, a release of an owner or a client | as ever: they only give up |
 //! | A client's record | neither written nor forgotten |
 //!
+//! A lock is put off the same way, reclaims too, while its client cannot be
+//! recorded because the store does not answer
+//! ([`NotRecorded::Later`](crate::fsal::state::NotRecorded)), the books not
+//! frozen yet: that is how a freeze begins, and a client that comes just
+//! before it waits as one that comes after. What the store refuses is
+//! [`Outcome::NoResources`].
+//!
 //! A lock granted just before the freeze and answered after it is
 //! [`Outcome::Frozen`] too, and stays in the books: its owner asks again,
 //! or unlocks it.
@@ -172,6 +179,7 @@ pub(crate) mod double {
     use async_trait::async_trait;
 
     use super::*;
+    use crate::fsal::state::NotRecorded;
     use crate::locks::{ClientName, Contact, Epoch, Recorded};
 
     /// Records that are frozen while the test says so, by `clock`.
@@ -196,7 +204,12 @@ pub(crate) mod double {
 
     #[async_trait]
     impl ClientRecords for Freezes {
-        async fn record(&self, _: &ClientName, _: &Contact, _: Epoch) -> anyhow::Result<Recorded> {
+        async fn record(
+            &self,
+            _: &ClientName,
+            _: &Contact,
+            _: Epoch,
+        ) -> Result<Recorded, NotRecorded> {
             Ok(Recorded::none())
         }
 

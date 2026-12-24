@@ -59,7 +59,8 @@
 //! cannot know (svclock.c, `nlmsvc_testlock`, in the grace period). CANCEL
 //! and UNLOCK are decided as ever, unlike in the grace period: they only
 //! give up. A reclaim is not answered (`super`, "The one call not
-//! answered").
+//! answered"). A LOCK of a client that cannot be recorded for now, the
+//! Kubernetes API not answering, comes to the same before that.
 //!
 //! # Giving up
 //!

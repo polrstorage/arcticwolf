@@ -54,6 +54,7 @@ use crate::fsal::locks::{
     Acquired, ArbiterError, Holder, LockArbiter, LockKey, LockObject, Mode, OwnerToken, Range,
     Revoked, Survival,
 };
+use crate::fsal::state::NotRecorded;
 
 #[cfg(test)]
 mod double;
@@ -254,8 +255,9 @@ pub enum Outcome {
     Queued,
     Deadlock,
     GracePeriod,
-    /// Nothing may be granted now ([`frozen`]): to be asked for again. A
-    /// reclaim that comes to this must not be refused.
+    /// Nothing may be granted now ([`frozen`]), or not to this client, whose
+    /// record cannot be written yet: to be asked for again. A reclaim that
+    /// comes to this must not be refused.
     Frozen,
     /// Over a bound of the books' or the arbiter's.
     NoResources,
@@ -360,7 +362,7 @@ pub trait ClientRecords: Send + Sync {
         client: &ClientName,
         contact: &Contact,
         epoch: Epoch,
-    ) -> anyhow::Result<Recorded>;
+    ) -> Result<Recorded, NotRecorded>;
 
     /// Whether another server may take these records over by now, so that
     /// no lock may be granted on them ([`frozen`]). Asked before each
@@ -1282,6 +1284,7 @@ impl Books {
         // Held to the end, past the books' note of the lock (`ask`).
         let recorded = match self.records.record(client, contact, request.epoch).await {
             Ok(recorded) => recorded,
+            Err(NotRecorded::Later(_)) => return self.put_off(&request).await,
             Err(_) if self.frozen() => return self.put_off(&request).await,
             Err(_) => return Outcome::NoResources,
         };

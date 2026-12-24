@@ -466,7 +466,11 @@ fn a_failed_sync_records_nothing_and_the_next_writes_anew() {
     let path = base.path().join("clients").join(record.file_name());
     let failing = events::fail_syncs_of(events::at(&base.path().join("clients")));
     let refused = runtime.block_on(opened.store.record(&record));
-    assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EIO));
+    let Err(NotRecorded::Refused(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    let why = why.downcast_ref::<io::Error>().unwrap();
+    assert_eq!(why.raw_os_error(), Some(libc::EIO));
     let first = fs::metadata(&path).unwrap().ino();
     drop(failing);
     runtime.block_on(opened.store.record(&record)).unwrap();

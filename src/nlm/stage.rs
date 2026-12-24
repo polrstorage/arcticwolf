@@ -80,7 +80,7 @@ mod tests {
             client: &ClientName,
             _contact: &crate::locks::Contact,
             _epoch: crate::locks::Epoch,
-        ) -> anyhow::Result<crate::locks::Recorded> {
+        ) -> Result<crate::locks::Recorded, crate::fsal::state::NotRecorded> {
             self.clients.lock().unwrap().push(client.clone());
             Ok(crate::locks::Recorded::none())
         }

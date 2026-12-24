@@ -838,8 +838,8 @@ async fn an_operator_clears_a_client_kept_in_a_state_secret() {
 }
 
 /// Without the API the server goes on, its locks frozen after 15 s: those
-/// held stay, no other is granted, and no idle client's record is
-/// forgotten. Once the API is there again a lock is granted within 5 s,
+/// held stay, no other is granted (to a new client from the first), and no
+/// idle client's record is forgotten. Once the API is there again a lock is granted within 5 s,
 /// and nothing was lost.
 #[tokio::test(start_paused = true)]
 async fn a_server_without_the_api_is_frozen_and_thaws() {
@@ -884,14 +884,18 @@ async fn a_server_without_the_api_is_frozen_and_thaws() {
     api.down(true);
     tokio::time::sleep(Duration::from_secs(14)).await;
     assert_eq!(books.lock(asked(1, b"g")).await, Outcome::Granted);
-    assert_eq!(gauge(), 0);
+    // One that has to be recorded first waits from now on, not frozen yet.
+    assert_eq!(books.lock(asked(2, b"h")).await, Outcome::Frozen);
+    assert_eq!((books.frozen(), gauge()), (false, 0.into()));
     tokio::time::sleep(Duration::from_secs(400)).await;
     assert_eq!((books.frozen(), gauge()), (true, 1.into()));
     for n in [1, 2] {
         assert_eq!(books.lock(asked(n, b"h")).await, Outcome::Frozen);
     }
     assert_eq!(records.sweep(clock.now()).await, 0);
-    assert_eq!((books.counts().locks, records.count()), (2, 2));
+    let recorded = api.keys("client-").len();
+    assert_eq!((books.counts().locks, recorded), (2, 2));
+    assert_eq!(records.count(), 3, "the one that waits too");
     assert!(!stop.is_cancelled());
 
     api.down(false);

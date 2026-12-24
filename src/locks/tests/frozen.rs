@@ -300,6 +300,29 @@ async fn a_lock_overtaken_by_the_freeze_is_not_granted() {
     assert_eq!(w.held_and_queued(), (1, 0));
 }
 
+/// A client that cannot be recorded because the store does not answer waits
+/// as in a freeze, whatever it asks for, and has its lock once it can be;
+/// one the store refuses is told so.
+#[tokio::test]
+async fn a_first_lock_waits_while_its_client_cannot_be_recorded() {
+    let a = owner("a", 1);
+    let w = world(Bounds::default());
+    let refuses = |why| *w.records.refuses.lock().unwrap() = why;
+    refuses(Some(true));
+    for blocking in [false, true] {
+        assert_eq!(w.lock(0, &a, ALL, X, blocking).await, Outcome::Frozen);
+    }
+    assert_eq!((w.asked().0, w.books.counts()), (0, Counts::default()));
+    refuses(Some(false));
+    assert_eq!(w.lock(0, &a, ALL, X, true).await, Outcome::NoResources);
+    refuses(None);
+    assert_eq!(w.lock(0, &a, ALL, X, false).await, Outcome::Granted);
+    // A reclaim too, which must not be refused.
+    w.grace.0.store(1, Ordering::SeqCst);
+    refuses(Some(true));
+    assert_eq!(w.reclaim(&a, ALL, X).await, Outcome::Frozen);
+}
+
 /// An UNLOCK from a waiter whose last ask was put off takes its place in
 /// the queue, for it is how its client gives up; not from one answered
 /// "queued" since, which gives up by a CANCEL.

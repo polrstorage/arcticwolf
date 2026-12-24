@@ -13,7 +13,7 @@ mod cases {
     use super::super::*;
     use crate::fsal::locks::memory::MemoryArbiter;
     use crate::fsal::locks::{LockKey, LockObject, Mode, Range};
-    use crate::fsal::state::{Record, Step};
+    use crate::fsal::state::{NotRecorded, Record, Step};
     use crate::locks::offers::{CannotTell, Ticket};
     use crate::locks::restart::{Restarted, restart};
     use crate::locks::{Bounds, Epoch, File, Outcome, Owner, Request};
@@ -329,7 +329,7 @@ mod cases {
             .await
             .unwrap();
         w.at(FORGET_AFTER.as_secs());
-        let late: Arc<Mutex<Option<tokio::task::JoinHandle<anyhow::Result<Recorded>>>>> =
+        let late: Arc<Mutex<Option<tokio::task::JoinHandle<Result<Recorded, NotRecorded>>>>> =
             Arc::default();
         let (asking, entered) = (Arc::clone(&records), Arc::clone(&late));
         let old = unpoisoned(&records.clients).get(&a).cloned().unwrap();
