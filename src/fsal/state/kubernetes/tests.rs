@@ -485,20 +485,99 @@ fn an_edit_by_hand_is_warned_of(alone) {
 }
 }
 
-/// A Secret that names no holder shows nobody the holder: it is not
-/// written, and the server ends when its last proof does.
+/// Somebody deletes `holder` alone, or wipes the Secret: the next read,
+/// and a write that meets it, each put all of the server's keys back; it
+/// goes on, and a start after that finds a holder to wait for.
+#[tokio::test(start_paused = true)]
+async fn a_secret_that_names_no_holder_is_written_again() {
+    for wiped in [false, true] {
+        let api = FakeApi::new();
+        let store = opened(&api).await.store;
+        let (a, b) = (client("a"), client("b"));
+        store.record(&a).await.unwrap();
+        let watch = watched(&store);
+        let ours = || ["holder", "state"].map(|key| api.value(key));
+        let before = ours();
+        let edit = || {
+            api.edit(|data| data.retain(|key, _| !wiped && key != HOLDER));
+            assert!(api.value(HOLDER).is_none());
+        };
+        edit();
+        after(6).await;
+        assert_eq!(
+            (ours(), api.keys(CLIENT)),
+            (before.clone(), vec![key_of(&a)])
+        );
+        edit();
+        store.record(&b).await.unwrap();
+        assert_eq!((ours(), api.keys(CLIENT).len()), (before, 2));
+        after(20).await;
+        assert!(!watch.is_finished());
+        assert_eq!(timed(opened(&api)).await.1, WAIT.as_secs());
+    }
+}
+
+/// It proves nobody the holder all the same. While it cannot be written,
+/// the proof ends 15 s after the last read that showed one; and from then
+/// on, when another may have claimed it and served since, it is not
+/// written.
 #[tokio::test(start_paused = true)]
 async fn a_secret_that_names_no_holder_proves_nothing() {
     let api = FakeApi::new();
     let store = opened(&api).await.store;
     let watch = watched(&store);
     let written = api.written();
+    api.fail_puts([Fault::Unavailable; 3]);
     api.edit(|data| drop(data.remove(HOLDER)));
-    assert!(store.record(&client("a")).await.is_err());
-    let (lost, took) = watch.await.unwrap();
+    let (_, took) = watch.await.unwrap();
     assert_eq!(took, VALID_FOR.as_secs());
-    assert!(lost.to_string().contains("names no holder"), "{lost}");
+    api.kept().puts.clear();
+    let said = store.inner.read().await.unwrap_err().to_string();
+    assert!(said.contains("names no holder"), "{said}");
     assert_eq!(api.written(), written);
+}
+
+/// Another claims the Secret, and it is wiped: written again by the holder
+/// in its 15 s, it ends the other's wait, and one of the two serves.
+#[tokio::test(start_paused = true)]
+async fn a_claim_wiped_during_its_wait_starts_nobody() {
+    let api = FakeApi::new();
+    let store = opened(&api).await.store;
+    let watch = watched(&store);
+    after(6).await;
+    let next = tokio::spawn({
+        let api = api.clone();
+        async move { timed(refused(&api)).await }
+    });
+    after(1).await;
+    assert_ne!(api.value(HOLDER).unwrap(), held_by(&store));
+    api.edit(|data| data.clear());
+    let (said, took) = next.await.unwrap();
+    assert!(said.contains("another server claimed"), "{said}");
+    assert_eq!(took, WAIT.as_secs());
+    assert_eq!(api.value(HOLDER).unwrap(), held_by(&store));
+    assert!(!watch.is_finished());
+    watch.abort();
+}
+
+/// What `holder` is while `store`'s server holds the Secret.
+fn held_by(store: &SecretStore) -> Vec<u8> {
+    STANDARD
+        .decode(holder_value(&store.inner.id, false))
+        .unwrap()
+}
+
+/// A start that finds no holder waits when the Secret has a number or a
+/// record in it, whose server may still run.
+#[tokio::test(start_paused = true)]
+async fn a_start_waits_where_only_the_holder_is_gone() {
+    for left in [STATE, CLIENT] {
+        let api = FakeApi::new();
+        let store = opened(&api).await.store;
+        store.record(&client("a")).await.unwrap();
+        api.edit(|data| data.retain(|key, _| key.starts_with(left)));
+        assert_eq!(timed(opened(&api)).await.1, WAIT.as_secs(), "{left}");
+    }
 }
 
 /// Each way a record's write fails is an error; memory keeps the record
