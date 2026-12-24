@@ -106,7 +106,7 @@ impl Metrics {
     ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .., "requests_in_flight": .., ..., "backend_calls_on_worker_total": .., "backend_calls_no_place_total": .., "reads_fell_back_total": .. },
     ///   "nfs_ops": { "getattr": .., "read": .., ... },
     ///   "nlm_ops": { "test": .., "lock": .., ... },
-    ///   "nlm_locks": { "held": .., "waiters": .., "clients": .., "owed": .., "outcomes": { "granted": .., ... } },
+    ///   "nlm_locks": { "held": .., "waiters": .., "clients": .., "owed": .., "frozen": .., "outcomes": { "granted": .., ... } },
     ///   "nlm_grants": { "offers": .., "granted": .., "denied": .., ... },
     ///   "nlm_restart": { "notified": .., "given_up": .., "pending": .., "reclaims_granted": .., ... },
     ///   "nsm": { "released": .., "not_newer": .., "unknown_client": .., ... },
@@ -432,7 +432,9 @@ impl NlmOpsMetrics {
 
 /// What the lock books hold, as of the last lock call (`crate::locks::Counts`,
 /// kept by `crate::nlm::service` after each call: zero while locks are
-/// off), and what TEST and LOCK came to, by kind (`crate::locks::Outcome`).
+/// off), and what TEST and LOCK came to, by kind (`crate::locks::Outcome`);
+/// and whether the locks are frozen (1) or not (0), as the task that reads
+/// the state Secret last said (`crate::startup::locks`).
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct NlmLockMetrics {
@@ -440,6 +442,7 @@ pub struct NlmLockMetrics {
     waiters: AtomicU64,
     clients: AtomicU64,
     owed: AtomicU64,
+    frozen: AtomicU64,
     outcomes: [AtomicU64; NlmLockMetrics::KINDS.len()],
 }
 
@@ -486,6 +489,11 @@ impl NlmLockMetrics {
         self.owed.store(as_u64(counts.owed), Ordering::Relaxed);
     }
 
+    /// The locks are frozen from now on, or no more.
+    pub fn freeze(&self, frozen: bool) {
+        self.frozen.store(u64::from(frozen), Ordering::Relaxed);
+    }
+
     /// How many outcomes of `kind` (one of [`Self::KINDS`]) were counted.
     pub fn count(&self, kind: &str) -> u64 {
         Self::KINDS
@@ -505,6 +513,7 @@ impl NlmLockMetrics {
             "waiters": self.waiters.load(Ordering::Relaxed),
             "clients": self.clients.load(Ordering::Relaxed),
             "owed": self.owed.load(Ordering::Relaxed),
+            "frozen": self.frozen.load(Ordering::Relaxed),
             "outcomes": outcomes,
         })
     }
@@ -1328,6 +1337,7 @@ mod tests {
                     "waiters": 0,
                     "clients": 0,
                     "owed": 0,
+                    "frozen": 0,
                     "outcomes": {
                         "granted": 0,
                         "denied": 0,

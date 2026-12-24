@@ -36,7 +36,8 @@ pub async fn handle(context: &AdminContext, named: &str, dry_run: bool) -> Admin
         Err(NotCleared::InGrace) => {
             return refused(
                 "the grace period after the server's start is on, in which a client may take \
-                 its locks back: try again when it is over (45 s at most)",
+                 its locks back: try again when it is over (45 s at most, and as long again as the \
+                 locks are frozen in them)",
             );
         }
         Err(NotCleared::HasNothing) => {

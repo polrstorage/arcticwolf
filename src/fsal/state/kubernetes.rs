@@ -33,14 +33,20 @@
 //!
 //! - It reads every [`READ_EVERY`]. It is the holder until [`VALID_FOR`]
 //!   after the start of its last read or write that showed it so
-//!   ([`Proof`], the one thing that is asked), and past that, or on seeing
-//!   another holder, it stops ([`SecretStore::watch`]).
+//!   ([`Proof`], the one thing that is asked). Past that the API is away,
+//!   and the server's locks are frozen ([`RecordStore::is_ours`],
+//!   `crate::locks::frozen`): it grants none, writes nothing, and goes on
+//!   reading. A read that shows it the holder thaws them: nobody has
+//!   claimed the Secret since, so nobody has granted what it holds. On
+//!   seeing another holder it stops ([`SecretStore::watch`]).
 //! - A server that finds a holder that did not give the Secret back
 //!   writes its claim, and waits [`WAIT`] before [`SecretStore::open`]
 //!   returns: every read the other began after the claim shows it the new
-//!   holder, so it has stopped by its own clock before this one serves.
+//!   holder, so it has stopped, or is frozen by its own clock, before this
+//!   one serves.
 //! - A clean stop gives the Secret back ([`RecordStore::give_back`]), and
-//!   the next start does not wait.
+//!   the next start does not wait. While the API is away it cannot be
+//!   given back: after a stop then, the next start waits.
 //!
 //! What this rests on, and where it ends:
 //!
@@ -51,9 +57,11 @@
 //!   less than 20 s of the other. What time they show does not matter.
 //! - A process frozen whole (`SIGSTOP`, a suspended machine, whose
 //!   `CLOCK_MONOTONIC` stands still too) and thawed past its 15 s can
-//!   answer what it already holds before it notices. NLM has no token by
-//!   which a client could refuse such a server, so nothing closes this;
+//!   answer what it was about to send before it notices. NLM has no token
+//!   by which a client could refuse such a server, so nothing closes this;
 //!   the `flock` of a directory on one volume has no such hole.
+//! - Nobody puts an old copy of the Secret back by hand: a frozen server
+//!   that finds its own name there again takes itself for the holder.
 //! - A server that stops serves no new connection, and drains the
 //!   requests in its hands, none of which is granted a lock any more
 //!   ([`RecordStore::is_ours`]).
@@ -72,7 +80,8 @@
 //! server's 15 s that one still waits its [`WAIT`], and its last read
 //! shows it this server, or nobody: it gives up. A claim that lands before
 //! the write refuses it (409), and one after it finds a holder to wait
-//! for. Past the 15 s the other may serve already, and nothing is written.
+//! for. Past the 15 s the other may serve already: nothing is written, and
+//! the server stops as if it had seen it.
 //!
 //! A server that starts and finds no holder, but a number or records,
 //! waits as for one that did not give the Secret back: the server that
@@ -90,13 +99,14 @@ pub mod object;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -232,8 +242,12 @@ fn holder_of(object: &Object) -> Holder {
 struct Proof {
     now: Now,
     shown: Mutex<Shown>,
-    /// Another holder was seen: it is over, whatever the time.
-    superseded: CancellationToken,
+    /// Told each time it is shown to be the holder, for the thaw.
+    renewed: Notify,
+    /// Another holder was seen, or may be there: it is over for good,
+    /// whatever the time, and why.
+    over: CancellationToken,
+    lost: OnceLock<Lost>,
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +272,7 @@ impl Proof {
         let mut last = self.last();
         let lapsed = last.lapsed + now.saturating_sub(last.until);
         *last = Shown { until, lapsed };
+        self.renewed.notify_one();
     }
 
     /// For how long nothing has shown it, in all.
@@ -266,9 +281,18 @@ impl Proof {
         last.lapsed + (self.now)().saturating_sub(last.until)
     }
 
-    /// How long it still holds; zero once it is over.
+    /// It is over for good, for `lost`.
+    fn ends(&self, lost: Lost) -> io::Error {
+        let error = io::Error::other(lost.to_string());
+        let _first = self.lost.set(lost);
+        self.over.cancel();
+        error
+    }
+
+    /// How long it still holds; zero while nothing shows it, and once it
+    /// is over.
     fn left(&self) -> Duration {
-        if self.superseded.is_cancelled() {
+        if self.over.is_cancelled() {
             return Duration::ZERO;
         }
         let until = self.last().until;
@@ -276,24 +300,25 @@ impl Proof {
     }
 }
 
-/// Why a server is no longer the holder ([`SecretStore::watch`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Why a server is the holder no more, and has to stop
+/// ([`SecretStore::watch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lost {
     /// Another server claimed the Secret.
     Superseded,
-    /// No read or write showed this server the holder for [`VALID_FOR`]:
-    /// what the last one came to.
-    Unproved(String),
+    /// Nothing had shown this server the holder for [`VALID_FOR`], and the
+    /// Secret then named nobody ("Somebody else's hand").
+    Unnamed,
 }
 
 impl fmt::Display for Lost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Lost::Superseded => write!(f, "another server has taken the Secret over"),
-            Lost::Unproved(why) => write!(
+            Lost::Unnamed => write!(
                 f,
-                "for {} s the Kubernetes API has not shown this server to be the Secret's \
-                 holder, and another may take it over ({why})",
+                "the Secret names no holder, after {} s or more without the Kubernetes API \
+                 in which another server may have taken it over",
                 VALID_FOR.as_secs()
             ),
         }
@@ -476,7 +501,9 @@ impl SecretStore {
                 until: shown.saturating_add(VALID_FOR),
                 lapsed: Duration::ZERO,
             }),
-            superseded: CancellationToken::new(),
+            renewed: Notify::new(),
+            over: CancellationToken::new(),
+            lost: OnceLock::new(),
         };
         let held = Held {
             last,
@@ -501,36 +528,57 @@ impl SecretStore {
         })
     }
 
-    /// Read the Secret every [`READ_EVERY`], for as long as this server is
-    /// the holder: returns why it no longer is.
-    pub async fn watch(&self) -> Lost {
+    /// Read the Secret every [`READ_EVERY`], for as long as nobody else is
+    /// its holder: returns why this server is it no more. Each freeze and
+    /// each thaw between is logged, once, and `frozen` told of it; what is
+    /// granted does not wait for that ([`RecordStore::is_ours`]).
+    pub async fn watch(&self, frozen: impl Fn(bool)) -> Lost {
         let proof = &self.inner.proof;
         let last = Mutex::new("no read ended".to_string());
         let reading = async {
             loop {
                 tokio::time::sleep(READ_EVERY).await;
                 if let Err(error) = self.inner.read().await {
-                    warn!("The server's state could not be read again: {error}");
+                    if proof.left().is_zero() {
+                        debug!("The server's state still cannot be read: {error}");
+                    } else {
+                        warn!("The server's state could not be read again: {error}");
+                    }
                     *last.lock().unwrap_or_else(PoisonError::into_inner) = error.to_string();
                 }
             }
         };
-        let over = async {
+        let telling = async {
             loop {
-                let left = proof.left();
-                if left.is_zero() {
-                    return;
+                loop {
+                    let left = proof.left();
+                    if left.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(left).await;
                 }
-                tokio::time::sleep(left).await;
+                frozen(true);
+                warn!(
+                    "Locks: frozen: for {} s the Kubernetes API has not shown this server to \
+                     be the holder of its state ({}). No lock is granted until it does; locks \
+                     held stay, and files are served",
+                    VALID_FOR.as_secs(),
+                    last.lock().unwrap_or_else(PoisonError::into_inner)
+                );
+                while proof.left().is_zero() {
+                    proof.renewed.notified().await;
+                }
+                frozen(false);
+                info!("Locks: granted again: this server is the holder of its state still");
             }
         };
+        // In this order: a server that has to stop does not say first that
+        // its locks are frozen.
         tokio::select! {
             biased;
-            () = proof.superseded.cancelled() => Lost::Superseded,
-            () = over => {
-                Lost::Unproved(last.lock().unwrap_or_else(PoisonError::into_inner).clone())
-            }
-            lost = reading => lost,
+            () = proof.over.cancelled() => proof.lost.get().copied().unwrap_or(Lost::Superseded),
+            never = telling => never,
+            never = reading => never,
         }
     }
 }
@@ -538,8 +586,8 @@ impl SecretStore {
 impl Inner {
     /// Whether this server is the holder still, by `read`, begun at
     /// `started`: one that names it shows it so anew, one that names nobody
-    /// leaves the proof as it is ("Somebody else's hand"), and another
-    /// holder ends it.
+    /// leaves the proof as it is, or ends it when there is none left
+    /// ("Somebody else's hand"), and another holder ends it.
     fn judged(&self, read: &Object, started: Duration) -> io::Result<()> {
         match holder_of(read) {
             Holder::Held(id) if id == self.id => {
@@ -547,11 +595,8 @@ impl Inner {
                 Ok(())
             }
             Holder::Nobody if !self.proof.left().is_zero() => Ok(()),
-            Holder::Nobody => Err(io::Error::other("the Secret names no holder")),
-            _ => {
-                self.proof.superseded.cancel();
-                Err(io::Error::other(Lost::Superseded.to_string()))
-            }
+            Holder::Nobody => Err(self.proof.ends(Lost::Unnamed)),
+            _ => Err(self.proof.ends(Lost::Superseded)),
         }
     }
 
@@ -619,13 +664,13 @@ impl Inner {
         self.write(&mut held, &keys).await
     }
 
-    /// The Secret held for a write, unless this server is no longer its
-    /// holder.
+    /// The Secret held for a write, unless nothing shows this server to be
+    /// its holder now.
     async fn writing(&self) -> io::Result<tokio::sync::MutexGuard<'_, Held>> {
         let held = self.held.lock().await;
         if held.given_back || self.proof.left().is_zero() {
             return Err(io::Error::other(
-                "this server is no longer the holder of its state",
+                "nothing shows this server to be the holder of its state now",
             ));
         }
         Ok(held)
@@ -696,11 +741,13 @@ impl RecordStore for SecretStore {
         self.inner.proof.lapsed()
     }
 
-    /// `given back` written, unless another server is the holder.
+    /// `given back` written, unless another server is the holder. While
+    /// this server is frozen too: a write is refused if anybody wrote since
+    /// it last read.
     async fn give_back(&self) -> io::Result<()> {
         let mut held = self.inner.held.lock().await;
         held.given_back = true;
-        if self.inner.proof.superseded.is_cancelled() {
+        if self.inner.proof.over.is_cancelled() {
             return Ok(());
         }
         let mut keys = held.keys.clone();

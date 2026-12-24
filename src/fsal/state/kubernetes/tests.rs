@@ -71,7 +71,7 @@ impl FakeApi {
     }
 
     /// The Secret's data changed by hand.
-    fn edit(&self, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    pub(crate) fn edit(&self, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {
         let mut kept = self.kept();
         edit(kept.secret["data"].as_object_mut().unwrap());
         kept.version += 1;
@@ -204,14 +204,26 @@ async fn after(seconds: u64) {
     tokio::time::sleep(Duration::from_secs(seconds)).await;
 }
 
-/// The watch of `store`, which ends within a minute.
-fn watched(store: &SecretStore) -> tokio::task::JoinHandle<(Lost, u64)> {
-    let store = store.clone();
-    tokio::spawn(async move {
-        let watching = timed(store.watch());
-        let ended = tokio::time::timeout(Duration::from_secs(60), watching).await;
-        ended.expect("still the holder after 60 s")
-    })
+/// The watch of `store`, which ends within ten minutes.
+type Watch = tokio::task::JoinHandle<(Lost, u64)>;
+
+/// Each freeze (`true`) and thaw a watch told of, and at which second.
+type Turns = Arc<Mutex<Vec<(bool, u64)>>>;
+
+fn watched(store: &SecretStore) -> Watch {
+    watched_turning(store).0
+}
+
+fn watched_turning(store: &SecretStore) -> (Watch, Turns) {
+    let (store, turns, start) = (store.clone(), Turns::default(), tokio::time::Instant::now());
+    let told = Arc::clone(&turns);
+    let watch = tokio::spawn(async move {
+        let frozen = |on| told.lock().unwrap().push((on, start.elapsed().as_secs()));
+        let watching = timed(store.watch(frozen));
+        let ended = tokio::time::timeout(Duration::from_secs(600), watching).await;
+        ended.expect("still the holder after 600 s")
+    });
+    (watch, turns)
 }
 
 /// A Secret with none of the server's keys is a first start, and waits for
@@ -368,17 +380,19 @@ async fn a_write_that_meets_another_holder_ends_this_one() {
     fourth.await.unwrap().unwrap();
     third.inner.proof.shown((third.inner.proof.now)());
     assert!(third.record(&client("a")).await.is_err());
-    assert!(third.inner.proof.superseded.is_cancelled());
+    assert!(third.inner.proof.over.is_cancelled());
 }
 
 /// With the API gone, this server is the holder for 15 s from the last
 /// request that showed it so, a write as well as a read, and no longer;
-/// a failure before that ends nothing.
+/// a failure before that ends nothing. From then on it writes nothing and
+/// is told frozen, until a read shows it the holder again; what it wrote
+/// before is there, and it goes on.
 #[tokio::test(start_paused = true)]
 async fn without_the_api_the_proof_lasts_15_s() {
     let api = FakeApi::new();
     let store = opened(&api).await.store;
-    let watch = watched(&store);
+    let (watch, turns) = watched_turning(&store);
     after(6).await;
     api.down(true);
     after(8).await;
@@ -391,20 +405,117 @@ async fn without_the_api_the_proof_lasts_15_s() {
     after(14).await;
     assert!(!watch.is_finished());
     assert_eq!(store.inner.proof.left(), Duration::from_secs(1));
-    let (lost, took) = watch.await.unwrap();
-    assert_eq!(took, 37);
-    let Lost::Unproved(why) = &lost else {
-        panic!("{lost:?}");
-    };
-    assert!(why.contains("no route"), "{why}");
-    assert!(lost.to_string().contains("15 s"), "{lost}");
+    assert!(store.is_ours() && turns.lock().unwrap().is_empty());
+    after(2).await;
+    assert!(!store.is_ours());
     api.down(false);
     let said = store.record(&client("b")).await.unwrap_err().to_string();
-    assert!(said.contains("no longer the holder"), "{said}");
-    // Nobody else took it: stopped, it says so.
+    assert!(said.contains("nothing shows this server"), "{said}");
+    assert!(store.forget(&client("a")).await.is_err());
+    // The read at 40.
+    after(3).await;
+    assert!(store.is_ours());
+    assert_eq!(*turns.lock().unwrap(), [(true, 37), (false, 40)]);
+    store.record(&client("b")).await.unwrap();
+    assert_eq!(api.keys(CLIENT).len(), 2);
+    api.down(true);
+    after(200).await;
+    api.down(false);
+    after(6).await;
+    let turned: Vec<u64> = turns.lock().unwrap().iter().map(|(_, at)| *at).collect();
+    let &[froze, thawed, froze_again, thawed_again] = &turned[..] else {
+        panic!("not frozen and thawed again: {turned:?}");
+    };
+    let lapsed = (thawed - froze) + (thawed_again - froze_again);
+    assert_eq!(store.not_ours_for(), Duration::from_secs(lapsed));
+    assert!(store.is_ours() && !watch.is_finished());
+    watch.abort();
     store.give_back().await.unwrap();
     assert!(api.given_back());
     assert!(store.record(&client("b")).await.is_err());
+}
+
+/// A server stopped while frozen cannot give the Secret back, and the next
+/// one waits; with the API there again and nobody else, it can.
+#[tokio::test(start_paused = true)]
+async fn a_stop_while_frozen_leaves_the_next_start_to_wait() {
+    for back in [false, true] {
+        let api = FakeApi::new();
+        let store = opened(&api).await.store;
+        api.down(true);
+        after(30).await;
+        assert!(!store.is_ours());
+        api.down(!back);
+        assert_eq!(store.give_back().await.is_ok(), back);
+        api.down(false);
+        let waited = if back { 0 } else { WAIT.as_secs() };
+        assert_eq!(timed(opened(&api)).await.1, waited);
+    }
+}
+
+/// A frozen server that finds another holder, or none, when it can read
+/// again has to stop: it says which, never thaws, and writes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_frozen_server_that_is_not_the_holder_stops() {
+    for (named, lost) in [(true, Lost::Superseded), (false, Lost::Unnamed)] {
+        let api = FakeApi::new();
+        let store = opened(&api).await.store;
+        let (watch, turns) = watched_turning(&store);
+        api.down(true);
+        after(31).await;
+        api.edit(|data| {
+            data.remove(HOLDER);
+            if named {
+                data.insert(HOLDER.into(), json!(holder_value("another", false)));
+            }
+        });
+        let written = api.written();
+        api.down(false);
+        assert_eq!(watch.await.unwrap(), (lost, 35));
+        assert_eq!(*turns.lock().unwrap(), [(true, 15)]);
+        assert!(!store.is_ours());
+        store.give_back().await.unwrap();
+        assert_eq!(api.written(), written);
+        let says = if named {
+            "another server has taken"
+        } else {
+            "names no holder"
+        };
+        assert!(lost.to_string().contains(says), "{lost}");
+    }
+}
+
+crate::test_children::alone_test! {
+crate::test_children::Setup::Plain,
+/// The log has one line for a freeze, however long, with what the last
+/// read came to, and one for the thaw; the reads that fail are warned of
+/// before the freeze alone.
+fn a_freeze_and_a_thaw_are_said_once_each(alone) {
+    let logged = alone.capture();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let api = FakeApi::new();
+        let store = opened(&api).await.store;
+        let watch = watched(&store);
+        api.down(true);
+        after(101).await;
+        let frozen = logged.lines("Locks: frozen: for 15 s");
+        assert_eq!(frozen.len(), 1);
+        assert!(frozen[0].contains("no route"), "{frozen:?}");
+        let failed = logged.lines("could not be read again").len();
+        assert!((1..=2).contains(&failed), "{failed}");
+        assert!(logged.lines("Locks: granted again").is_empty());
+        api.down(false);
+        after(20).await;
+        assert_eq!(logged.lines("Locks: granted again").len(), 1);
+        assert_eq!(logged.lines("Locks: frozen").len(), 1);
+        watch.abort();
+    });
+}
 }
 
 /// Somebody edits the Secret, this server still its holder: a write that
@@ -520,7 +631,7 @@ async fn a_secret_that_names_no_holder_is_written_again() {
 /// It proves nobody the holder all the same. While it cannot be written,
 /// the proof ends 15 s after the last read that showed one; and from then
 /// on, when another may have claimed it and served since, it is not
-/// written.
+/// written, and the server stops.
 #[tokio::test(start_paused = true)]
 async fn a_secret_that_names_no_holder_proves_nothing() {
     let api = FakeApi::new();
@@ -529,8 +640,8 @@ async fn a_secret_that_names_no_holder_proves_nothing() {
     let written = api.written();
     api.fail_puts([Fault::Unavailable; 3]);
     api.edit(|data| drop(data.remove(HOLDER)));
-    let (_, took) = watch.await.unwrap();
-    assert_eq!(took, VALID_FOR.as_secs());
+    let ended = watch.await.unwrap();
+    assert_eq!(ended, (Lost::Unnamed, VALID_FOR.as_secs()));
     api.kept().puts.clear();
     let said = store.inner.read().await.unwrap_err().to_string();
     assert!(said.contains("names no holder"), "{said}");

@@ -147,7 +147,7 @@ What the locks do not do:
   them, and both write. It can lock again, but if the server then
   restarts, its kernel takes back the cleared locks too, where nobody
   else has taken them back first. A clear is refused in the 45 s after a
-  restart.
+  restart (longer if the locks are frozen in them, below).
 - A client that cannot be reached when the server restarts is told for
   15 minutes; if it is told after the 45 s, its locks are lost and its
   applications are not told: its kernel logs "lockd: failed to reclaim
@@ -205,12 +205,24 @@ What the locks do not do:
   than the pod's. What is different from a directory:
   - One server at a time is kept by time, not by a lock on a disk. The
     server reads the Secret every 5 s. When another server has taken it
-    over, or the API has not answered for 15 s, the server stops, NFS and
-    all, says why in its log, and is started again by Kubernetes: a
-    control plane that is away for longer takes the server down with it.
-  - After a server that did not stop cleanly (a crash, a lost node) the
-    next one waits 20 s before it serves anything; after a clean stop it
-    does not wait. It does not start without the API.
+    over, the server stops, NFS and all, says why in its log, and is
+    started again by Kubernetes.
+  - When the API has not answered for 15 s (a control plane that is
+    away), the locks are frozen: files are read and written as before, the
+    locks clients hold stay theirs, and unlocking works, but no lock is
+    granted. A program that asks for one waits, also with `F_SETLK`,
+    `flock(LOCK_NB)` and `F_GETLK`, until the API is back or it is
+    interrupted. Nothing is lost then: the server reads the Secret again
+    within 5 s or so, and a client asks again every 5 s. After a restart no
+    client is told of it meanwhile, and the time in which clients take
+    their locks again stands still. The log has a line for the freeze and
+    one for its end, and `arcticwolfctl metrics` shows `nlm_locks.frozen` 1
+    in it. `arcticwolfctl locks clear` works, and others get the locks at
+    its end. The pod stays ready.
+  - After a server that did not stop cleanly (a crash, a lost node), or
+    that was stopped while the API was away, the next one waits 20 s before
+    it serves anything; after a clean stop it does not wait. It does not
+    start without the API.
   - A client's first lock waits for one write of the Secret, and is
     refused (ENOLCK) if that fails.
   - This rests on the two machines' clocks running at about the same
