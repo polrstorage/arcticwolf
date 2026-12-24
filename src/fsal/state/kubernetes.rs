@@ -63,8 +63,23 @@
 //! What this server wrote is in memory too. A read, or a refused write,
 //! that shows it still the holder and its keys not as it wrote them (an
 //! edit, a deployment tool) is answered with its own, once each time, and
-//! a warning. A Secret that names no holder at all proves nothing: it is
-//! not written, and the server stops when its 15 s are over.
+//! a warning.
+//!
+//! So is one that names no holder (only `holder` deleted, or the Secret
+//! wiped, which a new server would take for a first start), but only
+//! while this server is the holder still: it does not prove it one.
+//! Another may have claimed the Secret before it was wiped. Within this
+//! server's 15 s that one still waits its [`WAIT`], and its last read
+//! shows it this server, or nobody: it gives up. A claim that lands before
+//! the write refuses it (409), and one after it finds a holder to wait
+//! for. Past the 15 s the other may serve already, and nothing is written.
+//!
+//! A server that starts and finds no holder, but a number or records,
+//! waits as for one that did not give the Secret back: the server that
+//! wrote them may run. One wiped whole cannot be told from a new one, and
+//! is not waited for: a server that starts on it before the last holder
+//! has read it again serves beside that one until it does (5 s; 15 s if
+//! it cannot reach the API).
 //!
 //! NFSv4 uses it as it stands: records of kind 2, and the number as its
 //! boot epoch.
@@ -401,7 +416,11 @@ impl SecretStore {
             {
                 break (claim, read, started);
             }
-            unreturned |= matches!(holder, Holder::Held(_));
+            unreturned |= match holder {
+                Holder::Held(_) => true,
+                Holder::GivenBack => false,
+                Holder::Nobody => !ours(&read).is_empty(),
+            };
             let claim = Claim::on(&read, &id).context("claiming the server's state")?;
             let started = now();
             match api.put(&claim.object).await {
@@ -492,14 +511,17 @@ impl SecretStore {
 }
 
 impl Inner {
-    /// Whether `read`, begun at `started`, shows this server the holder;
-    /// another holder ends it.
+    /// Whether this server is the holder still, by `read`, begun at
+    /// `started`: one that names it shows it so anew, one that names nobody
+    /// leaves the proof as it is ("Somebody else's hand"), and another
+    /// holder ends it.
     fn judged(&self, read: &Object, started: Duration) -> io::Result<()> {
         match holder_of(read) {
             Holder::Held(id) if id == self.id => {
                 self.proof.shown(started);
                 Ok(())
             }
+            Holder::Nobody if !self.proof.left().is_zero() => Ok(()),
             Holder::Nobody => Err(io::Error::other("the Secret names no holder")),
             _ => {
                 self.proof.superseded.cancel();
