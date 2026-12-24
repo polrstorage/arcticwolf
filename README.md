@@ -110,10 +110,14 @@ What the locks do not do:
 
 - Some waiting clients cannot be told. They get the lock when they next
   ask, up to 30 s later, and another client may take it first:
-  - one whose lock manager the server cannot reach, or that mounted an
-    address the server does not own (a Service, a NAT: a Linux client
-    takes the call only from the address it mounted). The server says
-    so in its log, and calls that client again after 1 to 5 minutes;
+  - every client that mounted an address the server does not own (a
+    Kubernetes Service, a NAT). A Linux client takes the call only from
+    the address it mounted, and the server's comes from its own: each is
+    denied, and the client gets the lock when it asks again, 30 s after it
+    last did (measured behind a ClusterIP). The server calls it all the
+    same, every few minutes, and says so in its log;
+  - one whose lock manager the server cannot reach. The server says so in
+    its log, and calls it again after 1 to 5 minutes;
   - clients that share an address (a container behind its host's NAT, and
     the host): a Linux client knows its lock in the call by the server's
     address, a number for the process (`svid`), the file and the range,
@@ -166,9 +170,10 @@ What the locks do not do:
   they mount an address the server does not own (a Kubernetes Service, a
   NAT, a name), set `[locks] notify_name` to what they mount.
   With it set, a server behind a Service whose pod is started again at
-  a new address keeps its clients' locks, its state directory kept: a
-  client's record follows the pod. When a client first locks at an
-  address its record does not name, the addresses of that record which
+  a new address usually keeps its clients' locks, its state directory
+  kept ("Restarts behind a Kubernetes Service", below): a client's record
+  follows the pod. When a client first locks at an address its record
+  does not name, the addresses of that record which
   the server's kernel says are no longer the server's are left out (as
   judged at that instant: with `net.ipv4.ip_nonlocal_bind` 1 in the
   server's network namespace every address counts as its own, nothing
@@ -184,6 +189,34 @@ What the locks do not do:
   `rpc.statd` of its own, the client is granted locks, but the notices of
   a restart go to that host, which ignores them, and the locks are lost
   without a word.
+- Restarts behind a Kubernetes Service, with `notify_name` set to its
+  address: the locks are usually kept, not always. Measured on one node of
+  k3s 1.37 (default kube-proxy, Linux 7.0), the state in a directory:
+  - A client on the node itself (a volume the kubelet mounts) kept its locks
+    at 50 of 50 kills of the server (SIGKILL) and 15 of 15 deletions of its
+    pod; clients in pods at 50 of 50 deletions and, with their last lock
+    call 8 to 35 s before, at 100 of 100 kills.
+  - Limit: a client in a pod that makes lock calls as the server is killed
+    lost its locks at 5 of 100 kills (1 of 20 in a later run): k3s's network
+    policy controller lets its connection pass kube-proxy's refusal, and it
+    comes back too late. The application is not told, and another client can
+    take the lock. The client's kernel logs "lockd: failed to reclaim lock",
+    and `arcticwolfctl metrics` counts `reclaims_refused`.
+  - Limit: a node that mounts the server through two Services keeps only the
+    locks taken through the one `notify_name` names (4 of 4 lost through the
+    other), and new locks then waited the full 45 s. This is one node's
+    view: its kernel has one lock manager and one name for all its mounts.
+  - Cost, clients in pods: new locks wait until 15 to 19 s after the kill or
+    the deletion, 28 to 29 s when a client did not take its locks again.
+  - Files, with or without locks: calls made as the server ends can hang, at
+    19 of 25 restarts from a pod (78 s) and 4 of 25 from the node (71 to
+    134 s). Measured from pods, `publishNotReadyAddresses: true` on the
+    Service left 4 of 25; with a second container in the server's pod that
+    has `lifecycle.preStop.sleep.seconds: 1` (1 s, not more), none of 30.
+  - Not kept (not measured): locks when the server's node is lost without a
+    word (power, network).
+  - Not measured: a client on another node than the server; a Service by
+    IPVS or nftables; `state_secret`.
 - Kubernetes Services, measured in one k3s 1.37 node (flannel, its
   service load balancer, Linux 7.0), with a plain TCP pod in the
   server's place: a pod that reaches a ClusterIP Service is seen by its

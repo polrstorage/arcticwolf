@@ -36,6 +36,12 @@ pub(crate) struct Monitor {
     pub epoch: Instant,
     /// What [`Statd::ours`] answers of an address: ours unless set.
     pub owned: Mutex<HashMap<IpAddr, Owned>>,
+    /// What [`Statd::addresses`] answers: one address unless set.
+    pub addresses: Mutex<Result<Vec<IpAddr>, String>>,
+    /// What the server's own lock manager says by that name: it answers
+    /// unless set; and when it was asked, from `epoch`.
+    itself: Mutex<Says>,
+    itself_asked: Mutex<Vec<Duration>>,
 }
 
 impl Monitor {
@@ -47,7 +53,18 @@ impl Monitor {
             at: Mutex::default(),
             epoch: Instant::now(),
             owned: Mutex::default(),
+            addresses: Mutex::new(Ok(vec![SERVER_AT])),
+            itself: Mutex::new(Says::Answers),
+            itself_asked: Mutex::default(),
         })
+    }
+
+    pub fn itself(&self, says: Says) {
+        *self.itself.lock().unwrap() = says;
+    }
+
+    pub fn itself_asked(&self) -> Vec<Duration> {
+        self.itself_asked.lock().unwrap().clone()
     }
 
     pub fn set(&self, client: IpAddr, says: Says) {
@@ -74,7 +91,13 @@ impl Monitor {
             .get(&target.client)
             .copied()
             .unwrap_or(*self.otherwise.lock().unwrap());
-        match says {
+        says.said(deadline).await
+    }
+}
+
+impl Says {
+    async fn said(self, deadline: Instant) -> Result<(), String> {
+        match self {
             Says::Answers => Ok(()),
             Says::Refuses => Err("refused".into()),
             Says::Silent => {
@@ -112,6 +135,18 @@ impl Statd for Monitor {
     fn ours(&self, address: IpAddr) -> Owned {
         let owned = self.owned.lock().unwrap().get(&address).copied();
         owned.unwrap_or(Owned::Ours)
+    }
+
+    async fn addresses(&self, _name: &[u8]) -> Result<Vec<IpAddr>, String> {
+        self.addresses.lock().unwrap().clone()
+    }
+
+    async fn lock_manager_at(&self, address: IpAddr, deadline: Instant) -> Result<(), String> {
+        assert_eq!(address, SERVER_AT);
+        let asked = self.epoch.elapsed();
+        self.itself_asked.lock().unwrap().push(asked);
+        let says = *self.itself.lock().unwrap();
+        says.said(deadline).await
     }
 }
 
@@ -186,6 +221,36 @@ async fn the_network_calls_the_monitor_from_the_address_reached() {
             .iter()
             .all(|call| call.args[..12] == [0, 1, 0x86, 0xb8, 0, 0, 0, 1, 0, 0, 0, 6])
     );
+}
+
+/// The server's own lock manager by its name: the name's addresses (an
+/// address is its own), then NULL of NLM at the port the portmapper there
+/// answers. A name that is none, a program not registered and nobody
+/// listening are each said.
+#[tokio::test]
+async fn the_network_reaches_its_own_lock_manager_by_name() {
+    let lockd = Stand::new(|_| Answer::Results(Vec::new())).await;
+    let pmap = portmapper(lockd.port).await;
+    let at = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let by = |port| Network {
+        portmapper: Some(port),
+    };
+    let network = by(pmap.port);
+    assert_eq!(network.addresses(b"127.0.0.1").await, Ok(vec![at]));
+    let none = network.addresses(b"no such name").await.unwrap_err();
+    assert!(none.contains("could not be resolved"), "{none}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    assert_eq!(network.lock_manager_at(at, deadline).await, Ok(()));
+    let asked = lockd.received();
+    assert_eq!((asked.len(), asked[0].called), (1, (100_021, 4, 0)));
+    let unregistered = by(portmapper(0).await.port);
+    let said = unregistered.lock_manager_at(at, deadline).await;
+    assert!(said.unwrap_err().contains("has no port"));
+    let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let nobody = by(closed.local_addr().unwrap().port());
+    drop(closed);
+    let said = nobody.lock_manager_at(at, deadline).await;
+    assert!(said.unwrap_err().contains("could not connect"));
 }
 
 /// What a client's lock manager replies to GRANTED: its status is what it

@@ -4,7 +4,8 @@
 //! the Kubernetes API's, `crate::fsal::state::kubernetes::api`). Its
 //! callers are the lock manager's: the probe of a client before its first
 //! lock (design D1), the notices of a restart (`crate::nlm::reach`,
-//! `crate::nlm::notify`), and GRANTED to a client whose lock came free
+//! `crate::nlm::notify`), the question before those whether its own name
+//! leads here, and GRANTED to a client whose lock came free
 //! (`crate::nlm::grant`).
 //!
 //! # Whom it calls
@@ -13,7 +14,8 @@
 //! from. Both come from a connection the host made to this server, or
 //! from the record kept of one (`crate::nlm::reach` makes them, and
 //! nowhere else does: the architecture test names it): never from a name
-//! resolved, never from bytes in a request's body (`caller_name` is the
+//! resolved, but the server's own `[locks] notify_name`, which the
+//! operator gives (`crate::nlm::routed`); never from bytes in a request's body (`caller_name` is the
 //! client's to choose). The port is asked of the host's own portmapper
 //! (PMAP version 2 GETPORT, RFC 1833 section 3.2, whose answer is a port
 //! and nothing else) and called on the same address: a host chooses its

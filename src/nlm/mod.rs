@@ -140,6 +140,7 @@ pub mod reach;
 #[cfg(test)]
 mod restart_tests;
 pub mod results;
+pub mod routed;
 pub mod service;
 pub mod share;
 #[cfg(test)]
