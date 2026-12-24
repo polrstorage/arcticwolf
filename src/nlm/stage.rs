@@ -379,7 +379,8 @@ mod tests {
         /// The locks as an operator has them, on a state directory. To be
         /// dropped before [`restart`](Self::restart).
         pub fn admin(&self) -> Arc<LockAdmin> {
-            Arc::new(LockAdmin::new(self.books.clone()))
+            let records = self.on().records.clone();
+            Arc::new(LockAdmin::new(self.books.clone(), records))
         }
 
         /// How many client records the state directory holds.

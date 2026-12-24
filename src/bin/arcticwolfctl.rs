@@ -55,7 +55,7 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// List the locks clients hold and wait for.
+    /// List the locks clients hold and wait for, or free one client's.
     Locks {
         #[command(subcommand)]
         action: LocksAction,
@@ -107,6 +107,18 @@ enum ConfigAction {
 enum LocksAction {
     /// List every lock held and every one waited for.
     List,
+    /// Free everything a client that is gone for good holds and waits for.
+    ///
+    /// Only for a client that is gone. A live client is told nothing and
+    /// goes on believing it holds its locks: another then takes them, and
+    /// two processes write what one lock should keep apart.
+    Clear {
+        /// The client, as `locks list` shows it: `<address>/<name>`.
+        client: String,
+        /// Say what would be freed, and free nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 /// Storage backend accepted by `exports add`. v1 only ships `local`;
@@ -254,6 +266,10 @@ async fn main() -> ExitCode {
             LocksAction::List => {
                 let data = client::fetch_locks_list(&cli.socket).await;
                 shown("locks list", data, client::render_locks_list, cli.json)
+            }
+            LocksAction::Clear { client, dry_run } => {
+                let data = client::locks_clear(&cli.socket, client, *dry_run).await;
+                shown("locks clear", data, client::render_locks_clear, cli.json)
             }
         },
         Command::Metrics => run_metrics(&cli).await,
@@ -1198,6 +1214,34 @@ mod tests {
         let code = run_metrics(&make_cli(socket, Command::Metrics)).await;
         assert_exit(code, ExitCode::FAILURE);
         server.abort();
+    }
+
+    #[test]
+    fn cli_parse_locks_clear_takes_one_client() {
+        let parse = |args: &[&str]| {
+            let command = ["arcticwolfctl", "locks"].iter().chain(args);
+            Cli::try_parse_from(command).map(|cli| cli.command)
+        };
+        assert!(matches!(
+            parse(&["list"]).unwrap(),
+            Command::Locks {
+                action: LocksAction::List
+            }
+        ));
+        for (args, dry) in [
+            (&["clear", "::1/a"][..], false),
+            (&["clear", "::1/a", "--dry-run"], true),
+        ] {
+            let Command::Locks {
+                action: LocksAction::Clear { client, dry_run },
+            } = parse(args).unwrap()
+            else {
+                panic!("locks clear expected");
+            };
+            assert_eq!((client.as_str(), dry_run), ("::1/a", dry));
+        }
+        assert!(parse(&["clear"]).is_err(), "never every client");
+        assert!(parse(&["clear", "::1/a", "::1/b"]).is_err());
     }
 
     #[test]

@@ -786,6 +786,56 @@ async fn a_state_secret_is_not_given_back_while_a_listener_is_left() {
     drop(listener);
 }
 
+/// An operator lists and clears a client's locks the same with a state
+/// Secret: its record is out of the Secret, and the next start tells
+/// nobody.
+#[tokio::test(start_paused = true)]
+async fn an_operator_clears_a_client_kept_in_a_state_secret() {
+    use crate::locks::operator::Had;
+    use crate::locks::records::Forgotten;
+    let setup = Setup::new();
+    let (api, stop) = (FakeApi::new(), CancellationToken::new());
+    let locking = on_secret(&setup, &api, &stop).await;
+    let admin = locking.admin().unwrap().upgrade().unwrap();
+    let (a, contact) = client(7);
+    let request = Request {
+        object: LockObject {
+            key: LockKey::new("test", b"f"),
+            arbiter: Arc::new(MemoryArbiter::default()),
+        },
+        file: File {
+            export: 1,
+            fileid: 1,
+        },
+        owner: Owner::new(a.clone(), &[1]).unwrap(),
+        epoch: Epoch(1),
+        range: Range::WHOLE,
+        mode: Mode::Exclusive,
+        blocking: false,
+        reclaim: false,
+        contact,
+        ticket: crate::locks::offers::Ticket::empty(),
+    };
+    let books = &on(&locking).restarted.books;
+    assert_eq!(books.lock(request).await, Outcome::Granted);
+    assert_eq!(api.keys("client-").len(), 1);
+    let entries = admin.books().entries().await;
+    assert_eq!((entries.len(), entries[0].owner.client()), (1, &a));
+
+    let had = Had {
+        held: 1,
+        waiting: 0,
+    };
+    assert_eq!(admin.clear(&a).await, Ok((had, Forgotten::Gone)));
+    assert!(api.keys("client-").is_empty());
+    drop(admin);
+    let running = locking.start(&registered()).unwrap();
+    running.stop_after(async {}).await;
+    assert!(api.given_back());
+    let again = on_secret(&setup, &api, &stop).await;
+    assert!(on(&again).restarted.clients.is_empty());
+}
+
 /// A server no longer shown to be the holder of its Secret is shut down
 /// as by a signal: from its start on, and not once it is let go.
 #[tokio::test(start_paused = true)]

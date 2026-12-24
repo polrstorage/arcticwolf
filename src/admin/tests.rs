@@ -1,6 +1,6 @@
-//! `locks list` over the admin socket, on lock books with a state
-//! directory: what an operator is answered, and what the audit log keeps
-//! of it.
+//! `locks list` and `locks clear` over the admin socket, on lock books
+//! with a state directory: what an operator is answered, and what the
+//! audit log keeps of it.
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -18,6 +18,7 @@ use crate::locks::{
 };
 use crate::nlm::edge;
 use crate::shutdown::InFlight;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 /// Every client answers.
@@ -69,12 +70,12 @@ fn asked(object: &LockObject, name: &str) -> Request {
     clippy::await_holding_lock,
     reason = "the guard keeps other tests out for the whole test"
 )]
-async fn an_operator_lists_the_locks() {
+async fn an_operator_lists_the_locks_and_clears_one_client() {
     let dir = tempfile::tempdir().unwrap();
     let (state, socket) = (dir.path().join("state"), dir.path().join("admin.sock"));
     std::fs::create_dir(&state).unwrap();
-    let Restarted { books, .. } = started(&state);
-    let locks = Arc::new(LockAdmin::new(books.clone()));
+    let Restarted { books, records, .. } = started(&state);
+    let locks = Arc::new(LockAdmin::new(books.clone(), records));
 
     let audit_path = dir.path().join("audit.jsonl");
     let audit = Arc::new(FileAuditWriter::open(&audit_path).unwrap());
@@ -124,8 +125,29 @@ async fn an_operator_lists_the_locks() {
     assert_eq!(rows[1], row(holder, "held"), "{table}");
     assert_eq!(rows[2], row("192.0.2.10/b", "waiting"), "{table}");
 
+    let one = client::locks_clear(&socket, "192.0.2.10", false).await;
+    assert!(one.is_err(), "an address alone names no client");
+    let dry = client::locks_clear(&socket, holder, true).await.unwrap();
+    assert_eq!(dry["would_clear"]["held"], 1);
+    assert_eq!(books.counts().locks, 1);
+    let cleared = client::locks_clear(&socket, holder, false).await.unwrap();
+    assert_eq!(
+        (&cleared["held"], &cleared["waiting"]),
+        (&1.into(), &0.into())
+    );
+    assert_eq!(cleared["record_kept"], Value::Null);
+    assert_eq!(books.lock(asked(&object, "b")).await, Outcome::Granted);
+
     token.cancel();
     audit.shutdown().await;
     let log = std::fs::read_to_string(&audit_path).unwrap();
-    assert_eq!(log.matches(r#""command":"locks-list""#).count(), 2, "{log}");
+    let clears: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &Value| event["command"] == "locks-clear")
+        .collect();
+    assert_eq!(clears.len(), 3, "{log}");
+    assert_eq!(clears[2]["request"]["client"], holder, "{log}");
+    let results: Vec<&Value> = clears.iter().map(|event| &event["result"]).collect();
+    assert_eq!(results, ["err", "ok", "ok"]);
 }

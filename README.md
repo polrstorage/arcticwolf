@@ -128,17 +128,26 @@ What the locks do not do:
   the server. It is not authenticated: it is taken from a host some
   export lists and a reserved port, and names the client, as an NFS call
   with `AUTH_SYS` does. Not freed so: the locks of a client that never
-  comes back, or comes back with another address or name (until the
-  server restarts); those of one that had only locks it kept across the
-  server's upgrade from a build older than 0.1.0 and took none since
-  (until it locks twice, or the server restarts); and those of clients
+  comes back, or comes back with another address or name (until an
+  operator clears it, below, or the server restarts); those of one that
+  had only locks it kept across the server's upgrade from a build older
+  than 0.1.0 and took none since (until it locks twice, is cleared, or
+  the server restarts); and those of clients
   that mount an IPv6 address of the server, whose `sm-notify` asks for a
   service the server does not have (read in its source, not measured:
   `src/nsm/mod.rs`): they are freed when the client locks again. What
   became of each notice is counted (`arcticwolfctl metrics`, `nsm`).
 - `arcticwolfctl locks list` shows every lock held and waited for: the
   client, the export and the file's inode number, the bytes, and whether
-  it is held or waiting.
+  it is held or waiting. `arcticwolfctl locks clear <address>/<name>`,
+  the client as the list shows it, frees all that one client holds and
+  waits for; whoever waits behind it gets the locks at once. Use it only
+  for a client that is gone for good. A live one is told nothing: its
+  applications go on believing they hold their locks while others take
+  them, and both write. It can lock again, but if the server then
+  restarts, its kernel takes back the cleared locks too, where nobody
+  else has taken them back first. A clear is refused in the 45 s after a
+  restart.
 - A client that cannot be reached when the server restarts is told for
   15 minutes; if it is told after the 45 s, its locks are lost and its
   applications are not told: its kernel logs "lockd: failed to reclaim
@@ -488,7 +497,7 @@ why).
 - An admin socket, off by default (`[admin] enabled = true`; at
   `/run/arcticwolf/admin.sock`, mode 0600), driven by `arcticwolfctl`:
   `status`, `version`, `log-level`, `exports` (list, add, remove,
-  update), `locks` (list), `config show` and `metrics`.
+  update), `locks` (list, clear), `config show` and `metrics`.
 - At run time an export can be added or removed, its `read_only`,
   `clients` and `insecure_ports` changed, and the log level set. Nothing
   of that is written to the configuration file: a restart starts from

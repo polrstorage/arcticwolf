@@ -394,6 +394,9 @@ mod cases {
         assert!(!w.started.books.knows(&client("a")));
         w.at(FORGET_AFTER.as_secs());
         assert_eq!(within(w.records().sweep(w.clock.now())).await, 0);
+        // Nor by an operator who clears the client meanwhile.
+        let forgotten = within(w.records().forget(&client("a"))).await;
+        assert_eq!(forgotten, Forgotten::InUse);
         gated.gated.store(false, Ordering::SeqCst);
         gated.gate.add_permits(1);
         assert_eq!(within(asked).await.unwrap(), Outcome::Granted);
