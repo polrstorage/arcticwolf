@@ -67,6 +67,9 @@ pub struct Metrics {
     /// (`crate::fsal::local`'s door): shared with the daemon's runtime,
     /// which is made before this registry is handed out.
     pub worker_calls: Arc<WorkerCalls>,
+    /// Log lines lost, the output not taking them as fast as they came:
+    /// shared with the log ([`crate::logging::Log`]), which counts them.
+    pub log_lines_lost_total: Arc<AtomicU64>,
 }
 
 /// What the local backend's read-only calls did with the runtime's
@@ -103,7 +106,7 @@ impl Metrics {
     /// Shape:
     /// ```json
     /// {
-    ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .., "requests_in_flight": .., ..., "backend_calls_on_worker_total": .., "backend_calls_no_place_total": .., "reads_fell_back_total": .. },
+    ///   "server":  { "uptime_seconds": .., "rpc_requests_total": .., "rpc_errors_total": .., "rpc_decode_errors_total": .., "requests_in_flight": .., ..., "backend_calls_on_worker_total": .., "backend_calls_no_place_total": .., "reads_fell_back_total": .., "log_lines_lost_total": .. },
     ///   "nfs_ops": { "getattr": .., "read": .., ... },
     ///   "nlm_ops": { "test": .., "lock": .., ... },
     ///   "nlm_locks": { "held": .., "waiters": .., "clients": .., "owed": .., "outcomes": { "granted": .., ... } },
@@ -149,6 +152,7 @@ impl Metrics {
                 "backend_calls_on_worker_total": self.worker_calls.on_worker_total.load(Ordering::Relaxed),
                 "backend_calls_no_place_total": self.worker_calls.no_place_total.load(Ordering::Relaxed),
                 "reads_fell_back_total": self.worker_calls.fell_back_total.load(Ordering::Relaxed),
+                "log_lines_lost_total": self.log_lines_lost_total.load(Ordering::Relaxed),
             },
             "nfs_ops": self.nfs_ops.to_json(),
             "nlm_ops": self.nlm_ops.to_json(),
@@ -1270,6 +1274,7 @@ mod tests {
                     "backend_calls_on_worker_total": 0,
                     "backend_calls_no_place_total": 0,
                     "reads_fell_back_total": 0,
+                    "log_lines_lost_total": 0,
                 },
                 "nfs_ops": {
                     "null": 0,

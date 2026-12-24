@@ -19,9 +19,10 @@
 //! privileged; see TEST_RUN_NOTE in the Earthfile). Every wait has a
 //! deadline that fails the test; nothing waits by sleeping.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,16 @@ impl Setup {
         path
     }
 
+    /// [`Self::config_with`], logging at debug: several lines a request.
+    fn config_at_debug(&self, server: &str) -> PathBuf {
+        let path = self.config_with(server);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let debug = text.replace("level = \"warn\"", "level = \"debug\"");
+        assert_ne!(text, debug);
+        std::fs::write(&path, debug).unwrap();
+        path
+    }
+
     fn export(&self) -> PathBuf {
         self.dir.path().join("export")
     }
@@ -110,7 +121,19 @@ impl Server {
 
     /// The server started by `command`, which runs `unshare(1)` with the
     /// arguments added here.
-    fn start_with(config: &Path, mut command: Command) -> Self {
+    fn start_with(config: &Path, command: Command) -> Self {
+        let (mut server, stdout) = Self::spawned(config, command);
+        server.stdout = lines(stdout);
+        server
+    }
+
+    /// The server started with nobody reading its standard output: a pipe,
+    /// given back, that holds what the kernel lets it.
+    fn start_unread(config: &Path) -> (Self, ChildStdout) {
+        Self::spawned(config, Command::new("unshare"))
+    }
+
+    fn spawned(config: &Path, mut command: Command) -> (Self, ChildStdout) {
         // In a network namespace of its own (portmap's port is fixed),
         // made by `unshare(1)` after its exec: no `pre_exec` (see the
         // library's `test_children`). `sh` and `unshare` exec the server
@@ -123,13 +146,29 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
-        let stdout = lines(child.stdout.take().unwrap());
+        let stdout = child.stdout.take().unwrap();
         let stderr = lines(child.stderr.take().unwrap());
-        Self {
+        let server = Self {
             child,
-            stdout,
+            stdout: mpsc::channel().1,
             stderr,
-        }
+        };
+        (server, stdout)
+    }
+
+    /// `work`, on a thread in the server's network namespace, where
+    /// 127.0.0.1 is the server's.
+    fn beside<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        let namespace = format!("/proc/{}/ns/net", self.child.id());
+        std::thread::scope(|scope| {
+            let there = scope.spawn(|| {
+                enter(&namespace);
+                work()
+            });
+            there
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     /// The lines of standard output up to and including the first that
@@ -216,6 +255,75 @@ fn lines(from: impl Read + Send + 'static) -> Receiver<String> {
         }
     });
     receiver
+}
+
+/// Puts the calling thread, alone, in the network namespace of a process
+/// started by `unshare(1)`, once it is there, and its loopback up.
+fn enter(namespace: &str) {
+    use std::os::fd::AsRawFd;
+    let ours = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
+    let end = Instant::now() + DEADLINE;
+    while std::fs::read_link(namespace).unwrap() == ours {
+        assert!(Instant::now() < end, "the server is in this namespace");
+        std::thread::yield_now();
+    }
+    let file = std::fs::File::open(namespace).unwrap();
+    // SAFETY: setns(2) on a descriptor this function holds.
+    let entered = unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) };
+    assert_eq!(entered, 0, "{}", std::io::Error::last_os_error());
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // SAFETY: an all-zero `ifreq` is one (integers and a union of them).
+    let mut loopback: libc::ifreq = unsafe { std::mem::zeroed() };
+    loopback.ifr_name[0] = b'l' as libc::c_char;
+    loopback.ifr_name[1] = b'o' as libc::c_char;
+    loopback.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
+    // SAFETY: SIOCSIFFLAGS reads one `ifreq`, which `loopback` is.
+    let up = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS, &loopback) };
+    assert_eq!(up, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// A connection to the NFS port of the server of this thread's network
+/// namespace, waited for until it listens.
+fn nfs() -> TcpStream {
+    let end = Instant::now() + DEADLINE;
+    loop {
+        match TcpStream::connect(("127.0.0.1", 2049)) {
+            Ok(stream) => return stream,
+            Err(error) => assert!(Instant::now() < end, "the server does not listen: {error}"),
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Makes `calls` NFS NULL calls (RFC 1813, 3.3.0; RFC 5531, section 9), a
+/// few at a time, and reads the reply to each: how many were answered
+/// before one took more than `patience`.
+fn answered(stream: &mut TcpStream, calls: u32, patience: Duration) -> u32 {
+    const AT_A_TIME: u32 = 8;
+    stream.set_read_timeout(Some(patience)).unwrap();
+    let mut answered = 0;
+    while answered < calls {
+        let mut batch = Vec::new();
+        for xid in answered..answered + AT_A_TIME {
+            // The record mark, then xid, CALL, RPC 2, NFS 3, NULL, and
+            // AUTH_NONE twice.
+            for word in [0x8000_0028, xid, 0, 2, 100_003, 3, 0, 0, 0, 0, 0] {
+                batch.extend_from_slice(&u32::to_be_bytes(word));
+            }
+        }
+        stream.write_all(&batch).unwrap();
+        for _ in 0..AT_A_TIME {
+            // The record mark, and 24 bytes: accepted, SUCCESS.
+            let mut reply = [0; 28];
+            if stream.read_exact(&mut reply).is_err() {
+                return answered;
+            }
+            assert_eq!(reply[..4], [0x80, 0, 0, 24]);
+            assert_eq!(reply[8..], [&[0, 0, 0, 1][..], &[0; 16]].concat());
+            answered += 1;
+        }
+    }
+    answered
 }
 
 /// Without its key file the server does not start: it exits with a
@@ -423,4 +531,66 @@ fn arcticwolfctl_fails_when_there_is_no_server() {
     let said = String::from_utf8_lossy(&ran.stderr);
     assert!(!ran.status.success(), "{:?}\n{said}", ran.status);
     assert!(said.contains("locks list failed"), "{said}");
+}
+
+/// With nobody reading its standard output (a container runtime that was
+/// stopped), a server logging at debug goes on answering when it has
+/// logged more than the pipe holds, and stops when it is told to, once it
+/// has waited for its last lines as long as it may (`logging::EXIT_WAIT`).
+#[test]
+fn a_server_whose_log_nobody_reads_goes_on_answering() {
+    let setup = Setup::new().with_key();
+    let (server, _unread) = Server::start_unread(&setup.config_at_debug(""));
+    let calls = 1000;
+    let answers = server.beside(|| answered(&mut nfs(), calls, Duration::from_secs(10)));
+    assert_eq!(answers, calls, "calls answered, of {calls}");
+    let told = Instant::now();
+    server.terminate();
+    let (status, stderr) = server.exit();
+    let took = told.elapsed();
+    assert!(status.success(), "{status:?}\n{stderr}");
+    let wait = arcticwolf::logging::EXIT_WAIT;
+    let most = wait + Duration::from_secs(10);
+    assert!((wait..most).contains(&took), "{took:?}");
+}
+
+/// Lines logged with nobody reading and no room left are counted in the
+/// metrics; read again, the log says how many are missing, and goes on:
+/// its last line is there when the server has stopped.
+#[test]
+fn a_log_read_again_says_how_many_lines_were_lost() {
+    let setup = Setup::new().with_key();
+    let config = setup.config_at_debug("");
+    let socket = setup.dir.path().join("admin.sock");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "\n[admin]\nenabled = true\nsocket_path = \"{}\"\n",
+        socket.display()
+    ));
+    std::fs::write(&config, text).unwrap();
+    let (mut server, unread) = Server::start_unread(&config);
+    let lost = || {
+        let asked = arcticwolf::admin::client::fetch_metrics(&socket);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let metrics = runtime.block_on(asked).unwrap();
+        metrics["server"]["log_lines_lost_total"].as_u64().unwrap()
+    };
+    let end = Instant::now() + DEADLINE;
+    let counted = loop {
+        let answers = server.beside(|| answered(&mut nfs(), 1000, Duration::from_secs(10)));
+        assert_eq!(answers, 1000);
+        match lost() {
+            0 => assert!(Instant::now() < end, "no line was lost"),
+            some => break some,
+        }
+    };
+    server.stdout = lines(unread);
+    let said = server.until(" log line(s) lost here").pop().unwrap();
+    let told = said.split(" log line(s)").next().unwrap();
+    let told: u64 = told.rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(told >= counted, "{counted} counted; {said}");
+    server.terminate();
+    server.until("shutdown complete");
+    let (status, stderr) = server.exit();
+    assert!(status.success(), "{status:?}\n{stderr}");
 }
