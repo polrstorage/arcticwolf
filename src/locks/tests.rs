@@ -2,7 +2,7 @@
 //! clock, which the tests move: no test sleeps. A test that waits for a
 //! task has a deadline.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use super::*;
 use crate::fsal::locks::{LockObject, Wakeups};
 use Mode::{Exclusive as X, Shared as S};
 
+mod frozen;
 mod offers;
 
 #[derive(Default)]
@@ -40,8 +41,14 @@ impl Grace for GraceUntil {
     }
 }
 
+/// The clients recorded; and whether the books are frozen, which the test
+/// says, or has the next record's write do, as it ends well or not.
 #[derive(Default)]
-struct Remembered(Mutex<Vec<ClientName>>);
+struct Remembered {
+    clients: Mutex<Vec<ClientName>>,
+    frozen: AtomicBool,
+    freezes: Mutex<Option<bool>>,
+}
 
 #[async_trait]
 impl ClientRecords for Remembered {
@@ -51,8 +58,21 @@ impl ClientRecords for Remembered {
         _contact: &Contact,
         _epoch: Epoch,
     ) -> anyhow::Result<Recorded> {
-        self.0.lock().unwrap().push(client.clone());
+        if let Some(well) = self.freezes.lock().unwrap().take() {
+            self.frozen.store(true, Ordering::SeqCst);
+            anyhow::ensure!(well, "not written");
+        }
+        self.clients.lock().unwrap().push(client.clone());
         Ok(Recorded::none())
+    }
+
+    fn frozen(&self) -> bool {
+        self.frozen.load(Ordering::SeqCst)
+    }
+
+    /// Not counted: [`GraceUntil`] is asked with nothing taken off.
+    fn frozen_for(&self) -> Duration {
+        Duration::ZERO
     }
 }
 
@@ -103,6 +123,7 @@ struct World {
     told: Arc<Told>,
     clock: Arc<TestClock>,
     grace: Arc<GraceUntil>,
+    records: Arc<Remembered>,
     arbiter: Arc<Foreign>,
 }
 
@@ -125,11 +146,12 @@ fn world_of(bounds: Bounds, can: bool) -> World {
         Arc::new(TestClock::default()),
         Arc::new(GraceUntil::default()),
     );
+    let records = Arc::new(Remembered::default());
     let books = Books::new(
         bounds,
         clock.clone(),
         grace.clone(),
-        Arc::new(Remembered::default()),
+        records.clone(),
         told.clone(),
     );
     World {
@@ -137,6 +159,7 @@ fn world_of(bounds: Bounds, can: bool) -> World {
         told,
         clock,
         grace,
+        records,
         arbiter: Arc::new(Foreign::new()),
     }
 }

@@ -57,6 +57,7 @@ use crate::fsal::locks::{
 
 #[cfg(test)]
 mod double;
+pub mod frozen;
 pub mod grace;
 pub mod offers;
 pub mod operator;
@@ -253,6 +254,9 @@ pub enum Outcome {
     Queued,
     Deadlock,
     GracePeriod,
+    /// Nothing may be granted now ([`frozen`]): to be asked for again. A
+    /// reclaim that comes to this must not be refused.
+    Frozen,
     /// Over a bound of the books' or the arbiter's.
     NoResources,
     /// The arbiter failed, or the task did: nothing was changed.
@@ -331,8 +335,16 @@ impl Clock for Uptime {
 }
 
 /// Whether the grace period is on (the server's: [`grace::GraceClock`]).
+/// Every `now` is [`frozen::Unfrozen`]'s.
 pub trait Grace: Send + Sync {
     fn in_grace(&self, now: Duration) -> bool;
+
+    /// A reclaim of `client`'s came to [`Outcome::Frozen`]: it is still to
+    /// be decided.
+    fn put_off(&self, _client: &ClientName, _now: Duration) {}
+
+    /// A reclaim of `client`'s was decided.
+    fn decided(&self, _client: &ClientName, _now: Duration) {}
 }
 
 /// Where a client is recorded before its first lock is granted (the
@@ -349,6 +361,15 @@ pub trait ClientRecords: Send + Sync {
         contact: &Contact,
         epoch: Epoch,
     ) -> anyhow::Result<Recorded>;
+
+    /// Whether another server may take these records over by now, so that
+    /// no lock may be granted on them ([`frozen`]). Asked before each
+    /// grant: answered from what is known at that moment, waiting for
+    /// nothing.
+    fn frozen(&self) -> bool;
+
+    /// For how long, in all, that was so, up to now.
+    fn frozen_for(&self) -> Duration;
 }
 
 /// Whether a client can be told of a restart at a contact: asked before
@@ -501,6 +522,9 @@ struct Waiter {
     /// Never told of a grant: it asks again soon ([`offers`], "Two kinds
     /// of waiter").
     asking: bool,
+    /// Its last ask was answered [`Outcome::Frozen`]: a client that gives
+    /// up after that may say so by an UNLOCK, as one that is asking.
+    put_off: bool,
 }
 
 impl Waiter {
@@ -527,6 +551,9 @@ struct Record {
     waiters: VecDeque<Waiter>,
     /// Ranges whose release failed at the arbiter: still in `locks`.
     owed: Vec<(Owner, Range)>,
+    /// The last pass ended at a waiter it could not grant for the freeze
+    /// ([`frozen`]): one is due at the thaw.
+    pass_due: bool,
 }
 
 impl Record {
@@ -775,7 +802,7 @@ impl Books {
     /// Whether the grace period is on, for a front end that refuses more
     /// in it than the books do (lockd refuses UNLOCK and CANCEL too).
     pub fn in_grace(&self) -> bool {
-        self.grace.in_grace(self.clock.now())
+        self.grace.in_grace(self.unfrozen().now())
     }
 
     /// The highest epoch other than 0 that `client` was granted or queued
@@ -1105,6 +1132,9 @@ impl Books {
         range: Range,
         mode: Mode,
     ) -> Outcome {
+        if self.frozen() {
+            return Outcome::Frozen;
+        }
         if self.in_grace() {
             return Outcome::GracePeriod;
         }
@@ -1123,6 +1153,7 @@ impl Books {
             .test(&object.key, owner.token(), range, mode)
             .await;
         match answer {
+            Ok(None) if self.frozen() => Outcome::Frozen,
             Ok(None) => Outcome::Granted,
             Ok(Some(holder)) => Outcome::Denied(self.named(&record, &holder)),
             Err(ArbiterError::NoResources) => Outcome::NoResources,
@@ -1133,8 +1164,29 @@ impl Books {
     /// LOCK: what the request comes to. The arbiter is asked unless the
     /// books refuse first: grace (only a reclaim is taken in it, and none
     /// after it but [`Books::late_reclaim`]'s), a bound, a waiter ahead in
-    /// the way of a blocking request, or a deadlock.
+    /// the way of a blocking request, or a deadlock. Nothing is granted, and
+    /// no grant answered, while the books are [`frozen`].
     pub async fn lock(self: &Arc<Self>, request: Request) -> Outcome {
+        let reclaims = request.reclaim.then(|| request.owner.client.clone());
+        let outcome = if self.frozen() {
+            self.put_off(&request).await
+        } else {
+            match self.asked_for(request).await {
+                Outcome::Granted if self.frozen() => Outcome::Frozen,
+                outcome => outcome,
+            }
+        };
+        if let Some(client) = reclaims {
+            let now = self.unfrozen().now();
+            match outcome {
+                Outcome::Frozen => self.grace.put_off(&client, now),
+                _ => self.grace.decided(&client, now),
+            }
+        }
+        outcome
+    }
+
+    async fn asked_for(self: &Arc<Self>, request: Request) -> Outcome {
         let in_grace = self.in_grace();
         if request.reclaim && !in_grace {
             return self.late_reclaim(&request).await;
@@ -1228,8 +1280,10 @@ impl Books {
             return Outcome::NoResources;
         }
         // Held to the end, past the books' note of the lock (`ask`).
-        let Ok(recorded) = self.records.record(client, contact, request.epoch).await else {
-            return Outcome::NoResources;
+        let recorded = match self.records.record(client, contact, request.epoch).await {
+            Ok(recorded) => recorded,
+            Err(_) if self.frozen() => return self.put_off(&request).await,
+            Err(_) => return Outcome::NoResources,
         };
         // A reclaim that says no epoch is of a lock taken in the one the
         // client is recorded at (`records`, "Each client's epoch").
@@ -1243,7 +1297,10 @@ impl Books {
         self.settle(&object.key, slot, &mut record).await;
         // Before the request is decided: what is free is a waiter's first.
         self.pass(&object.key, slot, &mut record).await;
-        let outcome = if self.take(&request, &mut record) {
+        // Asked here, with nothing waited for until the arbiter is asked.
+        let outcome = if self.frozen() {
+            self.put_off_on(&request, &mut record)
+        } else if self.take(&request, &mut record) {
             Outcome::Granted
         } else if over {
             Outcome::NoResources
@@ -1326,6 +1383,7 @@ impl Books {
         {
             waiter.asked = now;
             waiter.ticket = ticket.clone();
+            waiter.put_off = false;
         }
         if *blocking && !in_way.is_empty() {
             return self.wait(record, request, at, in_way);
@@ -1413,6 +1471,7 @@ impl Books {
                 asked: self.clock.now(),
                 ticket: request.ticket.clone(),
                 asking,
+                put_off: false,
             });
             self.watch(&request.object.key, request.object.arbiter.as_ref(), asking);
         }
@@ -1426,9 +1485,10 @@ impl Books {
         }
     }
 
-    /// UNLOCK of `range` for `owner`; and of its asking waiters there: a
-    /// Linux client whose wait is interrupted after "grace period" sends
-    /// this, and no CANCEL (fs/lockd/clntproc.c, `nlmclnt_lock`, v7.0).
+    /// UNLOCK of `range` for `owner`; and of its waiters there that ask, or
+    /// were put off by a freeze: a Linux client whose wait is interrupted
+    /// after "grace period" sends this, and no CANCEL
+    /// (fs/lockd/clntproc.c, `nlmclnt_lock`, v7.0).
     pub async fn unlock(
         self: &Arc<Self>,
         object: &LockObject,
@@ -1441,7 +1501,8 @@ impl Books {
             let slot = &visit.slot;
             let mut record = slot.record.lock().await;
             books.settle(&object.key, slot, &mut record).await;
-            let given_up = |w: &Waiter| w.asking && w.owner == owner && range.contains(w.range);
+            let given_up =
+                |w: &Waiter| (w.asking || w.put_off) && w.owner == owner && range.contains(w.range);
             while let Some(at) = record.waiters.iter().position(given_up) {
                 if let Some(waiter) = record.waiters.remove(at) {
                     books.unwait(&object.key, &record, &waiter);

@@ -55,8 +55,8 @@
 //!   which a client could refuse such a server, so nothing closes this;
 //!   the `flock` of a directory on one volume has no such hole.
 //! - A server that stops serves no new connection, and drains the
-//!   requests in its hands: one of them may still be granted a lock by a
-//!   client's record already there. A new client is refused at once.
+//!   requests in its hands, none of which is granted a lock any more
+//!   ([`RecordStore::is_ours`]).
 //!
 //! # Somebody else's hand
 //!
@@ -90,7 +90,7 @@ pub mod object;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -231,16 +231,39 @@ fn holder_of(object: &Object) -> Holder {
 /// that says so.
 struct Proof {
     now: Now,
-    until: Mutex<Duration>,
+    shown: Mutex<Shown>,
     /// Another holder was seen: it is over, whatever the time.
     superseded: CancellationToken,
 }
 
+#[derive(Clone, Copy)]
+struct Shown {
+    until: Duration,
+    /// How long nothing showed it, before that.
+    lapsed: Duration,
+}
+
 impl Proof {
-    /// What began at `started` showed this server the holder.
+    fn last(&self) -> MutexGuard<'_, Shown> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What began at `started` showed this server the holder. An answer
+    /// that took longer than it counts for shows nothing.
     fn shown(&self, started: Duration) {
-        let mut until = self.until.lock().unwrap_or_else(PoisonError::into_inner);
-        *until = started.saturating_add(VALID_FOR);
+        let (now, until) = ((self.now)(), started.saturating_add(VALID_FOR));
+        if until <= now {
+            return;
+        }
+        let mut last = self.last();
+        let lapsed = last.lapsed + now.saturating_sub(last.until);
+        *last = Shown { until, lapsed };
+    }
+
+    /// For how long nothing has shown it, in all.
+    fn lapsed(&self) -> Duration {
+        let last = *self.last();
+        last.lapsed + (self.now)().saturating_sub(last.until)
     }
 
     /// How long it still holds; zero once it is over.
@@ -248,7 +271,7 @@ impl Proof {
         if self.superseded.is_cancelled() {
             return Duration::ZERO;
         }
-        let until = *self.until.lock().unwrap_or_else(PoisonError::into_inner);
+        let until = self.last().until;
         until.saturating_sub((self.now)())
     }
 }
@@ -449,10 +472,12 @@ impl SecretStore {
         }
         let proof = Proof {
             now,
-            until: Mutex::new(Duration::ZERO),
+            shown: Mutex::new(Shown {
+                until: shown.saturating_add(VALID_FOR),
+                lapsed: Duration::ZERO,
+            }),
             superseded: CancellationToken::new(),
         };
-        proof.shown(shown);
         let held = Held {
             last,
             keys: claim.keys,
@@ -659,6 +684,16 @@ impl RecordStore for SecretStore {
             info!("A record could not be removed now, and is with the next write: {error}");
         }
         Ok(())
+    }
+
+    /// By this server's own clock ([`Proof`]), whatever ran since the last
+    /// read.
+    fn is_ours(&self) -> bool {
+        !self.inner.proof.left().is_zero()
+    }
+
+    fn not_ours_for(&self) -> Duration {
+        self.inner.proof.lapsed()
     }
 
     /// `given back` written, unless another server is the holder.

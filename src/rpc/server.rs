@@ -1026,13 +1026,14 @@ async fn handle_rpc_message(
     metrics.server.rpc_requests_total.fetch_add(1, Relaxed);
 
     let result = route_rpc_call(&call, data, registry, filesystem, offered, metrics, peer).await;
-    if !matches!(result, Ok(Routed::Answered(_))) {
+    if !matches!(result, Ok(Routed::Answered(_) | Routed::Unanswered)) {
         metrics.server.rpc_errors_total.fetch_add(1, Relaxed);
     }
     match result {
         // Answered by its procedure, or without one running: AUTH_ERROR,
         // or a program, version or procedure not served.
         Ok(Routed::Answered(reply) | Routed::Refused(reply)) => Ok(Some(reply)),
+        Ok(Routed::Unanswered) => Ok(None),
         // Arguments that do not decode are answered GARBAGE_ARGS (RFC
         // 5531 section 9); any other failure is answered by the caller.
         Err(e) if e.is::<GarbageArgs>() => {
@@ -1056,6 +1057,9 @@ pub(super) fn args_offset(call: &rpc_call_msg) -> usize {
 enum Routed {
     /// Its procedure ran: this is its reply.
     Answered(BytesMut),
+    /// Its procedure ran, and no reply is to be sent: the client sends the
+    /// call again (`crate::nlm`, "The one call not answered").
+    Unanswered,
     /// It was answered without a procedure running: this reply says why.
     Refused(BytesMut),
 }
@@ -1165,9 +1169,11 @@ async fn route_rpc_call(
                 peer,
             };
             let locks = offered.locks;
-            crate::nlm::handle_nlm_call(procedure, asked, args_data, filesystem, locks, metrics)
-                .await
-                .map_err(anyhow::Error::from)
+            let reply = crate::nlm::handle_nlm_call(
+                procedure, asked, args_data, filesystem, locks, metrics,
+            )
+            .await?;
+            return Ok(reply.map_or(Routed::Unanswered, Routed::Answered));
         }
     };
     reply.map(Routed::Answered)
@@ -4387,6 +4393,54 @@ mod tests {
             let mut call = (body.len() as u32 | 0x8000_0000).to_be_bytes().to_vec();
             call.extend_from_slice(&body);
             call
+        }
+
+        /// A reclaim while the lock books are frozen gets no reply, and
+        /// is no error: the call behind it is answered. Sent again after
+        /// the thaw, the same call is.
+        #[tokio::test]
+        async fn a_reclaim_while_frozen_is_answered_when_sent_again() {
+            use crate::nlm::stage::{A, Stage};
+            use crate::protocol::v3::nlm::{netobj, nlm4_lockargs};
+            let stage = Stage::new();
+            let f = stage.file("f", 1000, 0o666).await;
+            let filesystem: Arc<dyn crate::fsal::multi_export::Served> =
+                Arc::new(crate::fsal::multi_export::Everyone(stage.backend.clone()));
+            let server = RpcServer::bind(
+                "127.0.0.1:0",
+                Registry::new(),
+                filesystem,
+                vec![100021],
+                Arc::new(Metrics::new()),
+            )
+            .await
+            .unwrap()
+            .with_locks(stage.service());
+            let served = served_by(tempfile::tempdir().unwrap(), server);
+            let lock = |reclaim| nlm4_lockargs {
+                cookie: netobj(vec![1]),
+                block: false,
+                exclusive: true,
+                alock: A.process(0).alock(&f, 0, 0),
+                reclaim,
+                state: 0,
+            };
+            stage.in_grace(true);
+            stage.frozen(true);
+            let mut client = served.connect();
+            for (xid, reclaim) in [(1, true), (2, false)] {
+                let call = nlm_call(xid, 2, lock(reclaim));
+                client.write_all(&call).await.unwrap();
+            }
+            let (got, body) = reply_of(&mut client).await.expect("a reply");
+            assert_eq!((got, &body[32..36]), (2, &[0, 0, 0, 4][..]), "grace");
+            let errors = &served.metrics.server.rpc_errors_total;
+            assert_eq!(errors.load(Relaxed), 0);
+            stage.frozen(false);
+            client.write_all(&nlm_call(1, 2, lock(true))).await.unwrap();
+            let (got, body) = reply_of(&mut client).await.expect("a reply");
+            assert_eq!((got, &body[32..36]), (1, &[0, 0, 0, 0][..]), "granted");
+            served.stop().await;
         }
 
         /// One request at a time, in the order received, on an NLM

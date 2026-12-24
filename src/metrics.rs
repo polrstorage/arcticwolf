@@ -445,7 +445,7 @@ pub struct NlmLockMetrics {
 
 impl NlmLockMetrics {
     /// The kinds of outcome, in the order of their counters.
-    const KINDS: [&'static str; 7] = [
+    const KINDS: [&'static str; 8] = [
         "granted",
         "denied",
         "queued",
@@ -453,6 +453,8 @@ impl NlmLockMetrics {
         "grace_period",
         "no_resources",
         "failed",
+        // Put off, the books frozen (`crate::locks::frozen`).
+        "frozen",
     ];
 
     /// Count `outcome` under its kind.
@@ -466,6 +468,7 @@ impl NlmLockMetrics {
             Outcome::GracePeriod => 4,
             Outcome::NoResources => 5,
             Outcome::Failed => 6,
+            Outcome::Frozen => 7,
         };
         if let Some(counter) = self.outcomes.get(at) {
             counter.fetch_add(1, Ordering::Relaxed);
@@ -641,9 +644,11 @@ impl NlmRestartMetrics {
         }
     }
 
-    /// A reclaim came to `outcome`, after the grace period when `late`.
+    /// A reclaim came to `outcome`, after the grace period when `late`. One
+    /// put off is counted when it comes again.
     pub fn reclaimed(&self, outcome: &crate::locks::Outcome, late: bool) {
         self.add(match (outcome, late) {
+            (crate::locks::Outcome::Frozen, _) => return,
             (crate::locks::Outcome::Granted, true) => "late_reclaims_granted",
             (crate::locks::Outcome::Granted, false) => "reclaims_granted",
             _ => "reclaims_refused",
@@ -1211,6 +1216,7 @@ mod tests {
         restart.reclaimed(&Outcome::GracePeriod, true);
         restart.reclaimed(&Outcome::NoResources, false);
         restart.reclaimed(&Outcome::Queued, false);
+        restart.reclaimed(&Outcome::Frozen, false);
         for _ in 0..4 {
             restart.probe_refused();
         }
@@ -1330,6 +1336,7 @@ mod tests {
                         "grace_period": 0,
                         "no_resources": 0,
                         "failed": 0,
+                        "frozen": 0,
                     },
                 },
                 "nlm_grants": {

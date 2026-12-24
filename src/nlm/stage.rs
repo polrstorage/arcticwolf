@@ -65,9 +65,13 @@ mod tests {
         }
     }
 
-    /// Client records that remember whom they recorded.
+    /// Client records that remember whom they recorded, and make the books
+    /// frozen while the test says so.
     #[derive(Default)]
-    pub struct Remembered(pub Mutex<Vec<ClientName>>);
+    pub struct Remembered {
+        pub clients: Mutex<Vec<ClientName>>,
+        pub frozen: AtomicBool,
+    }
 
     #[async_trait]
     impl ClientRecords for Remembered {
@@ -77,8 +81,17 @@ mod tests {
             _contact: &crate::locks::Contact,
             _epoch: crate::locks::Epoch,
         ) -> anyhow::Result<crate::locks::Recorded> {
-            self.0.lock().unwrap().push(client.clone());
+            self.clients.lock().unwrap().push(client.clone());
             Ok(crate::locks::Recorded::none())
+        }
+
+        fn frozen(&self) -> bool {
+            self.frozen.load(Ordering::SeqCst)
+        }
+
+        /// Not counted: [`TestGrace`] looks at no time.
+        fn frozen_for(&self) -> Duration {
+            Duration::ZERO
         }
     }
 
@@ -211,6 +224,8 @@ mod tests {
         pub books: Arc<Books>,
         pub clock: Arc<TestClock>,
         pub grace: Arc<TestGrace>,
+        /// The records of a stage that is not on a state directory.
+        pub remembered: Arc<Remembered>,
         pub locks: Locks,
         pub metrics: Metrics,
         /// The probe the books of a start on a state directory are given
@@ -345,11 +360,12 @@ mod tests {
                 Arc::new(TestClock::default()),
                 Arc::new(TestGrace::default()),
             );
+            let remembered = Arc::new(Remembered::default());
             let books = Books::new(
                 bounds,
                 clock.clone(),
                 grace.clone(),
-                Arc::new(Remembered::default()),
+                remembered.clone(),
                 offers,
             );
             let service = Arc::new(LockService::new(books.clone()));
@@ -361,6 +377,7 @@ mod tests {
                 books,
                 clock,
                 grace,
+                remembered,
                 locks,
                 metrics: Metrics::new(),
                 probe: Arc::new(crate::locks::Reachable),
@@ -432,6 +449,11 @@ mod tests {
             self.grace.0.store(on, Ordering::SeqCst);
         }
 
+        /// The books frozen, or not.
+        pub fn frozen(&self, on: bool) {
+            self.remembered.frozen.store(on, Ordering::SeqCst);
+        }
+
         pub fn counts(&self) -> Counts {
             self.books.counts()
         }
@@ -462,6 +484,18 @@ mod tests {
             args: impl Pack<Vec<u8>>,
             who: Who,
         ) -> Vec<u8> {
+            let reply = self.sent_to(backend, procedure, args, who).await;
+            reply.expect("a reply")
+        }
+
+        /// As [`send_to`](Self::send_to): `None` for a call not answered.
+        pub async fn sent_to(
+            &self,
+            backend: &dyn NfsBackend,
+            procedure: Procedure,
+            args: impl Pack<Vec<u8>>,
+            who: Who,
+        ) -> Option<Vec<u8>> {
             let mut wire = Vec::new();
             args.pack(&mut wire).unwrap();
             let mut header = Vec::new();
@@ -491,14 +525,14 @@ mod tests {
             let reply = tokio::time::timeout(DEADLINE, reply)
                 .await
                 .expect("past the test's deadline")
-                .expect("a reply");
+                .expect("arguments that decode")?;
             assert_eq!(
                 reply[..24],
                 [
                     0, 0, 0, 9, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                 ]
             );
-            reply[24..].to_vec()
+            Some(reply[24..].to_vec())
         }
 
         /// LOCK of `offset`, `length` of `fh` by `who`, as `asking` says.
@@ -509,6 +543,18 @@ mod tests {
             (offset, length): (u64, u64),
             asking: Asking,
         ) -> nlm4_stats {
+            let reply = self.asked(who, fh, (offset, length), asking).await;
+            reply.expect("a reply")
+        }
+
+        /// As [`lock`](Self::lock): `None` for a LOCK not answered.
+        pub async fn asked(
+            &self,
+            who: Who,
+            fh: &FileHandle,
+            (offset, length): (u64, u64),
+            asking: Asking,
+        ) -> Option<nlm4_stats> {
             let args = nlm4_lockargs {
                 cookie: netobj(vec![1, 2, 3, 4]),
                 block: asking.block,
@@ -517,8 +563,9 @@ mod tests {
                 reclaim: asking.reclaim,
                 state: asking.state,
             };
-            let reply = self.send(Procedure::Lock, args, who).await;
-            res(&reply)
+            let backend = self.backend.as_ref();
+            let reply = self.sent_to(backend, Procedure::Lock, args, who).await;
+            reply.map(|reply| res(&reply))
         }
 
         /// TEST of `offset`, `length` of `fh` by `who`.

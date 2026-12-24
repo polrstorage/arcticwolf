@@ -64,6 +64,20 @@
 //! `rpc_decode_header`: `tk_garb_retry`); EIO is one of the two errors
 //! on which `nlmclnt_unlock_callback` stops, so that does not loop.
 //!
+//! # The one call not answered
+//!
+//! A reclaim (LOCK with `reclaim`) while the lock books are frozen
+//! (`crate::locks::frozen`): the server cannot say yes, for the lock may be
+//! another server's to give by now, and any no makes a Linux client drop
+//! the lock for good (`nlmclnt_reclaim`, fs/lockd/clntproc.c: "failed to
+//! reclaim lock"; "grace period" too: `nlmclnt_call`, "spurious grace
+//! period reject"). Left without a reply, the client sends it again until
+//! there is one: its lockd's calls are hard (fs/lockd/host.c,
+//! `nlm_bind_host`: `RPC_CLNT_CREATE_HARDRTRY`, 10 s and longer apart). It
+//! reclaims one lock after another, so one call waits, not one for each.
+//! nfsd too leaves a LOCK without a reply where it can say nothing yet
+//! (fs/lockd/svclock.c, `nlmsvc_lock`: `nlm_drop_reply`; all v7.0).
+//!
 //! # What each procedure is answered
 //!
 //! What a Linux client sends: TEST, LOCK, CANCEL and UNLOCK, and nothing
@@ -251,7 +265,8 @@ impl Procedure {
 /// The arguments are decoded here, and nowhere else: that is the only
 /// error, `GarbageArgs`, answered GARBAGE_ARGS. A handler is given
 /// decoded arguments and returns the reply's bytes, with no way to fail
-/// ("No RPC-level refusal", above).
+/// ("No RPC-level refusal", above). `None`: no reply is to be sent ("The
+/// one call not answered").
 pub async fn handle_nlm_call(
     procedure: Procedure,
     asked: Call<'_>,
@@ -259,7 +274,7 @@ pub async fn handle_nlm_call(
     backend: &dyn NfsBackend,
     locks: &Locks,
     metrics: &Metrics,
-) -> Result<BytesMut, GarbageArgs> {
+) -> Result<Option<BytesMut>, GarbageArgs> {
     let (call, peer) = (asked.msg, asked.peer);
     debug!(
         "NLM call: proc={procedure:?}, xid={}, from {peer}",
@@ -282,10 +297,10 @@ pub async fn handle_nlm_call(
     let cancargs = || NlmMessage::deserialize_cancargs(args);
     let unlockargs = || NlmMessage::deserialize_unlockargs(args);
     let shareargs = || NlmMessage::deserialize_shareargs(args);
-    Ok(match procedure {
+    Ok(Some(match procedure {
         Procedure::Null => null::handle(call),
         Procedure::Test => test::handle(call, &testargs()?, on).await,
-        Procedure::Lock => lock::handle(call, &lockargs()?, on).await,
+        Procedure::Lock => return Ok(lock::handle(call, &lockargs()?, on).await),
         Procedure::Cancel => cancel::handle(call, &cancargs()?, on).await,
         Procedure::Unlock => unlock::handle(call, &unlockargs()?, on).await,
         Procedure::Granted => granted::handle(call, &testargs()?),
@@ -307,7 +322,7 @@ pub async fn handle_nlm_call(
         Procedure::FreeAll => {
             free_all::handle(call, &NlmMessage::deserialize_notify(args)?, on).await
         }
-    })
+    }))
 }
 
 /// For tests: the arguments of `procedure` as a Linux client would send
@@ -543,7 +558,8 @@ mod tests {
             cred: &Credentials::Anonymous,
             peer: Peer::IN_PROCESS,
         };
-        handle_nlm_call(procedure, asked, args, &backend, &Locks::Off, metrics).await
+        let reply = handle_nlm_call(procedure, asked, args, &backend, &Locks::Off, metrics);
+        Ok(reply.await?.expect("a reply"))
     }
 
     /// Every procedure of the version, given the arguments a client

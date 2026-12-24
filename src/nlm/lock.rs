@@ -8,21 +8,35 @@ use bytes::BytesMut;
 use super::arbiter::{Answer, LockCall, NoLocks, NotGranted};
 use super::edge;
 use super::service::{On, answer, lock_gate};
-use crate::locks::Request;
+use crate::locks::{Outcome, Request};
 use crate::protocol::v3::nlm::{NlmMessage, nlm4_lockargs};
 use crate::protocol::v3::rpc::rpc_call_msg;
 
 /// LOCK: refused with locks off, decided by the books with locks `on`;
-/// answered `nlm4_res` with the call's cookie.
-pub async fn handle(call: &rpc_call_msg, args: &nlm4_lockargs, on: Option<&On<'_>>) -> BytesMut {
+/// answered `nlm4_res` with the call's cookie. `None`, no reply, for a
+/// reclaim while the books are frozen (`super`, "The one call not
+/// answered").
+pub async fn handle(
+    call: &rpc_call_msg,
+    args: &nlm4_lockargs,
+    on: Option<&On<'_>>,
+) -> Option<BytesMut> {
     let answer = match on {
         None => NoLocks.decide(LockCall::Lock {
             args,
             monitored: true,
         }),
-        Some(on) => decide(on, args).await.unwrap_or_else(Answer::Not),
+        Some(on) => match decide(on, args).await {
+            Ok(Outcome::Frozen) if args.reclaim => return None,
+            Ok(outcome) => answer(outcome),
+            Err(refused) => Answer::Not(refused),
+        },
     };
-    NlmMessage::reply_res(call.xid, &args.cookie, answer.status())
+    Some(NlmMessage::reply_res(
+        call.xid,
+        &args.cookie,
+        answer.status(),
+    ))
 }
 
 /// NM_LOCK: refused, with locks on too. A lock for a client that runs no
@@ -39,7 +53,7 @@ pub fn handle_unmonitored(call: &rpc_call_msg, args: &nlm4_lockargs) -> BytesMut
 /// The range and owner, the object as [`lock_gate`] lets it through, the
 /// client's state number (`super::service`, "The client's state number"),
 /// then the books.
-async fn decide(on: &On<'_>, args: &nlm4_lockargs) -> Result<Answer, NotGranted> {
+async fn decide(on: &On<'_>, args: &nlm4_lockargs) -> Result<Outcome, NotGranted> {
     let (owner, range) = on.named(&args.alock)?;
     let mode = edge::mode(args.exclusive);
     let handle = &args.alock.fh.0;
@@ -58,7 +72,7 @@ async fn decide(on: &On<'_>, args: &nlm4_lockargs) -> Result<Answer, NotGranted>
         contact: edge::contact(on.peer),
         ticket: edge::ticket(on.peer, handle),
     };
-    Ok(answer(on.lock(request).await))
+    Ok(on.lock(request).await)
 }
 
 /// LOCK_MSG: answered void; its LOCK_RES is not sent (`super`, the
@@ -144,6 +158,38 @@ mod tests {
         s.at(60);
         assert_eq!(s.lock(b, &f, ALL, WAIT).await, NLM4_GRANTED);
         assert_eq!((s.counts().waiters, s.counts().locks), (0, 1));
+    }
+
+    /// While the books are frozen LOCK and TEST are "grace period", on
+    /// which the client asks again, whether it waits or not; a reclaim is
+    /// not answered; CANCEL and UNLOCK are as ever. The answers after the
+    /// thaw are those of books that lost nothing.
+    #[tokio::test]
+    async fn frozen_books_put_a_lock_off_and_leave_a_reclaim_unanswered() {
+        use crate::protocol::v3::nlm::nlm4_testrply;
+        let s = Stage::new();
+        let f = s.file("f", 1000, 0o644).await;
+        let (a, b) = (A.process(0), B.process(0));
+        assert_eq!(s.lock(a, &f, (0, 10), WRITE).await, NLM4_GRANTED);
+        assert_eq!(s.lock(b, &f, ALL, WAIT).await, NLM4_BLOCKED);
+        s.frozen(true);
+        for asking in [WRITE, READ, WAIT] {
+            let answer = s.lock(b, &f, ALL, asking).await;
+            assert_eq!(answer, NLM4_DENIED_GRACE_PERIOD);
+        }
+        let test = s.test(b, &f, ALL, true).await;
+        assert_eq!(test, nlm4_testrply::NLM4_DENIED_GRACE_PERIOD);
+        assert_eq!(s.metrics.nlm_locks.count("frozen"), 4);
+        assert_eq!(s.asked(a, &f, (0, 10), RECLAIM).await, None);
+        assert_eq!(s.metrics.nlm_restart.count("reclaims_refused"), 0);
+        assert_eq!((s.counts().locks, s.counts().waiters), (1, 1));
+        assert_eq!(s.cancel(b, &f, ALL, true).await, NLM4_GRANTED);
+        assert_eq!(s.unlock(a, &f, (5, 5)).await, NLM4_GRANTED);
+        s.frozen(false);
+        assert_eq!(s.lock(b, &f, (5, 0), WRITE).await, NLM4_GRANTED);
+        assert_eq!(s.lock(b, &f, ALL, WRITE).await, NLM4_DENIED);
+        // Late, and of a lock its owner holds: granted.
+        assert_eq!(s.lock(a, &f, (0, 5), RECLAIM).await, NLM4_GRANTED);
     }
 
     /// Where NLM cannot tell the client that its lock came free
