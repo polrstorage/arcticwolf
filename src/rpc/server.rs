@@ -185,15 +185,19 @@ impl RpcService {
             locks: self.locks.clone(),
             replies: ReplyCache::new(self.metrics.clone()),
         });
-        connections::accept_until_shutdown(listener, listening, |socket, peer_addr, connection| {
-            let serving = Arc::clone(&serving);
+        let resets = self.limits.reset_at_end;
+        let handler = |mut socket: L::Stream, peer_addr, connection| {
+            let (serving, stopping) = (Arc::clone(&serving), shutdown.clone());
             async move {
-                if let Err(e) = handle_connection(socket, serving, connection).await {
+                if let Err(e) = handle_connection(&mut socket, serving, connection).await {
                     debug!("Connection error from {}: {}", peer_addr, e);
                 }
+                if resets {
+                    L::close(socket, stopping.is_cancelled()).await;
+                }
             }
-        })
-        .await;
+        };
+        connections::accept_until_shutdown(listener, listening, handler).await;
     }
 }
 
@@ -1824,6 +1828,9 @@ mod tests {
 
         impl Listener for turmoil::net::TcpListener {
             type Stream = turmoil::net::TcpStream;
+            fn resets(_stream: &Self::Stream) -> std::io::Result<()> {
+                Ok(())
+            }
 
             async fn accept(&mut self) -> std::io::Result<(Self::Stream, std::net::SocketAddr)> {
                 turmoil::net::TcpListener::accept(self).await
@@ -1986,6 +1993,10 @@ mod tests {
 
         impl Listener for Addressed {
             type Stream = DuplexStream;
+            fn resets(_stream: &DuplexStream) -> std::io::Result<()> {
+                Ok(())
+            }
+
             fn accept(
                 &mut self,
             ) -> impl std::future::Future<
@@ -2075,6 +2086,7 @@ mod tests {
             max_unproven: 2,
             idle_timeout: Duration::from_secs(60),
             most_in_flight: crate::rpc::connections::MOST_IN_FLIGHT,
+            reset_at_end: false,
         };
 
         /// A record mark claiming 2 GiB closes the connection when it is
@@ -3950,6 +3962,10 @@ mod tests {
 
         impl Listener for TwoPorts {
             type Stream = TcpStream;
+            fn resets(_stream: &TcpStream) -> std::io::Result<()> {
+                Ok(())
+            }
+
             fn accept(
                 &mut self,
             ) -> impl std::future::Future<
@@ -4293,6 +4309,10 @@ mod tests {
 
         impl Listener for Reporting<'_> {
             type Stream = TcpStream;
+            fn resets(_stream: &TcpStream) -> std::io::Result<()> {
+                Ok(())
+            }
+
             fn accept(
                 &mut self,
             ) -> impl std::future::Future<
@@ -4441,6 +4461,89 @@ mod tests {
             let (got, body) = reply_of(&mut client).await.expect("a reply");
             assert_eq!((got, &body[32..36]), (1, &[0, 0, 0, 0][..]), "granted");
             served.stop().await;
+        }
+
+        /// How a client's connection ended, once it has read `client` to
+        /// its end: all it was sent, and the error, if it was one.
+        async fn ended(client: &mut TcpStream) -> (Vec<u8>, Option<std::io::ErrorKind>) {
+            let mut got = Vec::new();
+            let end = within(client.read_to_end(&mut got)).await;
+            (got, end.err().map(|error| error.kind()))
+        }
+
+        /// On real sockets: the lock manager's connections end with a reset
+        /// when the server stops or is gone, and with a FIN when it closes
+        /// one and goes on (idle, refused at the budget, a record that is
+        /// none); NFS's always with a FIN. A reply that arrived before the
+        /// reset, and was not read yet, is still read.
+        #[tokio::test]
+        async fn the_lock_managers_connections_are_reset_when_the_server_ends() {
+            const RESET: Option<std::io::ErrorKind> = Some(std::io::ErrorKind::ConnectionReset);
+            let null = |program: u32, version: u32| {
+                let mut call = null_call(7);
+                call[16..20].copy_from_slice(&program.to_be_bytes());
+                call[20..24].copy_from_slice(&version.to_be_bytes());
+                call
+            };
+            for (program, version, end) in [(100021, 4, RESET), (100003, 3, None)] {
+                // The idle time, and the connections the server may hold.
+                let serve = async |idle: Duration, budget: usize| {
+                    let (export, filesystem) = empty_backend();
+                    let (registry, metrics) = (Registry::new(), Arc::new(Metrics::new()));
+                    let programs = vec![program];
+                    let server =
+                        RpcServer::bind("127.0.0.1:0", registry, filesystem, programs, metrics);
+                    let mut server = server.await.unwrap();
+                    server.service.limits.idle_timeout = idle;
+                    server.service.budget = Arc::new(ConnectionBudget::new(budget));
+                    let port = server.local_port().unwrap();
+                    let stop = CancellationToken::new();
+                    let stopped = stop.clone();
+                    let task = tokio::spawn(async move {
+                        let _export = export;
+                        let in_flight = Arc::new(InFlight::new());
+                        server.serve(stopped, in_flight).await.unwrap();
+                    });
+                    let connecting = TcpStream::connect(("127.0.0.1", port));
+                    (within(connecting).await.unwrap(), stop, task)
+                };
+                let long = Duration::from_secs(60);
+
+                for stops in [true, false] {
+                    let (mut client, stop, task) = serve(long, 2).await;
+                    let call = null(program, version);
+                    within(client.write_all(&call)).await.unwrap();
+                    let mut arrived = [0u8; 28];
+                    while within(client.peek(&mut arrived)).await.unwrap() < 28 {
+                        tokio::task::yield_now().await;
+                    }
+                    if stops {
+                        stop.cancel();
+                        within(task).await.unwrap();
+                    } else {
+                        // Every connection dropped as it is, as at a kill.
+                        task.abort();
+                        assert!(within(task).await.unwrap_err().is_cancelled());
+                    }
+                    let (got, ended_by) = ended(&mut client).await;
+                    assert_eq!((got.len(), &got[4..8]), (28, &7u32.to_be_bytes()[..]));
+                    assert_eq!(ended_by, end, "{program}, stopped: {stops}");
+                }
+
+                let short = Duration::from_millis(1);
+                for (idle, budget, sent, why) in [
+                    (short, 2, &[][..], "idle"),
+                    (long, 0, &[], "refused"),
+                    (long, 2, &[0x80, 0, 0, 4, 1, 2, 3, 4], "a record too short"),
+                ] {
+                    let (mut client, stop, task) = serve(idle, budget).await;
+                    within(client.write_all(sent)).await.unwrap();
+                    let fin = (Vec::new(), None);
+                    assert_eq!(ended(&mut client).await, fin, "{program}, {why}");
+                    stop.cancel();
+                    within(task).await.unwrap();
+                }
+            }
         }
 
         /// One request at a time, in the order received, on an NLM
