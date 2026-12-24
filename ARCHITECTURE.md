@@ -43,6 +43,8 @@ Beside the layers:
   client.
 - `src/build_info.rs`: the version and commit a build says it is, for
   `--version` and the admin `version` command.
+- `src/logging.rs`: the log's way to standard output, which nothing that
+  logs waits for.
 - `src/metrics.rs`: the counters `arcticwolfctl metrics` shows.
 - `src/shutdown.rs`: stopping on a signal, draining what is in flight.
 - `src/lib.rs`: the crate's modules.

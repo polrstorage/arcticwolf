@@ -23,6 +23,7 @@ pub mod config;
 pub mod fsal;
 pub mod limits;
 pub mod locks;
+pub mod logging;
 #[cfg(test)]
 mod measure;
 pub mod metrics;

@@ -11,6 +11,7 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 use arcticwolf::admin;
 use arcticwolf::config::{self, Config};
 use arcticwolf::fsal;
+use arcticwolf::logging::{EXIT_WAIT, Log};
 use arcticwolf::metrics::Metrics;
 use arcticwolf::portmap;
 use arcticwolf::protocol::v3::nsm::{SM_PROGRAM, SM_VERSION};
@@ -171,6 +172,12 @@ fn main() -> Result<()> {
     // router, so they are not threaded through here.
     let metrics = Arc::new(Metrics::new());
 
+    // The log, which nothing that logs waits for (`logging`). As `main`
+    // ends, with an error or without, its last lines are waited for once
+    // the runtime is gone.
+    let (log, _flushed) = Log::to_stdout(Arc::clone(&metrics.log_lines_lost_total))
+        .context("starting the log's thread")?;
+
     // The runtime, made in one place (`fsal::local::daemon_runtime`): as
     // `#[tokio::main]` makes it, with the door of the backend's read-only
     // calls open on its workers and the watch of the sockets handed over
@@ -193,7 +200,7 @@ fn main() -> Result<()> {
     let worker_calls = Arc::clone(&metrics.worker_calls);
     fsal::local::daemon_runtime(cpus, threads, worker_calls)
         .context("starting the runtime")?
-        .block_on(serve(config, process_start_instant, metrics))
+        .block_on(serve(config, process_start_instant, metrics, log))
 }
 
 /// Everything the daemon does once its configuration is loaded and its
@@ -202,6 +209,7 @@ async fn serve(
     config: Arc<Config>,
     process_start_instant: std::time::Instant,
     metrics: Arc<Metrics>,
+    log: Arc<Log>,
 ) -> Result<()> {
     // Every object made through NFS is made as the caller that asked for
     // it, and an owner a client sets is set with chown(2): both take root
@@ -264,7 +272,7 @@ async fn serve(
     let (filter_layer, log_filter) = admin::LogFilter::layer(env_filter);
     tracing_subscriber::registry()
         .with(filter_layer)
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_writer(Arc::clone(&log)))
         .init();
 
     // === Graceful shutdown wiring (issue #25 Phase 8) ===
@@ -318,17 +326,21 @@ async fn serve(
                 _ = sigint.recv() => tracing::info!("received SIGINT, beginning graceful shutdown"),
             }
             shutdown_token.cancel();
-            // Second signal: abandon the drain and exit immediately. This
+            // Second signal: abandon the drain and exit immediately, but
+            // for the log's last lines (`EXIT_WAIT` at the most), which
+            // `process::exit` would not wait for. This
             // `process::exit` is why the escalation path can't be unit-tested
             // in-process (see `arcticwolf::shutdown` tests, which cover the
             // pure exit-code mapping instead).
             tokio::select! {
                 _ = sigterm.recv() => {
                     tracing::warn!("second signal (SIGTERM) during drain, exiting immediately");
+                    log.flush(EXIT_WAIT);
                     std::process::exit(Signal::Terminate.escalation_exit_code());
                 }
                 _ = sigint.recv() => {
                     tracing::warn!("second signal (SIGINT) during drain, exiting immediately");
+                    log.flush(EXIT_WAIT);
                     std::process::exit(Signal::Interrupt.escalation_exit_code());
                 }
             }

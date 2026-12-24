@@ -520,5 +520,11 @@ why).
   configuration only at startup.
 - Metrics: counters in memory, as JSON from `arcticwolfctl metrics`,
   reset at a restart. No HTTP endpoint.
+- The log goes to standard output, and no request waits for whoever
+  reads it (a container runtime that was stopped, say). Up to 4 MiB of
+  lines wait in memory; past that lines are lost, counted
+  (`server.log_lines_lost_total` in `arcticwolfctl metrics`), and one
+  line in the log says how many are missing there. An exit waits 2 s at
+  the most for the last lines.
 - The server stops on SIGTERM or SIGINT, letting requests in flight
   finish for up to `[shutdown] drain_timeout_seconds` (30).
