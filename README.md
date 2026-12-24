@@ -44,10 +44,13 @@ client sees (measured with Linux 6.8 and 7.0 clients, and checked by
   for a lock", below, says when it cannot).
 - The server restarts (it crashed, was upgraded, its pod was deleted):
   each client that held a lock is told, and its kernel takes its locks
-  again by itself; the application notices nothing. For up to 45 s
-  after the start, until every client is told and 5 s more, only those
-  are granted: other lock calls wait, the client asking again every 5 s
-  by itself.
+  again by itself; the application notices nothing. Until then only
+  those are granted: other lock calls wait, the client asking again every
+  5 s by itself. That ends 5 s after the last client took its locks
+  again. A client is waited for 20 s from when it was told, also one that
+  held no lock any more but used one in the last 5 minutes, which the
+  server cannot tell: one such client makes it 25 s for all. It ends 45 s
+  after the start at the latest, with a client that cannot be told.
 - Before a client's first lock the server calls the client's `rpcbind`
   (TCP 111) and `rpc.statd`, the way a notice of a restart takes. A
   client it cannot reach gets ENOLCK ("No locks available") at once,

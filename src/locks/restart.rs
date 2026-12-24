@@ -47,7 +47,7 @@ pub struct Recalled {
 /// how many records were `damaged`; and the line to say of it.
 ///
 /// - Something that did not read back (a damaged record, an unreadable
-///   number): the full grace period, which notifying does not shorten
+///   number): the full grace period, which no client shortens
 ///   (design 4.1, "the server's state volume is lost").
 /// - Clients recorded: a grace period (D8).
 /// - No client recorded and the number read back: nobody held a lock, no
@@ -147,7 +147,8 @@ pub fn restart<S: RecordStore>(
         probe,
     ));
     let unfrozen = Unfrozen::new(clock.clone(), records.clone());
-    let grace = Arc::new(GraceClock::started(kind, unfrozen.now()));
+    let recorded = clients.iter().map(|recalled| recalled.client.clone());
+    let grace = Arc::new(GraceClock::started(kind, unfrozen.now(), recorded));
     let books = Books::new(bounds, clock, grace.clone(), records.clone(), offers);
     records.serve(&books);
     let mut said: Vec<String> = warnings

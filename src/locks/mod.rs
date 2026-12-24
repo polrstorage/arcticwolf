@@ -345,7 +345,7 @@ pub trait Grace: Send + Sync {
     /// be decided.
     fn put_off(&self, _client: &ClientName, _now: Duration) {}
 
-    /// A reclaim of `client`'s was decided.
+    /// A reclaim of `client`'s was decided, whichever way.
     fn decided(&self, _client: &ClientName, _now: Duration) {}
 }
 
@@ -1186,6 +1186,12 @@ impl Books {
             }
         }
         outcome
+    }
+
+    /// A front end refused a reclaim of `client`'s itself, for what it
+    /// names or who asks: decided too, as the grace period goes.
+    pub fn reclaim_refused(&self, client: &ClientName) {
+        self.grace.decided(client, self.unfrozen().now());
     }
 
     async fn asked_for(self: &Arc<Self>, request: Request) -> Outcome {

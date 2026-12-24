@@ -178,7 +178,9 @@ filesystem's identity and the export root's own handle.
   (`xdr/v3/nsm.x`, `src/protocol/v3/nsm.rs`).
 - `src/nlm/notify.rs`: the notices of a restart, SM_NOTIFY to each
   recorded client at each address it reached, on `sm-notify`'s
-  schedule; once all are told the grace period ends early.
+  schedule. `src/locks/grace.rs`: until when each is waited for, told and
+  its locks reclaimed, or 20 s gone, and 5 s more; the grace period ends
+  with the last, 45 s after the start at the latest.
 - `src/nlm/grant.rs`: GRANTED, called on the client a freed lock is
   offered to, what its answer makes of the offer, and which clients are
   not told (`nlm_grants` in the metrics).

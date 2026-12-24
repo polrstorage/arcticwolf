@@ -5,9 +5,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use super::*;
-use crate::locks::Contact;
 use crate::locks::frozen::double::Freezes;
-use crate::locks::grace::{AFTER_NOTIFIED, Kind, LONGEST};
+use crate::locks::grace::{AFTER_DONE, Kind, LONGEST, RECLAIMS_WITHIN};
+use crate::locks::{Contact, Grace};
 use crate::nlm::edge;
 use crate::nlm::reach::tests::{Monitor, Says};
 use crate::protocol::v3::nlm::{lm_name, netobj, nlm4_lock};
@@ -60,10 +60,11 @@ fn recalled(n: usize, servers: &[u8]) -> Recalled {
     }
 }
 
-/// What a test runs: the notices of `clients` to `monitor`, the grace
-/// period started now, and the signal that the listeners serve.
+/// What a test runs: the notices of its clients to `monitor`, and the grace
+/// period of a start now with them recorded.
 struct Run {
     monitor: Arc<Monitor>,
+    recorded: Vec<Recalled>,
     grace: Arc<GraceClock>,
     freezes: Arc<Freezes>,
     unfrozen: Unfrozen,
@@ -71,22 +72,24 @@ struct Run {
 }
 
 impl Run {
-    fn new(monitor: Arc<Monitor>) -> Self {
+    fn new(monitor: Arc<Monitor>, recorded: Vec<Recalled>) -> Self {
         let clock = Arc::new(Tokio(Instant::now()));
-        let grace = Arc::new(GraceClock::started(Kind::Notifiable, clock.now()));
+        let names = recorded.iter().map(|recalled| recalled.client.clone());
+        let grace = GraceClock::started(Kind::Notifiable, clock.now(), names);
         let freezes = Freezes::on(clock.clone());
         Self {
             monitor,
-            grace,
+            recorded,
+            grace: Arc::new(grace),
             unfrozen: Unfrozen::new(clock, freezes.clone()),
             freezes,
             metrics: Arc::new(Metrics::new()),
         }
     }
 
-    fn notices(&self, clients: Vec<Recalled>, notify_name: Option<&str>) -> Notices {
+    fn notices(&self, notify_name: Option<&str>) -> Notices {
         Notices {
-            clients,
+            clients: self.recorded.clone(),
             number: NUMBER,
             notify_name: notify_name.map(|name| name.as_bytes().to_vec()),
             grace: self.grace.clone(),
@@ -104,11 +107,11 @@ impl Run {
         (count("notified"), count("given_up"), count("pending"))
     }
 
-    /// The notices of `clients`, the listeners serving at once.
-    async fn told(&self, clients: Vec<Recalled>) -> Told {
+    /// The notices, the listeners serving at once.
+    async fn told(&self) -> Told {
         let (serving, served) = oneshot::channel();
         serving.send(()).unwrap();
-        notify(self.notices(clients, None), served).await
+        notify(self.notices(None), served).await
     }
 
     /// When each call to `client` was made, in whole seconds from the
@@ -130,10 +133,9 @@ impl Run {
 /// `notify_name`, that name instead.
 #[tokio::test(start_paused = true)]
 async fn notifies_with_this_starts_number_from_each_address_reached() {
-    let run = Run::new(Monitor::new(Says::Answers));
-    let told = run
-        .told(vec![recalled(1, &[1, 2]), recalled(2, &[1])])
-        .await;
+    let clients = vec![recalled(1, &[1, 2]), recalled(2, &[1])];
+    let run = Run::new(Monitor::new(Says::Answers), clients);
+    let told = run.told().await;
     assert_eq!(
         told,
         Told {
@@ -161,14 +163,10 @@ async fn notifies_with_this_starts_number_from_each_address_reached() {
     };
     assert_eq!(asked, [notice(1, 1), notice(1, 2), notice(2, 1)]);
 
-    let named = Run::new(Monitor::new(Says::Answers));
+    let named = Run::new(Monitor::new(Says::Answers), vec![recalled(1, &[1])]);
     let (serving, served) = oneshot::channel();
     serving.send(()).unwrap();
-    notify(
-        named.notices(vec![recalled(1, &[1])], Some("nfs.example")),
-        served,
-    )
-    .await;
+    notify(named.notices(Some("nfs.example")), served).await;
     let asked = named.monitor.asked();
     assert_eq!(
         (asked[0].0.from, asked[0].2.as_slice()),
@@ -181,8 +179,8 @@ async fn notifies_with_this_starts_number_from_each_address_reached() {
 /// after the start.
 #[tokio::test(start_paused = true)]
 async fn tries_at_sm_notifys_schedule_for_15_minutes() {
-    let run = Run::new(Monitor::new(Says::Refuses));
-    let told = run.told(vec![recalled(1, &[1])]).await;
+    let run = Run::new(Monitor::new(Says::Refuses), vec![recalled(1, &[1])]);
+    let told = run.told().await;
     assert_eq!(
         told,
         Told {
@@ -202,10 +200,10 @@ async fn tries_at_sm_notifys_schedule_for_15_minutes() {
 /// 12.5 and 25.5 s.
 #[tokio::test(start_paused = true)]
 async fn a_silent_client_is_given_1_5_s_then_5_s_a_try() {
-    let run = Run::new(Monitor::new(Says::Silent));
+    let run = Run::new(Monitor::new(Says::Silent), vec![recalled(1, &[1])]);
     let (serving, served) = oneshot::channel();
     serving.send(()).unwrap();
-    let task = tokio::spawn(notify(run.notices(vec![recalled(1, &[1])], None), served));
+    let task = tokio::spawn(notify(run.notices(None), served));
     tokio::time::sleep(Duration::from_secs(26)).await;
     let at: Vec<u128> = run
         .monitor
@@ -239,12 +237,12 @@ fn the_log_says_a_first_failure_once_and_the_try_that_told(alone) {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let run = Run::new(Monitor::new(Says::Answers));
+        let clients = vec![recalled(1, &[1]), recalled(2, &[1]), recalled(3, &[])];
+        let run = Run::new(Monitor::new(Says::Answers), clients);
         run.monitor.set(address(2), Says::Refuses);
         let (serving, served) = oneshot::channel();
         serving.send(()).unwrap();
-        let clients = vec![recalled(1, &[1]), recalled(2, &[1]), recalled(3, &[])];
-        let task = tokio::spawn(notify(run.notices(clients, None), served));
+        let task = tokio::spawn(notify(run.notices(None), served));
         // Tries at 0, 2 and 6 s are refused; the fourth, at 14 s, answered.
         tokio::time::sleep(Duration::from_secs(7)).await;
         run.monitor.set(address(2), Says::Answers);
@@ -261,17 +259,18 @@ fn the_log_says_a_first_failure_once_and_the_try_that_told(alone) {
 }
 }
 
-/// Every client told: the grace period ends 5 s after the last of them,
-/// here told at its second try, 2 s after the start.
+/// Each client told is waited for from its own notice, here the second's
+/// at its second try, 2 s after the start; once both have reclaimed, the
+/// grace period ends 5 s after the last notice.
 #[tokio::test(start_paused = true)]
-async fn grace_ends_5_s_after_the_last_notice() {
-    let run = Run::new(Monitor::new(Says::Answers));
+async fn the_grace_waits_for_each_client_from_its_notice() {
+    let clients = vec![recalled(1, &[1]), recalled(2, &[1])];
+    let run = Run::new(Monitor::new(Says::Answers), clients);
     run.monitor.set(address(2), Says::Refuses);
     let monitor = run.monitor.clone();
-    let clients = vec![recalled(1, &[1]), recalled(2, &[1])];
     let (serving, served) = oneshot::channel();
     serving.send(()).unwrap();
-    let notices = run.notices(clients, None);
+    let notices = run.notices(None);
     let task = tokio::spawn(notify(notices, served));
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(run.grace.end(), LONGEST, "one client is not told yet");
@@ -285,7 +284,12 @@ async fn grace_ends_5_s_after_the_last_notice() {
         }
     );
     assert_eq!(run.tries_of(address(2)), [0, 2]);
-    assert_eq!(run.grace.end(), Duration::from_secs(2) + AFTER_NOTIFIED);
+    let last = Duration::from_secs(2);
+    assert_eq!(run.grace.end(), last + RECLAIMS_WITHIN + AFTER_DONE);
+    for recalled in &run.recorded {
+        run.grace.decided(&recalled.client, run.unfrozen.now());
+    }
+    assert_eq!(run.grace.end(), last + AFTER_DONE);
 }
 
 /// Frozen from the start to 100 s, and again before the second try: no
@@ -294,17 +298,17 @@ async fn grace_ends_5_s_after_the_last_notice() {
 /// second is longer than 15 minutes.
 #[tokio::test(start_paused = true)]
 async fn nobody_is_told_while_the_books_are_frozen() {
-    let run = Run::new(Monitor::new(Says::Refuses));
-    run.told(vec![recalled(1, &[1])]).await;
+    let run = Run::new(Monitor::new(Says::Refuses), vec![recalled(1, &[1])]);
+    run.told().await;
     let usual = run.tries_of(address(1)).len();
 
-    let run = Run::new(Monitor::new(Says::Answers));
+    let clients = vec![recalled(1, &[1]), recalled(2, &[1])];
+    let run = Run::new(Monitor::new(Says::Answers), clients);
     run.monitor.set(address(2), Says::Refuses);
     run.freezes.freeze(true);
     let (serving, served) = oneshot::channel();
     serving.send(()).unwrap();
-    let clients = vec![recalled(1, &[1]), recalled(2, &[1])];
-    let task = tokio::spawn(notify(run.notices(clients, None), served));
+    let task = tokio::spawn(notify(run.notices(None), served));
     tokio::time::sleep(Duration::from_millis(99_500)).await;
     assert!(run.monitor.asked().is_empty());
     run.freezes.freeze(false);
@@ -325,11 +329,11 @@ async fn nobody_is_told_while_the_books_are_frozen() {
 /// it is over.
 #[tokio::test(start_paused = true)]
 async fn a_try_that_waited_for_its_place_is_held_back_too() {
-    let run = Run::new(Monitor::new(Says::Silent));
+    let clients = (1..=40).map(|n| recalled(n, &[1])).collect();
+    let run = Run::new(Monitor::new(Says::Silent), clients);
     let (serving, served) = oneshot::channel();
     serving.send(()).unwrap();
-    let clients = (1..=40).map(|n| recalled(n, &[1])).collect();
-    let task = tokio::spawn(notify(run.notices(clients, None), served));
+    let task = tokio::spawn(notify(run.notices(None), served));
     tokio::time::sleep(Duration::from_secs(1)).await;
     run.freezes.freeze(true);
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -345,12 +349,12 @@ async fn a_try_that_waited_for_its_place_is_held_back_too() {
 /// record with no address); `pending` counts those still being tried.
 #[tokio::test(start_paused = true)]
 async fn each_client_is_counted_once_told_or_given_up() {
-    let run = Run::new(Monitor::new(Says::Answers));
+    let clients = vec![recalled(1, &[1, 2]), recalled(2, &[1]), recalled(3, &[])];
+    let run = Run::new(Monitor::new(Says::Answers), clients);
     run.monitor.set(address(2), Says::Refuses);
     let (serving, served) = oneshot::channel();
     serving.send(()).unwrap();
-    let clients = vec![recalled(1, &[1, 2]), recalled(2, &[1]), recalled(3, &[])];
-    let task = tokio::spawn(notify(run.notices(clients, None), served));
+    let task = tokio::spawn(notify(run.notices(None), served));
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(run.counted(), (1, 1, 1), "1 told, 3 given up, 2 pending");
     assert_eq!(
@@ -366,10 +370,10 @@ async fn each_client_is_counted_once_told_or_given_up() {
 /// One client silent: the grace period runs its 45 s, the others told.
 #[tokio::test(start_paused = true)]
 async fn grace_ends_at_45_s_with_one_client_silent() {
-    let run = Run::new(Monitor::new(Says::Answers));
-    run.monitor.set(address(3), Says::Silent);
     let clients = vec![recalled(1, &[1]), recalled(2, &[1]), recalled(3, &[1])];
-    let told = run.told(clients).await;
+    let run = Run::new(Monitor::new(Says::Answers), clients);
+    run.monitor.set(address(3), Says::Silent);
+    let told = run.told().await;
     assert_eq!(
         told,
         Told {
@@ -384,11 +388,12 @@ async fn grace_ends_at_45_s_with_one_client_silent() {
 /// told: the grace period runs its length.
 #[tokio::test(start_paused = true)]
 async fn a_client_with_no_address_holds_the_grace() {
-    let run = Run::new(Monitor::new(Says::Answers));
     let nowhere = recalled(2, &[]);
     let mut torn = recalled(3, &[1]);
     torn.contacts = vec![Contact::new(b"x").unwrap()];
-    let told = run.told(vec![recalled(1, &[1]), nowhere, torn]).await;
+    let clients = vec![recalled(1, &[1]), nowhere, torn];
+    let run = Run::new(Monitor::new(Says::Answers), clients);
+    let told = run.told().await;
     assert_eq!(
         told,
         Told {
@@ -405,11 +410,11 @@ async fn a_client_with_no_address_holds_the_grace() {
 /// doc).
 #[tokio::test(start_paused = true)]
 async fn the_last_client_is_tried_within_15_s_with_all_others_silent() {
-    let run = Run::new(Monitor::new(Says::Silent));
-    let clients: Vec<Recalled> = (0..256).map(|n| recalled(n, &[1])).collect();
+    let clients = (0..256).map(|n| recalled(n, &[1])).collect();
+    let run = Run::new(Monitor::new(Says::Silent), clients);
     let (serving, served) = oneshot::channel();
     serving.send(()).unwrap();
-    let task = tokio::spawn(notify(run.notices(clients, None), served));
+    let task = tokio::spawn(notify(run.notices(None), served));
     tokio::time::sleep(Duration::from_secs(16)).await;
     let at = run.monitor.at.lock().unwrap().clone();
     let first = |n: usize| {
@@ -430,9 +435,9 @@ async fn the_last_client_is_tried_within_15_s_with_all_others_silent() {
 /// server that stops first tells nobody.
 #[tokio::test(start_paused = true)]
 async fn no_notice_before_the_listeners_serve() {
-    let run = Run::new(Monitor::new(Says::Answers));
+    let run = Run::new(Monitor::new(Says::Answers), vec![recalled(1, &[1])]);
     let (serving, served) = oneshot::channel();
-    let task = tokio::spawn(notify(run.notices(vec![recalled(1, &[1])], None), served));
+    let task = tokio::spawn(notify(run.notices(None), served));
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert!(run.monitor.asked().is_empty());
     serving.send(()).unwrap();
@@ -446,7 +451,7 @@ async fn no_notice_before_the_listeners_serve() {
     assert_eq!(run.monitor.asked().len(), 1);
     let (stopped, never) = oneshot::channel::<()>();
     drop(stopped);
-    let told = notify(run.notices(vec![recalled(1, &[1])], None), never).await;
+    let told = notify(run.notices(None), never).await;
     assert_eq!(told, Told::default());
     assert_eq!(run.monitor.asked().len(), 1);
 }
