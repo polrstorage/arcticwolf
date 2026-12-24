@@ -159,10 +159,36 @@ pub fn from_ticket(ticket: &Ticket) -> Option<(IpAddr, FileHandle)> {
 /// The address an NLM client called from, out of its name; `None` for a
 /// client of another front end, or bytes that are not an NLM client's.
 pub fn address_of(client: &ClientName) -> Option<IpAddr> {
+    address_and_name(client).map(|(address, _)| address)
+}
+
+/// The address and the `caller_name` of an NLM client; `None` as
+/// [`address_of`].
+pub fn address_and_name(client: &ClientName) -> Option<(IpAddr, &[u8])> {
     if client.front() != Front::Nlm {
         return None;
     }
-    address_from(client.bytes()).map(|(address, _)| address)
+    address_from(client.bytes())
+}
+
+/// How an operator is shown an NLM client
+/// (`arcticwolfctl locks`): `<address>/<caller_name>`, both, since two
+/// hosts may share either. The name is the client's to choose, and the
+/// operator pastes it into a shell: every byte of it but an ASCII letter
+/// or digit, `.`, `_` and `-` is written `%NN`, so that it is one word
+/// which no shell reads anything in, and two names never look the same.
+/// `None` as [`address_of`].
+pub fn for_operator(client: &ClientName) -> Option<String> {
+    let (address, name) = address_and_name(client)?;
+    let mut shown = format!("{address}/");
+    for byte in name {
+        if byte.is_ascii_alphanumeric() || b"._-".contains(byte) {
+            shown.push(char::from(*byte));
+        } else {
+            shown.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(shown)
 }
 
 /// The bytes of an NLM owner: `svid`, four bytes big-endian, then `oh`.
@@ -295,6 +321,22 @@ mod tests {
         assert_eq!(shown(owner_named(v6, "h").client()), "NLM client ::1 \"h\"");
         let other = ClientName::new(Front::Nfs4, b"id\n").unwrap();
         assert_eq!(shown(&other), "Nfs4 client \"id\\n\"");
+    }
+
+    /// An operator is shown an NLM client in one word, whatever
+    /// bytes the client chose, and none of them is one a shell reads.
+    #[test]
+    fn an_operator_is_shown_a_client_in_one_word() {
+        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let shown = |at, name: &[u8]| for_operator(&client(at, name).unwrap()).unwrap();
+        assert_eq!(shown(A, b"node-1.x_y"), "192.168.64.7/node-1.x_y");
+        assert_eq!(
+            shown(v6, b"$(a b)/%\n\xff"),
+            "::1/%24%28a%20b%29%2F%25%0A%FF"
+        );
+        assert_eq!(shown(A, b""), "192.168.64.7/");
+        let other = ClientName::new(Front::Nfs4, b"id").unwrap();
+        assert_eq!(for_operator(&other), None);
     }
 
     fn owner_named(peer: IpAddr, host: &str) -> Owner {

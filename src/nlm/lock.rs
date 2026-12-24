@@ -44,10 +44,11 @@ async fn decide(on: &On<'_>, args: &nlm4_lockargs) -> Result<Answer, NotGranted>
     let mode = edge::mode(args.exclusive);
     let handle = &args.alock.fh.0;
     let gate = lock_gate(mode, on.backend.is_read_only(handle), on, handle);
-    let object = on.looked(handle, &gate).await?;
+    let (object, file) = on.looked(handle, &gate).await?;
     let epoch = on.epoch(&owner, args.state).await;
     let request = Request {
         object,
+        file,
         owner,
         epoch,
         range,

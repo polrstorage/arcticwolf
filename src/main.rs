@@ -551,6 +551,12 @@ async fn serve(
         metrics.clone(),
     );
 
+    if let Some(locks) = locking.admin()
+        && admin_context.locks.set(locks).is_err()
+    {
+        anyhow::bail!("the admin context's locks were set twice");
+    }
+
     // The admin socket is bound here, before the connection budget counts
     // what startup has opened.
     let admin_future = build_admin_future(

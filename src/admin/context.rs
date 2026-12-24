@@ -11,7 +11,7 @@
 //! and the context is shared by reference rather than copied. Consumers
 //! share it via `Arc<AdminContext>` (see [`AdminContext::shared`]).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use tracing_subscriber::{EnvFilter, Layer, Registry, reload};
@@ -21,6 +21,7 @@ use crate::admin::audit::AuditWriter;
 use crate::admin::audit::NoopAuditWriter;
 use crate::config::Config;
 use crate::fsal::MultiExportFilesystem;
+use crate::locks::operator::LockAdmin;
 use crate::metrics::Metrics;
 
 /// Held by every [`LogFilter::set`] in the process, from the swap of the
@@ -124,6 +125,9 @@ pub struct AdminContext {
     /// bound (it counts that descriptor). Unset, as in tests that do not
     /// set it, exports are added and removed with no budget to keep.
     pub connection_plan: std::sync::OnceLock<crate::startup::ConnectionPlan>,
+    /// The locks, for `locks list`: set by `main.rs` with locks on, unset
+    /// with locks off (`crate::startup::locks::Locking::admin`).
+    pub locks: std::sync::OnceLock<Weak<LockAdmin>>,
 }
 
 impl AdminContext {
@@ -149,6 +153,7 @@ impl AdminContext {
             audit,
             metrics,
             connection_plan: std::sync::OnceLock::new(),
+            locks: std::sync::OnceLock::new(),
         })
     }
 }

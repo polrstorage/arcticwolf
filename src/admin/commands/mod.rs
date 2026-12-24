@@ -11,6 +11,7 @@ pub mod exports_add;
 pub mod exports_list;
 pub mod exports_remove;
 pub mod exports_update;
+pub mod locks_list;
 pub mod log_level;
 pub mod metrics;
 pub mod status;

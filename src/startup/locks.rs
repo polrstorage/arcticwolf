@@ -52,7 +52,7 @@
 //! probe and `notify_name` are NLM's alone.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -69,6 +69,7 @@ use crate::fsal::state::kubernetes::{self, SecretStore};
 use crate::fsal::state::{Opened, RecordStore, StateDir};
 use crate::locks::grace::{GraceClock, Kind};
 use crate::locks::offers::{CannotTell, Offers};
+use crate::locks::operator::LockAdmin;
 use crate::locks::restart::{Restarted, restart};
 use crate::locks::{Bounds, Clock, Uptime};
 use crate::metrics::Metrics;
@@ -104,6 +105,7 @@ pub enum Locking {
 pub struct LocksOn {
     restarted: Restarted,
     service: Arc<LockService>,
+    admin: Arc<LockAdmin>,
     kept: Kept,
     notify_name: Option<Vec<u8>>,
     statd: Arc<dyn Statd>,
@@ -301,9 +303,11 @@ fn locks_on<S: RecordStore>(
         offers,
     );
     let service = Arc::new(LockService::new(Arc::clone(&restarted.books)));
+    let admin = Arc::new(LockAdmin::new(Arc::clone(&restarted.books)));
     LocksOn {
         restarted,
         service,
+        admin,
         kept,
         notify_name: config.locks.notify_name.clone().map(String::into_bytes),
         statd: ways.statd,
@@ -346,6 +350,16 @@ impl Locking {
         match self {
             Locking::Off => None,
             Locking::On(on) => Some(Arc::clone(&on.service)),
+        }
+    }
+
+    /// The locks as the admin socket lists them; `None` with locks off.
+    /// Weak, so that the admin context, which lives until the process
+    /// ends, does not keep a state directory's `flock`.
+    pub fn admin(&self) -> Option<Weak<LockAdmin>> {
+        match self {
+            Locking::Off => None,
+            Locking::On(on) => Some(Arc::downgrade(&on.admin)),
         }
     }
 

@@ -10,6 +10,8 @@
 //!   export, with its handles; binds its ports; and on SIGTERM drains and
 //!   exits with status 0.
 //!
+//! One test runs `arcticwolfctl` the same way, for what its `main` does.
+//!
 //! The portmapper's port is fixed at 111, so each server runs in a network
 //! namespace of its own (`unshare(CLONE_NEWNET)` before exec): two runs,
 //! side by side (in `make mutants`, say), never meet on a port. That takes
@@ -405,4 +407,20 @@ fn a_state_secret_outside_a_pod_stops_the_server() {
         said.contains("from inside a Kubernetes pod") && said.contains("KUBERNETES_SERVICE_HOST"),
         "{said}"
     );
+}
+
+/// `arcticwolfctl`, asked of a server that is not there, exits with a
+/// failure and says which command failed: a script that runs it can tell.
+#[test]
+fn arcticwolfctl_fails_when_there_is_no_server() {
+    let dir = TempDir::new().unwrap();
+    let ran = Command::new(env!("CARGO_BIN_EXE_arcticwolfctl"))
+        .arg("--socket")
+        .arg(dir.path().join("admin.sock"))
+        .args(["locks", "list"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert!(!ran.status.success(), "{:?}\n{said}", ran.status);
+    assert!(said.contains("locks list failed"), "{said}");
 }

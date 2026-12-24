@@ -1382,6 +1382,7 @@ mod tests {
                         "exports-remove": 0,
                         "exports-update": 0,
                         "config-show": 0,
+                        "locks-list": 0,
                         "metrics": 0,
                         "<undecodable>": 0,
                         "<unknown>": 0,

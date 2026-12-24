@@ -4,7 +4,8 @@
 //! request/response schema, and a dispatcher, driven by the operator's
 //! `arcticwolfctl` (see [`client`]). The commands are those of
 //! [`AdminRequest`]: `status`, `version`, `log-level` get and set,
-//! `exports` list, add, remove and update, `config show` and `metrics`.
+//! `exports` list, add, remove and update, `config show`, `locks` list
+//! and `metrics`.
 //! There is no command to stop the server: it stops on a signal
 //! (`crate::shutdown`).
 
@@ -29,3 +30,6 @@ pub use server::serve_with_shutdown;
 /// `arcticwolfctl --socket` flag so the daemon and the operator CLI agree
 /// on the socket location without writing the literal path in two places.
 pub const DEFAULT_ADMIN_SOCKET_PATH: &str = "/run/arcticwolf/admin.sock";
+
+#[cfg(test)]
+mod tests;

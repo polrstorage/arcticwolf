@@ -129,6 +129,11 @@ pub async fn fetch_config_show(socket_path: &Path) -> Result<Value> {
     fetch(socket_path, &AdminRequest::ConfigShow).await
 }
 
+/// Fetch the `locks list` payload: every lock held and waited for.
+pub async fn fetch_locks_list(socket_path: &Path) -> Result<Value> {
+    fetch(socket_path, &AdminRequest::LocksList).await
+}
+
 /// Fetch the daemon's operational `metrics` snapshot.
 pub async fn fetch_metrics(socket_path: &Path) -> Result<Value> {
     fetch(socket_path, &AdminRequest::Metrics).await
@@ -346,6 +351,94 @@ pub fn render_config_show(data: &Value, _json: bool) -> Result<String> {
     Ok(serde_json::to_string_pretty(data)?)
 }
 
+/// Render a `locks list` payload.
+///
+/// The human form is a table of one line for each lock and waiter; under
+/// it, what the table leaves out, if anything.
+pub fn render_locks_list(data: &Value, json: bool) -> Result<String> {
+    if json {
+        return Ok(serde_json::to_string_pretty(data)?);
+    }
+    if data["enabled"] == false {
+        return Ok(
+            "Locks are off: the server has no [server] state_dir or state_secret".to_string(),
+        );
+    }
+    let clients = data["clients"]
+        .as_array()
+        .ok_or_else(|| anyhow!("locks list response missing `clients` array"))?;
+    let header = [
+        "CLIENT", "PROTOCOL", "EXPORT", "INODE", "BYTES", "MODE", "SVID", "STATE",
+    ];
+    let mut rows = vec![header.map(str::to_string)];
+    let mut notes = Vec::new();
+    for client in clients {
+        let locks = client["locks"].as_array().map_or(&[][..], Vec::as_slice);
+        for lock in locks {
+            let export = match &lock["export"] {
+                Value::String(name) => name.clone(),
+                _ => format!("(removed, uid {})", field(lock, "export_uid")),
+            };
+            let end = match &lock["end"] {
+                Value::Null => "end".to_string(),
+                last => last.to_string(),
+            };
+            rows.push([
+                field(client, "client"),
+                field(client, "protocol"),
+                export,
+                field(lock, "inode"),
+                format!("{}-{end}", field(lock, "start")),
+                field(lock, "mode"),
+                field(lock, "svid"),
+                field(lock, "state"),
+            ]);
+        }
+        let count = |key: &str| client[key].as_u64().unwrap_or(0);
+        let has = count("held") + count("waiting");
+        let left_out = has.saturating_sub(u64::try_from(locks.len())?);
+        if left_out > 0 {
+            notes.push(format!(
+                "Not shown, the answer being full: {left_out} more of {}",
+                field(client, "client")
+            ));
+        }
+    }
+    let clients_left_out = data["clients_left_out"].as_u64().unwrap_or(0);
+    if clients_left_out > 0 {
+        notes.push(format!(
+            "Not shown, the answer being full: {clients_left_out} more client(s)"
+        ));
+    }
+    if data["in_grace"] == true {
+        notes.push(
+            "The grace period is on: clients are still taking back the locks they had".to_string(),
+        );
+    }
+    notes.push(format!(
+        "{} held, {} waiting",
+        field(data, "held"),
+        field(data, "waiting")
+    ));
+    let mut lines = Vec::new();
+    if rows.len() > 1 {
+        let mut widths = [0; 8];
+        for row in &rows {
+            for (width, cell) in widths.iter_mut().zip(row) {
+                *width = cell.len().max(*width);
+            }
+        }
+        for row in &rows {
+            let cells = row.iter().zip(widths);
+            let cells = cells.map(|(cell, width)| format!("{cell:<width$}"));
+            let line = cells.collect::<Vec<_>>().join("  ");
+            lines.push(line.trim_end().to_string());
+        }
+    }
+    lines.extend(notes);
+    Ok(lines.join("\n"))
+}
+
 /// Render a `metrics` payload.
 ///
 /// Like `config show`, the human form IS the pretty JSON form for v1 — the
@@ -412,6 +505,44 @@ mod tests {
         let rendered = render_version(&data, false).expect("render human");
         assert!(rendered.contains("Build commit:   abc123"));
         assert!(rendered.contains("Build profile:  release"));
+    }
+
+    #[test]
+    fn render_locks_list_names_what_it_leaves_out() {
+        let lock = |start, end, export, state| {
+            json!({ "export": export, "export_uid": 7, "inode": 12, "start": start, "end": end,
+                "mode": "exclusive", "svid": 3, "state": state })
+        };
+        let data = json!({
+            "enabled": true, "in_grace": true, "held": 5, "waiting": 1, "clients_left_out": 2,
+            "clients": [
+                { "client": "192.0.2.10/a", "protocol": "nlm", "held": 3, "waiting": 0,
+                    "locks": [lock(0, json!(9), json!("/data"), "held")] },
+                { "client": "192.0.2.11/bb", "protocol": "nlm", "held": 0, "waiting": 1,
+                    "locks": [lock(5, Value::Null, Value::Null, "waiting")] },
+            ],
+        });
+        let expected = "\
+CLIENT         PROTOCOL  EXPORT            INODE  BYTES  MODE       SVID  STATE
+192.0.2.10/a   nlm       /data             12     0-9    exclusive  3     held
+192.0.2.11/bb  nlm       (removed, uid 7)  12     5-end  exclusive  3     waiting
+Not shown, the answer being full: 2 more of 192.0.2.10/a
+Not shown, the answer being full: 2 more client(s)
+The grace period is on: clients are still taking back the locks they had
+5 held, 1 waiting";
+        assert_eq!(render_locks_list(&data, false).unwrap(), expected);
+        let raw = render_locks_list(&data, true).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), data);
+
+        let none = json!({ "enabled": true, "in_grace": false, "held": 0, "waiting": 0,
+            "clients_left_out": 0, "clients": [] });
+        assert_eq!(
+            render_locks_list(&none, false).unwrap(),
+            "0 held, 0 waiting"
+        );
+        let off = render_locks_list(&json!({ "enabled": false }), false).unwrap();
+        assert!(off.contains("Locks are off"), "{off}");
+        assert!(render_locks_list(&json!({}), false).is_err());
     }
 
     #[test]

@@ -32,6 +32,7 @@ mod tests {
     use crate::fsal::{ExportRegistry, FileHandle, Filesystem, MultiExportFilesystem, NfsBackend};
     use crate::locks::grace::GraceClock;
     use crate::locks::offers::{CannotTell, Offers};
+    use crate::locks::operator::LockAdmin;
     use crate::locks::records::DurableRecords;
     use crate::locks::restart::{Restarted, restart};
     use crate::locks::{Books, Bounds, ClientName, ClientRecords, Clock, Counts, Grace};
@@ -373,6 +374,12 @@ mod tests {
                 Locks::On(service) => service.clone(),
                 Locks::Off => unreachable!("a stage has locks on"),
             }
+        }
+
+        /// The locks as an operator has them, on a state directory. To be
+        /// dropped before [`restart`](Self::restart).
+        pub fn admin(&self) -> Arc<LockAdmin> {
+            Arc::new(LockAdmin::new(self.books.clone()))
         }
 
         /// How many client records the state directory holds.
