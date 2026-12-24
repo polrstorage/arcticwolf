@@ -28,6 +28,13 @@
 //!   Secret it goes with a later write when the API cannot be had). That
 //!   costs a client that is gone nothing but a notice.
 //!
+//! While the books are frozen ([`super::frozen`]) both are served. A clear
+//! frees the locks there, for nobody until the thaw; the store writes
+//! nothing, so the record is kept, and said to be
+//! ([`Forgotten::Failed`]), until the sweep after the thaw. Until then it
+//! is as in the last point above. The list shows no lock asked for since
+//! the freeze began: those are not queued.
+//!
 //! NFSv4: the list and the clear are the same with its clients; a clear
 //! there must also drop the client id and its sessions, so that the
 //! client is told by its next call (`force_expire_client`,

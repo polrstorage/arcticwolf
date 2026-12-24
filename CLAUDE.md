@@ -329,9 +329,10 @@ refuses to start.
   a pod (`src/fsal/state/kubernetes.rs`). It must exist (it is never
   made), and the pod's service account may `get` and `update` it. Every
   write names the version it was made from. The holder reads it every 5 s
-  and shuts down when it is superseded or has not been shown the holder
-  for 15 s; a start after an unclean stop waits 20 s. `validate()` refuses
-  a name Kubernetes would not give.
+  and shuts down when it is superseded; not shown the holder for 15 s, it
+  goes on with its locks frozen (`src/locks/frozen.rs`) until it is. A
+  start after an unclean stop, or one while frozen, waits 20 s.
+  `validate()` refuses a name Kubernetes would not give.
 - `state_namespace` — the namespace of `state_secret`; default the pod's
   own. Refused without `state_secret`.
 - `[locks] notify_name` — what the notices of a restart give as

@@ -22,9 +22,11 @@
 //!    (`crate::fsal::state::kubernetes`), the Secret claimed, which may
 //!    take 20 s after a server that did not stop cleanly, or for as long
 //!    as the Kubernetes API cannot be had; a shutdown meanwhile ends it
-//!    (`main`). From then on it is read every 5 s, and when this server
-//!    is no longer its holder the daemon is shut down as by a signal,
-//!    saying why.
+//!    (`main`). From then on it is read every 5 s. While the API has not
+//!    shown this server its holder for 15 s the locks are frozen
+//!    (`crate::locks::frozen`), said in the log and in the metrics
+//!    (`nlm_locks.frozen`); when another server is the holder, or may have
+//!    been, the daemon is shut down as by a signal, saying why.
 //! 2. The NLM listener given the lock service ([`Locking::with_locks`]),
 //!    and the UDP sockets a client that restarted asks at and says so at
 //!    bound ([`Locking::datagrams`]); a server with locks off binds none.
@@ -43,7 +45,7 @@
 //! 6. At shutdown, [`Running::stop_after`] the drain: the notices, those
 //!    calls and the sweep end, and the state is given back: a directory's
 //!    `flock` let go once the last listener holding the lock service has
-//!    ended too, a Secret marked so if every one has.
+//!    ended too, a Secret marked so if every one has, and the API is there.
 //!
 //! # NFSv4
 //!
@@ -165,8 +167,8 @@ pub(crate) struct Ways {
 /// Fails, in words, on a state directory that does not exist, holds or
 /// is inside an export once resolved, is on a filesystem a restart loses,
 /// or is held by another server; and on a state Secret the API refuses.
-/// `shutdown` is cancelled when this server is no longer the holder of
-/// its Secret.
+/// `shutdown` is cancelled when another server is the holder of its
+/// Secret, or may have been.
 pub async fn locking(
     config: &Config,
     metrics: Arc<Metrics>,
@@ -200,7 +202,8 @@ pub(crate) async fn locking_with(
         locks_on(config, metrics, ways, opened, kept)
     } else if let Some(name) = &server.state_secret {
         let (api, shown) = (ways.secret)(name, server.state_namespace.as_deref())?;
-        let (opened, kept) = secret(api, shown, Arc::clone(&ways.clock), shutdown).await?;
+        let clock = Arc::clone(&ways.clock);
+        let (opened, kept) = secret(api, shown, clock, shutdown, &metrics).await?;
         locks_on(config, metrics, ways, opened, kept)
     } else {
         return Ok(Locking::Off);
@@ -209,12 +212,13 @@ pub(crate) async fn locking_with(
 }
 
 /// The state Secret `shown`, reached through `api`: claimed, and watched
-/// from here on.
+/// from here on, a freeze shown in `metrics`.
 async fn secret(
     api: Arc<dyn SecretApi>,
     shown: String,
     clock: Arc<dyn Clock>,
     shutdown: &CancellationToken,
+    metrics: &Arc<Metrics>,
 ) -> Result<(Opened<SecretStore>, Kept)> {
     let shown = format!("Kubernetes Secret {shown}");
     let now: kubernetes::Now = Arc::new(move || clock.now());
@@ -222,8 +226,10 @@ async fn secret(
         .await
         .with_context(|| format!("the server's state in the {shown}"))?;
     let (store, shutdown) = (opened.store.clone(), shutdown.clone());
+    let metrics = Arc::clone(metrics);
     let watching = tokio::spawn(async move {
-        let lost = store.watch().await;
+        let frozen = |on| metrics.nlm_locks.freeze(on);
+        let lost = store.watch(frozen).await;
         error!("Locks: {lost}: this server stops");
         shutdown.cancel();
     });

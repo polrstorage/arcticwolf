@@ -837,24 +837,162 @@ async fn an_operator_clears_a_client_kept_in_a_state_secret() {
     assert!(on(&again).restarted.clients.is_empty());
 }
 
-/// A server no longer shown to be the holder of its Secret is shut down
-/// as by a signal: from its start on, and not once it is let go.
+/// Without the API the server goes on, its locks frozen after 15 s: those
+/// held stay, no other is granted, and no idle client's record is
+/// forgotten. Once the API is there again a lock is granted within 5 s,
+/// and nothing was lost.
 #[tokio::test(start_paused = true)]
-async fn a_server_that_loses_its_secret_is_shut_down() {
+async fn a_server_without_the_api_is_frozen_and_thaws() {
     let setup = Setup::new();
     let (api, stop) = (FakeApi::new(), CancellationToken::new());
     let locking = on_secret(&setup, &api, &stop).await;
+    let (books, records, clock, metrics) = {
+        let on = on(&locking);
+        (
+            Arc::clone(&on.restarted.books),
+            Arc::clone(&on.restarted.records),
+            Arc::clone(&on.clock),
+            Arc::clone(&on.metrics),
+        )
+    };
+    let gauge = || metrics.snapshot_json(0, vec![])["nlm_locks"]["frozen"].clone();
+    let arbiter = Arc::new(MemoryArbiter::default());
+    let asked = |n: u8, file: &[u8]| {
+        let (client, contact) = client(n);
+        Request {
+            object: LockObject {
+                key: LockKey::new("test", file),
+                arbiter: arbiter.clone(),
+            },
+            file: File {
+                export: 1,
+                fileid: 1,
+            },
+            owner: Owner::new(client, &[0, 0, 0, 1]).unwrap(),
+            epoch: Epoch(1),
+            range: Range::WHOLE,
+            mode: Mode::Exclusive,
+            blocking: false,
+            reclaim: false,
+            contact,
+            ticket: crate::locks::offers::Ticket::empty(),
+        }
+    };
+    let (idle, contact) = client(9);
+    drop(records.record(&idle, &contact, Epoch(1)).await.unwrap());
+    assert_eq!(books.lock(asked(1, b"f")).await, Outcome::Granted);
     api.down(true);
     tokio::time::sleep(Duration::from_secs(14)).await;
+    assert_eq!(books.lock(asked(1, b"g")).await, Outcome::Granted);
+    assert_eq!(gauge(), 0);
+    tokio::time::sleep(Duration::from_secs(400)).await;
+    assert_eq!((books.frozen(), gauge()), (true, 1.into()));
+    for n in [1, 2] {
+        assert_eq!(books.lock(asked(n, b"h")).await, Outcome::Frozen);
+    }
+    assert_eq!(records.sweep(clock.now()).await, 0);
+    assert_eq!((books.counts().locks, records.count()), (2, 2));
+    assert!(!stop.is_cancelled());
+
+    api.down(false);
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    assert_eq!((books.frozen(), gauge()), (false, 0.into()));
+    assert_eq!(books.lock(asked(2, b"h")).await, Outcome::Granted);
+    let denied = books.lock(asked(2, b"f")).await;
+    assert!(matches!(denied, Outcome::Denied(_)), "{denied:?}");
+    assert_eq!(records.sweep(clock.now()).await, 1, "the idle one");
+    assert!(!stop.is_cancelled());
+}
+
+/// An operator lists and clears a client's locks in a freeze too: they are
+/// nobody's until the thaw. The client's record stays, which is said, and
+/// goes by the sweep after the thaw.
+#[tokio::test(start_paused = true)]
+async fn a_client_cleared_in_a_freeze_frees_its_locks_for_the_thaw() {
+    use crate::locks::operator::{Had, Standing};
+    use crate::locks::records::Forgotten;
+    let setup = Setup::new();
+    let (api, stop) = (FakeApi::new(), CancellationToken::new());
+    let locking = on_secret(&setup, &api, &stop).await;
+    let admin = locking.admin().unwrap().upgrade().unwrap();
+    let on = on(&locking);
+    let (books, records) = (&on.restarted.books, &on.restarted.records);
+    let arbiter = Arc::new(MemoryArbiter::default());
+    let asked = |n: u8, start| {
+        let (client, contact) = client(n);
+        Request {
+            object: LockObject {
+                key: LockKey::new("test", b"f"),
+                arbiter: arbiter.clone(),
+            },
+            file: File {
+                export: 1,
+                fileid: 1,
+            },
+            owner: Owner::new(client, &[n]).unwrap(),
+            epoch: Epoch(1),
+            range: Range::from_offset(start, 1),
+            mode: Mode::Exclusive,
+            blocking: false,
+            reclaim: false,
+            contact,
+            ticket: crate::locks::offers::Ticket::empty(),
+        }
+    };
+    let (a, _) = client(1);
+    assert_eq!(books.lock(asked(1, 0)).await, Outcome::Granted);
+    assert_eq!(books.lock(asked(2, 1)).await, Outcome::Granted);
+    api.down(true);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(books.frozen());
+
+    let standing = |entries: Vec<_>| -> Vec<Standing> {
+        let of = |entry: &crate::locks::operator::Entry| entry.standing;
+        entries.iter().map(of).collect()
+    };
+    assert_eq!(standing(books.entries().await), [Standing::Held; 2]);
+    let had = Had {
+        held: 1,
+        waiting: 0,
+    };
+    assert_eq!(admin.would_clear(&a).await, Ok(had));
+    let cleared = admin.clear(&a).await;
+    assert!(
+        matches!(&cleared, Ok((one, Forgotten::Failed(_))) if *one == had),
+        "{cleared:?}"
+    );
+    assert_eq!(standing(books.entries().await), [Standing::Held]);
+    assert_eq!(books.lock(asked(2, 0)).await, Outcome::Frozen);
+
+    api.down(false);
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    assert_eq!(books.lock(asked(2, 0)).await, Outcome::Granted);
+    assert_eq!(api.keys("client-").len(), 2);
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(records.sweep(on.clock.now()).await, 1);
+    assert_eq!(api.keys("client-").len(), 1);
+}
+
+/// A server whose Secret another holds is shut down as by a signal: from
+/// its start on, and not once it is let go.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_loses_its_secret_is_shut_down() {
+    let setup = Setup::new();
+    let taken = |api: &FakeApi| {
+        api.edit(|data| drop(data.insert("holder".into(), "aGVsZCB4Cg==".into())));
+    };
+    let (api, stop) = (FakeApi::new(), CancellationToken::new());
+    let locking = on_secret(&setup, &api, &stop).await;
+    taken(&api);
+    tokio::time::sleep(Duration::from_secs(4)).await;
     assert!(!stop.is_cancelled());
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(stop.is_cancelled());
     drop(locking);
 
-    api.down(false);
     let stop = CancellationToken::new();
     drop(on_secret(&setup, &api, &stop).await);
-    api.down(true);
+    taken(&api);
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(!stop.is_cancelled(), "watched by nobody any more");
 }
