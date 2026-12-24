@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use super::frozen::Unfrozen;
 use super::grace::{GraceClock, Kind, LONGEST};
 use super::offers::Offers;
 use super::records::{DurableRecords, Namer, client_of, contacts_of};
@@ -137,7 +138,6 @@ pub fn restart<S: RecordStore>(
         }
     }
     let (kind, line) = grace_kind(&found, clients.len(), damaged.len());
-    let grace = Arc::new(GraceClock::started(kind, clock.now()));
     let records = Arc::new(DurableRecords::new(
         Box::new(store),
         &clients,
@@ -146,6 +146,8 @@ pub fn restart<S: RecordStore>(
         bounds.clients,
         probe,
     ));
+    let unfrozen = Unfrozen::new(clock.clone(), records.clone());
+    let grace = Arc::new(GraceClock::started(kind, unfrozen.now()));
     let books = Books::new(bounds, clock, grace.clone(), records.clone(), offers);
     records.serve(&books);
     let mut said: Vec<String> = warnings

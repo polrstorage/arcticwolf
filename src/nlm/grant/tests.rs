@@ -836,6 +836,110 @@ async fn what_was_told_counts_for_its_time_to_the_instant() {
     assert_eq!(w.granter.may_wait_now().len(), 0);
 }
 
+/// No client is told while the books are frozen, neither where the freeze
+/// is there before an attempt (here the second, after "grace period"), nor
+/// where it comes while the client is being connected to: the offer is
+/// kept, and its client told within a second or so of the thaw.
+#[tokio::test(start_paused = true)]
+async fn nobody_is_told_while_the_books_are_frozen() {
+    for connecting in [false, true] {
+        let w = World::new().await;
+        *w.phone.hold_connect.lock().unwrap() = connecting;
+        if !connecting {
+            w.phone.say(B, &[Says::Status(GRACE)]);
+        }
+        w.waits(B.process(2)).await;
+        w.unlock(A.process(1)).await;
+        w.until(|| w.phone.in_flight() == usize::from(connecting))
+            .await;
+        w.until(|| connecting || w.count("grace_period") == 1).await;
+        let before = w.phone.called();
+        w.s.frozen(true);
+        *w.phone.hold_connect.lock().unwrap() = false;
+        w.phone.go.notify_waiters();
+        sleep(Duration::from_secs(300)).await;
+        assert_eq!(w.phone.called(), before, "{connecting}");
+        assert_eq!((w.phone.in_flight(), w.count("not_told")), (0, 0));
+        assert_eq!(w.s.counts().locks, 1, "B's still");
+        w.s.frozen(false);
+        let thawed = Instant::now();
+        w.told().await;
+        assert!(thawed.elapsed() <= Duration::from_secs(2));
+        assert_eq!(w.phone.called().len(), before.len() + 1);
+        assert_eq!(w.count("granted"), 1);
+        assert_eq!(w.holder().await.as_deref(), Some("2@client-b"));
+    }
+}
+
+/// A freeze that begins while a client is connected to takes none of the
+/// calls a client that answers "grace period" is given: the last of them
+/// still comes, and is taken.
+#[tokio::test(start_paused = true)]
+async fn a_freeze_takes_no_call_of_a_client_in_its_grace_period() {
+    let w = World::new().await;
+    // The first connection's is never said: the freeze comes before.
+    let mut says = vec![Says::Status(NLM4_GRANTED)];
+    says.extend([Says::Status(GRACE); GRACE_TRIES]);
+    w.phone.say(B, &says);
+    *w.phone.hold_connect.lock().unwrap() = true;
+    w.waits(B.process(2)).await;
+    w.unlock(A.process(1)).await;
+    w.until(|| w.phone.in_flight() == 1).await;
+    w.s.frozen(true);
+    *w.phone.hold_connect.lock().unwrap() = false;
+    w.phone.go.notify_waiters();
+    w.until(|| w.phone.in_flight() == 0).await;
+    assert!(w.phone.called().is_empty());
+    w.s.frozen(false);
+    w.told().await;
+    assert_eq!(w.phone.called(), [2; GRACE_TRIES + 1]);
+    let grace = w.count("grace_period");
+    assert_eq!((grace, w.count("granted")), (GRACE_TRIES as u64, 1));
+    assert_eq!(w.holder().await.as_deref(), Some("2@client-b"));
+}
+
+/// A client that was not told for the freeze has woken nobody: another
+/// that waits under the same `svid` meanwhile is behind it in the queue,
+/// not `crossed`.
+#[tokio::test(start_paused = true)]
+async fn one_not_told_for_the_freeze_has_woken_nobody() {
+    let w = World::new().await;
+    *w.phone.hold_connect.lock().unwrap() = true;
+    w.waits(B.process(2)).await;
+    w.unlock(A.process(1)).await;
+    w.until(|| w.phone.in_flight() == 1).await;
+    w.s.frozen(true);
+    w.phone.go.notify_one();
+    w.until(|| w.phone.in_flight() == 0).await;
+    assert_eq!(w.lock(C.process(2), WAIT).await, GRACE);
+    assert_eq!((w.count("crossed"), w.count("queued_behind")), (0, 1));
+}
+
+/// The same `svid`, range and file, waited for in a freeze by a client
+/// whose wait a GRANTED just before it may have woken: its LOCKs are
+/// answered "grace period" in the freeze, and after it too, for however
+/// long it was. Answered BLOCKED, it would take the other's lock for its
+/// own.
+#[tokio::test(start_paused = true)]
+async fn a_lock_woken_just_before_a_long_freeze_is_never_answered_blocked() {
+    let w = World::new().await;
+    w.waits(B.process(2)).await;
+    w.unlock(A.process(1)).await;
+    w.told().await;
+    assert_eq!(w.phone.called(), [2]);
+    w.s.frozen(true);
+    for _ in 0..30 {
+        assert_eq!(w.lock(C.process(2), WAIT).await, GRACE);
+        sleep(Duration::from_secs(5)).await;
+    }
+    assert_eq!((w.count("crossed"), w.s.counts().waiters), (1, 0));
+    w.s.frozen(false);
+    assert_eq!(w.lock(C.process(2), WAIT).await, GRACE);
+    assert_eq!(w.s.counts().waiters, 1);
+    w.unlock(B.process(2)).await;
+    assert_eq!(w.lock(C.process(2), WAIT).await, NLM4_GRANTED);
+}
+
 /// The server's stop, with one call in flight and one offer waiting to be
 /// told again: both end with the task, and no client can be told after.
 #[tokio::test(start_paused = true)]

@@ -13,6 +13,7 @@ use super::*;
 use crate::config::ExportConfig;
 use crate::fsal::locks::{LockKey, LockObject, Mode, Range, memory::MemoryArbiter};
 use crate::fsal::state::kubernetes::tests::FakeApi;
+use crate::locks::frozen::double::Freezes;
 use crate::locks::offers::Offers;
 use crate::locks::{
     ClientName, ClientRecords, Contact, Epoch, File, Outcome, Owner, Released, Request,
@@ -861,9 +862,9 @@ async fn a_server_that_loses_its_secret_is_shut_down() {
 crate::test_children::alone_test! {
 crate::test_children::Setup::Plain,
 /// One line when the grace period ends, once it has: its end moved nearer
-/// when every client is told (at 3 s, so over at 8 s), with what the
-/// notices and reclaims came to. A start with no grace period says
-/// nothing.
+/// when every client is told (at 3 s, so over at 8 s, and 20 s of a freeze
+/// later), with what the notices and reclaims came to. A start with no
+/// grace period says nothing.
 fn the_end_of_the_grace_period_is_said_once(alone) {
     let logged = alone.capture();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -876,15 +877,20 @@ fn the_end_of_the_grace_period_is_said_once(alone) {
         let metrics = Arc::new(Metrics::new());
         metrics.nlm_restart.concluded(true);
         metrics.nlm_restart.reclaimed(&crate::locks::Outcome::Granted, false);
+        let freezes = Freezes::on(clock.clone());
+        let unfrozen = Unfrozen::new(clock.clone(), freezes.clone());
         let none = Arc::new(GraceClock::started(Kind::None, clock.now()));
-        grace_ended(none, clock.clone(), metrics.clone(), 0).await;
+        grace_ended(none, unfrozen.clone(), metrics.clone(), 0).await;
         let grace = Arc::new(GraceClock::started(Kind::Notifiable, clock.now()));
-        let ended = tokio::spawn(grace_ended(grace.clone(), clock.clone(), metrics, 2));
+        let ended = tokio::spawn(grace_ended(grace.clone(), unfrozen, metrics, 2));
         tokio::time::sleep(Duration::from_secs(3)).await;
         grace.all_notified(clock.now());
+        freezes.freeze(true);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        freezes.freeze(false);
         let within = tokio::time::timeout(Duration::from_secs(60), ended).await;
         within.expect("ended within 60 s").unwrap();
-        assert_eq!(clock.now().as_secs(), 8);
+        assert_eq!(clock.now().as_secs(), 28);
     });
     let said = logged.lines("the grace period is over");
     assert_eq!(

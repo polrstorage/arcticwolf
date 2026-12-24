@@ -45,6 +45,10 @@
 //! kernel logs "failed to reclaim lock", fs/lockd/clntproc.c,
 //! `nlmclnt_reclaim`).
 //!
+//! None while the books are frozen (`crate::locks::frozen`): the reclaim
+//! it brings could not be answered. Asked before each try; the time frozen
+//! is not counted, neither in the 15 minutes nor in the grace period.
+//!
 //! # The first pass
 //!
 //! A client that does not answer must not keep the ones behind it from
@@ -89,6 +93,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use crate::locks::frozen::Unfrozen;
 use crate::locks::grace::GraceClock;
 use crate::locks::records::Namer;
 use crate::locks::restart::Recalled;
@@ -126,8 +131,8 @@ pub struct Notices {
     /// (`[locks] notify_name`).
     pub notify_name: Option<Vec<u8>>,
     pub grace: Arc<GraceClock>,
-    /// The books' clock, the grace period's.
-    pub clock: Arc<dyn Clock>,
+    /// The grace period's time (`Books::unfrozen`).
+    pub unfrozen: Unfrozen,
     pub statd: Arc<dyn Statd>,
     pub namer: Namer,
     /// Where each client's end is counted (`nlm_restart`: notified,
@@ -158,9 +163,17 @@ async fn tell(
         None => target.from.to_string().into_bytes(),
     };
     let (mut wait, mut within, mut tries) = (FIRST_WAIT, FIRST_TRY_WITHIN, 0u32);
+    let mut last = started + NOTIFY_FOR;
     loop {
+        let place = loop {
+            last += notices.unfrozen.thawed().await;
+            let place = places.acquire().await;
+            if !notices.unfrozen.frozen() {
+                break place;
+            }
+        };
         tries += 1;
-        let answer = match places.acquire().await {
+        let answer = match place {
             Ok(_place) => {
                 let deadline = Instant::now() + within;
                 let call = notices
@@ -190,7 +203,7 @@ async fn tell(
             ),
             Err(_) => {}
         }
-        if Instant::now() + wait >= started + NOTIFY_FOR {
+        if Instant::now() + wait >= last {
             warn!(
                 "{}: could not be told of the restart at {} in {} min: what it held \
                  before was not reclaimed, and its applications are not told",
@@ -281,7 +294,7 @@ pub async fn notify(notices: Notices, serving: oneshot::Receiver<()>) -> Told {
     let all_told =
         |left: &[usize], failed: &[bool]| left.iter().all(|n| *n == 0) && failed.iter().all(|f| !f);
     if all_told(&left, &failed) {
-        notices.grace.all_notified(notices.clock.now());
+        notices.grace.all_notified(notices.unfrozen.now());
         all_told_once = true;
     }
     while let Some(done) = tasks.join_next().await {
@@ -298,7 +311,7 @@ pub async fn notify(notices: Notices, serving: oneshot::Receiver<()>) -> Told {
             }
         }
         if !all_told_once && all_told(&left, &failed) {
-            notices.grace.all_notified(notices.clock.now());
+            notices.grace.all_notified(notices.unfrozen.now());
             all_told_once = true;
         }
     }

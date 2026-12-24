@@ -74,6 +74,10 @@
 //! not taken: by one task for the books, which begins with the first
 //! such object and ends with the last. With [`Wakeups::OwnReleases`]
 //! there is none.
+//!
+//! So is, whatever its arbiter, an object with a waiter that could not be
+//! offered its lock because the books are frozen (`super::frozen`): every
+//! [`LAPSE_LOOK`], until the pass that offers it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -216,7 +220,7 @@ pub enum Holds {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Offer {
     /// When its client last asked.
-    asked: Duration,
+    pub(super) asked: Duration,
     may_be_held: bool,
 }
 
@@ -292,8 +296,10 @@ impl Record {
 
 impl Books {
     /// The queue of `record` gone through once (the module's doc).
-    /// Nothing is offered in the grace period.
+    /// Nothing is offered in the grace period; nor while the books are
+    /// frozen, when the object is looked at again until they are not.
     pub(super) async fn pass(&self, key: &LockKey, slot: &Slot, record: &mut Record) {
+        record.pass_due = false;
         if self.in_grace() {
             return;
         }
@@ -306,6 +312,11 @@ impl Books {
                 || self.over_bounds(&waiter.owner, Some(record.locks.len()))
             {
                 continue;
+            }
+            if self.frozen() {
+                record.pass_due = true;
+                self.watch_for(key, [(LAPSE_LOOK, LAPSE_LOOK)]);
+                return;
             }
             let token = waiter.owner.token();
             let answer = slot
@@ -446,7 +457,8 @@ impl Books {
         // between the look and the removal.
         let nobody = record.waiters.is_empty() && record.locks.iter().all(|l| l.offer.is_none());
         let polled = matches!(slot.arbiter.wakeups(), Wakeups::Poll(_));
-        if nobody || !(polled || record.waiters.iter().any(|w| w.asking)) {
+        let asking = record.waiters.iter().any(|w| w.asking);
+        if nobody || !(polled || asking || record.pass_due) {
             unpoisoned(&self.watched).due.remove(key);
         }
         drop(record);
@@ -462,9 +474,15 @@ impl Books {
             Wakeups::OwnReleases => None,
         };
         let lapse = asking.then_some((ASKING_LAPSE, LAPSE_LOOK));
+        self.watch_for(key, poll.into_iter().chain(lapse));
+    }
+
+    /// `key`'s object watched for each of `reasons`: how long until it is
+    /// first due, and its interval. Called with the object held.
+    fn watch_for(&self, key: &LockKey, reasons: impl IntoIterator<Item = (Duration, Duration)>) {
         let now = Instant::now();
         let mut watched = unpoisoned(&self.watched);
-        for (first, every) in poll.into_iter().chain(lapse) {
+        for (first, every) in reasons {
             let due = (watched.due.entry(key.clone())).or_insert((now + first, every));
             *due = (due.0.min(now + first), due.1.min(every));
         }

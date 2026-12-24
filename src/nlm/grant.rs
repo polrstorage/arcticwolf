@@ -43,6 +43,12 @@
 //! client that still waits has asked again (every 30 s), and to one that
 //! does not, a call can only bring "denied".
 //!
+//! # While the books are frozen
+//!
+//! No call is written (`crate::locks::frozen`): asked before each attempt,
+//! and again just before the call. The offer is kept, and told once they
+//! are not. An answer to a call written before is taken as ever.
+//!
 //! # Who is not told
 //!
 //! [`Offers::can_tell`] says no, and the client's waiters are granted at
@@ -117,6 +123,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tracing::info;
 
 use crate::fsal::locks::{LockKey, Range};
+use crate::locks::frozen::LOOK;
 use crate::locks::offers::{Holds, Offered, Offers, Wait};
 use crate::locks::{Books, ClientName, Conflict, Owner};
 use crate::metrics::Metrics;
@@ -217,6 +224,8 @@ enum Attempt {
     /// No call was made, for a reason that is not the client's: what is
     /// said of it.
     NotTold(&'static str),
+    /// No call was made: the books froze meanwhile.
+    Frozen,
     /// No call was made, for want of something of this host's.
     NotSent,
     NotReached(String),
@@ -255,6 +264,7 @@ fn after(attempt: &Attempt, tried: Tried) -> Next {
     };
     match attempt {
         Attempt::Gone => Next::Leave,
+        Attempt::Frozen => Next::Again(LOOK),
         Attempt::NotTold(_) | Attempt::NotSent => no(Next::Tell(Holds::No)),
         Attempt::NotReached(_) | Attempt::Answered(Answer::Rejected(_)) => {
             no(Next::Refused(UNREACHED_FOR))
@@ -444,6 +454,7 @@ impl Granter {
         let call = self.call_of(offer);
         let mut tried = Tried::default();
         loop {
+            books.unfrozen().thawed().await;
             let attempt = match &call {
                 Some((target, args)) => {
                     let first = tried.unanswered == 0;
@@ -461,6 +472,7 @@ impl Granter {
                 Next::Again(wait) => {
                     match attempt {
                         Attempt::Answered(Answer::Silent(_)) => tried.unanswered += 1,
+                        Attempt::Frozen => {}
                         _ => tried.grace += 1,
                     }
                     sleep(wait).await;
@@ -524,11 +536,18 @@ impl Granter {
         if !self.window.telling(offer) {
             return Attempt::NotTold("too many were told lately");
         }
-        if books.mistakable(offer).await {
-            if first {
-                self.window.not_told(offer);
-            }
+        let mistakable = books.mistakable(offer).await;
+        // The last thing asked: nothing is waited for until the call is
+        // written.
+        let frozen = books.frozen();
+        if first && (mistakable || frozen) {
+            self.window.not_told(offer);
+        }
+        if mistakable {
             return Attempt::NotTold("another client waits under the same svid");
+        }
+        if frozen {
+            return Attempt::Frozen;
         }
         let deadline = Instant::now() + ANSWER_WITHIN;
         let answer = timeout_at(deadline, reached.granted(args, deadline)).await;
@@ -618,6 +637,8 @@ impl Granter {
         self.metrics.nlm_grants.add(match attempt {
             Attempt::Gone => "taken_before_told",
             Attempt::NotTold(_) => "not_told",
+            // Made again, and counted then.
+            Attempt::Frozen => return,
             Attempt::NotSent => "not_sent",
             Attempt::NotReached(_) => "not_reached",
             Attempt::Answered(Answer::Said(NLM4_GRANTED)) => "granted",

@@ -48,6 +48,19 @@
 //! with GRANTED (`super::grant`, which says who cannot be), made from what
 //! they keep with the waiter (`super::edge::ticket`).
 //!
+//! # Frozen
+//!
+//! While the books are frozen (`crate::locks::frozen`: the server's state
+//! may be another server's soon), LOCK and TEST are answered "grace
+//! period", on which a Linux client asks again every 5 s, for as long as it
+//! takes, and its application waits: also for a lock asked for without
+//! waiting (`F_SETLK`), and for `F_GETLK` (fs/lockd/clntproc.c,
+//! `nlmclnt_call`, v6.12 and v7.0). lockd answers a TEST so too when it
+//! cannot know (svclock.c, `nlmsvc_testlock`, in the grace period). CANCEL
+//! and UNLOCK are decided as ever, unlike in the grace period: they only
+//! give up. A reclaim is not answered (`super`, "The one call not
+//! answered").
+//!
 //! # Giving up
 //!
 //! CANCEL and UNLOCK ask no permission and no `look`: the handle is
@@ -242,14 +255,15 @@ pub fn refused(error: &anyhow::Error) -> NotGranted {
     }
 }
 
-/// What the books' `outcome` of a TEST or a LOCK is answered.
+/// What the books' `outcome` of a TEST or a LOCK is answered; not of a
+/// reclaim that is [`Outcome::Frozen`], which is not (`super::lock`).
 pub fn answer(outcome: Outcome) -> Answer {
     match outcome {
         Outcome::Granted => Answer::Granted,
         Outcome::Denied(conflict) => Answer::Conflict(edge::holder(&conflict)),
         Outcome::Queued => Answer::Not(NotGranted::Blocked),
         Outcome::Deadlock => Answer::Not(NotGranted::Deadlock),
-        Outcome::GracePeriod => Answer::Not(NotGranted::GracePeriod),
+        Outcome::GracePeriod | Outcome::Frozen => Answer::Not(NotGranted::GracePeriod),
         // nfsd answers both "no locks": a lock or a test the VFS refuses
         // for any other reason than a conflict (fs/lockd/svclock.c,
         // `nlmsvc_lock`: "default: includes ENOLCK"; `nlmsvc_testlock`).
@@ -361,6 +375,7 @@ mod tests {
             (Outcome::Queued, nlm4_stats::NLM4_BLOCKED),
             (Outcome::Deadlock, nlm4_stats::NLM4_DEADLCK),
             (Outcome::GracePeriod, nlm4_stats::NLM4_DENIED_GRACE_PERIOD),
+            (Outcome::Frozen, nlm4_stats::NLM4_DENIED_GRACE_PERIOD),
             (Outcome::NoResources, nlm4_stats::NLM4_DENIED_NOLOCKS),
             (Outcome::Failed, nlm4_stats::NLM4_DENIED_NOLOCKS),
         ];

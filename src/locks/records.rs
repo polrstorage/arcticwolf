@@ -396,12 +396,13 @@ impl DurableRecords {
 
     /// Forget every client idle for `idle` at `now` (the module's doc).
     /// Nothing in the grace period: a client recorded at startup that has
-    /// not reclaimed yet holds nothing in the books.
+    /// not reclaimed yet holds nothing in the books. Nor while they are
+    /// frozen: the store writes nothing.
     async fn forget_idle(&self, now: Duration, idle: Duration) -> usize {
         let Some(books) = self.books.get().and_then(Weak::upgrade) else {
             return 0;
         };
-        if books.in_grace() {
+        if books.in_grace() || books.frozen() {
             return 0;
         }
         let entries: Vec<(ClientName, Arc<Entry>)> = unpoisoned(&self.clients)
@@ -588,6 +589,14 @@ impl ClientRecords for DurableRecords {
             }
             return Ok(Recorded::holding(guard, epoch));
         }
+    }
+
+    fn frozen(&self) -> bool {
+        !self.store.is_ours()
+    }
+
+    fn frozen_for(&self) -> Duration {
+        self.store.not_ours_for()
     }
 }
 

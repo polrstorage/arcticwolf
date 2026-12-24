@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use super::*;
 use crate::locks::Contact;
+use crate::locks::frozen::double::Freezes;
 use crate::locks::grace::{AFTER_NOTIFIED, Kind, LONGEST};
 use crate::nlm::edge;
 use crate::nlm::reach::tests::{Monitor, Says};
@@ -64,7 +65,8 @@ fn recalled(n: usize, servers: &[u8]) -> Recalled {
 struct Run {
     monitor: Arc<Monitor>,
     grace: Arc<GraceClock>,
-    clock: Arc<Tokio>,
+    freezes: Arc<Freezes>,
+    unfrozen: Unfrozen,
     metrics: Arc<Metrics>,
 }
 
@@ -72,10 +74,12 @@ impl Run {
     fn new(monitor: Arc<Monitor>) -> Self {
         let clock = Arc::new(Tokio(Instant::now()));
         let grace = Arc::new(GraceClock::started(Kind::Notifiable, clock.now()));
+        let freezes = Freezes::on(clock.clone());
         Self {
             monitor,
             grace,
-            clock,
+            unfrozen: Unfrozen::new(clock, freezes.clone()),
+            freezes,
             metrics: Arc::new(Metrics::new()),
         }
     }
@@ -86,7 +90,7 @@ impl Run {
             number: NUMBER,
             notify_name: notify_name.map(|name| name.as_bytes().to_vec()),
             grace: self.grace.clone(),
-            clock: self.clock.clone(),
+            unfrozen: self.unfrozen.clone(),
             statd: self.monitor.clone(),
             namer: edge::shown,
             metrics: self.metrics.clone(),
@@ -190,7 +194,7 @@ async fn tries_at_sm_notifys_schedule_for_15_minutes() {
         run.tries_of(address(1)),
         [0, 2, 6, 14, 30, 62, 126, 246, 366, 486, 606, 726, 846]
     );
-    assert!(run.clock.now() < NOTIFY_FOR);
+    assert!(run.unfrozen.now() < NOTIFY_FOR);
 }
 
 /// A client that never answers is given 1.5 s at its first try and 5 s
@@ -282,6 +286,58 @@ async fn grace_ends_5_s_after_the_last_notice() {
     );
     assert_eq!(run.tries_of(address(2)), [0, 2]);
     assert_eq!(run.grace.end(), Duration::from_secs(2) + AFTER_NOTIFIED);
+}
+
+/// Frozen from the start to 100 s, and again before the second try: no
+/// client is told meanwhile, and the grace period is no shorter for it. One
+/// that keeps refusing is tried as often as without a freeze, though the
+/// second is longer than 15 minutes.
+#[tokio::test(start_paused = true)]
+async fn nobody_is_told_while_the_books_are_frozen() {
+    let run = Run::new(Monitor::new(Says::Refuses));
+    run.told(vec![recalled(1, &[1])]).await;
+    let usual = run.tries_of(address(1)).len();
+
+    let run = Run::new(Monitor::new(Says::Answers));
+    run.monitor.set(address(2), Says::Refuses);
+    run.freezes.freeze(true);
+    let (serving, served) = oneshot::channel();
+    serving.send(()).unwrap();
+    let clients = vec![recalled(1, &[1]), recalled(2, &[1])];
+    let task = tokio::spawn(notify(run.notices(clients, None), served));
+    tokio::time::sleep(Duration::from_millis(99_500)).await;
+    assert!(run.monitor.asked().is_empty());
+    run.freezes.freeze(false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(run.tries_of(address(1)), [100]);
+    run.freezes.freeze(true);
+    tokio::time::sleep(Duration::from_secs(1000)).await;
+    run.freezes.freeze(false);
+    assert_eq!(run.unfrozen.now().as_secs(), 1);
+    assert_eq!(run.grace.end(), LONGEST);
+    task.await.unwrap();
+    let tries = run.tries_of(address(2));
+    assert_eq!((&tries[..2], tries.len()), (&[100, 1101][..], usual));
+}
+
+/// A freeze that begins while a first try waits for its place holds it
+/// back too: 32 of 40 silent clients are tried before it, the others once
+/// it is over.
+#[tokio::test(start_paused = true)]
+async fn a_try_that_waited_for_its_place_is_held_back_too() {
+    let run = Run::new(Monitor::new(Says::Silent));
+    let (serving, served) = oneshot::channel();
+    serving.send(()).unwrap();
+    let clients = (1..=40).map(|n| recalled(n, &[1])).collect();
+    let task = tokio::spawn(notify(run.notices(clients, None), served));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    run.freezes.freeze(true);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(run.monitor.asked().len(), AT_ONCE);
+    run.freezes.freeze(false);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!((1..=40).all(|n| !run.tries_of(address(n)).is_empty()));
+    task.abort();
 }
 
 /// Each client is counted once as it ends: told at every address it

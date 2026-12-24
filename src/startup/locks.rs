@@ -67,11 +67,12 @@ use crate::fsal::multi_export::Served;
 use crate::fsal::state::kubernetes::api::{self, Client, SecretApi};
 use crate::fsal::state::kubernetes::{self, SecretStore};
 use crate::fsal::state::{Opened, RecordStore, StateDir};
+use crate::locks::frozen::Unfrozen;
 use crate::locks::grace::{GraceClock, Kind};
 use crate::locks::offers::{CannotTell, Offers};
 use crate::locks::operator::LockAdmin;
 use crate::locks::restart::{Restarted, restart};
-use crate::locks::{Bounds, Clock, Uptime};
+use crate::locks::{Bounds, Clock, Grace, Uptime};
 use crate::metrics::Metrics;
 use crate::nlm::grant::{self, ASKS_WITHIN, Granter, Lockd};
 use crate::nlm::notify::{Notices, notify};
@@ -463,7 +464,7 @@ impl Locking {
             number: restarted.number.get(),
             notify_name: on.notify_name.clone(),
             grace: Arc::clone(&restarted.grace),
-            clock: Arc::clone(&on.clock),
+            unfrozen: restarted.books.unfrozen(),
             statd: Arc::clone(&on.statd),
             namer: edge::shown,
             metrics: Arc::clone(&on.metrics),
@@ -499,7 +500,7 @@ impl Locking {
         });
         let ended = tokio::spawn(grace_ended(
             Arc::clone(&restarted.grace),
-            Arc::clone(&on.clock),
+            restarted.books.unfrozen(),
             Arc::clone(&on.metrics),
             restarted.clients.len(),
         ));
@@ -516,21 +517,22 @@ impl Locking {
 /// (checkpoint item 3).
 async fn grace_ended(
     grace: Arc<GraceClock>,
-    clock: Arc<dyn Clock>,
+    unfrozen: Unfrozen,
     metrics: Arc<Metrics>,
     recorded: usize,
 ) {
     if grace.kind() == Kind::None {
         return;
     }
-    // The end only comes nearer (`GraceClock::all_notified`): looked at
+    // The end moves, and the time to it stands still in a freeze: looked at
     // again each second at most.
     loop {
-        let (now, end) = (clock.now(), grace.end());
-        if now >= end {
+        let now = unfrozen.now();
+        if !grace.in_grace(now) {
             break;
         }
-        tokio::time::sleep(end.saturating_sub(now).min(Duration::from_secs(1))).await;
+        let left = grace.end().saturating_sub(now);
+        tokio::time::sleep(left.min(Duration::from_secs(1))).await;
     }
     let restart = &metrics.nlm_restart;
     info!(

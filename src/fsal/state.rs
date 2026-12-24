@@ -85,6 +85,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
@@ -315,6 +316,16 @@ pub trait RecordStore: Any + Send + Sync {
     /// client that holds nothing costs a notification and a grace period
     /// and loses nobody's lock (design 4.1).
     async fn forget(&self, record: &Record) -> io::Result<()>;
+
+    /// Whether the store is this server's now, and no other may have
+    /// begun to serve on it: asked before each grant of a lock, so
+    /// answered from what is known, waiting for nothing. One that is not
+    /// may be again.
+    fn is_ours(&self) -> bool;
+
+    /// For how long, in all, the store has not been this server's: by the
+    /// clock, whatever ran meanwhile, and up to now while it is not.
+    fn not_ours_for(&self) -> Duration;
 
     /// The store given back at a clean stop, once no lock is granted any
     /// more: the next server need not wait for this one. Nothing is
@@ -687,6 +698,16 @@ impl RecordStore for StateDir {
         tokio::task::spawn_blocking(move || unlinked(&inner.clients, &name))
             .await
             .map_err(|_| io::Error::other("the removal of a record did not end"))?
+    }
+
+    /// Always: its `flock` is held until this is dropped.
+    fn is_ours(&self) -> bool {
+        true
+    }
+
+    /// Never: zero, a `Duration`'s default.
+    fn not_ours_for(&self) -> Duration {
+        Default::default()
     }
 
     /// Nothing to write: the directory is held until this is dropped, and
