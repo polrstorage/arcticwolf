@@ -114,9 +114,10 @@ use std::sync::Arc;
 use tracing::info;
 
 use crate::fsal::access::{Gate, WRITE, Want};
+use crate::fsal::handle::FileHandleExt;
 use crate::fsal::locks::{LockObject, Mode, Range};
 use crate::fsal::{FileHandle, HandleError, NfsBackend, Requires, Unusable};
-use crate::locks::{Books, ClientName, Epoch, Outcome, Owner, Released, Request};
+use crate::locks::{Books, ClientName, Epoch, File, Outcome, Owner, Released, Request};
 use crate::metrics::Metrics;
 use crate::protocol::v3::nlm::nlm4_lock;
 use crate::rpc::auth::Credentials;
@@ -284,15 +285,24 @@ impl On<'_> {
     }
 
     /// The object `handle` names, once the backend's look lets `gate`
-    /// through.
-    pub async fn looked(&self, handle: &FileHandle, gate: &Gate) -> Result<LockObject, NotGranted> {
-        let (_, subject) = self
+    /// through, and the file that look saw.
+    pub async fn looked(
+        &self,
+        handle: &FileHandle,
+        gate: &Gate,
+    ) -> Result<(LockObject, File), NotGranted> {
+        let (attributes, subject) = self
             .backend
             .look(handle, gate)
             .await
             .map_err(|e| refused(&e))?;
         gate.judge(&subject).map_err(|_| NotGranted::Failed)?;
-        self.object(handle)
+        let file = File {
+            // A handle the backend looked at begins with an export's uid.
+            export: handle.export_uid().ok_or(NotGranted::Failed)?,
+            fileid: attributes.fileid,
+        };
+        Ok((self.object(handle)?, file))
     }
 
     /// The object `handle` names, with nothing asked of storage.
@@ -385,6 +395,10 @@ mod tests {
         let client = edge::client(A.address.parse().unwrap(), A.name.as_bytes()).unwrap();
         let newer = Request {
             object: s.backend.lock_object(&f).unwrap(),
+            file: File {
+                export: 1,
+                fileid: 1,
+            },
             owner: Owner::new(client.clone(), b"new").unwrap(),
             epoch: Epoch(5),
             range: Range::from_offset(5, 1),

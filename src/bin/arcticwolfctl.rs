@@ -55,6 +55,11 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// List the locks clients hold and wait for.
+    Locks {
+        #[command(subcommand)]
+        action: LocksAction,
+    },
     /// Show a JSON snapshot of runtime metrics (counters reset on restart).
     Metrics,
 }
@@ -95,6 +100,13 @@ enum ExportsAction {
 enum ConfigAction {
     /// Dump the daemon's startup configuration as JSON.
     Show,
+}
+
+/// Sub-actions of the `locks` command.
+#[derive(Subcommand, Debug)]
+enum LocksAction {
+    /// List every lock held and every one waited for.
+    List,
 }
 
 /// Storage backend accepted by `exports add`. v1 only ships `local`;
@@ -238,7 +250,33 @@ async fn main() -> ExitCode {
         Command::Config { action } => match action {
             ConfigAction::Show => run_config_show(&cli).await,
         },
+        Command::Locks { action } => match action {
+            LocksAction::List => {
+                let data = client::fetch_locks_list(&cli.socket).await;
+                shown("locks list", data, client::render_locks_list, cli.json)
+            }
+        },
         Command::Metrics => run_metrics(&cli).await,
+    }
+}
+
+/// What the daemon answered `command`, printed as `render` has it. Any
+/// failure (connection refused, admin error) exits non-zero.
+fn shown(
+    command: &str,
+    data: anyhow::Result<serde_json::Value>,
+    render: fn(&serde_json::Value, bool) -> anyhow::Result<String>,
+    json: bool,
+) -> ExitCode {
+    match data.and_then(|data| render(&data, json)) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("arcticwolfctl: {command} failed: {err:#}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1160,6 +1198,15 @@ mod tests {
         let code = run_metrics(&make_cli(socket, Command::Metrics)).await;
         assert_exit(code, ExitCode::FAILURE);
         server.abort();
+    }
+
+    #[test]
+    fn a_failed_command_exits_failure() {
+        let render = client::render_locks_list;
+        let data = serde_json::json!({ "enabled": false });
+        assert_exit(shown("x", Ok(data), render, false), ExitCode::SUCCESS);
+        let refused = Err(anyhow::anyhow!("refused"));
+        assert_exit(shown("x", refused, render, false), ExitCode::FAILURE);
     }
 
     /// Parse-level smoke checks for the new clap subtrees: the

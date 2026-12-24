@@ -166,6 +166,24 @@ async fn an_asking_waiter_keeps_its_place_and_is_never_offered() {
     assert_eq!(w.heard(), [c]);
 }
 
+/// An operator is shown each as it stands, by client: who holds, who is
+/// told, who asks, and once it is free who was given it.
+#[tokio::test]
+async fn an_operator_sees_how_each_stands() {
+    use crate::locks::operator::Standing;
+    let (w, a, b, c) = with_one_asking().await;
+    let seen = async || -> Vec<(Owner, Standing)> {
+        let entries = within(w.books.entries()).await;
+        entries.into_iter().map(|e| (e.owner, e.standing)).collect()
+    };
+    let (held, asking, waits) = (Standing::Held, Standing::Asking, Standing::Waiting);
+    let expected = [(a.clone(), held), (b.clone(), asking), (c.clone(), waits)];
+    assert_eq!(seen().await, expected);
+    w.cancel(0, &b, X).await;
+    w.unlock(0, &a, ALL).await;
+    assert_eq!(seen().await, [(c, Standing::Offered)]);
+}
+
 /// One whose client asks no more loses its place after 15 s, with nobody
 /// else visiting the object, and the next is offered the lock; then the
 /// object is looked at no more.

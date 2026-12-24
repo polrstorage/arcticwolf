@@ -16,7 +16,7 @@ mod cases {
     use crate::fsal::state::{Record, Step};
     use crate::locks::offers::{CannotTell, Ticket};
     use crate::locks::restart::{Restarted, restart};
-    use crate::locks::{Bounds, Epoch, Outcome, Owner, Request};
+    use crate::locks::{Bounds, Epoch, File, Outcome, Owner, Request};
 
     #[derive(Default)]
     struct TestClock(AtomicU64);
@@ -177,6 +177,10 @@ mod cases {
                 object: LockObject {
                     key: LockKey::new("test", &[n]),
                     arbiter: self.arbiter.clone(),
+                },
+                file: File {
+                    export: 1,
+                    fileid: u64::from(n),
                 },
                 owner: Owner::new(client(name), &[1]).unwrap(),
                 epoch: Epoch(epoch),
@@ -371,6 +375,10 @@ mod cases {
                 key: LockKey::new("test", &[9]),
                 arbiter: gated.clone(),
             },
+            file: File {
+                export: 1,
+                fileid: 9,
+            },
             owner: Owner::new(client("a"), &[1]).unwrap(),
             epoch: Epoch(1),
             range: Range::WHOLE,
@@ -406,6 +414,10 @@ mod cases {
             object: LockObject {
                 key: LockKey::new("test", &[9]),
                 arbiter: gated.clone(),
+            },
+            file: File {
+                export: 1,
+                fileid: 9,
             },
             owner: Owner::new(client("a"), &[1]).unwrap(),
             epoch: Epoch(1),

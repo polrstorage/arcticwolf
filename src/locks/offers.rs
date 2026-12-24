@@ -348,6 +348,7 @@ impl Books {
             .position(|w| w.is(&waiter.owner, waiter.range, waiter.mode));
         let lock = Lock {
             owner: waiter.owner.clone(),
+            file: waiter.file,
             range: waiter.range,
             mode: waiter.mode,
             epoch: waiter.epoch,

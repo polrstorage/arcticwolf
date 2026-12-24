@@ -182,6 +182,10 @@ impl World {
     ) -> Request {
         Request {
             object: self.object(object),
+            file: File {
+                export: 1,
+                fileid: u64::from(object),
+            },
             owner: who.clone(),
             epoch: Epoch(1),
             range: Range::new(first, last).unwrap(),

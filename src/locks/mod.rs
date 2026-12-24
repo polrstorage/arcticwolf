@@ -59,6 +59,7 @@ use crate::fsal::locks::{
 mod double;
 pub mod grace;
 pub mod offers;
+pub mod operator;
 pub mod records;
 pub mod restart;
 #[cfg(test)]
@@ -169,10 +170,22 @@ impl Owner {
     }
 }
 
+/// The file a request names, for an operator to read ([`operator`]): the
+/// export it came through and the file's inode number, as the front end
+/// had them when it looked at the file. Nothing is decided by it: an
+/// object is told from another by its [`LockKey`] alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct File {
+    /// The export's uid.
+    pub export: u32,
+    pub fileid: u64,
+}
+
 /// A lock asked for.
 #[derive(Clone, Debug)]
 pub struct Request {
     pub object: LockObject,
+    pub file: File,
     pub owner: Owner,
     pub epoch: Epoch,
     pub range: Range,
@@ -465,6 +478,7 @@ impl Bounds {
 #[derive(Clone, Debug)]
 struct Lock {
     owner: Owner,
+    file: File,
     range: Range,
     mode: Mode,
     epoch: Epoch,
@@ -478,6 +492,7 @@ struct Lock {
 #[derive(Clone, Debug)]
 struct Waiter {
     owner: Owner,
+    file: File,
     range: Range,
     mode: Mode,
     epoch: Epoch,
@@ -1285,6 +1300,7 @@ impl Books {
     async fn ask(&self, request: &Request, slot: &Slot, record: &mut Record) -> Outcome {
         let Request {
             object,
+            file,
             owner,
             epoch,
             range,
@@ -1328,6 +1344,7 @@ impl Books {
             Ok(Acquired::Granted) => {
                 let lock = Lock {
                     owner: owner.clone(),
+                    file: *file,
                     range: *range,
                     mode: *mode,
                     epoch: *epoch,
@@ -1389,6 +1406,7 @@ impl Books {
             index.note(&request.owner, &request.object.key, request.epoch);
             record.waiters.push_back(Waiter {
                 owner: request.owner.clone(),
+                file: request.file,
                 range: request.range,
                 mode: request.mode,
                 epoch: request.epoch,

@@ -136,6 +136,9 @@ What the locks do not do:
   service the server does not have (read in its source, not measured:
   `src/nsm/mod.rs`): they are freed when the client locks again. What
   became of each notice is counted (`arcticwolfctl metrics`, `nsm`).
+- `arcticwolfctl locks list` shows every lock held and waited for: the
+  client, the export and the file's inode number, the bytes, and whether
+  it is held or waiting.
 - A client that cannot be reached when the server restarts is told for
   15 minutes; if it is told after the 45 s, its locks are lost and its
   applications are not told: its kernel logs "lockd: failed to reclaim
@@ -485,7 +488,7 @@ why).
 - An admin socket, off by default (`[admin] enabled = true`; at
   `/run/arcticwolf/admin.sock`, mode 0600), driven by `arcticwolfctl`:
   `status`, `version`, `log-level`, `exports` (list, add, remove,
-  update), `config show` and `metrics`.
+  update), `locks` (list), `config show` and `metrics`.
 - At run time an export can be added or removed, its `read_only`,
   `clients` and `insecure_ports` changed, and the log level set. Nothing
   of that is written to the configuration file: a restart starts from

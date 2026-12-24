@@ -14,7 +14,9 @@ use crate::config::ExportConfig;
 use crate::fsal::locks::{LockKey, LockObject, Mode, Range, memory::MemoryArbiter};
 use crate::fsal::state::kubernetes::tests::FakeApi;
 use crate::locks::offers::Offers;
-use crate::locks::{ClientName, ClientRecords, Contact, Epoch, Outcome, Owner, Released, Request};
+use crate::locks::{
+    ClientName, ClientRecords, Contact, Epoch, File, Outcome, Owner, Released, Request,
+};
 use crate::nlm::grant::Reached;
 use crate::nlm::reach::Target;
 use crate::nlm::reach::tests::{Monitor, Says};
@@ -153,7 +155,7 @@ async fn locks_off_without_state_dir() {
     let locking = locking.await.unwrap();
     assert!(matches!(locking, Locking::Off));
     assert_eq!(locking.said(), [OFF]);
-    assert!(locking.service().is_none());
+    assert!(locking.service().is_none() && locking.admin().is_none());
     assert_eq!((locking.descriptors_to_come(3), locking.memory()), (3, 0));
     let running = locking.start(&Registry::new()).unwrap();
     assert!(running.tasks.is_empty());
@@ -438,7 +440,7 @@ async fn recorded_at(
 async fn a_named_server_reclaims_at_ten_pod_addresses_from_a_full_record() {
     use crate::fsal::locks::memory::MemoryArbiter;
     use crate::fsal::locks::{LockKey, LockObject, Mode, Range};
-    use crate::locks::{Epoch, Outcome, Owner, Request};
+    use crate::locks::{Epoch, File, Outcome, Owner, Request};
     use crate::protocol::v3::nsm::SM_NULL;
     let setup = Setup::new();
     let monitor = Monitor::new(Says::Answers);
@@ -461,6 +463,10 @@ async fn a_named_server_reclaims_at_ten_pod_addresses_from_a_full_record() {
                 object: LockObject {
                     key: LockKey::new("test", &[file]),
                     arbiter: arbiter.clone(),
+                },
+                file: File {
+                    export: 1,
+                    fileid: u64::from(file),
                 },
                 owner: Owner::new(a.clone(), &[1]).unwrap(),
                 epoch: Epoch(0),
@@ -641,6 +647,10 @@ async fn waiting_clients_are_told_from_the_start_to_the_stop() {
     let owner = |client: &ClientName| Owner::new(client.clone(), &[0, 0, 0, 1]).unwrap();
     let asked = |client: &ClientName, n| Request {
         object: object.clone(),
+        file: File {
+            export: 1,
+            fileid: 1,
+        },
         owner: owner(client),
         epoch: Epoch(1),
         range: Range::WHOLE,
@@ -682,6 +692,9 @@ async fn the_state_directory_is_held_through_the_drain() {
         format!("{:#}", second.err().unwrap())
     };
     let locking = setup.locking(&config, &monitor, &Arc::default()).await;
+    // The admin context has it to the end, and keeps nothing by it.
+    let admin = locking.admin().unwrap();
+    assert!(admin.upgrade().is_some());
     let running = locking.start(&registered()).unwrap();
     assert!(held("while serving").contains("held by another server"));
     tokio::time::sleep(Duration::from_secs(120)).await;

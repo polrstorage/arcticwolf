@@ -337,7 +337,7 @@ where
         // Count every accepted request under the same tag the audit records,
         // before dispatch — `metrics` itself counts, matching the spec.
         context.metrics.admin.record(&command_tag);
-        let response = dispatch(&context, &bytes);
+        let response = dispatch(&context, &bytes).await;
         let duration = start.elapsed();
         let event = build_audit_event(
             command_tag.clone(),
@@ -438,9 +438,9 @@ where
 
 /// Decode an admin request frame and route it to its handler.
 ///
-/// Handlers are synchronous — Phase 2's `status`/`version` only read
-/// already-resolved context state, so no `.await` is needed on this path.
-fn dispatch(context: &AdminContext, frame: &[u8]) -> AdminResponse {
+/// Only the `locks` handler waits, for the lock books; the others read or
+/// change what is at hand.
+async fn dispatch(context: &AdminContext, frame: &[u8]) -> AdminResponse {
     let request = match decode_request(frame) {
         Ok(request) => request,
         // Includes the "Unknown command: ..." prefix the CLI keys on for
@@ -466,6 +466,7 @@ fn dispatch(context: &AdminContext, frame: &[u8]) -> AdminResponse {
             dry_run,
         } => commands::exports_update::handle(context, &selector, &change, dry_run),
         AdminRequest::ConfigShow => commands::config_show::handle(context),
+        AdminRequest::LocksList => commands::locks_list::handle(context).await,
         AdminRequest::Metrics => commands::metrics::handle(context),
     }
 }
@@ -476,9 +477,10 @@ mod tests {
     use tokio::net::UnixStream;
     use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-    fn check_dispatch(frame: &[u8]) -> AdminResponse {
+    #[expect(clippy::await_holding_lock, reason = "the guard keeps other tests out")]
+    async fn check_dispatch(frame: &[u8]) -> AdminResponse {
         let (context, _tmp, _log_guard) = AdminContext::for_test();
-        dispatch(&context, frame)
+        dispatch(&context, frame).await
     }
 
     fn client_codec() -> LengthDelimitedCodec {
@@ -491,12 +493,12 @@ mod tests {
             .new_codec()
     }
 
-    #[test]
-    fn dispatch_status_returns_ok_snapshot() {
+    #[tokio::test]
+    async fn dispatch_status_returns_ok_snapshot() {
         // Phase 2: `status` is wired end to end and answers with an Ok
         // carrier whose `data` is the health snapshot.
         let payload = serde_json::to_vec(&AdminRequest::Status).unwrap();
-        match check_dispatch(&payload) {
+        match check_dispatch(&payload).await {
             AdminResponse::Ok { data } => {
                 assert_eq!(data["daemon_version"], env!("CARGO_PKG_VERSION"));
                 assert!(data.get("export_count").is_some());
@@ -505,10 +507,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dispatch_version_returns_ok_build_info() {
+    #[tokio::test]
+    async fn dispatch_version_returns_ok_build_info() {
         let payload = serde_json::to_vec(&AdminRequest::Version).unwrap();
-        match check_dispatch(&payload) {
+        match check_dispatch(&payload).await {
             AdminResponse::Ok { data } => {
                 assert_eq!(data["daemon_version"], env!("CARGO_PKG_VERSION"));
                 assert!(data["build_profile"].is_string());
@@ -517,14 +519,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dispatch_unknown_command_returns_unknown_command_error() {
+    #[tokio::test]
+    async fn dispatch_unknown_command_returns_unknown_command_error() {
         // The server layer is responsible for surfacing "Unknown command:
         // foo" through `AdminResponse::Err` (not for example by closing
         // the socket). Pins the AC from issue #25's "unknown command error
         // shape" test bullet.
         let frame = br#"{"command":"banana"}"#;
-        let response = check_dispatch(frame);
+        let response = check_dispatch(frame).await;
         match response {
             AdminResponse::Err { error } => {
                 assert!(

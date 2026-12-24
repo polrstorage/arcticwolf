@@ -25,7 +25,7 @@ pub async fn handle(call: &rpc_call_msg, args: &nlm4_testargs, on: Option<&On<'_
 async fn decide(on: &On<'_>, args: &nlm4_testargs) -> Result<Answer, super::arbiter::NotGranted> {
     let (owner, range) = on.named(&args.alock)?;
     let handle = &args.alock.fh.0;
-    let object = on.looked(handle, &test_gate(on, handle)).await?;
+    let (object, _) = on.looked(handle, &test_gate(on, handle)).await?;
     let mode = edge::mode(args.exclusive);
     let outcome = on.service.books().test(&object, &owner, range, mode).await;
     on.counted(&outcome);

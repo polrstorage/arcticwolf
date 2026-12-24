@@ -67,6 +67,8 @@ pub enum AdminRequest {
     /// configuration as JSON. Phase 5 ships it unredacted; sensitive-field
     /// redaction is a follow-up when non-local FSALs land.
     ConfigShow,
+    /// `arcticwolfctl locks list` — every lock held and waited for.
+    LocksList,
     /// `arcticwolfctl metrics` — a JSON snapshot of operational counters
     /// (server-wide RPC totals, per-NFS-op counts, per-export I/O, per-admin-
     /// command counts). In-memory only; resets on daemon restart. No HTTP
@@ -101,6 +103,7 @@ pub const KNOWN_ADMIN_COMMAND_TAGS: &[&str] = &[
     "exports-remove",
     "exports-update",
     "config-show",
+    "locks-list",
     "metrics",
     // Synthetic tags emitted by the admin server (see `crate::admin::audit`).
     "<undecodable>",
@@ -170,6 +173,7 @@ mod tests {
             "exports-update"
         );
         assert_eq!(tag(AdminRequest::ConfigShow), "config-show");
+        assert_eq!(tag(AdminRequest::LocksList), "locks-list");
         assert_eq!(tag(AdminRequest::Metrics), "metrics");
     }
 
@@ -215,6 +219,7 @@ mod tests {
                 dry_run: false,
             },
             AdminRequest::ConfigShow,
+            AdminRequest::LocksList,
             AdminRequest::Metrics,
         ];
 
@@ -248,6 +253,7 @@ mod tests {
                 | AdminRequest::ExportsRemove { .. }
                 | AdminRequest::ExportsUpdate { .. }
                 | AdminRequest::ConfigShow
+                | AdminRequest::LocksList
                 | AdminRequest::Metrics => {}
             }
         }
