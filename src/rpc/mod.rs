@@ -4,6 +4,7 @@
 // loop of a server with locks on (`datagram`)
 
 pub mod auth;
+pub(crate) mod closing;
 pub mod connections;
 pub mod datagram;
 pub mod outbound;

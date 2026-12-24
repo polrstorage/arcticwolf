@@ -79,6 +79,9 @@
 //!   takes no more of for [`REPLY_STALL`] closes it, and the replies
 //!   behind it are dropped. A record that is none (too long, too short, cut
 //!   off) closes it the same way as being told to.
+//! - **With a FIN or a reset.** A FIN, as nfsd's; but the lock manager's
+//!   connections end with a reset when the server stops or is killed
+//!   (`super::closing`).
 //! - **How many in all.** For this server, unlike nfsd, a connection
 //!   holds a descriptor and up to [`CONNECTION_MEMORY`], a request in
 //!   flight up to [`REQUEST_MEMORY`] and the descriptors the backend opens
@@ -127,6 +130,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::metrics::Metrics;
+use crate::rpc::closing;
 use crate::rpc::peer::Peer;
 use crate::rpc::record::RecordError;
 use crate::shutdown::{InFlight, InFlightGuard};
@@ -163,19 +167,23 @@ const AT_ONCE_IN_ROW: u64 = 16;
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 
 /// How many unproven connections a listener holds, for how long any
-/// connection may be idle, and how many requests a proven one may have
-/// in flight.
+/// connection may be idle, how many requests a proven one may have in
+/// flight, and how each ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectionLimits {
     pub max_unproven: usize,
     pub idle_timeout: Duration,
     pub most_in_flight: usize,
+    /// Whether a connection ends with a reset, not a FIN, when the server
+    /// stops or is killed (`super::closing`).
+    pub reset_at_end: bool,
 }
 
 impl ConnectionLimits {
     /// The limits of a listener that serves `programs`: the default, but
     /// one request at a time for a listener of the lock manager alone,
-    /// proven connections too.
+    /// proven connections too, and its connections reset when the
+    /// server ends (`super::closing`).
     ///
     /// An NLM connection runs its requests one at a time, in the order
     /// received, as lockd does (one thread: fs/lockd/svc.c, `lockd_get`).
@@ -198,6 +206,7 @@ impl ConnectionLimits {
                 .all(|&program| program == crate::nlm::NLM_PROGRAM);
         Self {
             most_in_flight: if nlm_alone { 1 } else { MOST_IN_FLIGHT },
+            reset_at_end: nlm_alone,
             ..Self::default()
         }
     }
@@ -209,6 +218,7 @@ impl Default for ConnectionLimits {
             max_unproven: MAX_UNPROVEN_CONNECTIONS,
             idle_timeout: IDLE_TIMEOUT,
             most_in_flight: MOST_IN_FLIGHT,
+            reset_at_end: false,
         }
     }
 }
@@ -797,6 +807,17 @@ pub(crate) trait Listener: Send {
     fn reached(_stream: &Self::Stream) -> Option<std::net::IpAddr> {
         None
     }
+
+    /// `super::closing::resets`. Each listener says it, the tests' too,
+    /// whose streams end no other way than by being dropped: one that says
+    /// nothing would end its connections with a FIN unseen.
+    fn resets(stream: &Self::Stream) -> io::Result<()>;
+
+    /// `super::closing::close`, of a stream [`Listener::resets`] was asked
+    /// of.
+    fn close(stream: Self::Stream, _stopping: bool) -> impl Future<Output = ()> + Send {
+        async move { drop(stream) }
+    }
 }
 
 impl Listener for &TcpListener {
@@ -807,6 +828,14 @@ impl Listener for &TcpListener {
 
     fn reached(stream: &TcpStream) -> Option<std::net::IpAddr> {
         stream.local_addr().ok().map(|local| local.ip())
+    }
+
+    fn resets(stream: &TcpStream) -> io::Result<()> {
+        closing::resets(stream)
+    }
+
+    fn close(stream: TcpStream, stopping: bool) -> impl Future<Output = ()> + Send {
+        closing::close(stream, stopping)
     }
 }
 
@@ -974,6 +1003,11 @@ pub(crate) async fn accept_until_shutdown<L, H, F>(
                 );
             }
             oldest.cancel();
+        }
+        if limits.reset_at_end
+            && let Err(error) = L::resets(&stream)
+        {
+            debug!(server = label, "{peer}: ends with a FIN: {error}");
         }
         // Count this handler in the shared in-flight gauge; the guard
         // moves into the task and decrements on completion (including
@@ -1374,12 +1408,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// A listener of the lock manager alone runs one request at a time;
-    /// every other listener, one that serves NLM with another program
-    /// among them, keeps the default.
+    /// A listener of the lock manager alone runs one request at a time and
+    /// ends its connections with a reset; every other listener, one that
+    /// serves NLM with another program among them, keeps the default.
     #[test]
-    fn a_lock_manager_listener_runs_one_request_at_a_time() {
-        assert_eq!(ConnectionLimits::for_programs(&[100021]).most_in_flight, 1);
+    fn a_lock_manager_listener_runs_one_request_at_a_time_and_resets() {
+        let nlm = ConnectionLimits::for_programs(&[100021]);
+        assert_eq!((nlm.most_in_flight, nlm.reset_at_end), (1, true));
         for programs in [&[100003][..], &[100021, 100003], &[100000], &[]] {
             let limits = ConnectionLimits::for_programs(programs);
             assert_eq!(limits, ConnectionLimits::default(), "{programs:?}");
@@ -1499,6 +1534,10 @@ pub(crate) mod tests {
 
     impl Listener for Scripted {
         type Stream = DuplexStream;
+        fn resets(_stream: &DuplexStream) -> io::Result<()> {
+            Ok(())
+        }
+
         fn accept(
             &mut self,
         ) -> impl Future<Output = io::Result<(DuplexStream, SocketAddr)>> + Send {
@@ -1521,6 +1560,10 @@ pub(crate) mod tests {
 
     impl Listener for FromOneAddress {
         type Stream = DuplexStream;
+        fn resets(_stream: &DuplexStream) -> io::Result<()> {
+            Ok(())
+        }
+
         fn accept(
             &mut self,
         ) -> impl Future<Output = io::Result<(DuplexStream, SocketAddr)>> + Send {
@@ -1532,6 +1575,22 @@ pub(crate) mod tests {
                     None => std::future::pending().await,
                 }
             }
+        }
+    }
+
+    /// [`Scripted`], no connection of which can be made to end with a reset.
+    struct NoReset(Scripted);
+
+    impl Listener for NoReset {
+        type Stream = DuplexStream;
+        fn resets(_stream: &DuplexStream) -> io::Result<()> {
+            Err(io::ErrorKind::InvalidInput.into())
+        }
+
+        fn accept(
+            &mut self,
+        ) -> impl Future<Output = io::Result<(DuplexStream, SocketAddr)>> + Send {
+            self.0.accept()
         }
     }
 
@@ -2025,6 +2084,7 @@ pub(crate) mod tests {
         max_unproven: 2,
         idle_timeout: Duration::from_secs(60),
         most_in_flight: MOST_IN_FLIGHT,
+        reset_at_end: false,
     };
 
     #[tokio::test(start_paused = true)]
@@ -2046,6 +2106,19 @@ pub(crate) mod tests {
         // Two pauses, 5 ms then 10 ms, and none for the aborted one.
         assert_eq!(start.elapsed(), FIRST_PAUSE * 3);
         assert!(!server.task.is_finished());
+        server.shutdown.cancel();
+        drained(server.task).await;
+    }
+
+    /// Where a connection of the lock manager cannot be made to end with a
+    /// reset, it is served all the same, and so is the next.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_cannot_be_reset_is_served() {
+        let limits = ConnectionLimits::for_programs(&[100021]);
+        assert!(limits.reset_at_end);
+        let server = scripted_server(limits, usize::MAX, |script| NoReset(Scripted(script)));
+        let (mut first, mut second) = (server.connect(), server.connect());
+        assert!(answers(&mut first).await && answers(&mut second).await);
         server.shutdown.cancel();
         drained(server.task).await;
     }
