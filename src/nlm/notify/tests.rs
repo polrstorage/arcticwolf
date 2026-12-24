@@ -431,6 +431,72 @@ async fn the_last_client_is_tried_within_15_s_with_all_others_silent() {
     task.abort();
 }
 
+/// With a `notify_name`, nobody is told before that name leads here: at
+/// 3 s here, as a pod that has just become Ready; the grace period goes on
+/// meanwhile. Without a name, or with nobody recorded, nothing is asked.
+#[tokio::test(start_paused = true)]
+async fn no_notice_before_the_name_leads_here() {
+    let run = Run::new(Monitor::new(Says::Answers), vec![recalled(1, &[1])]);
+    run.monitor.itself(Says::Refuses);
+    let (serving, served) = oneshot::channel();
+    serving.send(()).unwrap();
+    let task = tokio::spawn(notify(run.notices(Some("nfs.example")), served));
+    tokio::time::sleep(Duration::from_millis(2990)).await;
+    assert!(run.monitor.asked().is_empty());
+    assert_eq!(run.grace.end(), LONGEST);
+    run.monitor.itself(Says::Answers);
+    task.await.unwrap();
+    assert_eq!(run.tries_of(address(1)), [3]);
+
+    let unnamed = Run::new(Monitor::new(Says::Answers), vec![recalled(1, &[1])]);
+    unnamed.told().await;
+    let nobody = Run::new(Monitor::new(Says::Answers), Vec::new());
+    let (serving, served) = oneshot::channel();
+    serving.send(()).unwrap();
+    notify(nobody.notices(Some("nfs.example")), served).await;
+    for run in [unnamed, nobody] {
+        assert!(run.monitor.itself_asked().is_empty());
+    }
+}
+
+/// A name that never leads here holds the notices for 15 s: a client told
+/// then still has its whole 20 s, and 5 s more, before the 45 s end.
+#[tokio::test(start_paused = true)]
+async fn a_name_that_never_leads_here_costs_15_s_and_no_reclaim() {
+    let run = Run::new(Monitor::new(Says::Answers), vec![recalled(1, &[1])]);
+    run.monitor.itself(Says::Silent);
+    let (serving, served) = oneshot::channel();
+    serving.send(()).unwrap();
+    let told = notify(run.notices(Some("nfs.example")), served).await;
+    assert_eq!((told.told, run.tries_of(address(1))), (1, vec![15]));
+    let end = Duration::from_secs(15) + RECLAIMS_WITHIN + AFTER_DONE;
+    assert_eq!(run.grace.end(), end);
+    assert!(end < LONGEST);
+}
+
+/// Frozen while the name is waited for, and thawed long after its 15 s: no
+/// client is told until the name leads here after the thaw, and one told
+/// then is waited for as ever.
+#[tokio::test(start_paused = true)]
+async fn frozen_before_the_name_leads_here_nobody_is_told_until_it_does() {
+    let run = Run::new(Monitor::new(Says::Answers), vec![recalled(1, &[1])]);
+    run.monitor.itself(Says::Refuses);
+    let (serving, served) = oneshot::channel();
+    serving.send(()).unwrap();
+    let task = tokio::spawn(notify(run.notices(Some("nfs.example")), served));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    run.freezes.freeze(true);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    run.freezes.freeze(false);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(run.monitor.asked().is_empty());
+    run.monitor.itself(Says::Answers);
+    assert_eq!(task.await.unwrap().told, 1);
+    assert_eq!(run.tries_of(address(1)), [66]);
+    let end = Duration::from_secs(6) + RECLAIMS_WITHIN + AFTER_DONE;
+    assert_eq!(run.grace.end().as_secs(), end.as_secs());
+}
+
 /// Nothing is sent before the listeners serve; then every notice goes. A
 /// server that stops first tells nobody.
 #[tokio::test(start_paused = true)]

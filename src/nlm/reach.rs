@@ -1,7 +1,9 @@
 //! Reaching a client's status monitor: the probe before a client's first
 //! lock at a server address (design D1, [`Prober`]), and the calls the
 //! restart's notices make (`super::notify`), both through [`Statd`]; and
-//! its lock manager, for GRANTED (`super::grant`), through [`Lockd`].
+//! its lock manager, for GRANTED (`super::grant`), through [`Lockd`]. And
+//! this server's own lock manager by the name it gives its clients, before
+//! those notices (`super::routed`).
 //!
 //! # Whom
 //!
@@ -9,7 +11,8 @@
 //! asking it: the address its calls came from, in its name
 //! (`super::edge::address_of`), and the server address they reached, its
 //! [`Contact`] (`super::edge::reached_of`). `caller_name` and every other
-//! byte of a request's body are never called: here is the one place that
+//! byte of a request's body are never called; the one name that is resolved
+//! is the operator's, `[locks] notify_name`. Here is the one place that
 //! makes a `Callee` (`tests/test_architecture.rs`,
 //! `only_the_outbound_client_connects_out`).
 //!
@@ -77,7 +80,7 @@
 //! them (`crate::rpc::outbound`) is what NFSv4.0's callbacks would use.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -116,7 +119,8 @@ const MOST_REMEMBERED: usize = 4096;
 /// The descriptors the server's calls out hold at most at once: one for
 /// each probe and each notice in flight (each call holds one socket at a
 /// time, `crate::rpc::outbound`; `super::grant::AT_ONCE` more where
-/// waiting clients are told). What the connection budget is
+/// waiting clients are told; the calls of `super::routed` are over before
+/// the first notice). What the connection budget is
 /// to keep for them in a server that turns locks on; and one for the
 /// question whether an address is still the server's, asked one at a time.
 pub const DESCRIPTORS: usize = PROBES_AT_ONCE + super::notify::AT_ONCE + 1;
@@ -157,6 +161,14 @@ pub trait Statd: Send + Sync {
 
     /// Whether `address` is still the server's (the module's doc).
     fn ours(&self, address: IpAddr) -> Owned;
+
+    /// The addresses of `name`, the server's own `notify_name`
+    /// (`super::routed`).
+    async fn addresses(&self, name: &[u8]) -> Result<Vec<IpAddr>, String>;
+
+    /// The NULL procedure of the lock manager at `address`, one of those,
+    /// answered before `deadline`.
+    async fn lock_manager_at(&self, address: IpAddr, deadline: Instant) -> Result<(), String>;
 }
 
 /// The status monitors on the network, through `crate::rpc::outbound`.
@@ -206,6 +218,27 @@ impl Statd for Network {
 
     fn ours(&self, address: IpAddr) -> Owned {
         owned(address)
+    }
+
+    async fn addresses(&self, name: &[u8]) -> Result<Vec<IpAddr>, String> {
+        let name = std::str::from_utf8(name).map_err(|error| error.to_string())?;
+        let found = tokio::net::lookup_host((name, 0)).await;
+        let found = found.map_err(|error| format!("it could not be resolved: {error}"))?;
+        Ok(found.map(|at| at.ip()).collect())
+    }
+
+    async fn lock_manager_at(&self, address: IpAddr, deadline: Instant) -> Result<(), String> {
+        // From the address the kernel picks, as any client's call.
+        let from = Ipv4Addr::UNSPECIFIED.into();
+        let itself = self.callee(Target {
+            client: address,
+            from,
+        });
+        let called = (NLM_PROGRAM, NLM_V4, Procedure::Null as u32);
+        call_registered(&itself, called, &[], deadline)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 }
 

@@ -35,7 +35,9 @@
 //!
 //! Not before `serving` says the listeners serve: a notice makes the
 //! client reclaim at once (10 ms, design 1.3), and the reclaim must find
-//! the lock manager listening. Then, for each target, `sm-notify`'s
+//! the lock manager listening. With a `notify_name`, not before that name
+//! leads to this server either, 15 s at most (`super::routed`). Then, for
+//! each target, `sm-notify`'s
 //! schedule (nfs-utils utils/statd/sm-notify.c, `notify`: a wait of
 //! `NSM_TIMEOUT`, 2 s, doubled after each try up to `NSM_MAX_TIMEOUT`,
 //! 120 s, for `opt_max_retry`, 15 minutes), the grace period over or not
@@ -46,7 +48,8 @@
 //!
 //! None while the books are frozen (`crate::locks::frozen`): the reclaim
 //! it brings could not be answered. Asked before each try; the time frozen
-//! is not counted, neither in the 15 minutes nor in the grace period.
+//! is not counted, neither in the 15 minutes nor in the grace period, nor
+//! in the 15 s for which a `notify_name` is waited for.
 //!
 //! # The first pass
 //!
@@ -55,7 +58,8 @@
 //! flight and a first try of at most [`FIRST_TRY_WITHIN`], `Bounds::
 //! clients` (256) targets whose first tries all time out are tried in
 //! ceil(256 / 32) = 8 waves of 1.5 s: the last wave starts at 7 x 1.5 =
-//! 10.5 s, inside the 15 s asked, and well inside the 45 s grace period.
+//! 10.5 s, inside the 15 s asked, and well inside the 45 s grace period
+//! (behind the 15 s of `super::routed`, too).
 //! A LAN client answers a connect in milliseconds; 1.5 s is a host that
 //! does not answer. Later tries have [`TRY_WITHIN`], 5 s.
 //!
@@ -223,6 +227,11 @@ async fn tell(
 pub async fn notify(notices: Notices, serving: oneshot::Receiver<()>) -> Told {
     if serving.await.is_err() {
         return Told::default();
+    }
+    if let Some(name) = &notices.notify_name
+        && !notices.clients.is_empty()
+    {
+        super::routed::leads_here(&*notices.statd, name, &notices.unfrozen).await;
     }
     let notices = Arc::new(notices);
     let places = Arc::new(Semaphore::new(AT_ONCE));

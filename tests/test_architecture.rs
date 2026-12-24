@@ -735,7 +735,8 @@ fn the_daemon_runs_on_the_runtime_made_in_one_place() {
 /// towards another host (`TcpStream::connect`, a `TcpSocket`'s
 /// `.connect(`, a `connect` of rustix or socket2), and a host to call
 /// (`Callee::new(`) is made only in src/nlm/reach.rs, from a client's own
-/// address and the server address it reached, never from a request's body. A `UdpSocket` is
+/// address and the server address it reached, or from the operator's own
+/// `[locks] notify_name`, never from a request's body. A `UdpSocket` is
 /// named in src/rpc/datagram.rs alone, which answers and never calls: it
 /// sends in one place, `Datagram::answer`, to a request's own source.
 #[test]
