@@ -5,7 +5,7 @@
 //! `arcticwolfctl` (see [`client`]). The commands are those of
 //! [`AdminRequest`]: `status`, `version`, `log-level` get and set,
 //! `exports` list, add, remove and update, `config show`, `locks` list
-//! and `metrics`.
+//! and clear, and `metrics`.
 //! There is no command to stop the server: it stops on a signal
 //! (`crate::shutdown`).
 

@@ -75,7 +75,8 @@
 //! lock call, refreshes it; a client recorded at startup is not forgotten
 //! in the grace period, nor within 300 s of the start. A server calls
 //! the sweep every minute (`crate::startup::locks`); a full table calls
-//! it first, for any client that holds nothing.
+//! it first, for any client that holds nothing; and an operator who
+//! clears a client has that one forgotten ([`DurableRecords::forget`]).
 //!
 //! What keeps a forget from losing a record a lock rests on:
 //! - the books hold what `record` returned ([`Recorded`]) until the lock
@@ -175,6 +176,17 @@ pub fn client_of(record: &Record) -> Option<ClientName> {
         .into_iter()
         .find(|front| kind_of(*front) == record.kind)?;
     ClientName::new(front, &record.name)
+}
+
+/// What forgetting one client came to ([`DurableRecords::forget`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Forgotten {
+    /// It has no record.
+    Gone,
+    /// Kept: it holds or waits for something, or asks for it now.
+    InUse,
+    /// Kept: the store could not remove it, why. The sweep tries again.
+    Failed(String),
 }
 
 struct Entry {
@@ -366,6 +378,22 @@ impl DurableRecords {
         self.forget_idle(now, FORGET_AFTER).await
     }
 
+    /// Forget `client` now, however recently it asked, for an operator who
+    /// cleared it (`super::operator`): by the sweep's own rule for the
+    /// rest, so a client that holds something, or asks for it now, keeps
+    /// its record.
+    pub async fn forget(&self, client: &ClientName) -> Forgotten {
+        let Some(books) = self.books.get().and_then(Weak::upgrade) else {
+            return Forgotten::InUse;
+        };
+        let Some(entry) = unpoisoned(&self.clients).get(client).cloned() else {
+            return Forgotten::Gone;
+        };
+        let (now, any) = (self.clock.now(), Duration::ZERO);
+        self.forget_one(&books, client, &entry, now, any, "an operator cleared it")
+            .await
+    }
+
     /// Forget every client idle for `idle` at `now` (the module's doc).
     /// Nothing in the grace period: a client recorded at startup that has
     /// not reclaimed yet holds nothing in the books.
@@ -380,52 +408,67 @@ impl DurableRecords {
             .iter()
             .map(|(client, entry)| (client.clone(), Arc::clone(entry)))
             .collect();
+        let why = format!("having held no lock for {} s", idle.as_secs());
         let mut forgotten = 0;
         for (client, entry) in entries {
-            let mut state = entry.state.lock().await;
-            // First the guards, then the books: a request that notes its
-            // lock and gives its guard back between the two is seen by
-            // the second. The other order misses it.
-            if !self.current(&client, &entry) || entry.guards.load(Ordering::SeqCst) > 0 {
-                continue;
+            let one = self.forget_one(&books, &client, &entry, now, idle, &why);
+            if matches!(one.await, Forgotten::Gone) {
+                forgotten += 1;
             }
-            #[cfg(test)]
-            {
-                let between = unpoisoned(&self.questions).take();
-                if let Some(between) = between {
-                    between().await;
-                }
-            }
-            if books.knows(&client) || now.saturating_sub(state.last_use) < idle {
-                continue;
-            }
-            #[cfg(test)]
-            {
-                let between = unpoisoned(&self.between).take();
-                if let Some(between) = between {
-                    between().await;
-                }
-            }
-            if state.recorded
-                && let Err(error) = self.store.forget(&record_of(&client)).await
-            {
-                warn!(
-                    "{}: its record could not be removed, and is kept: {error}",
-                    (self.namer)(&client)
-                );
-                continue;
-            }
-            state.recorded = false;
-            state.contacts.clear();
-            unpoisoned(&self.clients).remove(&client);
-            forgotten += 1;
-            info!(
-                "{}: forgotten, having held no lock for {} s",
-                (self.namer)(&client),
-                idle.as_secs()
-            );
         }
         forgotten
+    }
+
+    /// Forget `client`, of `entry`, if it holds nothing and has been idle
+    /// for `idle` at `now` (the module's doc, "Forgetting"); `why`, for
+    /// the log.
+    async fn forget_one(
+        &self,
+        books: &Books,
+        client: &ClientName,
+        entry: &Arc<Entry>,
+        now: Duration,
+        idle: Duration,
+        why: &str,
+    ) -> Forgotten {
+        let mut state = entry.state.lock().await;
+        // First the guards, then the books: a request that notes its
+        // lock and gives its guard back between the two is seen by
+        // the second. The other order misses it.
+        if !self.current(client, entry) || entry.guards.load(Ordering::SeqCst) > 0 {
+            return Forgotten::InUse;
+        }
+        #[cfg(test)]
+        {
+            let between = unpoisoned(&self.questions).take();
+            if let Some(between) = between {
+                between().await;
+            }
+        }
+        if books.knows(client) || now.saturating_sub(state.last_use) < idle {
+            return Forgotten::InUse;
+        }
+        #[cfg(test)]
+        {
+            let between = unpoisoned(&self.between).take();
+            if let Some(between) = between {
+                between().await;
+            }
+        }
+        if state.recorded
+            && let Err(error) = self.store.forget(&record_of(client)).await
+        {
+            warn!(
+                "{}: its record could not be removed, and is kept: {error}",
+                (self.namer)(client)
+            );
+            return Forgotten::Failed(error.to_string());
+        }
+        state.recorded = false;
+        state.contacts.clear();
+        unpoisoned(&self.clients).remove(client);
+        info!("{}: forgotten, {why}", (self.namer)(client));
+        Forgotten::Gone
     }
 
     /// For tests: `between` once, at the next forget, after it is decided

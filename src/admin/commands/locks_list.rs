@@ -1,7 +1,7 @@
 //! `locks list` command — every lock held and every one waited for, by
 //! client.
 //!
-//! The client is shown as one word a shell reads nothing in
+//! The client is shown as an operator names it to `locks clear`
 //! (`crate::nlm::edge::for_operator`). The file is shown as its export
 //! and inode number, kept with each lock since the LOCK that asked for it
 //! looked at the file: a file handle names no path, and the inode number

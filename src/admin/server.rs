@@ -438,7 +438,7 @@ where
 
 /// Decode an admin request frame and route it to its handler.
 ///
-/// Only the `locks` handler waits, for the lock books; the others read or
+/// Only the `locks` handlers wait, for the lock books; the others read or
 /// change what is at hand.
 async fn dispatch(context: &AdminContext, frame: &[u8]) -> AdminResponse {
     let request = match decode_request(frame) {
@@ -467,6 +467,9 @@ async fn dispatch(context: &AdminContext, frame: &[u8]) -> AdminResponse {
         } => commands::exports_update::handle(context, &selector, &change, dry_run),
         AdminRequest::ConfigShow => commands::config_show::handle(context),
         AdminRequest::LocksList => commands::locks_list::handle(context).await,
+        AdminRequest::LocksClear { client, dry_run } => {
+            commands::locks_clear::handle(context, &client, dry_run).await
+        }
         AdminRequest::Metrics => commands::metrics::handle(context),
     }
 }

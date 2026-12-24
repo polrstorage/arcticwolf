@@ -303,7 +303,8 @@ fn locks_on<S: RecordStore>(
         offers,
     );
     let service = Arc::new(LockService::new(Arc::clone(&restarted.books)));
-    let admin = Arc::new(LockAdmin::new(Arc::clone(&restarted.books)));
+    let (books, records) = (&restarted.books, &restarted.records);
+    let admin = Arc::new(LockAdmin::new(Arc::clone(books), Arc::clone(records)));
     LocksOn {
         restarted,
         service,
@@ -353,9 +354,9 @@ impl Locking {
         }
     }
 
-    /// The locks as the admin socket lists them; `None` with locks off.
-    /// Weak, so that the admin context, which lives until the process
-    /// ends, does not keep a state directory's `flock`.
+    /// The locks as the admin socket lists and clears them; `None` with
+    /// locks off. Weak, so that the admin context, which lives until the
+    /// process ends, does not keep a state directory's `flock`.
     pub fn admin(&self) -> Option<Weak<LockAdmin>> {
         match self {
             Locking::Off => None,

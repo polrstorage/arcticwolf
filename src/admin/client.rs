@@ -134,6 +134,12 @@ pub async fn fetch_locks_list(socket_path: &Path) -> Result<Value> {
     fetch(socket_path, &AdminRequest::LocksList).await
 }
 
+/// `locks clear` — free (or pre-flight) everything one client has.
+pub async fn locks_clear(socket_path: &Path, client: &str, dry_run: bool) -> Result<Value> {
+    let client = client.to_string();
+    fetch(socket_path, &AdminRequest::LocksClear { client, dry_run }).await
+}
+
 /// Fetch the daemon's operational `metrics` snapshot.
 pub async fn fetch_metrics(socket_path: &Path) -> Result<Value> {
     fetch(socket_path, &AdminRequest::Metrics).await
@@ -439,6 +445,28 @@ pub fn render_locks_list(data: &Value, json: bool) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+/// Render a `locks clear` payload.
+pub fn render_locks_clear(data: &Value, json: bool) -> Result<String> {
+    if json {
+        return Ok(serde_json::to_string_pretty(data)?);
+    }
+    let (says, what) = if data["dry_run"] == true {
+        ("Dry-run: would clear", &data["would_clear"])
+    } else {
+        ("Cleared", data)
+    };
+    let mut line = format!(
+        "{says} {}: {} held, {} waiting",
+        field(what, "client"),
+        field(what, "held"),
+        field(what, "waiting")
+    );
+    if let Some(why) = data["record_kept"].as_str() {
+        write!(line, "; its record is kept: {why}")?;
+    }
+    Ok(line)
+}
+
 /// Render a `metrics` payload.
 ///
 /// Like `config show`, the human form IS the pretty JSON form for v1 — the
@@ -543,6 +571,23 @@ The grace period is on: clients are still taking back the locks they had
         let off = render_locks_list(&json!({ "enabled": false }), false).unwrap();
         assert!(off.contains("Locks are off"), "{off}");
         assert!(render_locks_list(&json!({}), false).is_err());
+    }
+
+    #[test]
+    fn render_locks_clear_says_what_became_of_the_record() {
+        let mut data = json!({ "client": "192.0.2.10/a", "held": 2, "waiting": 1,
+            "record_kept": null });
+        let human = |data: &Value| render_locks_clear(data, false).unwrap();
+        assert_eq!(human(&data), "Cleared 192.0.2.10/a: 2 held, 1 waiting");
+        data["record_kept"] = json!("why");
+        assert!(human(&data).ends_with("; its record is kept: why"));
+        let raw = render_locks_clear(&data, true).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), data);
+        let dry = json!({ "dry_run": true, "would_succeed": true, "would_clear": data });
+        assert_eq!(
+            human(&dry),
+            "Dry-run: would clear 192.0.2.10/a: 2 held, 1 waiting"
+        );
     }
 
     #[test]

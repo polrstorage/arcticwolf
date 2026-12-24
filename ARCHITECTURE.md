@@ -156,8 +156,8 @@ filesystem's identity and the export root's own handle.
   `grace.rs` and `restart.rs`: the clients recorded on stable storage,
   each with the server addresses it reached (four at most, each asked
   of a `Probe` before it is recorded), the grace period that follows
-  from them, and a start from them. `operator.rs`: the books listed,
-  for the admin socket.
+  from them, and a start from them. `operator.rs`: the books listed, and
+  one client cleared with its record, for the admin socket.
 - `src/rpc/outbound.rs`: the server's calls out to a client, over TCP,
   to the port the client's own portmapper answers, within a deadline.
   The one place that connects to another host

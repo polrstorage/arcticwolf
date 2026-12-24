@@ -171,13 +171,13 @@ pub fn address_and_name(client: &ClientName) -> Option<(IpAddr, &[u8])> {
     address_from(client.bytes())
 }
 
-/// How an operator is shown an NLM client
+/// How an operator is shown an NLM client and names it back
 /// (`arcticwolfctl locks`): `<address>/<caller_name>`, both, since two
 /// hosts may share either. The name is the client's to choose, and the
 /// operator pastes it into a shell: every byte of it but an ASCII letter
 /// or digit, `.`, `_` and `-` is written `%NN`, so that it is one word
 /// which no shell reads anything in, and two names never look the same.
-/// `None` as [`address_of`].
+/// [`from_operator`] reads it back. `None` as [`address_of`].
 pub fn for_operator(client: &ClientName) -> Option<String> {
     let (address, name) = address_and_name(client)?;
     let mut shown = format!("{address}/");
@@ -189,6 +189,23 @@ pub fn for_operator(client: &ClientName) -> Option<String> {
         }
     }
     Some(shown)
+}
+
+/// The client `named` as [`for_operator`] writes one; `None` for anything
+/// that names none.
+pub fn from_operator(named: &str) -> Option<ClientName> {
+    let (address, name) = named.split_once('/')?;
+    let mut bytes = Vec::with_capacity(name.len());
+    let mut rest = name.as_bytes().iter();
+    while let Some(byte) = rest.next() {
+        bytes.push(if *byte == b'%' {
+            let mut digit = || char::from(*rest.next()?).to_digit(16);
+            u8::try_from(digit()? * 16 + digit()?).ok()?
+        } else {
+            *byte
+        });
+    }
+    client(address.parse().ok()?, &bytes)
 }
 
 /// The bytes of an NLM owner: `svid`, four bytes big-endian, then `oh`.
@@ -323,10 +340,10 @@ mod tests {
         assert_eq!(shown(&other), "Nfs4 client \"id\\n\"");
     }
 
-    /// An operator is shown an NLM client in one word, whatever
+    /// An operator names a client back by what it was shown, whatever
     /// bytes the client chose, and none of them is one a shell reads.
     #[test]
-    fn an_operator_is_shown_a_client_in_one_word() {
+    fn an_operator_names_a_client_by_what_it_was_shown() {
         let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
         let shown = |at, name: &[u8]| for_operator(&client(at, name).unwrap()).unwrap();
         assert_eq!(shown(A, b"node-1.x_y"), "192.168.64.7/node-1.x_y");
@@ -335,6 +352,16 @@ mod tests {
             "::1/%24%28a%20b%29%2F%25%0A%FF"
         );
         assert_eq!(shown(A, b""), "192.168.64.7/");
+        let every: Vec<u8> = (0..=255).collect();
+        for (at, name) in [(A, &every[..]), (v6, b"h"), (A, b"")] {
+            let client = client(at, name).unwrap();
+            assert_eq!(from_operator(&for_operator(&client).unwrap()), Some(client));
+        }
+        for wrong in ["", "h", "h/h", "192.168.64.7", "::1/%", "::1/%4", "::1/%+1"] {
+            assert_eq!(from_operator(wrong), None, "{wrong}");
+        }
+        let long = format!("::1/{}", "a".repeat(MOST_NAME_BYTES));
+        assert_eq!(from_operator(&long), None);
         let other = ClientName::new(Front::Nfs4, b"id").unwrap();
         assert_eq!(for_operator(&other), None);
     }

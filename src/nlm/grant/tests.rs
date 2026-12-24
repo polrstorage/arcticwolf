@@ -885,3 +885,37 @@ async fn what_is_remembered_is_bounded() {
     w.granter.being_told.store(MOST_TOLD, Ordering::SeqCst);
     assert!(!w.granter.can_tell(&client(B)));
 }
+
+/// An operator clears the client that holds the lock: the one that waits
+/// for it holds it and is told, as after an UNLOCK, and what the cleared
+/// client unlocks later takes nothing of it.
+#[tokio::test(start_paused = true)]
+async fn a_lock_an_operator_clears_is_granted_to_its_waiter() {
+    use crate::fsal::state::StateDir;
+    use crate::locks::operator::{Had, LockAdmin};
+    use crate::locks::records::{DurableRecords, Forgotten};
+
+    let w = World::new().await;
+    let state = tempfile::TempDir::new().unwrap();
+    let records = Arc::new(DurableRecords::new(
+        Box::new(StateDir::open(state.path()).unwrap().store),
+        &[],
+        w.s.clock.clone(),
+        edge::shown,
+        1,
+        Arc::new(crate::locks::Reachable),
+    ));
+    records.serve(&w.s.books);
+    let admin = LockAdmin::new(w.s.books.clone(), records);
+    w.waits(B.process(2)).await;
+    let had = Had {
+        held: 1,
+        waiting: 0,
+    };
+    let cleared = admin.clear(&client(A)).await;
+    assert_eq!(cleared, Ok((had, Forgotten::Gone)));
+    w.told().await;
+    assert_eq!(w.phone.called(), [2]);
+    w.unlock(A.process(1)).await;
+    assert_eq!(w.holder().await.as_deref(), Some("2@client-b"));
+}
