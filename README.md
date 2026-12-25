@@ -394,6 +394,9 @@ old address.
 - One server, one pod: a rollout stops the old one first. After a stop the
   next serves at once; after a kill it waits 20 s, and new locks up to 45 s
   more.
+- `ci/nfstest.sh verify` applies these files to a k3s of one node, with
+  three clients in pods: locks are kept as the pod is deleted, and as the
+  server is killed and started again in its pod.
 - What many restarts showed, and when locks are lost: "Restarts behind a
   Kubernetes Service", above. Not measured: a second node, a lost node.
 

@@ -32,10 +32,11 @@ spec:
 # The server's state: its number, the clients that may hold locks, and
 # which server holds it. Made here, empty; the server fills it and never
 # makes it. No `data` here: `kubectl apply`, client-side or --server-side,
-# then leaves the server's keys alone. `kubectl replace`, or deleting it
-# and applying again, empties it. A server that runs writes its keys again
-# within 5 s; one that starts on it empty tells no client of the restart,
-# and their locks are lost without a word.
+# then leaves the server's keys alone (checked: ci/nfstest.sh verify).
+# `kubectl replace`, or deleting it and applying again, empties it. A
+# server that runs writes its keys again within 5 s; one that starts on it
+# empty tells no client of the restart, and their locks are lost without a
+# word.
 apiVersion: v1
 kind: Secret
 metadata:
