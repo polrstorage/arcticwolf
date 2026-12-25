@@ -522,4 +522,49 @@ mod tests {
             }
         }
     }
+
+    /// A regular file whose device is gone is NFS3ERR_NXIO, "No such
+    /// device or address" (RFC 1813 2.6), as nfsd's `nfserrno`
+    /// (fs/nfsd/vfs.c) answers ENXIO. `read(2)` gives that error of a file
+    /// on ext4 or XFS mounted with `dax` once the memory device under it
+    /// is removed (`dax_direct_access`, drivers/dax/super.c, through
+    /// `dax_iomap_rw`, fs/dax.c); a block device removed is EIO. A device
+    /// node is not the case: READ of one is NFS3ERR_INVAL (RFC 1813
+    /// 3.3.6), and it is never opened.
+    #[tokio::test]
+    async fn a_file_whose_device_is_gone_is_nxio() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::{READ3args, fhandle3};
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("file"), b"abc").unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        let mut args = Vec::new();
+        READ3args {
+            file: fhandle3(file),
+            offset: 0,
+            count: 3,
+        }
+        .pack(&mut args)
+        .unwrap();
+        let backend = FaultyBackend::new(*fs);
+        backend.fail_with(Op::Read, libc::ENXIO);
+
+        let reply = handle_read(1, &args, &backend, &Credentials::root())
+            .await
+            .unwrap();
+
+        let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+        assert_eq!(status, nfsstat3::NFS3ERR_NXIO as i32);
+        // No attributes, and none of the room kept for the data.
+        assert_eq!(&reply[28..], &[0, 0, 0, 0]);
+    }
 }

@@ -174,4 +174,39 @@ mod tests {
             "FSSTAT should return error response (not panic)"
         );
     }
+
+    /// A filesystem that fails to say how full it is, or to give the
+    /// attributes of the object asked about, is NFS3ERR_IO (RFC 1813 2.6
+    /// and 3.3.18), as nfsd answers a `vfs_statfs` that fails
+    /// (`nfsd_statfs`, fs/nfsd/vfs.c): no attributes and no figures follow.
+    #[tokio::test]
+    async fn a_failing_disk_is_io() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::{FSSTAT3args, fhandle3};
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        for failing in [Op::FsStats, Op::Getattr] {
+            let config = BackendConfig::Local {
+                path: temp_dir.path().to_path_buf(),
+            };
+            let backend = FaultyBackend::new(*config.create_filesystem(1).unwrap());
+            let mut args = Vec::new();
+            FSSTAT3args {
+                fsroot: fhandle3(backend.inner().root_file_handle()),
+            }
+            .pack(&mut args)
+            .unwrap();
+            backend.fail_with(failing, libc::EIO);
+
+            let reply = handle_fsstat(1, &args, &backend, &Credentials::root())
+                .await
+                .unwrap();
+
+            // The status follows the 24-byte accepted RPC header.
+            let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+            assert_eq!(status, nfsstat3::NFS3ERR_IO as i32, "{failing:?}");
+            assert_eq!(&reply[28..], &[0, 0, 0, 0], "{failing:?}");
+        }
+    }
 }

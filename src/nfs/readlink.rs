@@ -249,4 +249,35 @@ mod tests {
             assert_eq!(reply.len(), 120 + length.div_ceil(4) * 4, "{name}");
         }
     }
+
+    /// A link the kernel does not let the daemon read is NFS3ERR_ACCES
+    /// (RFC 1813 3.3.5). No mode of a link refuses its reading, so it is a
+    /// security module that does: `readlink(2)` asks it
+    /// (`security_inode_readlink` in `do_readlinkat`, fs/stat.c) and gives
+    /// its EACCES (SELinux). nfsd asks the same in `vfs_get_link` and
+    /// answers `nfserrno` of it (`nfsd_readlink`, fs/nfsd/vfs.c). The
+    /// link's attributes, which were had, follow; no text does.
+    #[tokio::test]
+    async fn a_link_the_kernel_refuses_to_read_is_acces() {
+        let root = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
+        let local =
+            LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let top = local.root_file_handle();
+        let link = local.lookup(&top, &checked_lookup("link")).await.unwrap();
+        let backend = FaultyBackend::new(local);
+        backend.fail_with(Op::Readlink, libc::EACCES);
+
+        let mut args = Vec::new();
+        fhandle3(link).pack(&mut args).unwrap();
+        let reply = handle_readlink(1, &args, &backend, &Credentials::root())
+            .await
+            .unwrap();
+
+        let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+        assert_eq!(status, nfsstat3::NFS3ERR_ACCES as i32);
+        assert_eq!(&reply[28..32], &1u32.to_be_bytes());
+        // Header (24), status, post_op_attr's flag and fattr3 (84).
+        assert_eq!(reply.len(), 116);
+    }
 }
