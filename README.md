@@ -216,7 +216,40 @@ What the locks do not do:
   - Not kept (not measured): locks when the server's node is lost without a
     word (power, network).
   - Not measured: a client on another node than the server; a Service by
-    IPVS or nftables; `state_secret`.
+    IPVS or nftables.
+- The same with the state in a Secret, by the manifests of
+  `deploy/k8s/service/` ("Behind a Kubernetes Service", below), on the same
+  k3s and Linux 7.0:
+  - Clients in pods kept their locks at 46 of 46 deletions of the pod, 10 of
+    10 kills of the server in its pod and 10 of 10 rollouts. At 36 of the
+    deletions none of them had a connection to the lock manager, as after 5
+    minutes without a lock call (6 waited those out, 30 had it cut); at the
+    other restarts one made lock calls all through.
+  - The figures from here on are of an earlier server, which told the
+    clients of the restart as soon as the Service had led to it once; it now
+    has to 16 times in a row. Clients in pods kept their locks at 45 of 45
+    kills (and 10 of 10 on Linux 6.8) and 18 of 18 rollouts; a client on the
+    node at 15 of 15 kills and 15 of 15 deletions.
+  - Limit: a client in a pod that makes lock calls as the server is killed
+    and its pod deleted by force lost its locks at 2 of 20 (0 of 10 on
+    Linux 6.8). It is the state directory's limit above: for about a second
+    the Service leads to no pod.
+  - Limit: with the cluster's DNS away during the restart, clients in pods
+    lost their locks at 11 of 11 restarts (6 deletions, 5 kills); the client
+    on the node kept its locks at all 11. A pod's `rpc.statd` looks names up
+    before it takes the notice of a restart, and answers nobody meanwhile:
+    it is the client's, and a state directory is no better (inferred). The
+    application is not told, another client can take the lock, and the
+    client's kernel logs nothing. The server shows it: `arcticwolfctl
+    metrics` counts such clients as `pending`, and its log says "not told of
+    the restart at ... yet (no answer in time)". After a deletion, new locks
+    of the client that asked for them were refused (ENOLCK) until DNS was
+    back, and 7 to 17 s more.
+  - Cost: new locks wait about 21 s after a deletion or a rollout, 25 to
+    31 s after a kill, and up to 67 s with DNS away. File calls, from pods
+    and from the node, waited 3 s at each of 25 deletions and 21 s at each
+    of 10 kills. After a kill the next server waits 20 s, until the killed
+    one's hold on the Secret has run out, and serves nothing before.
 - Kubernetes Services, measured in one k3s 1.37 node (flannel, its
   service load balancer, Linux 7.0), with a plain TCP pod in the
   server's place: a pod that reaches a ClusterIP Service is seen by its
@@ -237,8 +270,13 @@ What the locks do not do:
 - With `state_secret` the state is in one Kubernetes Secret, and needs no
   volume. You make it, empty (`kubectl create secret generic <name>`); the
   pod's service account needs a Role that allows `get` and `update` on
-  that name, and nothing else. `state_namespace` names a namespace other
-  than the pod's. What is different from a directory:
+  that name, and nothing else (`deploy/k8s/service/` has them all).
+  `state_namespace` names a namespace other than the pod's. The server's
+  keys in it are `state` (a number, new at each start), `holder` (which
+  server has it: `held`, or `given back` after a clean stop) and a
+  `client-<hex>` for each client that may hold a lock. A `damaged-<hex>` is
+  a record that did not read back, set aside for you to delete. What is
+  different from a directory:
   - One server at a time is kept by time, not by a lock on a disk. The
     server reads the Secret every 5 s. When another server has taken it
     over, the server stops, NFS and all, says why in its log, and is
@@ -312,7 +350,52 @@ The server opens the files it serves by their kernel handles
 `CAP_DAC_READ_SEARCH` (Kubernetes: `securityContext.capabilities.add:
 [DAC_READ_SEARCH]`; Docker: `--cap-add DAC_READ_SEARCH`) and exports on
 a filesystem that decodes handles (a volume, not the container's own
-overlayfs). `deploy/k8s/deployment.yaml` has both.
+overlayfs). `deploy/k8s/deployment.yaml` has both: a server on its node's
+network, its state on a volume. `deploy/k8s/service/` is the other form.
+
+### Behind a Kubernetes Service
+
+`deploy/k8s/service/` runs the server on the pod network behind a
+Service, its state in a Secret. It needs Kubernetes 1.30 or later and
+amd64 nodes with AppArmor (below).
+
+```sh
+sudo apparmor_parser -r deploy/apparmor/arcticwolf   # on each node
+head -c 32 /dev/urandom > handle.key                 # once: keep it
+kubectl create secret generic arcticwolf-handle-key --from-file=handle.key
+kubectl apply -k deploy/k8s/service
+kubectl get service arcticwolf                       # the address to mount
+```
+
+To change first: the namespace and the image's tag in
+`kustomization.yaml` (the handle key goes into the same namespace); the
+exports, `clients` and `squash` in `config.toml`; the volume's size and
+class in `server.yaml`. Clients mount the ClusterIP with `-o tcp`; for a
+volume the kubelet mounts, the node needs `rpcbind` and `rpc.statd`. Where
+they mount another address, a load balancer's, write it as `notify_name`
+in `config.toml`: as shipped, the pod fills in the ClusterIP. Do not write
+the Service's DNS name: a node does not resolve it, and its client lost
+its lock at the first restart (measured). A Service made anew gets another
+ClusterIP, which the pod reads only as it starts: start it again then
+(`kubectl rollout restart deployment/arcticwolf`), or clients are told the
+old address.
+
+- Applying again is safe, client-side or `--server-side`: the server's
+  keys in the state Secret stay, and the pod is replaced only when
+  something changed. `kubectl replace` of that Secret, or deleting it,
+  empties it. A running server writes its keys again within 5 s of finding
+  the Secret there; with none running, every client's locks are lost at
+  the next start, without a word. `kubectl delete -k` deletes the Secret,
+  and the volume claim with the files.
+- When the server's account may no longer read the Secret (the RoleBinding
+  is gone, say), it is as when the API is away: the locks are frozen after
+  15 s, and granted again once it may. A server that starts then ends at
+  once, and Kubernetes starts it again.
+- One server, one pod: a rollout stops the old one first. After a stop the
+  next serves at once; after a kill it waits 20 s, and new locks up to 45 s
+  more.
+- What many restarts showed, and when locks are lost: "Restarts behind a
+  Kubernetes Service", above. Not measured: a second node, a lost node.
 
 ### The AppArmor profile
 

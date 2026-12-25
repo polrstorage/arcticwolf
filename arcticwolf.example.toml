@@ -32,8 +32,9 @@ nlm_port = 4045
 # In a Kubernetes pod, in place of state_dir: the Secret the same state is
 # kept in, by its name, with no volume. Made by you (the server never makes
 # it), empty: kubectl create secret generic <name>. The pod's service
-# account may get and update it, by that name, and needs nothing more. One
-# server per Secret. Only one of state_dir and state_secret.
+# account may get and update it, by that name, and needs nothing more
+# (deploy/k8s/service has the manifests). One server per Secret. Only one of
+# state_dir and state_secret.
 # state_secret = "arcticwolf-state"
 # The namespace that Secret is in (default: the pod's own).
 # state_namespace = "nfs"

@@ -1,0 +1,41 @@
+# The server's configuration (arcticwolf.example.toml describes every key).
+# The pod's init container copies it to /etc/arcticwolf/config.toml with
+# the Service's address in place of SERVICE_ADDRESS (server.yaml).
+[server]
+bind_address = "0.0.0.0"
+# The four ports are the Service's (server.yaml): a client is told their
+# numbers by the portmapper, and reaches them through the Service. So the
+# MOUNT port is pinned, not 0.
+nfs_port = 2049
+mount_port = 20048
+nlm_port = 4045
+nsm_port = 4046
+# The Secret who holds locks is recorded in (server.yaml).
+state_secret = "arcticwolf-state"
+handle_key_file = "/run/secrets/arcticwolf/handle.key"
+
+# What clients mount, which the server names when it tells them that it
+# restarted. A client that does not find the server it mounted in that name
+# ignores the notice, and loses its locks without a word. The init container
+# puts the Service's ClusterIP here. An address, not the Service's DNS name:
+# a node that mounts for its pods asks its own resolver, which does not know
+# the cluster's names. (Measured: with the name, clients in pods kept their
+# locks and the one on the node lost its; with the address all kept them.)
+# Where clients mount another address (a load balancer's), write that one
+# here in place of SERVICE_ADDRESS.
+[locks]
+notify_name = "SERVICE_ADDRESS"
+
+# `clients = ["*"]` serves every pod and host that reaches the Service:
+# narrow it to your clients' addresses and prefixes ("10.42.0.0/16").
+# `squash = "root"` makes a client's root `nobody` (65534): the volume's
+# directory must let it, or the users that write, in. "none" trusts root.
+[[exports]]
+name = "/data"
+clients = ["*"]
+uid = 1
+read_only = false
+squash = "root"
+backend = "local"
+path = "/srv/nfs/data"
+handles = "kernel"
