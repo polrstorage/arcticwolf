@@ -357,4 +357,30 @@ mod tests {
             assert_eq!(reply.dir_wcc.after, None);
         }
     }
+
+    /// RMDIR of `.` is NFS3ERR_INVAL and of `..` NFS3ERR_EXIST, the
+    /// statuses RFC 1813 3.3.13 gives the servers on which those names are
+    /// illegal. nfsd answers NFS3ERR_ACCES for both (`nfsd_unlink`,
+    /// fs/nfsd/vfs.c); no Linux client depends on either, its kernel
+    /// refusing both names before a request is made (`do_rmdir`,
+    /// fs/namei.c). The name is refused before the handle is looked at, so
+    /// `dir_wcc` is empty, and the empty directory they are asked in stays.
+    #[tokio::test]
+    async fn dot_is_inval_and_dot_dot_is_exist() {
+        use crate::fsal::name::checked_lookup;
+        let (root, fs) = export();
+        fs::create_dir(root.path().join("dir")).unwrap();
+        let top = fs.root_file_handle();
+        let dir = fs.lookup(&top, &checked_lookup("dir")).await.unwrap();
+        for (name, status) in [
+            (".", nfsstat3::NFS3ERR_INVAL),
+            ("..", nfsstat3::NFS3ERR_EXIST),
+        ] {
+            let args = rmdir_args(dir.clone(), name);
+            let reply = handle_rmdir(&args, &fs, &Credentials::root()).await;
+            assert_eq!(reply.status, status, "{name}");
+            assert_eq!((reply.dir_wcc.before, reply.dir_wcc.after), (None, None));
+            assert!(root.path().join("dir").exists(), "{name}");
+        }
+    }
 }

@@ -5,20 +5,3 @@
 # tests/test_rfc1813_coverage.rs fails when an untested cell is missing
 # from this list, and when a listed cell gets its test: delete the line in
 # the change that adds the test.
-
-LOOKUP IO
-LOOKUP NOTDIR
-
-ACCESS IO
-
-READLINK ACCES
-
-READ NXIO
-
-
-RMDIR INVAL
-RMDIR EXIST
-
-
-FSSTAT IO
-

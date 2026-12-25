@@ -222,4 +222,40 @@ mod tests {
             "ACCESS should return error response (not panic)"
         );
     }
+
+    /// An object whose attributes, or whose ACL, a failing disk does not
+    /// give is NFS3ERR_IO (RFC 1813 2.6 and 3.3.4), with no attributes and
+    /// no access bits after it: not NFS3_OK with no bit granted, which the
+    /// client would keep as a refusal. nfsd's `nfsd_access`
+    /// (fs/nfsd/vfs.c) likewise answers an error of `nfsd_permission` that
+    /// is no refusal with its status.
+    #[tokio::test]
+    async fn a_failing_disk_is_io() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::{ACCESS3args, fhandle3};
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let backend = FaultyBackend::new(*config.create_filesystem(1).unwrap());
+        let mut args = Vec::new();
+        ACCESS3args {
+            object: fhandle3(backend.inner().root_file_handle()),
+            access: ACCESS3_READ | ACCESS3_LOOKUP,
+        }
+        .pack(&mut args)
+        .unwrap();
+        backend.fail_with(Op::Look, libc::EIO);
+
+        let reply = handle_access(1, &args, &backend, &Credentials::root())
+            .await
+            .unwrap();
+
+        // The status follows the 24-byte accepted RPC header.
+        let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+        assert_eq!(status, nfsstat3::NFS3ERR_IO as i32);
+        assert_eq!(&reply[28..], &[0, 0, 0, 0]);
+    }
 }

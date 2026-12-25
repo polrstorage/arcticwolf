@@ -573,4 +573,68 @@ mod tests {
         let dir = attributes.map(|dir| (dir.fileid, dir.nlink));
         assert_eq!(dir, Some((ino("dir"), 3)));
     }
+
+    /// LOOKUP in what is no directory (a regular file, or a symbolic link,
+    /// though it leads to one) is NFS3ERR_NOTDIR: "The caller specified a
+    /// non-directory in a directory operation" (RFC 1813 2.6). nfsd
+    /// answers the same: `nfsd_mode_check` (fs/nfsd/nfsfh.c), and
+    /// `nfsd3_map_status` (nfs3proc.c) for the link. `.` is no exception,
+    /// and the entry need not exist.
+    #[tokio::test]
+    async fn a_lookup_in_what_is_no_directory_is_notdir() {
+        use crate::fsal::Filesystem;
+        let base = TempDir::new().unwrap();
+        fs::write(base.path().join("file"), b"data").unwrap();
+        fs::create_dir(base.path().join("dir")).unwrap();
+        fs::write(base.path().join("dir/entry"), b"data").unwrap();
+        std::os::unix::fs::symlink("dir", base.path().join("link")).unwrap();
+        let config = BackendConfig::Local {
+            path: base.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let root = fs.root_file_handle();
+        for (object, wanted) in [
+            ("file", nfsstat3::NFS3ERR_NOTDIR),
+            ("link", nfsstat3::NFS3ERR_NOTDIR),
+            ("dir", nfsstat3::NFS3_OK),
+        ] {
+            let handle = fs
+                .lookup(&root, &crate::fsal::name::checked_lookup(object))
+                .await
+                .unwrap();
+            for name in ["entry", "."] {
+                let status = lookup_status(&fs, &handle, name).await;
+                assert_eq!(status, wanted, "{name} in {object}");
+            }
+        }
+    }
+
+    /// A disk that fails is NFS3ERR_IO ("A hard error (for example, a disk
+    /// error)", RFC 1813 2.6), as nfsd's `nfserrno` answers EIO, whether
+    /// the directory could not be read or the entry could not be looked
+    /// up in it: never NFS3ERR_NOENT, which a client keeps as the name's
+    /// absence. No directory attributes follow.
+    #[tokio::test]
+    async fn a_failing_disk_is_io() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("entry"), b"data").unwrap();
+        for failing in [Op::LookupChecked, Op::Lookup] {
+            let config = BackendConfig::Local {
+                path: temp_dir.path().to_path_buf(),
+            };
+            let backend = FaultyBackend::new(*config.create_filesystem(1).unwrap());
+            let mut args = Vec::new();
+            let root = backend.inner().root_file_handle();
+            xdr_codec::pack_opaque_flex(&root, None, &mut args).unwrap();
+            xdr_codec::pack_opaque_flex(b"entry", None, &mut args).unwrap();
+            backend.fail_with(failing, libc::EIO);
+            let reply = handle_lookup(1, &args, &backend, &Credentials::root())
+                .await
+                .unwrap();
+            let status = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+            assert_eq!(status, nfsstat3::NFS3ERR_IO as i32, "{failing:?}");
+            assert_eq!(&reply[28..], &[0, 0, 0, 0], "{failing:?}");
+        }
+    }
 }
