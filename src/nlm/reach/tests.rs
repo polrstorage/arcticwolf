@@ -3,6 +3,7 @@
 //! status monitor whose answers the test sets, on the test's clocks
 //! (tokio's, paused, for deadlines; the books' for what is remembered).
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -41,6 +42,8 @@ pub(crate) struct Monitor {
     /// What the server's own lock manager says by that name: it answers
     /// unless set; and when it was asked, from `epoch`.
     itself: Mutex<Says>,
+    /// What it says before that, one for each call.
+    itself_first: Mutex<VecDeque<Says>>,
     itself_asked: Mutex<Vec<Duration>>,
 }
 
@@ -55,12 +58,17 @@ impl Monitor {
             owned: Mutex::default(),
             addresses: Mutex::new(Ok(vec![SERVER_AT])),
             itself: Mutex::new(Says::Answers),
+            itself_first: Mutex::default(),
             itself_asked: Mutex::default(),
         })
     }
 
     pub fn itself(&self, says: Says) {
         *self.itself.lock().unwrap() = says;
+    }
+
+    pub fn itself_first(&self, says: impl IntoIterator<Item = Says>) {
+        self.itself_first.lock().unwrap().extend(says);
     }
 
     pub fn itself_asked(&self) -> Vec<Duration> {
@@ -142,10 +150,14 @@ impl Statd for Monitor {
     }
 
     async fn lock_manager_at(&self, address: IpAddr, deadline: Instant) -> Result<(), String> {
-        assert_eq!(address, SERVER_AT);
         let asked = self.epoch.elapsed();
         self.itself_asked.lock().unwrap().push(asked);
-        let says = *self.itself.lock().unwrap();
+        let says = if address == SERVER_AT {
+            let first = self.itself_first.lock().unwrap().pop_front();
+            first.unwrap_or(*self.itself.lock().unwrap())
+        } else {
+            self.says.lock().unwrap()[&address]
+        };
         says.said(deadline).await
     }
 }
