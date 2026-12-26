@@ -1,0 +1,27 @@
+# arcticwolf behind a Kubernetes Service, its state in a Kubernetes Secret:
+# complete, not to be applied beside ../deployment.yaml in one namespace
+# (the objects have the same names). README.md, "Behind a Kubernetes
+# Service", says how to apply it, what to change and what its limits are.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Every object's, and the one the RoleBinding names the account in.
+namespace: default
+
+resources:
+  - server.yaml
+
+# The ConfigMap's name ends in a hash of these files, so a changed
+# configuration is a new pod at the next apply.
+configMapGenerator:
+  - name: arcticwolf-config
+    options:
+      labels:
+        app: arcticwolf
+    files:
+      - config.toml
+      - probe.sh
+
+images:
+  - name: ghcr.io/polrstorage/arcticwolf
+    newTag: head

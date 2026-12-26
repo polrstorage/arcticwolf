@@ -177,7 +177,7 @@ load_apparmor_profile() {
 # is applied, so that a pod of another image is never started.
 rendered_names_built_image() {
   local named policies wrong
-  named="$(sed -nE 's/^ *image: *//p' <<<"$1")"
+  named="$(sed -nE 's/^[ -]*image: *//p' <<<"$1")"
   wrong="$(grep -vxF "${IMAGE}" <<<"${named}" || true)"
   policies="$(grep -cE '^ *imagePullPolicy: Never$' <<<"$1" || true)"
   if [ -z "${named}" ] || [ -n "${wrong}" ] || [ "${policies}" != "$(grep -c . <<<"${named}")" ]; then
@@ -1604,6 +1604,7 @@ with open(sys.argv[2], "wb") as out:
   verify_locks_off
   verify_locks_untold
   verify_locks_behind_service
+  verify_state_secret
 
   # The shipped binary runs its read-only backend calls on the runtime
   # worker that asks (src/fsal/local/pool.rs, the door): after the checks
@@ -2250,7 +2251,8 @@ verify_locks_untold() {
 # Locks behind a Kubernetes Service ------------------------------------------
 
 # A second server, in a namespace of its own, whose pod has an address of
-# its own behind the ClusterIP of ci/service-locks.yaml.
+# its own behind a ClusterIP: in turn the one of service_server and the one
+# of secret_server.
 SERVICE_NS="${NS}-svc"
 
 # The manifest as render_manifest gives it, changed as README.md ("Locks")
@@ -2271,10 +2273,23 @@ service_manifest() {
       <<<"${rendered}"
 }
 
-# The server behind the Service and the clients lock-client-0, -1 and -2,
-# ready. Asks for the images: the server's is in k3s since cmd_deploy.
+# The server of deploy/k8s/deployment.yaml, its state in a directory,
+# behind the Service of ci/service-locks.yaml: applied.
+service_server() {
+  local ip rendered
+  # The Service, the file's first object, alone at first: for its address.
+  sed '/^---$/,$d' "${REPO_ROOT}/ci/service-locks.yaml" | kc apply -f -
+  ip="$(kc get service arcticwolf -o jsonpath='{.spec.clusterIP}')"
+  rendered="$(service_manifest "${ip}")"
+  rendered_names_built_image "${rendered}"
+  kc apply -f - <<<"${rendered}"
+}
+
+# The server <server> applies (service_server, secret_server), behind its
+# Service, and the clients lock-client-0, -1 and -2, ready. Asks for the
+# images: the server's is in k3s since cmd_deploy.
 service_up() {
-  local NS="${SERVICE_NS}" ip key
+  local NS="${SERVICE_NS}" server="$1" ip key
   build_client
   service_gone
   docker save "${NFSTEST_CLIENT_IMAGE}" | sudo k3s ctr images import -
@@ -2284,20 +2299,17 @@ service_up() {
   kc create secret generic arcticwolf-handle-key --from-file=handle.key="${key}"
   rm -f "${key}"
   kc create configmap lock-tools --from-file="${REPO_ROOT}/ci/nlm-locks.py"
-  # The Service, the file's first object, alone at first: for its address.
-  sed '/^---$/,$d' "${REPO_ROOT}/ci/service-locks.yaml" | kc apply -f -
-  ip="$(kc get service arcticwolf -o jsonpath='{.spec.clusterIP}')"
-  local rendered
-  rendered="$(service_manifest "${ip}")"
-  rendered_names_built_image "${rendered}"
-  kc apply -f - <<<"${rendered}"
+  "${server}"
   # The clients once the server is Ready, not before: while the Service has
   # no pod, k3s lets a pod's connection to it leave the node (README.md,
   # "Restarts behind a Kubernetes Service"), and a client that starts then
   # waits for one that nobody answers: 75 s where the network outside
   # refuses it in the end (a VM), and over the 120 s where it does not.
   kc rollout status deployment/arcticwolf --timeout=120s
-  sed -e "s|CLIENT_IMAGE|${NFSTEST_CLIENT_IMAGE}|" -e "s|SERVICE_IP|${ip}|g" \
+  ip="$(kc get service arcticwolf -o jsonpath='{.spec.clusterIP}')"
+  # Without the file's first object, a Service: <server> applied its own,
+  # which that one would replace.
+  sed -e '1,/^---$/d' -e "s|CLIENT_IMAGE|${NFSTEST_CLIENT_IMAGE}|" -e "s|SERVICE_IP|${ip}|g" \
     "${REPO_ROOT}/ci/service-locks.yaml" | kc apply -f -
   kc rollout status statefulset/lock-client --timeout=120s
 }
@@ -2385,6 +2397,40 @@ service_leads() {
     echo 'FAILURE: the Service does not lead to its new pod in 60 s' >&2; exit 1"
 }
 
+# lock-client-0 and -1 hold a lock each, lock-0 and lock-1; 2 is refused.
+service_locks_held() {
+  local n
+  kc exec lock-client-0 -- sh -c 'cd /mnt/lock && : > lock-0 && : > lock-1 && : > busy'
+  for n in 0 1; do
+    kc exec "lock-client-${n}" -- sh -c "setsid python3 /ci/nlm-locks.py hold /mnt/lock/lock-${n} /tmp/held >/dev/null 2>&1 &
+      for i in \$(seq 60); do test -e /tmp/held && exit 0; sleep 0.5; done
+      echo 'FAILURE: lock-client-${n} could not take its lock in 30 s' >&2; exit 1"
+  done
+  for n in 0 1; do
+    locks_said "$(service_locks_in 2 try "/mnt/lock/lock-${n}" 30)" EAGAIN 15 "a third client's F_SETLK while ${n} holds"
+  done
+}
+
+# After a <how> of the server at <since> (`date +%s`), 0 and 1 have taken
+# their locks again: 2, which asks for both from the grace period on, is
+# refused, no kernel (all are the node's) says it failed to reclaim, and
+# the server granted a reclaim to each and refused none.
+service_locks_kept() {
+  local how="$1" since="$2" n kernel_log reclaims refused
+  for n in 0 1; do
+    locks_said "$(service_locks_in 2 try "/mnt/lock/lock-${n}" 90)" EAGAIN 90 "after a ${how}, a third client's F_SETLK of ${n}'s lock"
+  done
+  kernel_log="$(sudo journalctl -k --no-pager --since "@${since}")"
+  reclaims="$(server_locks nlm_restart reclaims_granted)"
+  refused="$(server_locks nlm_restart reclaims_refused)"
+  echo "after a ${how}, reclaims granted: ${reclaims}, refused: ${refused}"
+  if grep 'failed to reclaim' <<<"${kernel_log}" || [ "${reclaims}" -lt 2 ] || [ "${refused}" != 0 ]; then
+    kc logs deploy/arcticwolf | grep -E 'Locks:|told of the restart|proc=Lock' | head -n 40 >&2 || true
+    echo "FAILURE: behind a Service, two clients did not both take their locks again after a ${how}" >&2
+    exit 1
+  fi
+}
+
 # Clients keep their locks behind a Service whose pod is started again at
 # a new address (README.md, "Locks"): 0 and 1 hold a lock each, 1 without
 # another lock call. The pod is deleted, while 0 locks and unlocks another
@@ -2400,21 +2446,13 @@ service_leads() {
 # grace period did not wait for the reclaims, or whose lock connections
 # ended with a FIN, loses them: measured, at each of 10 restarts.
 verify_locks_behind_service() {
-  local NS="${SERVICE_NS}" how started="${SECONDS}" began since kernel_log n reclaims refused
+  local NS="${SERVICE_NS}" how started="${SECONDS}" began since
   log "Verify locks behind a Kubernetes Service whose pod is replaced"
-  service_up
+  service_up service_server
   echo "a server behind a Service, and three clients: TIME $((SECONDS - started))s"
-  kc exec lock-client-0 -- sh -c 'cd /mnt/lock && : > lock-0 && : > lock-1 && : > busy'
-  for n in 0 1; do
-    kc exec "lock-client-${n}" -- sh -c "setsid python3 /ci/nlm-locks.py hold /mnt/lock/lock-${n} /tmp/held >/dev/null 2>&1 &
-      for i in \$(seq 60); do test -e /tmp/held && exit 0; sleep 0.5; done
-      echo 'FAILURE: lock-client-${n} could not take its lock in 30 s' >&2; exit 1"
-  done
+  service_locks_held
   kc exec lock-client-0 -- sh -c ': > /tmp/busy
     setsid sh -c "while test -e /tmp/busy; do python3 /ci/nlm-locks.py try /mnt/lock/busy 200; sleep 0.1; done; : > /tmp/idle" >/dev/null 2>&1 &'
-  for n in 0 1; do
-    locks_said "$(service_locks_in 2 try "/mnt/lock/lock-${n}" 30)" EAGAIN 15 "a third client's F_SETLK while ${n} holds"
-  done
   for how in delete kill; do
     if [ "${how}" = kill ]; then
       # The loop's last call may hang since the restart before (README.md:
@@ -2434,21 +2472,232 @@ verify_locks_behind_service() {
     began="${SECONDS}"
     since="$(date +%s)"
     service_pod_replaced "$(kc get pods -l app=arcticwolf -o jsonpath='{.items[0].metadata.name}')" "${how}"
-    for n in 0 1; do
-      locks_said "$(service_locks_in 2 try "/mnt/lock/lock-${n}" 90)" EAGAIN 90 "after a ${how}, a third client's F_SETLK of ${n}'s lock"
-    done
-    kernel_log="$(sudo journalctl -k --no-pager --since "@${since}")"
-    reclaims="$(server_locks nlm_restart reclaims_granted)"
-    refused="$(server_locks nlm_restart reclaims_refused)"
-    echo "reclaims granted: ${reclaims}, refused: ${refused}; a ${how}: TIME $((SECONDS - began))s"
-    if grep 'failed to reclaim' <<<"${kernel_log}" || [ "${reclaims}" -lt 2 ] || [ "${refused}" != 0 ]; then
-      kc logs deploy/arcticwolf | grep -E 'Locks:|told of the restart|proc=Lock' | head -n 40 >&2 || true
-      echo "FAILURE: behind a Service, two clients did not both take their locks again after a ${how}" >&2
-      exit 1
-    fi
+    service_locks_kept "${how}" "${since}"
+    echo "a ${how}: TIME $((SECONDS - began))s"
   done
   service_gone
   echo "locks are kept behind a Service whose pod is replaced: TIME $((SECONDS - started))s"
+}
+
+# The manifests of deploy/k8s/service, for this run: the shipped files with
+# this run's namespace and image, never pulled, an [admin] table after the
+# configuration's last, and the server at debug.
+secret_manifest() {
+  local dir rc=0
+  dir="$(mktemp -d)"
+  cp -R "${REPO_ROOT}/deploy/k8s/service" "${dir}/service"
+  printf '\n[admin]\nenabled = true\nsocket_path = "%s"\n' "${ADMIN_SOCKET}" >>"${dir}/service/config.toml"
+  printf '%s\n' 'resources: [service]' "namespace: ${SERVICE_NS}" \
+    "images: [{name: '${PUBLISHED_IMAGE%:*}', newName: '${IMAGE%:*}', newTag: '${IMAGE##*:}'}]" \
+    'patches:' '- patch: |' \
+    '    apiVersion: apps/v1' '    kind: Deployment' '    metadata: {name: arcticwolf}' \
+    '    spec:' '      template:' '        spec:' \
+    '          initContainers: [{name: config, imagePullPolicy: Never}]' \
+    '          containers:' \
+    '          - {name: arcticwolf, imagePullPolicy: Never, env: [{name: RUST_LOG, value: debug}]}' \
+    '          - {name: linger, imagePullPolicy: Never}' >"${dir}/kustomization.yaml"
+  kc_cluster kustomize "${dir}" || rc=$?
+  rm -rf "${dir}"
+  return "${rc}"
+}
+
+# secret_manifest, applied; <option>... are `kubectl apply`'s.
+secret_server() {
+  local rendered
+  rendered="$(secret_manifest)"
+  rendered_names_built_image "${rendered}"
+  kc apply "$@" -f - <<<"${rendered}"
+}
+
+# The state Secret's `data`, as JSON with its keys in order.
+state_data() {
+  kc get secret arcticwolf-state -o json |
+    python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin).get("data", {}), sort_keys=True))'
+}
+
+# That the Secret holds what README.md says ("With `state_secret`"): the
+# number, a holder that is `held`, <clients> records, and nothing else.
+state_keys_are() {
+  python3 -c '
+import base64, json, re, sys
+data, clients = json.loads(sys.argv[1]), int(sys.argv[2])
+holder = base64.b64decode(data.get("holder", "")).decode()
+records = [key for key in data if re.fullmatch("client-[0-9a-f]{32}", key)]
+shown = holder.rsplit(" ", 1)[0]
+print("the state Secret: %s; holder: %s" % (" ".join(sorted(data)), shown))
+if set(data) != {"state", "holder", *records} or shown != "held" or len(records) != clients:
+    sys.exit("FAILURE: not the keys state, holder (held) and %d records" % clients)
+' "$1" "$2"
+}
+
+# What the server's account may ask of the API: <yes|no> <verb> <what>, by
+# the API's own word.
+account_may() {
+  local expected="$1" said
+  shift
+  said="$(kc auth can-i "$@" --as="system:serviceaccount:${NS}:arcticwolf" 2>/dev/null)" || true
+  echo "the server's account may $*: ${said:-no answer}"
+  if [ "${said}" != "${expected}" ]; then
+    echo "FAILURE: expected ${expected} (deploy/k8s/service/server.yaml, the Role)" >&2
+    exit 1
+  fi
+}
+
+# Waits, <seconds> at most, until the server's locks are frozen (1) or not
+# (0), by its own count.
+locks_frozen() {
+  local began="${SECONDS}"
+  until [ "$(server_locks nlm_locks frozen)" = "$1" ]; do
+    if [ $((SECONDS - began)) -ge "$2" ]; then
+      echo "FAILURE: the server does not count its locks frozen=$1 after $2 s" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  echo "the server's locks: frozen=$1 after $((SECONDS - began)) s"
+}
+
+# That the cluster has the Service of deploy/k8s/service/server.yaml, by the
+# field that decides what a client meets while the server is away: it leads
+# to a pod that is not Ready, too.
+service_as_shipped() {
+  local said
+  said="$(kc get service arcticwolf -o jsonpath='{.spec.publishNotReadyAddresses}')"
+  if [ "${said}" != true ]; then
+    echo "FAILURE: the Service has publishNotReadyAddresses ${said:-not set}, not true: it is not the one of deploy/k8s/service/server.yaml" >&2
+    exit 1
+  fi
+  echo "the Service is the shipped one: publishNotReadyAddresses ${said}"
+}
+
+# What deploy/k8s/service repeats of deploy/k8s/deployment.yaml is the same:
+# both servers run now, and are compared as the cluster has them.
+manifests_agree() {
+  local ns shown=()
+  for ns in "${SERVICE_NS%-svc}" "${SERVICE_NS}"; do
+    shown+=("$(kc_cluster -n "${ns}" get deployment arcticwolf -o json | python3 -c '
+import json, sys
+pod = json.load(sys.stdin)["spec"]["template"]["spec"]
+server = next(c for c in pod["containers"] if c["name"] == "arcticwolf")
+print("terminationGracePeriodSeconds", pod["terminationGracePeriodSeconds"])
+for key in "startupProbe", "readinessProbe", "livenessProbe", "securityContext", "resources":
+    print(key, json.dumps(server[key], sort_keys=True))'
+      kc_cluster -n "${ns}" exec deploy/arcticwolf -c arcticwolf -- grep -v '^#' /etc/arcticwolf/probe.sh)")
+  done
+  if ! diff <(echo "${shown[0]}") <(echo "${shown[1]}"); then
+    echo "FAILURE: deploy/k8s/deployment.yaml (<) and deploy/k8s/service (>) differ in what they have in common" >&2
+    exit 1
+  fi
+  echo "both manifests have the same probes, grace period, security context and resources"
+}
+
+# The manifests of deploy/k8s/service, as they are shipped, against the
+# cluster's own API (README.md, "Behind a Kubernetes Service"): the state
+# in a Secret made empty.
+# - The server starts on it and grants locks, and the Secret then holds the
+#   keys README.md names. The server's account may read and replace that
+#   one object, and nothing else.
+# - The manifests applied again, client-side and server-side, leave the
+#   Secret's data as it was, and the pod too.
+# - The Role taken from the account for a while: the API answers 403, which
+#   freezes the locks as an API that is away does (src/fsal/state/
+#   kubernetes.rs, `watch`: no read shows the server to be the holder for
+#   15 s). Meanwhile a lock call waits; the next apply gives the Role back,
+#   and nothing is lost. The k3s API itself is not stopped: this script
+#   needs it.
+# - A lock is kept when the pod is deleted: the Secret is given back, and
+#   the next server does not wait. And when the server is killed (SIGKILL)
+#   and started again in its pod: the next one waits 20 s before it serves
+#   (`WAIT`, src/fsal/state/kubernetes.rs), then come the notices and the
+#   grace period, 45 s at most, so the 90 s given to the lock call begin
+#   once the pod is Ready again.
+# Not here: a second server on the same Secret (the unit tests of
+# src/fsal/state/kubernetes have it, on an API of their own), and a client
+# that makes lock calls all through a restart (verify_locks_behind_service).
+verify_state_secret() {
+  local NS="${SERVICE_NS}" started="${SECONDS}" began since ip pod uid pid data how
+  log "Verify the state in a Kubernetes Secret, by the manifests of deploy/k8s/service"
+  service_up secret_server
+  service_as_shipped
+  echo "a server with its state in a Secret, and three clients: TIME $((SECONDS - started))s"
+  # That address, the ClusterIP: a client in a pod would take the Service's
+  # DNS name as well, one on a node not (deploy/k8s/service/config.toml).
+  ip="$(kc get service arcticwolf -o jsonpath='{.spec.clusterIP}')"
+  if ! kc logs deploy/arcticwolf | grep -F "Locks: on, Kubernetes Secret ${NS}/arcticwolf-state" |
+    grep -F "told of a restart as ${ip};"; then
+    echo "FAILURE: the server does not say that its state is in the Secret and that it names ${ip} to its clients" >&2
+    exit 1
+  fi
+  manifests_agree
+  service_locks_held
+  data="$(state_data)"
+  state_keys_are "${data}" 3
+
+  account_may yes get secret/arcticwolf-state
+  account_may yes update secret/arcticwolf-state
+  account_may no patch secret/arcticwolf-state
+  account_may no delete secret/arcticwolf-state
+  account_may no get secret/arcticwolf-handle-key
+  # By name too: a `list` of resourceNames is allowed for that name alone.
+  account_may no list secret/arcticwolf-state
+  account_may no watch secret/arcticwolf-state
+  account_may no list secrets
+  account_may no create secrets
+  account_may no get configmaps
+  account_may no get pods
+
+  began="${SECONDS}"
+  pod="$(kc get pods -l app=arcticwolf -o jsonpath='{.items[*].metadata.name}')"
+  kc delete rolebinding arcticwolf-state
+  locks_frozen 1 40
+  locks_said "$(service_locks_in 2 try /mnt/lock/busy 3)" still 4 "a lock call while the server may not read its Secret"
+  for how in --server-side=false --server-side; do
+    secret_server "${how}"
+    if [ "$(state_data)" != "${data}" ]; then
+      state_data | python3 -c 'import json, sys; print("left:", *json.load(sys.stdin))' >&2
+      echo "FAILURE: kubectl apply ${how} of the same manifests changed the server's state" >&2
+      exit 1
+    fi
+    locks_frozen 0 20
+  done
+  locks_said "$(service_locks_in 2 try /mnt/lock/busy 30)" OK 15 "a lock call once it may again"
+  if [ "$(kc get pods -l app=arcticwolf -o jsonpath='{.items[*].metadata.name}')" != "${pod}" ]; then
+    echo "FAILURE: the same manifests applied again replaced the pod ${pod}" >&2
+    exit 1
+  fi
+  echo "the state is left alone by a second apply: TIME $((SECONDS - began))s"
+
+  began="${SECONDS}"
+  since="$(date +%s)"
+  service_pod_replaced "${pod}" delete
+  service_locks_kept delete "${since}"
+  if kc logs deploy/arcticwolf | grep -F 'did not give the state back'; then
+    echo "FAILURE: a server that was stopped cleanly did not give its state back" >&2
+    exit 1
+  fi
+  echo "a delete: TIME $((SECONDS - began))s"
+
+  began="${SECONDS}"
+  since="$(date +%s)"
+  pod="$(kc get pods -l app=arcticwolf -o jsonpath='{.items[0].metadata.name}')"
+  uid="$(kc get pod "${pod}" -o jsonpath='{.metadata.uid}')"
+  for pid in $(pgrep -x arcticwolf); do
+    sudo grep -qE "${uid//-/[-_]}" "/proc/${pid}/cgroup" && sudo kill -KILL "${pid}"
+  done
+  for _ in $(seq 120); do
+    [ "$(kc get pod "${pod}" -o jsonpath='{range .status.containerStatuses[?(@.name=="arcticwolf")]}{.restartCount} {.ready}{end}')" = "1 true" ] && break
+    sleep 1
+  done
+  echo "the server killed, and Ready again in the same pod after $((SECONDS - began)) s"
+  if ! kc logs "${pod}" | grep -F 'did not give the state back'; then
+    echo "FAILURE: the server after a killed one does not say that it waits 20 s" >&2
+    exit 1
+  fi
+  service_locks_kept kill "${since}"
+  state_keys_are "$(state_data)" 3
+  echo "a kill: TIME $((SECONDS - began))s"
+  service_gone
+  echo "locks are kept by a state in a Secret: TIME $((SECONDS - started))s"
 }
 
 # The client image is built here instead of pulled: its recipe is in this

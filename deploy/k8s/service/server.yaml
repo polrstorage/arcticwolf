@@ -1,0 +1,238 @@
+# Applied through kustomization.yaml beside it (`kubectl apply -k`), which
+# adds the ConfigMap. What this file has in common with ../deployment.yaml
+# (the capability, the AppArmor profile, the handle key, the probes, the
+# resources) is explained there.
+apiVersion: v1
+kind: Service
+metadata:
+  # The init container below finds the address by this name, in the
+  # variable ARCTICWOLF_SERVICE_HOST: change both together.
+  name: arcticwolf
+  labels:
+    app: arcticwolf
+spec:
+  selector:
+    app: arcticwolf
+  # The Service leads to the pod also while it is not Ready: as it stops,
+  # and as it starts and refuses connections. A client that finds a Service
+  # with no pod can wait on a connection that nobody answers. Measured on
+  # one node of k3s 1.37, clients in pods, the state in a directory: file
+  # calls hung (78 s) at 19 of 25 restarts without this line, 4 of 25 with
+  # it, and none of 30 with the container `linger` below as well.
+  publishNotReadyAddresses: true
+  ports:
+    - {name: portmap, port: 111}
+    - {name: nfs, port: 2049}
+    - {name: mount, port: 20048}
+    - {name: nlm, port: 4045}
+    # Where a client that restarted says so, which frees its locks.
+    - {name: portmap-udp, port: 111, protocol: UDP}
+    - {name: nsm, port: 4046, protocol: UDP}
+---
+# The server's state: its number, the clients that may hold locks, and
+# which server holds it. Made here, empty; the server fills it and never
+# makes it. No `data` here: `kubectl apply`, client-side or --server-side,
+# then leaves the server's keys alone (checked: ci/nfstest.sh verify).
+# `kubectl replace`, or deleting it and applying again, empties it. A
+# server that runs writes its keys again within 5 s; one that starts on it
+# empty tells no client of the restart, and their locks are lost without a
+# word.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: arcticwolf-state
+  labels:
+    app: arcticwolf
+type: Opaque
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: arcticwolf
+  labels:
+    app: arcticwolf
+---
+# All the server asks of the API: that one Secret, read and replaced.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: arcticwolf-state
+  labels:
+    app: arcticwolf
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["arcticwolf-state"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: arcticwolf-state
+  labels:
+    app: arcticwolf
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: arcticwolf-state
+subjects:
+  - kind: ServiceAccount
+    name: arcticwolf
+    # kustomization.yaml puts its own `namespace` here.
+    namespace: default
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arcticwolf
+  labels:
+    app: arcticwolf
+spec:
+  # One server on the Secret: a second one takes it over, and the first
+  # stops. So also one pod at a time at a rollout.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: arcticwolf
+  template:
+    metadata:
+      labels:
+        app: arcticwolf
+      annotations:
+        kubectl.kubernetes.io/default-container: arcticwolf
+    spec:
+      serviceAccountName: arcticwolf
+      # The Services' addresses in the containers' environment.
+      enableServiceLinks: true
+      # At least [shutdown] drain_timeout_seconds (30) and 15.
+      terminationGracePeriodSeconds: 45
+      initContainers:
+        # The configuration with the Service's ClusterIP in it. A pod that
+        # started before its node knew the Service has no such variable:
+        # this fails then, and is started again with it.
+        - name: config
+          image: ghcr.io/polrstorage/arcticwolf:head
+          imagePullPolicy: Always
+          command:
+            - sh
+            - -ec
+            - |
+              address="${ARCTICWOLF_SERVICE_HOST:?this pod was not told the address of the Service arcticwolf}"
+              sed "s/SERVICE_ADDRESS/${address}/g" /config/config.toml >/etc/arcticwolf/config.toml
+              cp /config/probe.sh /etc/arcticwolf/probe.sh
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: etc
+              mountPath: /etc/arcticwolf
+      containers:
+        - name: arcticwolf
+          image: ghcr.io/polrstorage/arcticwolf:head
+          imagePullPolicy: Always
+          ports:
+            - {name: portmap, containerPort: 111}
+            - {name: portmap-udp, containerPort: 111, protocol: UDP}
+            - {name: nfs, containerPort: 2049}
+            - {name: mount, containerPort: 20048}
+            - {name: nlm, containerPort: 4045}
+            - {name: nsm, containerPort: 4046, protocol: UDP}
+          securityContext:
+            capabilities:
+              add: ["DAC_READ_SEARCH"]
+            # To be loaded on every node that may run the pod, again after
+            # each boot (../deployment.yaml).
+            appArmorProfile:
+              type: Localhost
+              localhostProfile: arcticwolf
+          env:
+            - name: RUST_LOG
+              value: "info"
+          # A server that finds the Secret not given back (the one before
+          # it was killed) waits 20 s before it serves: well within the
+          # 120 s the startup probe gives.
+          startupProbe:
+            exec:
+              command: ["timeout", "4", "bash", "/etc/arcticwolf/probe.sh"]
+            periodSeconds: 2
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["timeout", "4", "bash", "/etc/arcticwolf/probe.sh"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command: ["timeout", "8", "bash", "/etc/arcticwolf/probe.sh"]
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 4
+          volumeMounts:
+            - name: nfs-data
+              mountPath: /srv/nfs/data
+            - name: etc
+              mountPath: /etc/arcticwolf
+              readOnly: true
+            - name: handle-key
+              mountPath: /run/secrets/arcticwolf
+              readOnly: true
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "500m"
+            limits:
+              memory: "2Gi"
+        # Keeps the pod, and with it the pod's address, one second longer
+        # than the server at a stop: a client that calls in that second is
+        # refused at once, and tries again, where an address that is gone
+        # answers nothing. One second and not more: a rollout waits for the
+        # old pod to go, and with 5 s clients came back to a Service without
+        # a pod at 9 of 10 (81 s; measured as above). Needs Kubernetes 1.30
+        # (`sleep` in a preStop hook). The shell ends at SIGTERM, which a
+        # bare `sleep` as a container's first process would ignore, and hold
+        # the pod for the whole 45 s.
+        - name: linger
+          image: ghcr.io/polrstorage/arcticwolf:head
+          imagePullPolicy: Always
+          command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done"]
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 1
+          resources:
+            requests:
+              memory: "8Mi"
+              cpu: "1m"
+            limits:
+              memory: "32Mi"
+      volumes:
+        - name: nfs-data
+          persistentVolumeClaim:
+            claimName: nfs-exports
+        - name: config
+          configMap:
+            name: arcticwolf-config
+        - name: etc
+          emptyDir: {}
+        - name: handle-key
+          secret:
+            secretName: arcticwolf-handle-key
+            defaultMode: 0400
+---
+# The files served. `kubectl delete -k` deletes it, and them, too.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nfs-exports
+  labels:
+    app: arcticwolf
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

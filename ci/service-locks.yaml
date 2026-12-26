@@ -1,6 +1,7 @@
 # What `ci/nfstest.sh verify` puts in front of the server for the locks
-# behind a Kubernetes Service (service_up): the Service, as an operator
-# would write it, with every port a client reaches. The portmapper tells
+# behind a Kubernetes Service (service_up): the Service of the server with a
+# state directory (service_server; deploy/k8s/service has its own), with
+# every port a client reaches. The portmapper tells
 # the client the others' numbers, so each must be here, and the MOUNT port
 # is pinned for it.
 apiVersion: v1
