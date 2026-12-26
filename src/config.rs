@@ -815,7 +815,7 @@ impl Config {
         Ok(())
     }
 
-    /// Refuses what turns locks on wrongly (README.md, "Locks"): a
+    /// Refuses what turns locks on wrongly (docs/clients.md, "Locks"): a
     /// `notify_name` the restart's notices could not send, one with
     /// neither a `state_dir` nor a `state_secret` to send it from, an
     /// `nsm_port` with neither to listen for and a `tell_waiters = true`

@@ -345,7 +345,7 @@ refuses to start.
   `deny_unknown_fields`.
 - `[locks] tell_waiters` — whether a client that waits for a lock is told
   when it comes free (`src/nlm/grant.rs`). Default `true`; `false` calls no
-  client, and each finds out at its next ask, up to 30 s later (README.md,
+  client, and each finds out at its next ask, up to 30 s later (docs/clients.md,
   "Locks"). `true` is refused without `state_dir` or `state_secret`; left
   out there, it does nothing.
 

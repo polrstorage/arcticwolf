@@ -20,7 +20,7 @@ mount_port = 0
 # the fixed default avoids that.
 nlm_port = 4045
 # The server's own state directory, which turns locks between clients
-# on (README.md, "Locks"): each client that locks is recorded there
+# on (docs/clients.md, "Locks"): each client that locks is recorded there
 # before its first lock is granted, and told of a restart from there.
 # Absolute, not inside an export nor holding one, made by you (the
 # server never makes it), on a disk that outlives the server: tmpfs,
@@ -265,7 +265,7 @@ level = "info"
 # notify_name = "nfs.example.com"
 # Tell a client that waits for a lock when it comes free, by a call to its
 # lock manager (default). false: call no client, and let each find out at
-# its next ask, up to 30 s later. README.md, "Locks", says what the server
+# its next ask, up to 30 s later. docs/clients.md, "Locks", says what the server
 # must reach on a client. true is refused without state_dir or
 # state_secret.
 # tell_waiters = true

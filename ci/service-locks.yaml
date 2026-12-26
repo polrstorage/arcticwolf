@@ -22,7 +22,7 @@ spec:
 # The clients: each a pod with an address, an rpcbind and an rpc.statd of
 # its own, which mounts the Service's address without nolock. (A client on
 # the node's network, or behind docker's bridge, is seen as the node:
-# README.md, "Locks".) Each asks for the lock manager until it answers, 5 s
+# docs/clients.md, "Locks".) Each asks for the lock manager until it answers, 5 s
 # at most each time: a connection made while the Service has no pod may
 # never be answered (service_up), and the next one is. (SIGKILL: rpcinfo
 # holds SIGTERM back while it connects, measured.)

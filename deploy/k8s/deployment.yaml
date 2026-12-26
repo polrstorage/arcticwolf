@@ -11,7 +11,7 @@ data:
     nfs_port = 2049
     mount_port = 0
     # The lock manager, its locks kept across a restart in state_dir, the
-    # volume `state` below (README.md, "Locks").
+    # volume `state` below (docs/clients.md, "Locks").
     nlm_port = 4045
     # Over UDP: where a client that restarted says so.
     nsm_port = 4046
@@ -112,7 +112,7 @@ spec:
       # and calls it back from the address the client mounted, which is
       # what a Linux client's rpc.statd matches a notice of a restart by:
       # locks need no [locks] notify_name here. Behind a Service they do
-      # (README.md, "Locks", has what was measured). What must reach what:
+      # (docs/clients.md, "Locks", has what was measured). What must reach what:
       # - each client to the node: TCP 111 (the portmapper), 2049 (NFS),
       #   the MOUNT port (mount_port; 0 is one the kernel picks: fix it to
       #   write a rule for it) and 4045 (the lock manager); and UDP 111 and
@@ -121,7 +121,7 @@ spec:
       #   port of its rpc.statd, which is random unless pinned on the
       #   client ([statd] port= in /etc/nfs.conf). A client the server
       #   cannot reach gets ENOLCK at its first lock, and the server logs
-      #   why. A client behind NAT is seen as the NAT host: README.md;
+      #   why. A client behind NAT is seen as the NAT host: docs/clients.md;
       # - and to the port of its lock manager (sysctl
       #   fs.nfs.nlm_tcpport), to tell it that a lock it waits for came
       #   free. Closed, it gets the lock when it next asks, up to 30 s
@@ -224,7 +224,7 @@ spec:
             # The field needs Kubernetes 1.30; before, annotate the pod
             # template instead:
             #   container.apparmor.security.beta.kubernetes.io/arcticwolf: localhost/arcticwolf
-            # README.md, "Running in a container", says more.
+            # docs/container.md, "Running in a container", says more.
             appArmorProfile:
               type: Localhost
               localhostProfile: arcticwolf
