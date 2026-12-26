@@ -19,14 +19,29 @@
 //! The server asks for its own lock manager the way a client does: the
 //! portmapper at the name, then NLM's NULL at the port that answers, each
 //! a new connection from another port, so that no try is sent where the
-//! one before was. A try has [`TRY_WITHIN`]; the next is [`BETWEEN`] later.
-//! An answer shows that some lock manager is there. It is taken for this
-//! one: its state is held by one server at a time (`crate::fsal::state`),
-//! so none that ran before it still serves.
+//! one before was. The name leads here once [`IN_A_ROW`] tries, 16, were
+//! answered one after the other at one address of the name. A try that is
+//! refused, or not answered in [`TRY_WITHIN`], ends the row, and the next
+//! row begins [`BETWEEN`] later, at the name's next address if it has
+//! several.
+//!
+//! One answer is not enough: it shows where that one connection went. For
+//! about a second after a pod is deleted a Service with
+//! `publishNotReadyAddresses` can name the old pod and the new one, and
+//! the node sends each new connection to either (measured: at 20 of 20
+//! deletions, and at 8 of them one answer had let the notices go; a client
+//! was sent to the old pod, and lost its lock). The old pod answers none:
+//! while it has its address the connection is refused, and after that it
+//! is lost. Where the node draws lots for each connection, as kube-proxy
+//! does with iptables and nftables (its `pkg/proxy`, "--mode random",
+//! "numgen random"; v1.37), 16 in a row are answered with a chance of 2^-16
+//! at most. Where it takes turns (IPVS, whose scheduler is `rr` unless set:
+//! net/netfilter/ipvs/ip_vs_rr.c), a row ends at its second try, unless
+//! somebody else's connection takes the old pod's turn each time.
 //!
 //! - **No `notify_name`, or nobody recorded**: nothing is waited for.
 //! - **A name that leads here from the start** (the server's own address):
-//!   the first try answers.
+//!   16 tries with no pause between them, some milliseconds.
 //! - **It never does**: after [`WITHIN`], 15 s, the notices go all the same,
 //!   and the log says why. So for a name that does not resolve here, one
 //!   the server cannot reach itself by (a NAT or a network that does not
@@ -46,15 +61,29 @@
 //! is the Kubernetes API, and without it the Service is not led here
 //! either. After the thaw the name is asked for again.
 //!
-//! # A limit
+//! # Limits
 //!
 //! It is this node's rule that is seen. Another node's kube-proxy sets its
 //! own, at its own time, and a client there may still be told too soon.
+//! And with `sessionAffinity: ClientIP` all of this server's tries go where
+//! the first one went: 16 say no more than one.
+//!
+//! What is counted is that a lock manager answers, not that it is this
+//! one. The server before this one does not, once it was told to stop: it
+//! takes no new connection while it drains (`crate::rpc::connections`,
+//! `accept_until_shutdown`), and this one is not started on its state
+//! before that drain is over (`crate::fsal::state`). One case is left, with
+//! the state in a Secret: a server cut off from the Kubernetes API is
+//! frozen, not stopped, when this one takes its place
+//! (`crate::fsal::state::kubernetes`), and answers NULL for as long as it
+//! is cut off. If the Service still names it, the row can be its answers
+//! too.
 //!
 //! # NFSv4
 //!
 //! NLM's alone: an NFSv4 client is not told, it connects again by itself.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -72,7 +101,10 @@ pub const WITHIN: Duration = Duration::from_secs(15);
 /// answer, and only a new one gets another way.
 pub const TRY_WITHIN: Duration = Duration::from_millis(500);
 
-/// Between two tries.
+/// How many tries in a row have to be answered (the module's doc).
+pub const IN_A_ROW: u32 = 16;
+
+/// Between a try that was not answered and the next.
 pub const BETWEEN: Duration = Duration::from_millis(50);
 
 /// Waits until `name` leads to this server's lock manager, [`WITHIN`] of
@@ -82,16 +114,27 @@ pub async fn leads_here(statd: &dyn Statd, name: &[u8], unfrozen: &Unfrozen) -> 
     let (started, since) = (Instant::now(), unfrozen.now());
     let left = || WITHIN.saturating_sub(unfrozen.now().saturating_sub(since));
     let mut why = "no answer in time".to_string();
+    // The row: how many were answered, and at which address.
+    let (mut answered, mut at) = (0, None);
+    let mut rows_ended = 0;
     let leads = loop {
         unfrozen.thawed().await;
         if left().is_zero() {
             break false;
         }
-        match tokio::time::timeout(left(), tried(statd, name)).await {
-            Ok(Ok(())) => break true,
+        match tokio::time::timeout(left(), tried(statd, name, at, rows_ended)).await {
+            Ok(Ok(address)) => {
+                (answered, at) = (answered + 1, Some(address));
+                if answered == IN_A_ROW {
+                    break true;
+                }
+                continue;
+            }
             Ok(Err(error)) => why = error,
             Err(_) => {}
         }
+        (answered, at) = (0, None);
+        rows_ended += 1;
         tokio::time::sleep(BETWEEN.min(left())).await;
     };
     if leads {
@@ -111,16 +154,29 @@ pub async fn leads_here(statd: &dyn Statd, name: &[u8], unfrozen: &Unfrozen) -> 
     leads
 }
 
-/// One try: an answer at any address of `name`.
-async fn tried(statd: &dyn Statd, name: &[u8]) -> Result<(), String> {
-    let mut why = "the name has no address".to_string();
-    for address in statd.addresses(name).await? {
-        match (statd.lock_manager_at(address, Instant::now() + TRY_WITHIN)).await {
-            Ok(()) => return Ok(()),
-            Err(error) => why = format!("{address}: {error}"),
+/// One try, at the address `at` of the row it belongs to, or, the first of
+/// one, at the address of `name` whose turn it is after `rows_ended` rows:
+/// the address that answered.
+async fn tried(
+    statd: &dyn Statd,
+    name: &[u8],
+    at: Option<IpAddr>,
+    rows_ended: usize,
+) -> Result<IpAddr, String> {
+    let address = match at {
+        Some(address) => address,
+        None => {
+            let addresses = statd.addresses(name).await?;
+            let turn = rows_ended.checked_rem(addresses.len());
+            *turn
+                .and_then(|turn| addresses.get(turn))
+                .ok_or("the name has no address")?
         }
-    }
-    Err(why)
+    };
+    (statd.lock_manager_at(address, Instant::now() + TRY_WITHIN))
+        .await
+        .map_err(|error| format!("{address}: {error}"))?;
+    Ok(address)
 }
 
 #[cfg(test)]
@@ -140,18 +196,19 @@ mod tests {
         (freezes.clone(), Unfrozen::new(clock, freezes))
     }
 
-    /// A name that leads here is asked once, and nothing is waited for.
+    /// A name that leads here is asked 16 times, and nothing is waited for
+    /// between them: the time is that of the calls.
     #[tokio::test(start_paused = true)]
     async fn a_name_that_leads_here_is_not_waited_for() {
         let monitor = Monitor::new(Says::Answers);
         assert!(leads_here(&*monitor, NAME, &freezing().1).await);
         assert_eq!(monitor.epoch.elapsed(), Duration::ZERO);
-        assert_eq!(monitor.itself_asked(), [Duration::ZERO]);
+        assert_eq!(monitor.itself_asked(), [Duration::ZERO; 16]);
     }
 
     /// While nothing is there it is asked again, each try a new one: 50 ms
     /// after one that is refused, and after 500 ms where nobody answers. It
-    /// goes on the moment one is answered.
+    /// goes on the moment 16 are answered.
     #[tokio::test(start_paused = true)]
     async fn it_is_asked_until_it_leads_here() {
         for (says, every) in [(Says::Refuses, 50), (Says::Silent, 550)] {
@@ -166,6 +223,55 @@ mod tests {
             let asked = monitor.itself_asked();
             assert_eq!(asked[1] - asked[0], Duration::from_millis(every));
             assert_eq!(monitor.epoch.elapsed(), Duration::from_millis(1650));
+        }
+    }
+
+    /// A refusal ends the row: after fifteen answers and one refusal it
+    /// takes sixteen more. A try nobody answers ends it as well.
+    #[tokio::test(start_paused = true)]
+    async fn sixteen_answers_in_a_row_are_asked_for() {
+        for (says, costs) in [(Says::Refuses, 50), (Says::Silent, 550)] {
+            let monitor = Monitor::new(Says::Answers);
+            monitor.itself_first([Says::Answers; 15].into_iter().chain([says]));
+            assert!(leads_here(&*monitor, NAME, &freezing().1).await);
+            let asked = monitor.itself_asked();
+            assert_eq!(asked[..16], [Duration::ZERO; 16]);
+            assert_eq!(asked[16..], [Duration::from_millis(costs); 16]);
+            assert_eq!(monitor.epoch.elapsed(), Duration::from_millis(costs));
+        }
+    }
+
+    /// A Service that names two pods, one of them gone, and takes turns: it
+    /// never leads here, however many are answered, and the 15 s end it.
+    #[tokio::test(start_paused = true)]
+    async fn answers_that_alternate_never_lead_here() {
+        for says in [Says::Refuses, Says::Silent] {
+            let monitor = Monitor::new(Says::Answers);
+            monitor.itself_first([Says::Answers, says].into_iter().cycle().take(1_000));
+            assert!(!leads_here(&*monitor, NAME, &freezing().1).await);
+            assert_eq!(monitor.epoch.elapsed(), Duration::from_secs(15));
+            assert!(monitor.itself_asked().len() > 2 * 16);
+        }
+    }
+
+    /// Of two addresses of the name, one that answers is enough, and the row
+    /// is that one's: the other, asked first, costs its one try.
+    #[tokio::test(start_paused = true)]
+    async fn a_row_is_at_one_address_of_the_name() {
+        let other = IpAddr::from([192, 0, 2, 99]);
+        for (other_first, costs) in [(true, 550), (false, 0)] {
+            let monitor = Monitor::new(Says::Answers);
+            monitor.set(other, Says::Silent);
+            let itself = monitor.addresses.lock().unwrap().clone().unwrap()[0];
+            let both = if other_first {
+                [other, itself]
+            } else {
+                [itself, other]
+            };
+            *monitor.addresses.lock().unwrap() = Ok(both.to_vec());
+            assert!(leads_here(&*monitor, NAME, &freezing().1).await);
+            assert_eq!(monitor.epoch.elapsed(), Duration::from_millis(costs));
+            assert_eq!(monitor.itself_asked().len(), 16 + usize::from(other_first));
         }
     }
 
