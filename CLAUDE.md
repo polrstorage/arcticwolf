@@ -870,8 +870,9 @@ An edit that meets the time limit (TIMEOUT) is not counted as missed: it is
 run again alone (`ci/mutants-run.sh`), and is then caught, or missed, or
 listed as one with which the tests hang, the tests still running named.
 A hang fails nothing, but give that wait an exit: a test that waits for
-what the edit removed should fail, not wait (`src/test_waits.rs`). More timeouts in one shard
-than are run again (two) fail it, as undecided. It also lists, by function,
+what the edit removed should fail, not wait (`src/test_waits.rs`). One the
+shard has no time left to run again (`MUTANTS_BUDGET`, 55 minutes from the
+start) fails it, as undecided. It also lists, by function,
 the edits that did not build, and names a function none of whose edits
 builds: about that one the run says nothing, so its tests are yours to
 judge.

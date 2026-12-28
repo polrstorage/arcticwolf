@@ -3,10 +3,11 @@
 # over the mutants its arguments select, then each mutant that timed out
 # once more, alone. Prints cargo-mutants' own lines, and one line for each
 # mutant run again, "mutants-run: again <outcome> <mutant>[<TAB>running:
-# <tests>]", outcome caught, missed, timeout or unknown; or, when more
-# mutants timed out than are run again, "mutants-run: over <n> <most>";
-# and every mutant of the first run, "mutants-run: list <outcome> <mutant>".
-# The verdict is ci/mutants.sh's.
+# <tests>]", outcome caught, missed, timeout or unknown; one for each that
+# there was no time to run again, "mutants-run: late <mutant>"; what the
+# time went on, "mutants-run: time <words>"; and every mutant of the first
+# run, "mutants-run: list <outcome> <mutant>". The verdict is
+# ci/mutants.sh's.
 #
 # A timeout is the run's limit met, not a result. The limit (five times
 # the unmutated tests' time, .cargo/mutants.toml) is met now and then by
@@ -19,14 +20,18 @@
 # limit is longer than that.
 #
 # Each run again costs a build of a fresh copy of the tree and at most the
-# limit: on the 6.8 VM about 50 s and 210 s. At most RETRY_AT_MOST are run
-# again, so that a shard stays within CI's hour.
+# limit. Measured on the 6.8 VM (2026-12-28): 332 to 347 s for one that
+# hangs, with a limit of 249 s and 72 s for the unmutated tree's build, so
+# its own build takes longer than that one. One is started only while its
+# worst case, taken as twice that build and the limit, still ends by UNTIL
+# (seconds since the epoch; ci/mutants.sh sets it and says why), and is
+# stopped at UNTIL.
 #
-# Usage: ci/mutants-run.sh <cargo-mutants arguments>
+# Usage: UNTIL=<seconds> ci/mutants-run.sh <cargo-mutants arguments>
 
 set -uo pipefail
 
-RETRY_AT_MOST=2
+deadline="${UNTIL:?the time by which the last run again has ended}"
 # Each mutant meets the unit tests; the one integration test that runs the
 # server binary (tests/test_server_binary.rs): only it sees a change to
 # `main`; and the two that hold rules no unit test does:
@@ -54,16 +59,15 @@ done
 
 timeouts=mutants.out/timeout.txt
 [ -s "${timeouts}" ] || exit 0
-count="$(wc -l <"${timeouts}")"
-if [ "${count}" -gt "${RETRY_AT_MOST}" ]; then
-  echo "mutants-run: over ${count} ${RETRY_AT_MOST}"
+plain="$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "${log}")"
+limit="$(sed -nE 's/.*Auto-set test timeout to ([0-9.]+)s.*/\1/p' <<<"${plain}" | head -n 1)"
+build="$(sed -nE 's/^ok +Unmutated baseline in ([0-9.]+)s build.*/\1/p' <<<"${plain}" | head -n 1)"
+if [ -z "${limit}" ] || [ -z "${build}" ]; then
+  echo "mutants-run: no test timeout or no build time in the output, nothing run again"
   exit 0
 fi
-limit="$(sed -nE 's/.*Auto-set test timeout to ([0-9.]+)s.*/\1/p' "${log}" | head -n 1)"
-if [ -z "${limit}" ]; then
-  echo "mutants-run: no test timeout in the output, nothing run again"
-  exit 0
-fi
+worst="$(awk -v b="${build}" -v l="${limit}" 'BEGIN { print int(2 * b + l + 1) }')"
+echo "mutants-run: time one run again is at most ${worst} s (limit ${limit} s, build ${build} s, twice); $((deadline - $(date +%s))) s left for $(wc -l <"${timeouts}")"
 
 # The same arguments without the shard: `--shard k/n` slices the list the
 # filters leave, and a filter that leaves one mutant leaves it to shard 0.
@@ -86,10 +90,23 @@ while IFS= read -r name; do
   n=$((n + 1))
   out="/tmp/mutants-again-${n}"
   pattern="^$(printf '%s' "${name}" | sed -E 's/[][\\.*+?(){}|^$]/\\&/g')\$"
+  began="$(date +%s)"
+  left=$((deadline - began))
+  if [ "${left}" -lt "${worst}" ]; then
+    echo "mutants-run: late ${name}"
+    continue
+  fi
   echo "mutants-run: running again alone, limit ${limit}s: ${name}"
-  cargo mutants "${again[@]}" --re "${pattern}" --no-shuffle -j 1 --baseline=skip \
+  timeout --kill-after=10 "${left}" \
+    cargo mutants "${again[@]}" --re "${pattern}" --no-shuffle -j 1 --baseline=skip \
     --timeout "${limit}" --build-timeout 1800 --output "${out}" -- "${tests[@]}" \
-    >"${out}.log" 2>&1
+    >"${out}.log" 2>&1 </dev/null
+  status=$?
+  echo "mutants-run: time $(($(date +%s) - began)) s: ${name}"
+  if [ "${status}" -eq 124 ] || [ "${status}" -eq 137 ]; then
+    echo "mutants-run: late ${name}"
+    continue
+  fi
   outcome=unknown
   for kind in caught missed timeout; do
     if grep -qxF -- "${name}" "${out}/mutants.out/${kind}.txt" 2>/dev/null; then

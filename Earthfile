@@ -147,7 +147,7 @@ lint:
     # .cargo/config.toml, so it says `--cfg tokio_unstable` again.
     RUN RUSTFLAGS="-D warnings --cfg tokio_unstable" cargo check --tests
 
-# earthly -P --secret-file mutants_diff=<diff> +mutants --ARGS="--in-diff /tmp/mutants.diff"
+# earthly -P --secret-file mutants_diff=<diff> +mutants --ARGS="--in-diff /tmp/mutants.diff" --UNTIL=<seconds since the epoch>
 # Mutation testing. Run it through `make mutants` (ci/mutants.sh), which
 # prepares the diff and trims the output.
 mutants:
@@ -156,16 +156,17 @@ mutants:
     COPY --if-exists .cargo/mutants.toml .cargo/mutants.toml
     COPY ci/mutants-run.sh ci/mutants-run.sh
     ARG ARGS=""
+    ARG UNTIL=""
     # ci/mutants-run.sh runs cargo-mutants, says which tests each mutant
-    # meets, and runs again what timed out; ci/mutants.sh takes the
-    # verdict from the output.
+    # meets, and runs again what timed out, until UNTIL at the latest;
+    # ci/mutants.sh takes the verdict from the output.
     # Privileged, with TMPDIR on a tmpfs, like +test (see TEST_RUN_NOTE).
     # Unlike +test it cannot compile unprivileged first: cargo-mutants
     # builds and tests every mutant in this one command, so the build
     # scripts and proc macros of each mutant's build run privileged too.
     RUN --no-cache --privileged --mount=type=tmpfs,target=/run/test-tmp \
         --mount=type=secret,id=mutants_diff,target=/tmp/mutants.diff \
-        ci/mutants-run.sh $ARGS
+        UNTIL="$UNTIL" ci/mutants-run.sh $ARGS
 
 # earthly -P +measure
 # What READ, WRITE and COMMIT cost (src/measure.rs), run whole: through
