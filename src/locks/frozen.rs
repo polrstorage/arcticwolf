@@ -181,18 +181,24 @@ pub(crate) mod double {
     use super::*;
     use crate::fsal::state::NotRecorded;
     use crate::locks::{ClientName, Contact, Epoch, Recorded};
+    use crate::test_waits::Watch;
 
     /// Records that are frozen while the test says so, by `clock`.
     pub(crate) struct Freezes {
         clock: Arc<dyn Clock>,
         /// Since when, and for how long before that.
         frozen: Mutex<(Option<Duration>, Duration)>,
+        /// Looked at by whoever asks: a wait for a thaw that never comes ends.
+        watch: Watch,
     }
 
     impl Freezes {
         pub(crate) fn on(clock: Arc<dyn Clock>) -> Arc<Self> {
-            let frozen = Mutex::default();
-            Arc::new(Self { clock, frozen })
+            Arc::new(Self {
+                clock,
+                frozen: Mutex::default(),
+                watch: Watch::new(),
+            })
         }
 
         pub(crate) fn freeze(&self, freeze: bool) {
@@ -214,10 +220,12 @@ pub(crate) mod double {
         }
 
         fn frozen(&self) -> bool {
+            self.watch.look();
             self.frozen.lock().unwrap().0.is_some()
         }
 
         fn frozen_for(&self) -> Duration {
+            self.watch.look();
             let (since, before) = *self.frozen.lock().unwrap();
             before + since.map_or(Duration::ZERO, |since| self.clock.now() - since)
         }

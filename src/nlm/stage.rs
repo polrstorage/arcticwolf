@@ -44,6 +44,7 @@ mod tests {
     use crate::protocol::v3::rpc::RpcMessage;
     use crate::rpc::auth::Credentials;
     use crate::rpc::peer::Peer;
+    use crate::test_waits::within;
 
     /// The books' clock, in whole seconds the test sets.
     #[derive(Default)]
@@ -94,9 +95,6 @@ mod tests {
             Duration::ZERO
         }
     }
-
-    /// How long a call may take before the test fails: none waits.
-    const DEADLINE: Duration = Duration::from_secs(10);
 
     /// A host: its address and its name, as its lockd sends them.
     #[derive(Clone, Copy)]
@@ -522,10 +520,9 @@ mod tests {
             };
             let reply =
                 handle_nlm_call(procedure, asked, &wire, backend, &self.locks, &self.metrics);
-            let reply = tokio::time::timeout(DEADLINE, reply)
-                .await
-                .expect("past the test's deadline")
-                .expect("arguments that decode")?;
+            // A call that waits fails the test: none does.
+            let reply = within("the call's reply", reply).await;
+            let reply = reply.expect("arguments that decode")?;
             assert_eq!(
                 reply[..24],
                 [

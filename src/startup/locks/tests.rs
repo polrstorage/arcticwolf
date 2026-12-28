@@ -26,6 +26,7 @@ use crate::protocol::v3::nsm::SM_NOTIFY;
 use crate::rpc::outbound::CallError;
 use crate::rpc::outbound::Owned;
 use crate::rpc::peer::Peer;
+use crate::test_waits::{WatchedUptime, within_an_hour};
 
 /// The server address every client here reached.
 const SERVER_AT: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
@@ -75,7 +76,7 @@ impl Setup {
             secret: Box::new(secret_in_pod),
             statd: monitor.clone(),
             lockd: Arc::new(Network::default()),
-            clock: Arc::new(Uptime::starting()),
+            clock: Arc::new(WatchedUptime::starting()),
         };
         let stop = CancellationToken::new();
         let locking = locking_with(config, metrics.clone(), &stop, ways);
@@ -123,15 +124,19 @@ fn on(locking: &Locking) -> &LocksOn {
     }
 }
 
-/// Bounded: `until` holds within 100 of the runtime's (paused) seconds.
+/// Bounded: `until` holds within 100 of the runtime's (paused) seconds, and
+/// in real time (`crate::test_waits`).
 async fn within(mut until: impl FnMut() -> bool) {
-    for _ in 0..1000 {
-        if until() {
-            return;
+    within_an_hour("what the test waits for", async {
+        for _ in 0..1000 {
+            if until() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("not within 100 s");
+        panic!("not within 100 s");
+    })
+    .await;
 }
 
 /// No `state_dir`: locks are off, said in one line, though `tell_waiters`
@@ -149,7 +154,7 @@ async fn locks_off_without_state_dir() {
         secret: Box::new(secret_in_pod),
         statd: monitor.clone(),
         lockd: lockd.clone(),
-        clock: Arc::new(Uptime::starting()),
+        clock: Arc::new(WatchedUptime::starting()),
     };
     let stop = CancellationToken::new();
     let locking = locking_with(&config, Arc::default(), &stop, ways);
@@ -621,7 +626,7 @@ async fn waiting_clients_are_told_from_the_start_to_the_stop() {
         secret: Box::new(secret_in_pod),
         statd: Monitor::new(Says::Answers),
         lockd: lockd.clone(),
-        clock: Arc::new(Uptime::starting()),
+        clock: Arc::new(WatchedUptime::starting()),
     };
     let stop = CancellationToken::new();
     let locking = locking_with(&config, metrics.clone(), &stop, ways);
@@ -735,7 +740,7 @@ async fn on_secret(setup: &Setup, api: &Arc<FakeApi>, stop: &CancellationToken) 
         }),
         statd: Monitor::new(Says::Answers),
         lockd: Arc::new(Network::default()),
-        clock: Arc::new(Uptime::starting()),
+        clock: Arc::new(WatchedUptime::starting()),
     };
     let locking = locking_with(&config, Arc::default(), stop, ways);
     locking.await.unwrap()
@@ -1018,7 +1023,7 @@ fn the_end_of_the_grace_period_is_said_once(alone) {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let clock: Arc<dyn Clock> = Arc::new(Uptime::starting());
+        let clock: Arc<dyn Clock> = Arc::new(WatchedUptime::starting());
         let metrics = Arc::new(Metrics::new());
         metrics.nlm_restart.concluded(true);
         metrics.nlm_restart.reclaimed(&crate::locks::Outcome::Granted, false);

@@ -253,9 +253,9 @@ async fn a_pass_stops_where_the_freeze_begins() {
     w.lock(0, &c, (5, 9), X, true).await;
     w.arbiter.gated.store(true, Ordering::SeqCst);
     let freeze = async {
-        w.arbiter.entered.notified().await;
+        w.arbiter.entered().await;
         w.arbiter.gate.add_permits(1);
-        w.arbiter.entered.notified().await;
+        w.arbiter.entered().await;
         w.freeze(true);
         w.arbiter.gated.store(false, Ordering::SeqCst);
         w.arbiter.gate.add_permits(1);
@@ -287,7 +287,7 @@ async fn a_lock_overtaken_by_the_freeze_is_not_granted() {
     let w = world(Bounds::default());
     let freeze = async || {
         w.arbiter.gated.store(true, Ordering::SeqCst);
-        w.arbiter.entered.notified().await;
+        w.arbiter.entered().await;
         w.freeze(true);
         w.arbiter.gated.store(false, Ordering::SeqCst);
         w.arbiter.gate.add_permits(1);

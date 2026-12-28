@@ -17,6 +17,7 @@ use crate::fsal::locks::{
     Acquired, Answer, ArbiterError, Holder, LockArbiter, LockKey, Mode, OwnerToken, Range, Revoked,
     Survival, Wakeups,
 };
+use crate::test_waits::within;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Call {
@@ -40,7 +41,8 @@ pub(super) struct Foreign {
     /// When set, each call waits for a permit, after saying it came.
     pub(super) gated: AtomicBool,
     pub(super) gate: Semaphore,
-    pub(super) entered: Notify,
+    /// Waited for by [`Foreign::entered`] alone, which has a deadline.
+    entered: Notify,
     pub(super) calls: AtomicUsize,
     pub(super) lost: Mutex<Vec<Revoked>>,
     pub(super) survival: Mutex<Survival>,
@@ -64,6 +66,12 @@ impl Foreign {
             survival: Mutex::new(Survival::Lost),
             wakeups: Mutex::new(Wakeups::OwnReleases),
         }
+    }
+
+    /// Returns once a call has come to a gated arbiter; fails the test
+    /// when none does.
+    pub(super) async fn entered(&self) {
+        within("a call to the arbiter", self.entered.notified()).await;
     }
 
     /// Free `range` of `owner` without the books asking; told by

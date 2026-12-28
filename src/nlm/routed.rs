@@ -182,16 +182,22 @@ async fn tried(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::locks::Uptime;
     use crate::locks::frozen::double::Freezes;
     use crate::nlm::reach::tests::{Monitor, Says};
+    use crate::test_waits::{WatchedUptime, within_an_hour};
     use std::sync::Arc;
 
     const NAME: &[u8] = b"nfs.example";
 
+    /// What `asking` for the name comes to: it ends, 15 s after it began and
+    /// a freeze.
+    async fn ended<T>(asking: impl Future<Output = T>) -> T {
+        within_an_hour("the end of the wait for the name", asking).await
+    }
+
     /// Locks that freeze when the test says so, and the time they do not.
     fn freezing() -> (Arc<Freezes>, Unfrozen) {
-        let clock = Arc::new(Uptime::starting());
+        let clock = Arc::new(WatchedUptime::starting());
         let freezes = Freezes::on(clock.clone());
         (freezes.clone(), Unfrozen::new(clock, freezes))
     }
@@ -201,7 +207,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_name_that_leads_here_is_not_waited_for() {
         let monitor = Monitor::new(Says::Answers);
-        assert!(leads_here(&*monitor, NAME, &freezing().1).await);
+        assert!(ended(leads_here(&*monitor, NAME, &freezing().1)).await);
         assert_eq!(monitor.epoch.elapsed(), Duration::ZERO);
         assert_eq!(monitor.itself_asked(), [Duration::ZERO; 16]);
     }
@@ -219,7 +225,7 @@ mod tests {
                 tokio::spawn(async move { leads_here(&*asking, NAME, &freezing().1).await });
             tokio::time::sleep(Duration::from_millis(1625)).await;
             monitor.itself(Says::Answers);
-            assert!(waits.await.unwrap());
+            assert!(ended(waits).await.unwrap());
             let asked = monitor.itself_asked();
             assert_eq!(asked[1] - asked[0], Duration::from_millis(every));
             assert_eq!(monitor.epoch.elapsed(), Duration::from_millis(1650));
@@ -233,7 +239,7 @@ mod tests {
         for (says, costs) in [(Says::Refuses, 50), (Says::Silent, 550)] {
             let monitor = Monitor::new(Says::Answers);
             monitor.itself_first([Says::Answers; 15].into_iter().chain([says]));
-            assert!(leads_here(&*monitor, NAME, &freezing().1).await);
+            assert!(ended(leads_here(&*monitor, NAME, &freezing().1)).await);
             let asked = monitor.itself_asked();
             assert_eq!(asked[..16], [Duration::ZERO; 16]);
             assert_eq!(asked[16..], [Duration::from_millis(costs); 16]);
@@ -248,7 +254,7 @@ mod tests {
         for says in [Says::Refuses, Says::Silent] {
             let monitor = Monitor::new(Says::Answers);
             monitor.itself_first([Says::Answers, says].into_iter().cycle().take(1_000));
-            assert!(!leads_here(&*monitor, NAME, &freezing().1).await);
+            assert!(!ended(leads_here(&*monitor, NAME, &freezing().1)).await);
             assert_eq!(monitor.epoch.elapsed(), Duration::from_secs(15));
             assert!(monitor.itself_asked().len() > 2 * 16);
         }
@@ -269,7 +275,7 @@ mod tests {
                 [itself, other]
             };
             *monitor.addresses.lock().unwrap() = Ok(both.to_vec());
-            assert!(leads_here(&*monitor, NAME, &freezing().1).await);
+            assert!(ended(leads_here(&*monitor, NAME, &freezing().1)).await);
             assert_eq!(monitor.epoch.elapsed(), Duration::from_millis(costs));
             assert_eq!(monitor.itself_asked().len(), 16 + usize::from(other_first));
         }
@@ -290,7 +296,7 @@ mod tests {
             if let Some(addresses) = addresses {
                 *monitor.addresses.lock().unwrap() = addresses;
             }
-            let leads = leads_here(&*monitor, NAME, &freezing().1).await;
+            let leads = ended(leads_here(&*monitor, NAME, &freezing().1)).await;
             assert!(!leads, "{says:?}");
             assert_eq!(monitor.epoch.elapsed(), Duration::from_secs(15));
         }
@@ -317,7 +323,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(at - 100)).await;
                 monitor.itself(Says::Answers);
             }
-            assert_eq!(waits.await.unwrap(), leads_at.is_some());
+            assert_eq!(ended(waits).await.unwrap(), leads_at.is_some());
             assert_eq!(monitor.epoch.elapsed().as_secs(), ends_at);
         }
     }
