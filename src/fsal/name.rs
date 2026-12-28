@@ -63,9 +63,8 @@ impl fmt::Display for Refusal {
 /// A backend refused a name: the error an operation gives for it, which
 /// the NFS layer finds in the chain and answers by [`Refusal`].
 ///
-/// Its text names neither the name nor a status, and says none of the
-/// words the NFS handlers look for in a message, so that no handler
-/// takes it for something else by its text.
+/// Its text names neither the name nor a status: it is for the log, and
+/// what is answered is by the type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NameRefused(pub Refusal);
 
@@ -472,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_says_neither_the_name_nor_a_word_a_handler_looks_for() {
+    fn a_refusal_says_neither_the_name_nor_a_status() {
         let words = [
             "not found",
             "no such",

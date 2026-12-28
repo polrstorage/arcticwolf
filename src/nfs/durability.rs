@@ -6,9 +6,7 @@
 //! (`crate::fsal::durable::record::fail_syncs_with`) with each error a sync
 //! answers (EIO, ENOSPC, EROFS, EDQUOT): the reply is the status of that
 //! error, as nfsd answers `nfserrno` of its commit's error (fs/nfsd/vfs.c),
-//! and the change is left made, as nfsd leaves it. Which status each
-//! handler would choose by the words of the error is not the question:
-//! the sync's own error is what it is answered by (`stale::Watched`).
+//! and the change is left made, as nfsd leaves it.
 //!
 //! Everything lives in one test module, because `tests/test_architecture.rs`
 //! reads whatever comes before a test module as code that ships.

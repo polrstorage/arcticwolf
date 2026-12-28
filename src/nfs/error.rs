@@ -310,12 +310,10 @@ pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
 ///
 /// Walks the anyhow error chain looking for a `std::io::Error` so callers
 /// like `LocalFilesystem::getattr` — which wrap the underlying io error in
-/// a context string that does not contain "not found" — are classified
-/// by its kind. Falls back to substring matching for an error that is
-/// neither a [`HandleError`] nor carries an io::Error; no error of this
-/// server's backends is such an error today (the router and the local
-/// backend refuse a handle with a `HandleError`), so the fallback is
-/// there only for a backend that says a stale handle in words alone.
+/// a context string — are classified by its kind. An error that is neither
+/// a [`HandleError`] nor carries an io::Error says nothing of the handle,
+/// whatever its words, and is `NFS3ERR_IO`: a backend refuses a handle
+/// with a `HandleError`, as the router and the local backend do.
 pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
     if let Some(status) = handle_status(e) {
         return status;
@@ -330,12 +328,7 @@ pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
             };
         }
     }
-    let s = e.to_string();
-    if s.contains("not found") || s.contains("Invalid handle") {
-        nfsstat3::NFS3ERR_STALE
-    } else {
-        nfsstat3::NFS3ERR_IO
-    }
+    nfsstat3::NFS3ERR_IO
 }
 
 /// The status of a request that failed because a handle reaches no
@@ -777,24 +770,17 @@ mod tests {
         assert_eq!(removal_status(&error), nfsstat3::NFS3ERR_IO);
     }
 
+    /// Words alone say nothing of a handle, those a stale one was once
+    /// told by among them.
     #[test]
-    fn classifies_stale_substrings() {
-        assert_eq!(
-            classify_handle_error(&anyhow::anyhow!("file not found")),
-            nfsstat3::NFS3ERR_STALE
-        );
-        assert_eq!(
-            classify_handle_error(&anyhow::anyhow!("Invalid handle: too short")),
-            nfsstat3::NFS3ERR_STALE
-        );
-    }
-
-    #[test]
-    fn classifies_other_as_io() {
-        assert_eq!(
-            classify_handle_error(&anyhow::anyhow!("permission denied")),
-            nfsstat3::NFS3ERR_IO
-        );
+    fn classifies_words_alone_as_io() {
+        for words in ["file not found", "Invalid handle", "permission denied"] {
+            assert_eq!(
+                classify_handle_error(&anyhow::anyhow!(words)),
+                nfsstat3::NFS3ERR_IO,
+                "{words}"
+            );
+        }
     }
 
     #[test]
@@ -855,8 +841,7 @@ mod tests {
                 "{kind:?}"
             );
         }
-        // Nor does a failure with no OS error in it, unless it says the
-        // handle is none.
+        // Nor does a failure with no OS error in it.
         assert_eq!(
             classify_handle_error(&anyhow::anyhow!("spawn_blocking failed")),
             nfsstat3::NFS3ERR_IO
