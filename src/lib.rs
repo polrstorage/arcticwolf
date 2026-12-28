@@ -45,6 +45,8 @@ pub(crate) mod test_children;
 pub(crate) mod test_tracing;
 #[cfg(test)]
 pub(crate) mod test_volumes;
+#[cfg(test)]
+pub(crate) mod test_waits;
 
 // Re-export commonly used types
 pub use fsal::{FileHandle, Filesystem, LocalFilesystem, MultiExportFilesystem, NfsBackend};
