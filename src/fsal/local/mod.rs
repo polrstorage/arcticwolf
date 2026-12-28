@@ -608,9 +608,8 @@ impl Filesystem for LocalFilesystem {
         // The name is resolved once, to a descriptor of what it names,
         // without following it: a dangling symlink is still an entry the
         // client may READLINK, chown or remove. The handle is that of the
-        // object held. That there is no such entry is "not found", which
-        // the LOOKUP handler answers NOENT by; any other failure keeps the
-        // kind the OS gave it, in words the handler finds nothing in.
+        // object held. A failure keeps the OS error, which the LOOKUP
+        // handler answers by.
         self.on_worker((dir_handle, name), |pool, (dir_handle, name), _| {
             pool::done(|| -> Result<FileHandle> {
                 let dir = pool.open(&dir_handle, Requires::Directory)?;
@@ -2628,16 +2627,17 @@ impl Creating<'_> {
 ///
 /// The name is resolved once, to a descriptor of what it names, without
 /// following it: a dangling symlink is still an entry the client may
-/// READLINK, chown or remove. That there is no such entry is "not found",
-/// which the LOOKUP handler answers NOENT by; any other failure keeps the
-/// kind the OS gave it, in words the handler finds nothing in.
+/// READLINK, chown or remove. A failure keeps the OS error, which the
+/// LOOKUP handler answers by: `ENOENT` is said of the name alone, there
+/// being no such entry, since every other call here is on a descriptor
+/// held.
 ///
 /// For `..`, the scheme answers from the directory held: the root's parent
 /// is the export root's boundary, and the parent of a directory not under
 /// the root is refused with the boundary met, as is an entry across a
-/// mount point when its handle is asked for. Those keep their kind and
-/// words, which the LOOKUP handler answers ACCES by, but for the export
-/// root's own, which it answers with the root (`fsal::boundary`).
+/// mount point when its handle is asked for. The LOOKUP handler answers
+/// those ACCES, by their type (`fsal::boundary`), but for the export
+/// root's own, which it answers with the root.
 fn look_up_held(handles: &dyn HandleScheme, dir: &Pinned, name: &LookupName) -> Result<Pinned> {
     let found = match name {
         LookupName::Itself => calls::itself(dir).and_then(|fd| handles.reached(fd)),
