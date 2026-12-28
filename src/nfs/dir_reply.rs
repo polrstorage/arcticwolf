@@ -395,7 +395,8 @@ pub(super) fn failed(
 }
 
 /// The status of a listing the backend failed, by the error itself: of
-/// those RFC 1813 lists for READDIR and for READDIRPLUS.
+/// those RFC 1813 lists for READDIR and for READDIRPLUS, and
+/// NFS3ERR_JUKEBOX, which its section 2.6 has for any procedure.
 ///
 /// - A position the backend cannot take: NFS3ERR_BAD_COOKIE, "READDIR or
 ///   READDIRPLUS cookie is stale" (RFC 1813 2.6). For the local backend
@@ -411,9 +412,15 @@ pub(super) fn failed(
 ///   listing answers what RFC 1813 lists for the two procedures. What is
 ///   no directory: NFS3ERR_NOTDIR. A refusal by the operating system:
 ///   NFS3ERR_ACCES, EPERM and ENOKEY too, which the mapping answers
-///   NFS3ERR_PERM and the RFC does not list here. Anything else, EAGAIN
-///   (NFS3ERR_JUKEBOX in the mapping) among them, and a failure with no
-///   OS error in it: NFS3ERR_IO.
+///   NFS3ERR_PERM and the RFC does not list here. A server short of
+///   memory, or a device that did not answer in time (ENOMEM, ETIMEDOUT):
+///   NFS3ERR_JUKEBOX, and the client asks for the same position again, as
+///   nfsd (`nfsd_buffered_readdir`: `nfserrno` of what `iterate_dir`
+///   gave) and as the check of the handle just before
+///   (`super::error::classify_handle_error`, which says why these two
+///   alone). Anything else, EAGAIN (NFS3ERR_JUKEBOX in the mapping, and
+///   nothing a listing here is told) among them, and a failure with no OS
+///   error in it: NFS3ERR_IO.
 pub(super) fn status_of(error: &anyhow::Error) -> nfsstat3 {
     if listing::cookie_refused(error) {
         return nfsstat3::NFS3ERR_BAD_COOKIE;
@@ -424,7 +431,10 @@ pub(super) fn status_of(error: &anyhow::Error) -> nfsstat3 {
     match super::error::os_error_status(error) {
         Some(nfsstat3::NFS3ERR_NOTDIR) => nfsstat3::NFS3ERR_NOTDIR,
         Some(nfsstat3::NFS3ERR_ACCES | nfsstat3::NFS3ERR_PERM) => nfsstat3::NFS3ERR_ACCES,
-        _ => nfsstat3::NFS3ERR_IO,
+        _ => match super::error::classify_handle_error(error) {
+            nfsstat3::NFS3ERR_JUKEBOX => nfsstat3::NFS3ERR_JUKEBOX,
+            _ => nfsstat3::NFS3ERR_IO,
+        },
     }
 }
 
@@ -769,11 +779,12 @@ mod tests {
 
     /// A listing's failure is answered by the OS error it failed with,
     /// through the mapping every procedure shares, and with one of the
-    /// statuses RFC 1813 lists for READDIR and READDIRPLUS: what the
-    /// mapping answers otherwise for other procedures (NFS3ERR_PERM,
-    /// NFS3ERR_NOENT, NFS3ERR_INVAL, NFS3ERR_JUKEBOX, NFS3ERR_NOSPC,
-    /// NFS3ERR_NOTSUPP) is NFS3ERR_ACCES for EPERM and NFS3ERR_IO for the
-    /// rest here.
+    /// statuses RFC 1813 lists for READDIR and READDIRPLUS, or
+    /// NFS3ERR_JUKEBOX for the two failures that pass by themselves: what
+    /// the mapping answers otherwise for other procedures (NFS3ERR_PERM,
+    /// NFS3ERR_NOENT, NFS3ERR_INVAL, EAGAIN's NFS3ERR_JUKEBOX,
+    /// NFS3ERR_NOSPC, NFS3ERR_NOTSUPP) is NFS3ERR_ACCES for EPERM and
+    /// NFS3ERR_IO for the rest here.
     #[test]
     fn a_listings_failure_is_answered_by_its_os_error() {
         let os = |errno: i32| {
@@ -789,7 +800,8 @@ mod tests {
             (libc::EIO, nfsstat3::NFS3ERR_IO),
             (libc::ENOENT, nfsstat3::NFS3ERR_IO),
             (libc::EINVAL, nfsstat3::NFS3ERR_IO),
-            (libc::ENOMEM, nfsstat3::NFS3ERR_IO),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ETIMEDOUT, nfsstat3::NFS3ERR_JUKEBOX),
             (libc::ENOSPC, nfsstat3::NFS3ERR_IO),
             (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_IO),
             (libc::EMFILE, nfsstat3::NFS3ERR_IO),
