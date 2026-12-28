@@ -42,6 +42,8 @@ pub(crate) mod test_allocations;
 #[cfg(test)]
 pub(crate) mod test_children;
 #[cfg(test)]
+pub(crate) mod test_refused_calls;
+#[cfg(test)]
 pub(crate) mod test_tracing;
 #[cfg(test)]
 pub(crate) mod test_volumes;
