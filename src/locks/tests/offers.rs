@@ -602,7 +602,7 @@ async fn a_waiter_offered_while_its_clients_release_runs_goes_too() {
     w.arbiter.gated.store(true, Ordering::SeqCst);
     let books = w.books.clone();
     let releasing = tokio::spawn(async move { books.release_client(&client("a"), None).await });
-    within(w.arbiter.entered.notified()).await;
+    w.arbiter.entered().await;
     w.arbiter.gated.store(false, Ordering::SeqCst);
     w.unlock(1, &b, ALL).await;
     assert_eq!(w.heard(), std::slice::from_ref(&a2), "object 1's");

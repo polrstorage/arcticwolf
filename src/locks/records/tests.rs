@@ -27,12 +27,8 @@ mod cases {
         }
     }
 
-    const DEADLINE: Duration = Duration::from_secs(10);
-
-    async fn within<T>(call: impl std::future::Future<Output = T>) -> T {
-        tokio::time::timeout(DEADLINE, call)
-            .await
-            .expect("past the test's deadline")
+    async fn within<T>(call: impl Future<Output = T>) -> T {
+        crate::test_waits::within("the call's answer", call).await
     }
 
     fn shown(client: &ClientName) -> String {
@@ -390,7 +386,7 @@ mod cases {
         };
         let books = Arc::clone(&w.started.books);
         let asked = tokio::spawn(async move { books.lock(request).await });
-        within(gated.entered.notified()).await;
+        gated.entered().await;
         assert!(!w.started.books.knows(&client("a")));
         w.at(FORGET_AFTER.as_secs());
         assert_eq!(within(w.records().sweep(w.clock.now())).await, 0);
@@ -433,7 +429,7 @@ mod cases {
         };
         let books = Arc::clone(&w.started.books);
         let asked = tokio::spawn(async move { books.lock(request).await });
-        within(gated.entered.notified()).await;
+        gated.entered().await;
         let (opened, records) = (gated.clone(), Arc::clone(w.records()));
         let books = Arc::clone(&w.started.books);
         w.records().between_questions(Box::new(move || {

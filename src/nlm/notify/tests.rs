@@ -13,17 +13,15 @@ use crate::nlm::reach::tests::{Monitor, Says};
 use crate::protocol::v3::nlm::{lm_name, netobj, nlm4_lock};
 use crate::protocol::v3::nsm::SM_NOTIFY;
 use crate::rpc::peer::Peer;
-
-/// The books' clock: tokio's, from the test's start.
-struct Tokio(Instant);
-
-impl Clock for Tokio {
-    fn now(&self) -> Duration {
-        self.0.elapsed()
-    }
-}
+use crate::test_waits::{WatchedUptime, within_an_hour};
 
 const NUMBER: u32 = 65_539;
+
+/// What `notices` come to: they end, at most 15 minutes after the last
+/// freeze.
+async fn ended<T>(notices: impl Future<Output = T>) -> T {
+    within_an_hour("the end of the notices", notices).await
+}
 
 /// The client at 10.0.<n / 256>.<n % 256>, named "host-<n>".
 fn address(n: usize) -> IpAddr {
@@ -73,7 +71,7 @@ struct Run {
 
 impl Run {
     fn new(monitor: Arc<Monitor>, recorded: Vec<Recalled>) -> Self {
-        let clock = Arc::new(Tokio(Instant::now()));
+        let clock = Arc::new(WatchedUptime::starting());
         let names = recorded.iter().map(|recalled| recalled.client.clone());
         let grace = GraceClock::started(Kind::Notifiable, clock.now(), names);
         let freezes = Freezes::on(clock.clone());
@@ -111,7 +109,7 @@ impl Run {
     async fn told(&self) -> Told {
         let (serving, served) = oneshot::channel();
         serving.send(()).unwrap();
-        notify(self.notices(None), served).await
+        ended(notify(self.notices(None), served)).await
     }
 
     /// When each call to `client` was made, in whole seconds from the
@@ -166,7 +164,7 @@ async fn notifies_with_this_starts_number_from_each_address_reached() {
     let named = Run::new(Monitor::new(Says::Answers), vec![recalled(1, &[1])]);
     let (serving, served) = oneshot::channel();
     serving.send(()).unwrap();
-    notify(named.notices(Some("nfs.example")), served).await;
+    ended(notify(named.notices(Some("nfs.example")), served)).await;
     let asked = named.monitor.asked();
     assert_eq!(
         (asked[0].0.from, asked[0].2.as_slice()),
@@ -246,7 +244,7 @@ fn the_log_says_a_first_failure_once_and_the_try_that_told(alone) {
         // Tries at 0, 2 and 6 s are refused; the fourth, at 14 s, answered.
         tokio::time::sleep(Duration::from_secs(7)).await;
         run.monitor.set(address(2), Says::Answers);
-        task.await.unwrap();
+        ended(task).await.unwrap();
     });
     assert_eq!(logged.lines("not told of the restart").len(), 1);
     let told = |n: usize, tries: u32| {
@@ -275,7 +273,7 @@ async fn the_grace_waits_for_each_client_from_its_notice() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(run.grace.end(), LONGEST, "one client is not told yet");
     monitor.set(address(2), Says::Answers);
-    let told = task.await.unwrap();
+    let told = ended(task).await.unwrap();
     assert_eq!(
         told,
         Told {
@@ -319,7 +317,7 @@ async fn nobody_is_told_while_the_books_are_frozen() {
     run.freezes.freeze(false);
     assert_eq!(run.unfrozen.now().as_secs(), 1);
     assert_eq!(run.grace.end(), LONGEST);
-    task.await.unwrap();
+    ended(task).await.unwrap();
     let tries = run.tries_of(address(2));
     assert_eq!((&tries[..2], tries.len()), (&[100, 1101][..], usual));
 }
@@ -358,7 +356,7 @@ async fn each_client_is_counted_once_told_or_given_up() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(run.counted(), (1, 1, 1), "1 told, 3 given up, 2 pending");
     assert_eq!(
-        task.await.unwrap(),
+        ended(task).await.unwrap(),
         Told {
             told: 1,
             not_told: 2
@@ -445,7 +443,7 @@ async fn no_notice_before_the_name_leads_here() {
     assert!(run.monitor.asked().is_empty());
     assert_eq!(run.grace.end(), LONGEST);
     run.monitor.itself(Says::Answers);
-    task.await.unwrap();
+    ended(task).await.unwrap();
     assert_eq!(run.tries_of(address(1)), [3]);
 
     let unnamed = Run::new(Monitor::new(Says::Answers), vec![recalled(1, &[1])]);
@@ -453,7 +451,7 @@ async fn no_notice_before_the_name_leads_here() {
     let nobody = Run::new(Monitor::new(Says::Answers), Vec::new());
     let (serving, served) = oneshot::channel();
     serving.send(()).unwrap();
-    notify(nobody.notices(Some("nfs.example")), served).await;
+    ended(notify(nobody.notices(Some("nfs.example")), served)).await;
     for run in [unnamed, nobody] {
         assert!(run.monitor.itself_asked().is_empty());
     }
@@ -467,7 +465,7 @@ async fn a_name_that_never_leads_here_costs_15_s_and_no_reclaim() {
     run.monitor.itself(Says::Silent);
     let (serving, served) = oneshot::channel();
     serving.send(()).unwrap();
-    let told = notify(run.notices(Some("nfs.example")), served).await;
+    let told = ended(notify(run.notices(Some("nfs.example")), served)).await;
     assert_eq!((told.told, run.tries_of(address(1))), (1, vec![15]));
     let end = Duration::from_secs(15) + RECLAIMS_WITHIN + AFTER_DONE;
     assert_eq!(run.grace.end(), end);
@@ -491,7 +489,7 @@ async fn frozen_before_the_name_leads_here_nobody_is_told_until_it_does() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(run.monitor.asked().is_empty());
     run.monitor.itself(Says::Answers);
-    assert_eq!(task.await.unwrap().told, 1);
+    assert_eq!(ended(task).await.unwrap().told, 1);
     assert_eq!(run.tries_of(address(1)), [66]);
     let end = Duration::from_secs(6) + RECLAIMS_WITHIN + AFTER_DONE;
     assert_eq!(run.grace.end().as_secs(), end.as_secs());
@@ -508,7 +506,7 @@ async fn no_notice_before_the_listeners_serve() {
     assert!(run.monitor.asked().is_empty());
     serving.send(()).unwrap();
     assert_eq!(
-        task.await.unwrap(),
+        ended(task).await.unwrap(),
         Told {
             told: 1,
             not_told: 0
@@ -517,7 +515,7 @@ async fn no_notice_before_the_listeners_serve() {
     assert_eq!(run.monitor.asked().len(), 1);
     let (stopped, never) = oneshot::channel::<()>();
     drop(stopped);
-    let told = notify(run.notices(None), never).await;
+    let told = ended(notify(run.notices(None), never)).await;
     assert_eq!(told, Told::default());
     assert_eq!(run.monitor.asked().len(), 1);
 }

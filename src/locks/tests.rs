@@ -1,6 +1,6 @@
 //! The books' tests, each named for what it holds. Time is the books'
 //! clock, which the tests move: no test sleeps. A test that waits for a
-//! task has a deadline.
+//! task has a deadline (`crate::test_waits`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -250,14 +250,11 @@ fn owner(client_name: &str, n: u8) -> Owner {
 }
 
 const ALL: (u64, u64) = (0, u64::MAX);
-const DEADLINE: Duration = Duration::from_secs(10);
 
-/// `call`, or a failure of the test at [`DEADLINE`]: no test hangs, under
+/// `call`, or a failure of the test at its deadline: no test hangs, under
 /// `make mutants` either, where a hang is a timeout.
-async fn within<T>(call: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(DEADLINE, call)
-        .await
-        .expect("past the test's deadline")
+async fn within<T>(call: impl Future<Output = T>) -> T {
+    crate::test_waits::within("the call's answer", call).await
 }
 
 /// Blocking requests are granted in the order they came, each at its
@@ -326,8 +323,7 @@ async fn a_request_dropped_mid_call_leaves_the_books_and_the_arbiter_agreeing() 
     let asking = w.books.lock(w.request(0, &a, ALL, X, true));
     tokio::select! {
         _ = asking => panic!("answered while held"),
-        () = w.arbiter.entered.notified() => {}
-        () = tokio::time::sleep(DEADLINE) => panic!("the arbiter was never asked"),
+        () = w.arbiter.entered() => {}
     }
     w.arbiter.gated.store(false, Ordering::SeqCst);
     w.arbiter.gate.add_permits(1);
@@ -336,7 +332,7 @@ async fn a_request_dropped_mid_call_leaves_the_books_and_the_arbiter_agreeing() 
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(DEADLINE, settled).await.unwrap();
+    within(settled).await;
     assert!(w.holds(0, &a, ALL, X).await);
     assert_eq!(w.books.counts().waiters, 0);
     assert_eq!(within(w.books.release_owner(&a)).await, Released::Done);
@@ -724,8 +720,7 @@ async fn a_lock_granted_while_its_clients_release_runs_is_kept() {
     w.arbiter.gated.store(true, Ordering::SeqCst);
     let books = w.books.clone();
     let releasing = tokio::spawn(async move { books.release_client(&client("a"), None).await });
-    let entered = tokio::time::timeout(DEADLINE, w.arbiter.entered.notified()).await;
-    entered.expect("the release never asked the arbiter");
+    w.arbiter.entered().await;
     w.arbiter.gated.store(false, Ordering::SeqCst);
     let during: Vec<_> = (0..2)
         .map(|object| {
@@ -738,13 +733,11 @@ async fn a_lock_granted_while_its_clients_release_runs_is_kept() {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(DEADLINE, one_granted).await.unwrap();
+    within(one_granted).await;
     w.arbiter.gate.add_permits(1);
-    let released = tokio::time::timeout(DEADLINE, releasing).await.unwrap();
-    assert_eq!(released.unwrap(), Released::Done);
+    assert_eq!(within(releasing).await.unwrap(), Released::Done);
     for lock in during {
-        let granted = tokio::time::timeout(DEADLINE, lock).await.unwrap();
-        assert_eq!(granted.unwrap(), Outcome::Granted);
+        assert_eq!(within(lock).await.unwrap(), Outcome::Granted);
     }
     for object in 0..2 {
         assert!(!w.holds(object, &a, (0, 0), X).await, "{object}");
@@ -1001,8 +994,7 @@ async fn a_test_dropped_mid_call_leaves_no_slot() {
     let object = w.object(0);
     tokio::select! {
         _ = w.books.test(&object, &a, range, X) => panic!("answered while held"),
-        () = w.arbiter.entered.notified() => {}
-        () = tokio::time::sleep(DEADLINE) => panic!("the arbiter was never asked"),
+        () = w.arbiter.entered() => {}
     }
     assert_eq!(w.books.counts().objects, 0);
 }
