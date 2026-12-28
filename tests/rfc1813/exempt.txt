@@ -8,6 +8,5 @@
 
 * SERVERFAULT  the catch-all for failures with no status of their own
 
-CREATE NOTSUPP       the local backend supports the operation
 RENAME NOTSUPP       the local backend supports the operation
 READDIRPLUS NOTSUPP  the local backend supports the operation

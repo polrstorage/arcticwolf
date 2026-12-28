@@ -127,10 +127,12 @@ pub async fn handle_mknod(
     let answer = filesystem
         .mknod_checked(&args.where_dir.0, gate, &checked, (file_type, rdev), sent)
         .await;
-    let failed = |e: &anyhow::Error| {
-        super::error::creating_error_status(e).unwrap_or_else(|| map_error_to_status(e))
-    };
-    let reply = made_reply(answer, failed, RestRefused::Fails, tracing::Level::WARN);
+    let reply = made_reply(
+        answer,
+        super::error::creating_error_status,
+        RestRefused::Fails,
+        tracing::Level::WARN,
+    );
     debug!("MKNOD of {}: {:?}", args.name, reply.status);
     to_rpc_reply(xid, &reply)
 }
@@ -171,38 +173,6 @@ fn node_type(what: &mknoddata3) -> Result<(FileType, (u32, u32), &sattr3), nfsst
         mknoddata3::NF3REG | mknoddata3::NF3DIR | mknoddata3::NF3LNK => {
             Err(nfsstat3::NFS3ERR_BADTYPE)
         }
-    }
-}
-
-/// Map filesystem errors to NFS status codes
-fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
-    if let Some(status) = super::error::not_synced_status(error) {
-        return status;
-    }
-    // A filesystem that does not make such a node (EOPNOTSUPP), as nfsd's
-    // `nfserrno` answers it: by the error, not its words, through the one
-    // mapping from an OS error to a status, which tells ENOSYS (no such
-    // call, NFS3ERR_IO) from it by its number.
-    if super::error::os_error_status(error) == Some(nfsstat3::NFS3ERR_NOTSUPP) {
-        return nfsstat3::NFS3ERR_NOTSUPP;
-    }
-    let error_msg = error.to_string().to_lowercase();
-
-    if error_msg.contains("not found") || error_msg.contains("no such file") {
-        nfsstat3::NFS3ERR_NOENT // 2 - No such file or directory
-    } else if error_msg.contains("permission denied")
-        || error_msg.contains("access denied")
-        || error_msg.contains("operation not permitted")
-    {
-        nfsstat3::NFS3ERR_ACCES // 13 - Permission denied
-    } else if error_msg.contains("exists") || error_msg.contains("already") {
-        nfsstat3::NFS3ERR_EXIST // 17 - File exists
-    } else if error_msg.contains("not a directory") {
-        nfsstat3::NFS3ERR_NOTDIR // 20 - Not a directory
-    } else if error_msg.contains("read-only") {
-        nfsstat3::NFS3ERR_ROFS // 30 - Read-only filesystem
-    } else {
-        nfsstat3::NFS3ERR_IO // 5 - I/O error
     }
 }
 
@@ -265,6 +235,13 @@ mod tests {
             (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
             (libc::EIO, nfsstat3::NFS3ERR_IO),
             (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::ENOSYS, nfsstat3::NFS3ERR_IO),
+            (libc::ENOENT, nfsstat3::NFS3ERR_NOENT),
+            (libc::ENOTDIR, nfsstat3::NFS3ERR_NOTDIR),
+            // By the one mapping (they were NFS3ERR_IO).
+            (libc::EINVAL, nfsstat3::NFS3ERR_INVAL),
+            (libc::ENFILE, nfsstat3::NFS3ERR_SERVERFAULT),
+            (libc::ESTALE, nfsstat3::NFS3ERR_STALE),
         ];
         for (errno, status) in refusals {
             fs.fail_with(Op::Mknod, errno);

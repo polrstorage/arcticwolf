@@ -1078,8 +1078,8 @@ impl Filesystem for LocalFilesystem {
         let made_as = made_as.clone();
 
         // The new node, as an entry of the directory held. What the node
-        // could not be made for keeps the words of the OS error in its
-        // message, which the MKNOD handler answers by.
+        // could not be made for is the OS error, which the MKNOD handler
+        // answers by; its message says it too, for the log.
         self.on_pool(move |pool| {
             let dir = pool.open(&dir_handle, Requires::Directory)?;
             let handles = pool.scheme();

@@ -7,7 +7,7 @@ use bytes::BytesMut;
 use tracing::debug;
 
 use crate::fsal::{NfsBackend, Requires, Want};
-use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
+use crate::protocol::v3::nfs::NfsMessage;
 use crate::protocol::v3::reply::{MadeReply, WccData, to_rpc_reply};
 use crate::rpc::auth::Credentials;
 
@@ -109,55 +109,12 @@ pub async fn handle_create(
         .await;
     let reply = made_reply(
         answer,
-        creating_status,
+        super::error::creating_error_status,
         RestRefused::Fails,
         tracing::Level::DEBUG,
     );
     debug!("CREATE of {}: {:?}", args.name, reply.status);
     to_rpc_reply(xid, &reply)
-}
-
-/// The status of a CREATE whose making failed with `e`: a name that is
-/// taken NFS3ERR_EXIST (GUARDED; EXCLUSIVE of another file); what the
-/// filesystem answers the caller that makes an object by the error
-/// ([`super::error::creating_error_status`]); anything else as CREATE has
-/// answered it.
-///
-/// A handle that reaches nothing (a file found at the name, gone before
-/// its attributes were read) is answered by its type, NFS3ERR_STALE, as
-/// main answered it ([`super::error::handle_status`]). The words of the
-/// message still choose among NOENT, NOTDIR, ACCES, NOSPC and ROFS for an
-/// error that carries none of the kinds above (issue #28): kept as main
-/// had them, and only where the error says nothing by its type.
-fn creating_status(e: &anyhow::Error) -> nfsstat3 {
-    if let Some(status) = super::error::handle_status(e) {
-        return status;
-    }
-    let taken = e
-        .chain()
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .any(|io| io.kind() == std::io::ErrorKind::AlreadyExists);
-    if taken {
-        return nfsstat3::NFS3ERR_EXIST;
-    }
-    let said = e.to_string();
-    let status = if said.contains("not found") {
-        nfsstat3::NFS3ERR_NOENT
-    } else if said.contains("Not a directory") {
-        nfsstat3::NFS3ERR_NOTDIR
-    } else if said.contains("Permission denied") {
-        nfsstat3::NFS3ERR_ACCES
-    } else if said.contains("No space") {
-        nfsstat3::NFS3ERR_NOSPC
-    } else if said.contains("Read-only") {
-        nfsstat3::NFS3ERR_ROFS
-    } else {
-        nfsstat3::NFS3ERR_IO
-    };
-    // What the filesystem answers the caller that makes an object (a name
-    // too long, no permission, no room, a quota, a sync that failed) is
-    // answered by the error, whatever the message says.
-    super::error::creating_error_status(e).unwrap_or(status)
 }
 
 #[cfg(test)]
@@ -166,8 +123,8 @@ mod tests {
     use crate::fsal::local::LocalFilesystem;
     use crate::fsal::{BackendConfig, EntryName, FileHandle, LookupName};
     use crate::protocol::v3::nfs::{
-        CREATE3args, createhow3, createverf3, fhandle3, filename3, nfstime3, sattr3, set_atime,
-        set_gid3, set_mode3, set_mtime, set_size3, set_uid3,
+        CREATE3args, createhow3, createverf3, fhandle3, filename3, nfsstat3, nfstime3, sattr3,
+        set_atime, set_gid3, set_mode3, set_mtime, set_size3, set_uid3,
     };
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -741,6 +698,11 @@ mod tests {
             (libc::EMLINK, nfsstat3::NFS3ERR_MLINK),
             (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
             (libc::EIO, nfsstat3::NFS3ERR_IO),
+            // By the one mapping (they were NFS3ERR_IO): a filesystem that
+            // makes no file here, a directory removed while it was held.
+            (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::ENOENT, nfsstat3::NFS3ERR_NOENT),
+            (libc::EINVAL, nfsstat3::NFS3ERR_INVAL),
         ];
         let exclusive = || createhow3::EXCLUSIVE(createverf3([5; 8]));
         for (errno, status) in refusals {

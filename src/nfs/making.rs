@@ -5,8 +5,7 @@
 // gate judged on it and again in the directory's section, the object made
 // as the caller, the rest of what was sent set on it, and the directory's
 // attributes around the change. This turns what that call came to into
-// the reply, the same way for the four, but for what each answers by its
-// own words: the status of a failed making, and whether the rest refused
+// the reply, the same way for the four, but for whether the rest refused
 // is a failure.
 
 use tracing::{debug, warn};
