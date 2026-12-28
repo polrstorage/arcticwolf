@@ -2089,8 +2089,8 @@ mod tests {
     }
 
     /// Whatever words a scheme has for a handle it never issued, a client
-    /// gets the same answer to it: the backend says it in its own words,
-    /// which the NFS handlers answer by.
+    /// gets the same answer to it: the backend says why by its type, which
+    /// the NFS handlers answer by.
     #[tokio::test]
     async fn a_handle_never_issued_is_answered_the_same_whatever_the_scheme_says() {
         use xdr_codec::Pack;

@@ -130,13 +130,8 @@ pub(in crate::fsal) fn kept_across_restart(
 }
 
 /// The words the backend says a malformed handle, or one that is not the
-/// scheme's, in, whatever words the scheme used: the type says why
-/// ([`HandleError`]), and the eighteen NFS handlers that still choose a
-/// status by an error's words answer by this text: `"Invalid handle"` in
-/// READ, WRITE, ACCESS, FSINFO, `"not found"` in LOOKUP, CREATE, MKDIR,
-/// RENAME, MKNOD and COMMIT, among others. It is the text the backend has
-/// always given, and changing it changes those answers (before the
-/// dispatcher answers them by the type, `crate::nfs::stale`).
+/// scheme's, in, whatever words the scheme used (those go to the log): the
+/// type says why ([`HandleError`]), which is what a front end answers by.
 const NEVER_ISSUED: &str = "Invalid handle: not found in handle manager";
 
 /// What the backend says of `unopened`, a handle the scheme did not open.
@@ -3230,9 +3225,8 @@ fn not_looked(error: io::Error) -> NotLooked {
 /// left as it is (see `crate::fsal::durable` for what a client may assume
 /// then). The error says so by its type ([`NotSynced`], the sync's OS
 /// error underneath), which a front end answers by. `change` says what it
-/// was, by the identities of the objects and never by an entry's name:
-/// some handlers still choose a status by the words of an error, and a
-/// name is the client's to choose.
+/// was, by the identities of the objects and never by an entry's name,
+/// which is the client's to choose.
 fn durable<T>(
     value: T,
     synced: io::Result<Synced>,
@@ -5068,9 +5062,12 @@ mod tests {
             .fs_stats(&bogus)
             .await
             .expect_err("unknown handle must error");
-        // The "Invalid handle" prefix is what the NFS fsstat/fsinfo handlers
-        // key on to return NFS3ERR_STALE.
-        assert!(err.to_string().contains("Invalid handle"), "got: {err}");
+        // By its type, which the NFS fsstat handler answers by.
+        assert_eq!(
+            HandleError::of(&err),
+            Some(Unusable::Malformed),
+            "got: {err}"
+        );
     }
 
     #[tokio::test]
@@ -8049,9 +8046,8 @@ mod trips {
         assert!(!stage.export.path().join("d/g").exists());
     }
 
-    /// What a call says when it fails. Some handlers still choose a status
-    /// by an error's words (CREATE, LOOKUP, MKDIR, MKNOD, READLINK, ACCESS,
-    /// FSINFO), so the words are held here:
+    /// What a call says when it fails, for the log: no front end answers by
+    /// the words. Held here:
     ///
     /// - a handle that opens nothing is the open's own error, with no
     ///   context of the call around it: what GETATTR, which gives none,

@@ -231,9 +231,6 @@ impl ExportsSnapshot {
     /// handle says nothing of which uids are exports. The key, and what
     /// else the export's scheme asks, come after, in the export.
     ///
-    /// The words start with `"Invalid handle"`, which the handlers that
-    /// still choose a status by an error's words answer by.
-    ///
     /// Then the export's rules on `client` (`crate::clients`), in nfsd's
     /// order: an export that does not list it is one it does not have,
     /// not ours (`rqst_exp_find` finds none for its domain:

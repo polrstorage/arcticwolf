@@ -9,8 +9,8 @@
 // internal consistency checks"), the other two NFS3ERR_STALE. That error
 // comes from whatever call of a request meets it: the handler's first
 // GETATTR, or the operation itself when the object is removed in between.
-// Each handler chooses its own status for a failure, many by the words of
-// the error, and would answer that IO or NOENT. So the dispatcher watches
+// Each handler chooses its own status for a failure, by the error's type,
+// but not every one of them asks `handle_status`. So the dispatcher watches
 // the backend calls of the request instead (`Watched`), and when one of
 // them failed that way ON A HANDLE THE CLIENT SENT (one that is in the
 // request's arguments), and the handler answered with an error status,
@@ -29,16 +29,17 @@
 // reply can be changed without changing what follows it. A reply that
 // answered NFS3_OK is never touched.
 //
-// This is an NFSv3-only device, and it exists because eighteen handlers
-// still choose their status by the words of an error. An NFSv4 front end
+// This is an NFSv3-only device, from when most handlers chose their status
+// by the words of an error; none does now, and what it still gives is one
+// answer for every place a handle goes. An NFSv4 front end
 // cannot rewrite a status by its place in a finished reply: NFSv4 results
 // are not uniform (SETATTR4res carries `attrsset` in every arm, LOCK4res
 // has a DENIED arm with data, and a COMPOUND carries the failing status
 // twice, in the operation's result and in the COMPOUND's own). There the
 // operation's status has to be chosen when it is made, from the typed
 // error the backend gives (`HandleError::of`): which is what every
-// handler here should answer from too, by `handle_status`, once it is
-// converted; then this file goes. BADHANDLE made it rewrite one status
+// handler here should answer from too, by `handle_status`; then this file
+// goes. BADHANDLE made it rewrite one status
 // more, and no more than that: which status is the typed error's, and
 // nothing here knows a reason of its own.
 
