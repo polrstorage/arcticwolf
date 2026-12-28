@@ -625,5 +625,16 @@ mod tests {
             refused(&fs, &root, 0, 4096).await,
             (nfsstat3::NFS3ERR_BADHANDLE as u32, true)
         );
+
+        // The directory not had for the gate to judge, for want of memory
+        // and for want of a descriptor.
+        for (errno, status) in [
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EMFILE, nfsstat3::NFS3ERR_IO),
+        ] {
+            fs.fail_with(Op::Look, errno);
+            let answered = refused(&fs, &root, 0, 4096).await;
+            assert_eq!(answered, (status as u32, false), "{errno}");
+        }
     }
 }

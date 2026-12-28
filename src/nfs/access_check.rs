@@ -83,8 +83,9 @@ pub fn gate(
 /// request with. An object that could not be had is answered as a GETATTR
 /// of its handle that failed ([`classify_handle_error`]: `NFS3ERR_STALE`
 /// or `NFS3ERR_BADHANDLE` for a handle that reaches nothing,
-/// `NFS3ERR_IO` for any other failure); a refusal by its kind, the export
-/// or the permission ([`refused_status`]).
+/// `NFS3ERR_JUKEBOX` for a server short of memory, `NFS3ERR_IO` for any
+/// other failure); a refusal by its kind, the export or the permission
+/// ([`refused_status`]).
 pub fn stopped_status(stopped: &Stopped) -> nfsstat3 {
     match stopped {
         Stopped::Refused { refused, .. } => refused_status(*refused),

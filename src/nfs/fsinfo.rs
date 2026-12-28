@@ -267,8 +267,9 @@ mod tests {
     /// FSINFO of a handle that reaches no object is answered by why, and
     /// of an object whose attributes could not be had by the error,
     /// whatever the words around either: malformed NFS3ERR_BADHANDLE, not
-    /// the server's or its object gone NFS3ERR_STALE (RFC 1813 2.6), any
-    /// other failure NFS3ERR_IO.
+    /// the server's or its object gone NFS3ERR_STALE (RFC 1813 2.6), a
+    /// server short of memory NFS3ERR_JUKEBOX, any other failure
+    /// NFS3ERR_IO.
     #[tokio::test]
     async fn attributes_that_cannot_be_had_are_answered_by_the_error() {
         use crate::fsal::Unusable;
@@ -301,6 +302,9 @@ mod tests {
         for (errno, status) in [
             (libc::ESTALE, nfsstat3::NFS3ERR_STALE),
             (libc::ENOENT, nfsstat3::NFS3ERR_STALE),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ETIMEDOUT, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_IO),
             (libc::EIO, nfsstat3::NFS3ERR_IO),
             (libc::EACCES, nfsstat3::NFS3ERR_IO),
         ] {

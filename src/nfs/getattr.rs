@@ -215,6 +215,33 @@ mod tests {
         }
     }
 
+    /// GETATTR of an object the server could not get at for want of memory,
+    /// or in time, is NFS3ERR_JUKEBOX, which a client asks again, as nfsd
+    /// answers it; a server out of descriptors is NFS3ERR_IO, and so is
+    /// EAGAIN, which nothing here should give.
+    #[tokio::test]
+    async fn a_server_short_of_memory_is_asked_again() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::nfsstat3;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let backend = FaultyBackend::new(*config.create_filesystem(1).unwrap());
+        let root = backend.inner().root_file_handle();
+        for (errno, status) in [
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ETIMEDOUT, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_IO),
+            (libc::EMFILE, nfsstat3::NFS3ERR_IO),
+        ] {
+            backend.fail_with(Op::Getattr, errno);
+            let answered = getattr_status(&backend, root.clone()).await;
+            assert_eq!(answered, status as i32, "{errno}");
+        }
+    }
+
     /// Every field of the `fattr3` GETATTR sends, against the object
     /// itself, for an object of each type: `mode` is the permission bits
     /// alone (RFC 1813 2.5), and `rdev` the device's major and minor as

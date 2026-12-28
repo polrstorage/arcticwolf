@@ -1012,13 +1012,8 @@ pub(in crate::fsal::local) fn check_proc(held: &Pinned) -> io::Result<()> {
 /// servers typically advertise when the underlying filesystem doesn't expose
 /// a meaningful value (255 char names, 32k hard links).
 pub(in crate::fsal::local) fn fs_stats(object: &Pinned) -> anyhow::Result<FsStats> {
-    let sv = rustix::fs::fstatvfs(object.fd()).map_err(|error| {
-        anyhow::anyhow!(
-            "statvfs({}) failed: {}",
-            object.id(),
-            io::Error::from(error)
-        )
-    })?;
+    let sv =
+        rustix::fs::fstatvfs(object.fd()).map_err(|error| not_told(object.id(), error.into()))?;
 
     // rustix has no `fpathconf`.
     let fd = object.fd().as_raw_fd();
@@ -1032,6 +1027,14 @@ pub(in crate::fsal::local) fn fs_stats(object: &Pinned) -> anyhow::Result<FsStat
         pathconf(libc::_PC_LINK_MAX),
         pathconf(libc::_PC_NO_TRUNC),
     ))
+}
+
+/// The failure of `fstatvfs(3)` on the object `id`: in words alone, with
+/// no OS error to answer by, so that FSSTAT is NFS3ERR_IO whatever it was,
+/// as nfsd's `nfsd_statfs` (fs/nfsd/vfs.c) answers any `vfs_statfs` that
+/// fails. A handle that could not be opened for it keeps its error.
+fn not_told(id: ObjectId, error: io::Error) -> anyhow::Error {
+    anyhow::anyhow!("statvfs({id}) failed: {error}")
 }
 
 /// [`FsStats`] from what `fstatvfs(3)` said and the three `fpathconf(3)`
@@ -1107,6 +1110,17 @@ mod tests {
 
     fn running_as_root() -> bool {
         nix::unistd::geteuid().is_root()
+    }
+
+    /// A filesystem that does not say how full it is fails with no OS
+    /// error to answer by, whatever it was: words for the log alone.
+    #[test]
+    fn a_statvfs_that_fails_has_no_os_error_to_answer_by() {
+        let tree = TempDir::new().unwrap();
+        let id = root_held(&tree).id();
+        let error = not_told(id, io::Error::from_raw_os_error(libc::ENOMEM));
+        assert!(error.chain().all(|cause| !cause.is::<io::Error>()));
+        assert!(error.to_string().starts_with(&format!("statvfs({id})")));
     }
 
     /// A tree with a file, a directory, a link to each and a dangling

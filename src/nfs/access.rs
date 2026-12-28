@@ -225,9 +225,9 @@ mod tests {
     /// ACCESS of a handle that reaches no object is answered by why, and
     /// of an object that could not be looked at by the error, whatever the
     /// words around either: malformed NFS3ERR_BADHANDLE, not the server's
-    /// or its object gone NFS3ERR_STALE (RFC 1813 2.6), any other failure
-    /// NFS3ERR_IO, the daemon's own EACCES too, which is no answer about
-    /// the caller.
+    /// or its object gone NFS3ERR_STALE (RFC 1813 2.6), a server short of
+    /// memory NFS3ERR_JUKEBOX, any other failure NFS3ERR_IO, the daemon's
+    /// own EACCES too, which is no answer about the caller.
     #[tokio::test]
     async fn a_look_that_fails_is_answered_by_its_error() {
         use crate::fsal::Unusable;
@@ -261,12 +261,51 @@ mod tests {
         for (errno, status) in [
             (libc::ESTALE, nfsstat3::NFS3ERR_STALE),
             (libc::ENOENT, nfsstat3::NFS3ERR_STALE),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ETIMEDOUT, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_IO),
             (libc::EACCES, nfsstat3::NFS3ERR_IO),
             (libc::EMFILE, nfsstat3::NFS3ERR_IO),
         ] {
             backend.fail_with(Op::Look, errno);
             assert_eq!(answered().await, status as i32, "{errno}");
         }
+    }
+
+    /// A client told to ask again is sent what one told of an I/O error
+    /// is, but for the status: no attributes, and nothing after them (RFC
+    /// 1813 3.3.4, `ACCESS3resfail`).
+    #[tokio::test]
+    async fn a_reply_to_ask_again_is_an_error_reply_with_no_attributes() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let backend = FaultyBackend::new(*config.create_filesystem(1).unwrap());
+        let mut args = Vec::new();
+        crate::protocol::v3::nfs::ACCESS3args {
+            object: crate::protocol::v3::nfs::fhandle3(backend.inner().root_file_handle()),
+            access: ACCESS3_READ,
+        }
+        .pack(&mut args)
+        .unwrap();
+        let mut replies = Vec::new();
+        for errno in [libc::ENOMEM, libc::EIO] {
+            backend.fail_with(Op::Look, errno);
+            let reply = handle_access(1, &args, &backend, &Credentials::root()).await;
+            replies.push(reply.unwrap());
+        }
+        let [again, io] = &replies[..] else {
+            panic!("two replies")
+        };
+        // The status, 10008, follows the 24-byte accepted RPC header; then
+        // attributes_follow, FALSE.
+        assert_eq!(again[24..], [0, 0, 0x27, 0x18, 0, 0, 0, 0]);
+        assert_eq!(io[24..], [0, 0, 0, 5, 0, 0, 0, 0]);
+        assert_eq!(again[..24], io[..24]);
     }
 
     /// An object whose attributes, or whose ACL, a failing disk does not

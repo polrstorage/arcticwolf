@@ -416,6 +416,50 @@ mod tests {
         }
     }
 
+    /// A READ whose file could not be had for the gate to judge is
+    /// answered as GETATTR of its handle: for want of memory
+    /// NFS3ERR_JUKEBOX, which a client asks again, and for want of a
+    /// descriptor NFS3ERR_IO, each with no attributes after it.
+    #[tokio::test]
+    async fn a_file_not_had_for_want_of_memory_is_asked_again() {
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::{READ3args, fhandle3};
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("file"), b"abc").unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let fs = config.create_filesystem(1).unwrap();
+        let file = fs
+            .lookup(&fs.root_file_handle(), &checked_lookup("file"))
+            .await
+            .unwrap();
+        let mut args = Vec::new();
+        READ3args {
+            file: fhandle3(file),
+            offset: 0,
+            count: 3,
+        }
+        .pack(&mut args)
+        .unwrap();
+        let backend = FaultyBackend::new(*fs);
+        for (errno, status) in [
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ETIMEDOUT, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EMFILE, nfsstat3::NFS3ERR_IO),
+        ] {
+            backend.fail_with(Op::ReadChecked, errno);
+            let reply = handle_read(1, &args, &backend, &Credentials::root())
+                .await
+                .unwrap();
+            let answered = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+            assert_eq!(answered, status as i32, "{errno}");
+            assert_eq!(&reply[28..], &[0, 0, 0, 0], "{errno}");
+        }
+    }
+
     /// An offset past the largest the server reads at (FSINFO's
     /// maxfilesize, `limits::MAX_FILE_SIZE`) reads nothing, at the end of
     /// the file, as nfsd answers (`nfsd3_proc_read` clamps it).
