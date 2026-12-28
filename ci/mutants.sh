@@ -15,8 +15,16 @@
 # A mutant that TIMED OUT is not counted as missed: it is run again alone
 # (ci/mutants-run.sh), and is then caught, missed (the tests passed), or
 # listed as one with which the tests hang, the tests still running named:
-# give that wait an exit. A hang fails nothing. More timeouts in a shard
-# than are run again fail it, as undecided, not as missed.
+# give that wait an exit. A hang fails nothing. One there was no time left
+# to run again fails the shard, as undecided, not as missed.
+#
+# MUTANTS_BUDGET=<minutes>, 55 when not set, is the time from this script's
+# start by which the last run again has ended, or is stopped. CI stops a
+# shard at 60, and spends at most 15 s before this script and 3 s after it
+# (24 shards, 2026-12-25): the rest of the five minutes is to spare. The
+# time covers the image and the first run, which nothing here cuts short.
+# A mutant is run again only if its worst case still fits:
+# ci/mutants-run.sh.
 #
 # The mutants that did not build (cargo-mutants' "unviable": most often a
 # function's body replaced with `Default::default()` for a type that has
@@ -35,13 +43,19 @@
 # Each mutant is run against the unit tests, tests/test_server_binary.rs,
 # tests/test_architecture.rs and tests/test_rfc1813_coverage.rs
 # (ci/mutants-run.sh says why those). Exits 0 when nothing is missed, 1
-# when something is, 2 when the run itself failed, 3 when more mutants
-# timed out than are run again.
+# when something is, 2 when the run itself failed, 3 when a mutant that
+# timed out was not run again for lack of time.
 
 set -euo pipefail
+started="$(date +%s)"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 EARTHLY="${EARTHLY:-earthly}"
+budget="${MUTANTS_BUDGET:-55}"
+if ! [[ "${budget}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  echo "mutants: MUTANTS_BUDGET=${budget}: expected whole minutes" >&2
+  exit 2
+fi
 shard="${MUTANTS_SHARD:-}"
 if [ -n "${shard}" ]; then
   if ! [[ "${shard}" =~ ^([0-9]+)/([1-9][0-9]*)$ ]] ||
@@ -97,6 +111,7 @@ fi
 
 # -P: the RUN that executes the tests is privileged (see the Earthfile).
 if ! "${EARTHLY}" -P --secret-file "mutants_diff=${change}" +mutants --ARGS="${args}" \
+  --UNTIL="$((started + budget * 60))" \
   >"${log}" 2>&1; then
   echo "mutants: the build failed" >&2
   sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "${log}" | tail -n 30 >&2
@@ -126,16 +141,16 @@ untimed() { sed -E 's/ in [0-9.]+s build \+ [0-9.]+s test$//'; }
 missed="$(printf '%s\n' "${report}" | grep -E '^MISSED ' | untimed || true)"
 timed_out="$(printf '%s\n' "${report}" | grep -E '^TIMEOUT ' | untimed || true)"
 again="$(printf '%s\n' "${report}" | sed -nE 's/^mutants-run: again //p')"
-over="$(printf '%s\n' "${report}" | sed -nE 's/^mutants-run: over //p')"
+late="$(printf '%s\n' "${report}" | sed -nE 's/^mutants-run: late //p')"
 
 # What each mutant run again came to (ci/mutants-run.sh).
 outcome_of() { printf '%s\n' "${again}" | sed -nE "s/^$1 //p" | grep . || true; }
 again_missed="$(outcome_of missed)"
 hangs="$(outcome_of timeout)"
 unknown="$(outcome_of unknown)"
-# Every mutant that timed out is run again, unless there are too many.
+# Every mutant that timed out is run again, or said to have had no time.
 count_of() { printf '%s' "$1" | grep -c . || true; }
-if [ -z "${over}" ] && [ "$(count_of "${timed_out}")" -ne "$(count_of "${again}")" ]; then
+if [ "$(count_of "${timed_out}")" -ne "$(($(count_of "${again}") + $(count_of "${late}")))" ]; then
   unknown="$(printf '%s\n' "${unknown}" "${timed_out} (not run again)" | grep . || true)"
 fi
 if [ -n "${again_missed}" ]; then
@@ -143,13 +158,16 @@ if [ -n "${again_missed}" ]; then
     sed -E 's/^/MISSED   /; s/$/ (timed out; run again alone, the tests passed)/')" | grep .)"
 fi
 
-if [ -n "${over}" ]; then
-  echo "Timed out (too many to run again):"
-  printf '%s\n' "${timed_out}" | sed -E 's/^TIMEOUT +/  /'
-elif [ -n "${timed_out}" ]; then
-  echo "Timed out, and run again alone (not counted as missed):"
+if [ -n "${timed_out}" ]; then
+  echo "Timed out, and run again alone while there was time (not counted as missed):"
   printf '%s\n' "${timed_out}" | sed -E 's/^TIMEOUT +/  /'
   outcome_of caught | sed 's/^/  caught when run again: /'
+  echo "The time that took (budget ${budget} min):"
+  printf '%s\n' "${report}" | sed -nE 's/^mutants-run: time /  /p'
+fi
+if [ -n "${late}" ]; then
+  echo "Timed out, and no time left to run again (not decided):"
+  printf '%s\n' "${late}" | sed 's/^/  /'
 fi
 if [ -n "${hangs}" ]; then
   echo "The tests hang with this edit: give the wait an exit (fails nothing):"
@@ -203,9 +221,8 @@ if [ -n "${unknown}" ]; then
   printf '%s\n' "${report}" | grep -vE '^(caught|ok|unviable|MISSED|TIMEOUT) ' | tail -n 30 >&2
   exit 2
 fi
-if [ -n "${over}" ]; then
-  read -r count most <<<"${over}"
-  echo "mutants: ${count} mutants timed out, more than are run again (${most}): not decided" >&2
+if [ -n "${late}" ]; then
+  echo "mutants: $(count_of "${late}") of $(count_of "${timed_out}") mutants that timed out not run again in ${budget} min: not decided" >&2
   exit 3
 fi
 [ -z "${missed}" ]
