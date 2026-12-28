@@ -2071,3 +2071,446 @@ fn item_of_names_the_function_or_the_struct() {
         "add_export"
     );
 }
+
+/// The layers that answer a client, or the operator: what they answer an
+/// error with is chosen by the error's type.
+const ANSWERS: [&str; 8] = [
+    "nfs", "mount", "nlm", "nsm", "portmap", "rpc", "admin", "protocol",
+];
+
+/// What looks into a text: a call on it.
+const LOOKS_INTO: [&str; 13] = [
+    ".contains(",
+    ".starts_with(",
+    ".ends_with(",
+    ".find(",
+    ".rfind(",
+    ".matches(",
+    ".split(",
+    ".split_once(",
+    ".strip_prefix(",
+    ".strip_suffix(",
+    ".eq(",
+    ".eq_ignore_ascii_case(",
+    ".cmp(",
+];
+
+/// The calls whose argument is, or makes, their value: of any other, what
+/// it is handed is not what it answers.
+const PASSES_ON: [&str; 7] = [
+    "format",
+    "Some",
+    "Ok",
+    "from",
+    "map",
+    "map_or_else",
+    "unwrap_or_else",
+];
+
+/// One function of a source: its code ([`code_of`], [`shipping`]) and its
+/// text, character for character, and the names in it that stand for an
+/// error and for an error's words.
+struct Spoken<'a> {
+    code: &'a [char],
+    text: &'a [char],
+    errors: Vec<String>,
+    words: Vec<String>,
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The identifiers of `code`, each with where it starts.
+fn idents(code: &[char]) -> Vec<(usize, String)> {
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for (at, c) in code.iter().enumerate().filter(|(_, c)| is_ident(**c)) {
+        match found.last_mut() {
+            Some((start, name)) if *start + name.chars().count() == at => name.push(*c),
+            _ => found.push((at, c.to_string())),
+        }
+    }
+    found
+}
+
+/// Where the bracket `code[from]` opens is closed; the end when it is not.
+fn closed(code: &[char], from: usize) -> usize {
+    let mut depth = 0usize;
+    for (at, c) in code.iter().enumerate().skip(from) {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth <= 1 => return at,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// Where an expression that starts at `from` ends: at the first of `ends`
+/// outside its brackets, or at the bracket that closes around it.
+fn expression_end(code: &[char], from: usize, ends: &[&str]) -> usize {
+    let mut at = from;
+    while at < code.len() {
+        let rest = &code[at..];
+        if ends
+            .iter()
+            .any(|end| rest.starts_with(&end.chars().collect::<Vec<_>>()))
+        {
+            return at;
+        }
+        match code[at] {
+            '(' | '[' | '{' => at = closed(code, at) + 1,
+            ')' | ']' | '}' => return at,
+            _ => at += 1,
+        }
+    }
+    code.len()
+}
+
+/// Where the expression that ends before `end` starts: the chain of names,
+/// calls, macros and fields a method is called on.
+fn receiver_start(code: &[char], end: usize) -> usize {
+    let mut at = end;
+    let blank = |mut at: usize| {
+        while at > 0 && code[at - 1].is_whitespace() {
+            at -= 1;
+        }
+        at
+    };
+    loop {
+        at = blank(at);
+        while at > 0 && matches!(code[at - 1], '?' | ')' | ']') {
+            at -= 1;
+            if code[at] == '?' {
+                continue;
+            }
+            let mut depth = 1;
+            while at > 0 && depth > 0 {
+                at -= 1;
+                match code[at] {
+                    ')' | ']' | '}' => depth += 1,
+                    '(' | '[' | '{' => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        if at > 0 && code[at - 1] == '!' {
+            at -= 1;
+        }
+        while at > 0 && is_ident(code[at - 1]) {
+            at -= 1;
+        }
+        let before = blank(at);
+        if code[..before].ends_with(&['.']) {
+            at = before - 1;
+        } else if code[..before].ends_with(&[':', ':']) {
+            at = before - 2;
+        } else {
+            return at;
+        }
+    }
+}
+
+/// Every place `needle` is in `code`.
+fn places(code: &[char], needle: &str) -> Vec<usize> {
+    let needle: Vec<char> = needle.chars().collect();
+    (0..code.len())
+        .filter(|at| code[*at..].starts_with(&needle))
+        .collect()
+}
+
+impl<'a> Spoken<'a> {
+    /// The names of the function `code`: an error by what it is called
+    /// (`e`, `err`, `error`, `cause`), by its type, by an `Err(name)`, by a
+    /// closure that is handed one, or had from another's chain; an error's
+    /// words by what is assigned to it.
+    fn of(code: &'a [char], text: &'a [char]) -> Self {
+        let mut spoken = Self {
+            code,
+            text,
+            errors: ["e", "err", "error", "cause"].map(String::from).to_vec(),
+            words: Vec::new(),
+        };
+        let shown = |from: usize, to: usize| code[from..to].iter().collect::<String>();
+        let named = idents(code);
+        for (at, name) in &named {
+            let end = at + name.chars().count();
+            // `name: &anyhow::Error`, of an argument, a closure's or a `let`.
+            let typed = code[end..].starts_with(&[':']) && !code[end..].starts_with(&[':', ':']);
+            if typed {
+                let to = expression_end(code, end + 1, &[",", "|", "=", ";"]);
+                if shown(end, to).contains("Error") {
+                    spoken.errors.push(name.clone());
+                }
+            }
+            if name == "Err" && code[end..].starts_with(&['(']) {
+                let inside = idents(&code[end..closed(code, end)]);
+                spoken
+                    .errors
+                    .extend(inside.last().map(|(_, name)| name.clone()));
+            }
+        }
+        for call in ["map_err(|", "unwrap_or_else(|", "or_else(|"] {
+            for at in places(code, call) {
+                let first = idents(&code[at + call.len()..]).into_iter().next();
+                spoken.errors.extend(first.map(|(_, name)| name));
+            }
+        }
+        // Closures over an error's chain are handed its causes.
+        for at in places(code, ".chain(") {
+            if !spoken.names_an_error(receiver_start(code, at), at) {
+                continue;
+            }
+            let end = expression_end(code, at, &[";"]);
+            for opened in places(&code[at..end], "(|") {
+                let first = idents(&code[at + opened..end]).into_iter().next();
+                spoken.errors.extend(first.map(|(_, name)| name));
+            }
+        }
+        // `let name = ...;` and `for name in ... {`, in their order.
+        for (index, (at, keyword)) in named.iter().enumerate() {
+            let mut names = named[index + 1..].iter().filter(|(_, name)| name != "mut");
+            let (Some((_, name)), true) = (names.next(), matches!(keyword.as_str(), "let" | "for"))
+            else {
+                continue;
+            };
+            let (from, to) = if keyword == "let" {
+                let from = expression_end(code, *at, &["="]);
+                // Not into a block: its value is one of many things in it.
+                (from, expression_end(code, from, &[";", "{"]))
+            } else {
+                let open = code[*at..].iter().position(|c| *c == '{');
+                (*at, open.map_or(code.len(), |open| at + open))
+            };
+            if spoken.says(from, to) {
+                spoken.words.push(name.clone());
+            } else if spoken.names_an_error(from, to)
+                && [".chain(", ".source(", ".root_cause(", ".downcast"]
+                    .iter()
+                    .any(|had| shown(from, to).contains(had))
+            {
+                spoken.errors.push(name.clone());
+            }
+        }
+        spoken
+    }
+
+    /// Whether `code[from..to]` names an error, in the captures of a
+    /// format string (`{error:#}`) too.
+    fn names_an_error(&self, from: usize, to: usize) -> bool {
+        let captured = places(&self.text[from..to], "{").into_iter().any(|at| {
+            let first = idents(&self.text[from + at + 1..to]).into_iter().next();
+            // The very next character, in a literal: blank in the code.
+            first.is_some_and(|(start, name)| {
+                start == 0 && self.code[from + at] == ' ' && self.errors.contains(&name)
+            })
+        });
+        let named = idents(&self.code[from..to]);
+        captured || named.iter().any(|(_, name)| self.errors.contains(name))
+    }
+
+    /// `code[from..to]` without what it hands to calls that are not among
+    /// [`PASSES_ON`]: what is left makes its value.
+    fn value(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let (mut pieces, mut start, mut at) = (Vec::new(), from, from);
+        while at < to {
+            let before: String = self.code[from..at].iter().collect();
+            let called = before.trim_end_matches('!').rsplit(|c| !is_ident(c)).next();
+            let called = called.unwrap_or_default();
+            if self.code[at] == '(' && !called.is_empty() && !PASSES_ON.contains(&called) {
+                pieces.push((start, at + 1));
+                start = closed(self.code, at).min(to);
+                at = start;
+            }
+            at += 1;
+        }
+        pieces.push((start, to));
+        pieces
+    }
+
+    /// Whether `code[from..to]` is an error's words: a name that holds
+    /// them, or an error made text.
+    fn says(&self, from: usize, to: usize) -> bool {
+        let pieces = self.value(from, to);
+        let any = |is: &dyn Fn(usize, usize) -> bool| pieces.iter().any(|(a, b)| is(*a, *b));
+        let holds = any(&|a, b| {
+            let named = idents(&self.code[a..b]);
+            named.iter().any(|(_, name)| self.words.contains(name))
+        });
+        let made_text = any(&|a, b| {
+            let code: String = self.code[a..b].iter().collect();
+            code.contains(".to_string(") || code.contains("format!(")
+        });
+        holds || (made_text && any(&|a, b| self.names_an_error(a, b)))
+    }
+
+    /// Where the function looks into an error's words, or compares them.
+    fn read(&self) -> Vec<usize> {
+        let code = self.code;
+        let mut found = Vec::new();
+        for call in LOOKS_INTO {
+            let on_words = |at: &usize| self.says(receiver_start(code, *at), *at);
+            found.extend(places(code, call).into_iter().filter(on_words));
+        }
+        // A regular expression, or a set of words, is asked of them.
+        for call in [".is_match(", "matches!("] {
+            for at in places(code, call) {
+                let from = at + call.len();
+                if self.says(from, expression_end(code, from, &[","])) {
+                    found.push(at);
+                }
+            }
+        }
+        for operator in ["==", "!="] {
+            for at in places(code, operator) {
+                let end = expression_end(code, at + 2, &["{", ";", ",", "&&", "||"]);
+                if self.says(receiver_start(code, at), at) || self.says(at + 2, end) {
+                    found.push(at);
+                }
+            }
+        }
+        for (at, _) in idents(code).iter().filter(|(_, name)| name == "match") {
+            let from = at + "match".len();
+            if self.says(from, expression_end(code, from, &["{"])) {
+                found.push(*at);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+/// The lines (1-based) of the shipping code of `source` that look into an
+/// error's words: function by function, so that a name means what it means
+/// in its own.
+fn error_words_read(source: &str) -> Vec<usize> {
+    let text: Vec<char> = source.chars().collect();
+    let code: Vec<char> = shipping(&code_of(source)).chars().collect();
+    assert_eq!(code.len(), text.len(), "code_of keeps every character");
+    let mut starts: Vec<usize> = idents(&code)
+        .into_iter()
+        .filter(|(_, name)| name == "fn")
+        .map(|(at, _)| at)
+        .collect();
+    starts.push(code.len());
+    let mut lines = Vec::new();
+    for ends in starts.windows(2) {
+        let (from, to) = (ends[0], ends[1]);
+        let spoken = Spoken::of(&code[from..to], &text[from..to]);
+        for at in spoken.read() {
+            let line = text[..from + at].iter().filter(|c| **c == '\n').count() + 1;
+            lines.push(line);
+        }
+    }
+    lines.dedup();
+    lines
+}
+
+/// What is answered for an error is chosen by its type, never by its
+/// words: they carry names the client chose, they change with a context
+/// added far below, and an errno the words do not name is answered IO.
+/// LOOKUP and READLINK answered a refusal of the kernel, and a server
+/// short of memory, NFS3ERR_IO that way, and CREATE and MKNOD could be
+/// told by a file's name (issue #28).
+///
+/// This reads the text of the code. It sees an error made text
+/// (`to_string`, `format!`) and looked into, compared or matched in the
+/// same function, directly or through a name it is given. It does not see
+/// words handed to another function that looks into them there.
+#[test]
+fn no_answer_is_chosen_by_an_errors_words() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut wrong = Vec::new();
+    for layer in ANSWERS {
+        let mut files = Vec::new();
+        rust_files(&root.join("src").join(layer), &mut files);
+        assert!(!files.is_empty(), "no sources under src/{layer}");
+        let test_files = test_files(&files);
+        for file in files.iter().filter(|file| !test_files.contains(file)) {
+            let source = fs::read_to_string(file).unwrap();
+            let shown = file.strip_prefix(root).unwrap().display().to_string();
+            let lines: Vec<&str> = source.lines().collect();
+            for number in error_words_read(&source) {
+                wrong.push(format!("{shown}:{number}: {}", lines[number - 1].trim()));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "\n{}\n\nThese read an error's words. Answer by its type: for a status, a \
+         function of src/nfs/error.rs; elsewhere `downcast_ref` along its `chain()`. \
+         Where a backend says a thing in words alone, have it say it by type (the OS \
+         error with its errno, `HandleError`, `Refused`, `Boundary`).\n",
+        wrong.join("\n")
+    );
+}
+
+/// Each way a handler read an error's words before issue #28 was closed,
+/// and the ways near them; and what is honest: a name, a path, a set, an
+/// error's type, its words shown and not read.
+#[test]
+fn error_words_read_sees_each_form_and_no_honest_one() {
+    for read in [
+        // As ACCESS, FSINFO and LOOKUP did.
+        r#"if e.to_string().contains("not found") {}"#,
+        "let s = if fine {} else if\n e\n .to_string()\n .contains(\"Not a directory\") {};",
+        // As READLINK did.
+        r#"let error_str = format!("{:?}", error); if error_str.contains("No such") {}"#,
+        // As CREATE, `classify_handle_error` and MKNOD did.
+        r#"let said = e.to_string(); let s = if said.contains("No space") { 1 } else { 2 };"#,
+        r#"let m = error.to_string().to_lowercase(); if a(m.contains("exists")) {}"#,
+        // Others.
+        r#"if format!("{error:#}").starts_with("Invalid") {}"#,
+        r#"if format!("{:#}", failure.source).contains(NEEDLE) && let Err(failure) = x {}"#,
+        r#"let Err(why) = done else { return }; let t = why.to_string(); if t == "stale" {}"#,
+        r#"if "stale" != e.to_string() {}"#,
+        r#"let said = x.unwrap_or_else(|e| e.to_string()); if said == "gone" {}"#,
+        r#"match e.to_string().as_str() { "stale" => 1, _ => 2 }"#,
+        r#"let said = e.to_string(); match &said[..] { "stale" => 1, _ => 2 }"#,
+        r#"if matches!(e.to_string().as_str(), "stale" | "gone") {}"#,
+        r#"let said = e.to_string(); if STALE.is_match(&said) {}"#,
+        r#"let said = e.to_string(); if WORDS.iter().any(|w| said.contains(w)) {}"#,
+        r#"if e.chain().any(|c| c.to_string().contains("not found")) {}"#,
+        r#"for part in e.chain() { if part.to_string().ends_with("gone") {} }"#,
+        r#"let root = e.root_cause(); if root.to_string().contains("gone") {}"#,
+        r#"done.map_err(|lost| if lost.to_string().contains("x") { 1 } else { 2 })"#,
+    ] {
+        let source = format!("fn answer(x: X) {{\n{read}\n}}\n");
+        assert!(!error_words_read(&source).is_empty(), "{read}");
+    }
+    let typed = "fn f(it: &anyhow::Error) -> bool {\n    it.to_string().contains(\"gone\")\n}\n";
+    assert_eq!(error_words_read(typed), [2]);
+
+    for honest in [
+        r#"if path.contains("//") || name.starts_with(b".") {}"#,
+        "let named = name.to_string(); if named.contains('/') {}",
+        "if [stale, perm].contains(&status) {}",
+        "let said = e.to_string(); if seen.contains(&said) {}",
+        r#"debug!("LOOKUP failed: {}", e); if names.contains(name) {}"#,
+        r#"let shown = format!("{path}: {e}"); warn!("{shown}"); if path == "/" {}"#,
+        "if e.chain().any(|cause| cause.is::<Gone>()) {}",
+        "let io = e.downcast_ref::<Os>(); if io.kind() == NotFound {}",
+        "let status = io_error_status(&e); if status == NFS3ERR_STALE {}",
+        "let r = refuse(&e.to_string()); match send(&mut to, &r).await { Ok(()) => 1, _ => 2 }",
+        "let r = refuse(format!(\"{e}\")); if r == sent {}",
+        "let n = read(x).map_err(|e| Lost(e.to_string()))?; if n == 0 {}",
+        "let s = match x { Ok(s) => s, Err(e) => { log(e.to_string()); 5 } }; if s == 5 {}",
+        r#"// if e.to_string().contains("not found")"#,
+        r#"let help = "if e.to_string().contains(x)";"#,
+    ] {
+        let source = format!("fn answer(x: X) {{\n{honest}\n}}\n");
+        assert_eq!(error_words_read(&source), [0usize; 0], "{honest}");
+    }
+    // One function's words are not another's, and test code is not read.
+    let apart = "\
+fn a() { let said = e.to_string(); warn!(said) }
+fn b(said: &str) -> bool { said.contains(\"x\") }
+#[cfg(test)]
+mod tests {
+    fn c() { assert!(e.to_string().contains(\"x\")); }
+}
+";
+    assert_eq!(error_words_read(apart), [0usize; 0]);
+}
