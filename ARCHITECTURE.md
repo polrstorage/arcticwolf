@@ -51,7 +51,7 @@ Beside the layers:
 - `src/measure.rs`: `make measure`, what READ, WRITE and COMMIT cost.
 - For tests only: `src/test_allocations.rs`, `src/test_children.rs`,
   `src/test_tracing.rs`, `src/test_volumes.rs` (real filesystems on loop
-  devices).
+  devices), `src/test_waits.rs` (deadlines, on a paused clock too).
 
 ## Where a request goes
 
