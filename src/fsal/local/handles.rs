@@ -465,7 +465,8 @@ pub(super) trait HandleScheme: Send + Sync {
 /// An OS error with what was being done when it came: what `anyhow`'s
 /// `context` says, in an [`io::Error`] that keeps the kind. Shown as the
 /// context, with the OS error as its cause, so that a message reads as it
-/// did when the backend added the context itself.
+/// did when the backend added the context itself, and so that the errno is
+/// still found where the kind does not say it (`crate::fsal::Unkinded`).
 #[derive(Debug)]
 struct Within {
     context: String,

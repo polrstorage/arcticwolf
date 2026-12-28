@@ -57,7 +57,7 @@ use super::{
     Applied, Around, Before, Boundary, Caller, Changed, Checked, CreateHow, Durable,
     FileAttributes, FileTime, FileType, Filesystem, FsStats, Fsid, Gate, Identity, Linked, Made,
     Object, ReadRange, Refused, RenameEnd, Renamed, Requires, SetAttributes, Stability, Stopped,
-    StoppedAt, Subject, Synced, Verifier, WriteAt, Written, access,
+    StoppedAt, Subject, Synced, Verifier, WriteAt, Written, access, copy_of,
     durable::{Canary, NotSynced, WriteVerifier, WriteVerifiers},
     listing::{
         CookieRefused, DirCookie, DirSink, Ended, Entry, Listing, Looked, NotLooked, Taken, Which,
@@ -1494,11 +1494,8 @@ fn held_for_rename(seen: &Seen, which: &str) -> Result<()> {
     match seen {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(anyhow::Error::from(io::Error::new(
-            error.kind(),
-            error.to_string(),
-        )))
-        .with_context(|| format!("Could not hold the entry {which}, so it is not renamed")),
+        Err(error) => Err(anyhow::Error::from(copy_of(error)))
+            .with_context(|| format!("Could not hold the entry {which}, so it is not renamed")),
     }
 }
 
@@ -1586,9 +1583,7 @@ fn rename_held(
         return Err(StoppedAt::second(stopped, other));
     }
     let seen = |held: &io::Result<handles::Reached>| -> Seen {
-        held.as_ref()
-            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
-            .and_then(calls::links_of)
+        held.as_ref().map_err(copy_of).and_then(calls::links_of)
     };
     // What is moved is held only to be seen, and let go before what is
     // replaced is held: the request holds three descriptors at most, its
@@ -2593,10 +2588,7 @@ impl Creating<'_> {
                     .with_context(|| format!("Failed to set the attributes of {}", file.id()))
             })?;
             set?;
-            meta = ends
-                .after()
-                .map_err(|error| io::Error::new(error.kind(), error.to_string()))?
-                .clone();
+            meta = ends.after().map_err(copy_of)?.clone();
         }
         // The file, then its directory, each in a sync of its own.
         let synced = calls::sync(canary, &[Sync::Itself(&file)]);
@@ -3408,10 +3400,7 @@ impl Removal<'_> {
             return Ok(TakenAway::Refused(refused, section.before().clone()));
         }
         let held = calls::hold(dir, name);
-        let links = held
-            .as_ref()
-            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
-            .and_then(calls::links_of);
+        let links = held.as_ref().map_err(copy_of).and_then(calls::links_of);
         if let Some(gate) = gate
             && crate::fsal::access::sticky_asks_owner(&dir_now, &gate.who)
         {
@@ -3419,11 +3408,8 @@ impl Removal<'_> {
                 Ok(entry) => crate::fsal::access::may_unname(&dir_now, entry.owner, &gate.who)
                     .map_err(anyhow::Error::new),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(anyhow::Error::from(io::Error::new(
-                    error.kind(),
-                    error.to_string(),
-                ))
-                .context("Could not see the entry the sticky rule judges")),
+                Err(error) => Err(anyhow::Error::from(copy_of(error))
+                    .context("Could not see the entry the sticky rule judges")),
             };
             if let Err(error) = judged {
                 let ends = section.ended();

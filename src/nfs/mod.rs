@@ -86,6 +86,8 @@ mod durability;
 #[cfg(test)]
 mod entry_names;
 #[cfg(test)]
+mod errno_kept;
+#[cfg(test)]
 mod handle_object_types;
 #[cfg(test)]
 mod handle_promises;

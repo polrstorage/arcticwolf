@@ -137,9 +137,10 @@ pub enum Unkinded {
 
 impl Unkinded {
     /// What `error` is, when it is one of these; `None` for any other
-    /// error, which its kind says.
+    /// error, which its kind says. An error with words of its own around
+    /// the OS error has no number itself, and is what its cause is.
     pub fn of(error: &std::io::Error) -> Option<Self> {
-        Some(match error.raw_os_error()? {
+        Some(match errno_of(error)? {
             libc::EPERM => Self::NotPermitted,
             libc::ENOKEY => Self::NoKey,
             libc::ENOSYS => Self::NoSuchCall,
@@ -148,6 +149,29 @@ impl Unkinded {
             libc::ENFILE => Self::FileTableFull,
             _ => return None,
         })
+    }
+}
+
+/// The number of the OS error `error` is, or, when it has words of its own
+/// around one, of the first under it that has a number.
+fn errno_of(error: &std::io::Error) -> Option<i32> {
+    use std::error::Error;
+    error.raw_os_error().or_else(|| {
+        std::iter::successors(error.source(), |&cause| cause.source())
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .find_map(std::io::Error::raw_os_error)
+    })
+}
+
+/// `error` again, for one that is borrowed: an [`std::io::Error`] cannot
+/// be cloned. By its number, so that the copy is answered as the error is
+/// ([`Unkinded`]: the kind alone makes an `EPERM` an `EACCES`); by its kind
+/// and its words where it has none. The one place that copies one
+/// (`tests/test_architecture.rs`).
+pub(crate) fn copy_of(error: &std::io::Error) -> std::io::Error {
+    match errno_of(error) {
+        Some(errno) => std::io::Error::from_raw_os_error(errno),
+        None => std::io::Error::new(error.kind(), error.to_string()),
     }
 }
 
@@ -1765,5 +1789,42 @@ mod tests {
                 "{requires:?} given {found:?}"
             );
         }
+    }
+
+    /// A copy is told apart as the error is, by its number, through words
+    /// of its own around it too; an error with no number keeps its kind
+    /// and its words.
+    #[test]
+    fn a_copy_of_an_error_is_what_the_error_is() {
+        use std::io;
+        #[derive(Debug, thiserror::Error)]
+        #[error("while it was held")]
+        struct Held(#[source] io::Error);
+
+        for (errno, is) in [
+            (libc::EPERM, Some(Unkinded::NotPermitted)),
+            (libc::ENOKEY, Some(Unkinded::NoKey)),
+            (libc::ENOSYS, Some(Unkinded::NoSuchCall)),
+            (libc::ENXIO, Some(Unkinded::NoSuchAddress)),
+            (libc::ENODEV, Some(Unkinded::NoSuchDevice)),
+            (libc::ENFILE, Some(Unkinded::FileTableFull)),
+            (libc::EACCES, None),
+            (libc::ENOENT, None),
+        ] {
+            let error = io::Error::from_raw_os_error(errno);
+            let kind = error.kind();
+            let copy = copy_of(&error);
+            assert_eq!((copy.raw_os_error(), copy.kind()), (Some(errno), kind));
+            let held = io::Error::new(kind, Held(error));
+            assert_eq!(Unkinded::of(&held), is, "{errno}");
+            let copy = copy_of(&held);
+            assert_eq!((copy.raw_os_error(), copy.kind()), (Some(errno), kind));
+        }
+
+        let said = io::Error::new(io::ErrorKind::InvalidData, "no such record");
+        let copy = copy_of(&said);
+        assert_eq!(Unkinded::of(&said), None);
+        assert_eq!(copy.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(copy.to_string(), "no such record");
     }
 }

@@ -405,10 +405,7 @@ impl Covering {
     pub(super) fn synced(&self) -> io::Result<Synced> {
         match &self.synced {
             Ok(verifier) => Ok(Synced(*verifier)),
-            Err(failed) => Err(match failed.raw_os_error() {
-                Some(errno) => io::Error::from_raw_os_error(errno),
-                None => io::Error::new(failed.kind(), failed.to_string()),
-            }),
+            Err(failed) => Err(crate::fsal::copy_of(failed)),
         }
     }
 

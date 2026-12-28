@@ -2514,3 +2514,111 @@ mod tests {
 ";
     assert_eq!(error_words_read(apart), [0usize; 0]);
 }
+
+/// Where the FSAL makes an `io::Error` of another's kind, with why.
+const MAKES_ONE_OF_A_KIND: [(&str, &str, &str); 2] = [
+    (
+        "src/fsal/mod.rs",
+        "copy_of",
+        "an error with no number to copy",
+    ),
+    (
+        "src/fsal/local/handles.rs",
+        "wrap",
+        "the error itself is kept, as the cause",
+    ),
+];
+
+/// The lines of `source` that ship and make an `io::Error` of another's
+/// kind (`Error::new(x.kind(), ..)`, `Error::from(x.kind())`), each with
+/// the function it is in.
+fn makes_one_of_a_kind(source: &str) -> Vec<(usize, String)> {
+    let code: Vec<char> = shipping(&code_of(source)).chars().collect();
+    let mut found = Vec::new();
+    for needle in ["Error::new(", "Error::from("] {
+        for at in places(&code, needle) {
+            let from = at + needle.chars().count();
+            let end = expression_end(&code, from, &[",", ")"]);
+            let first: String = code[from..end].iter().filter(|c| **c != ' ').collect();
+            if !first.trim().ends_with(".kind()") {
+                continue;
+            }
+            let before: String = code[..at].iter().collect();
+            let item = before.lines().fold("", |item, line| item_of(line, item));
+            found.push((before.matches('\n').count() + 1, item.to_string()));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The kind of an OS error is less than the error: EPERM has the kind of
+/// EACCES, ENOSYS that of EOPNOTSUPP, and ENFILE, ENOKEY, ENXIO and ENODEV
+/// have none, so an error made again of its kind and its words is answered
+/// another status than the call's own. A borrowed one is copied by
+/// `crate::fsal::copy_of`, which keeps its number.
+#[test]
+fn the_backend_copies_an_os_error_by_its_number() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src/fsal"), &mut files);
+    let test_files = test_files(&files);
+    let mut wrong = Vec::new();
+    let mut allowed = Vec::new();
+    for file in files.iter().filter(|file| !test_files.contains(file)) {
+        let source = fs::read_to_string(file).unwrap();
+        let shown = file.strip_prefix(root).unwrap().display().to_string();
+        for (number, item) in makes_one_of_a_kind(&source) {
+            if MAKES_ONE_OF_A_KIND
+                .iter()
+                .any(|(file, function, _)| (*file, *function) == (shown.as_str(), item.as_str()))
+            {
+                allowed.push(item);
+            } else {
+                wrong.push(format!("{shown}:{number}: in `{item}`"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "these copy an OS error by its kind, which loses its number: use \
+         `crate::fsal::copy_of`:\n{}",
+        wrong.join("\n")
+    );
+    assert_eq!(allowed.len(), MAKES_ONE_OF_A_KIND.len(), "{allowed:?}");
+}
+
+#[test]
+fn makes_one_of_a_kind_sees_each_form() {
+    let source = "\
+fn copied(e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), e.to_string())
+}
+fn over_lines(error: &io::Error) -> io::Error {
+    std::io::Error::new(
+        error.kind(),
+        error.to_string(),
+    )
+}
+fn bare(e: &io::Error) -> io::Error {
+    io::Error::from(e.kind())
+}
+fn honest(e: io::Error) -> io::Error {
+    // io::Error::new(e.kind(), \"a comment\")
+    if e.kind() == io::ErrorKind::NotFound {
+        return io::Error::new(io::ErrorKind::PermissionDenied, e);
+    }
+    io::Error::from(io::ErrorKind::InvalidInput)
+}
+#[cfg(test)]
+mod tests {
+    fn t(e: io::Error) { io::Error::new(e.kind(), \"x\"); }
+}
+";
+    let found = makes_one_of_a_kind(source);
+    let named: Vec<_> = found
+        .iter()
+        .map(|(at, item)| (*at, item.as_str()))
+        .collect();
+    assert_eq!(named, [(2, "copied"), (5, "over_lines"), (11, "bare")]);
+}
