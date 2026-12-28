@@ -68,8 +68,7 @@ pub async fn handle_readlink(
         Err(e) => {
             warn!("READLINK failed: {}", e);
 
-            // Map error to NFS status code
-            let status = map_error_to_status(&e);
+            let status = read_status(&e);
 
             // Get symlink attributes for failure case
             let symlink_attr = symlink_attr_before.map(|attr| NfsMessage::fsal_to_fattr3(&attr));
@@ -79,40 +78,29 @@ pub async fn handle_readlink(
     }
 }
 
-/// Map filesystem error to NFS status code
-fn map_error_to_status(error: &anyhow::Error) -> nfsstat3 {
-    let error_str = format!("{:?}", error);
-
-    // Check for specific error patterns
-    if error_str.contains("No such file") || error_str.contains("not found") {
-        return nfsstat3::NFS3ERR_NOENT;
+/// The status of a READLINK the backend failed with `e`: by the type of
+/// the error and the OS error in it, never by its words.
+///
+/// - A handle that reaches no object:
+///   [`handle_status`](super::error::handle_status).
+/// - Any other: the status of the OS error
+///   ([`os_error_status`](super::error::os_error_status)), as nfsd answers
+///   `nfserrno` of what `vfs_get_link` gave it (`nfsd_readlink`,
+///   fs/nfsd/vfs.c): EACCES NFS3ERR_ACCES, EPERM NFS3ERR_PERM, EINVAL
+///   NFS3ERR_INVAL (what is no link), EOPNOTSUPP NFS3ERR_NOTSUPP, ENOMEM
+///   NFS3ERR_JUKEBOX, EIO NFS3ERR_IO.
+///
+/// What it answers otherwise than the one mapping: it takes no name, so
+/// what is not found is what the handle names, NFS3ERR_STALE, which RFC
+/// 1813 3.3.5 lists, and not NFS3ERR_NOENT, which it does not (nfsd would
+/// answer that), as READ, WRITE and COMMIT do; and NFS3ERR_IO for a
+/// failure with no OS error in it.
+fn read_status(e: &anyhow::Error) -> nfsstat3 {
+    match super::error::handle_status(e).or_else(|| super::error::os_error_status(e)) {
+        Some(nfsstat3::NFS3ERR_NOENT) => nfsstat3::NFS3ERR_STALE,
+        Some(status) => status,
+        None => nfsstat3::NFS3ERR_IO,
     }
-
-    if error_str.contains("Permission denied") || error_str.contains("Access denied") {
-        return nfsstat3::NFS3ERR_ACCES;
-    }
-
-    if error_str.contains("Not a symbolic link") {
-        return nfsstat3::NFS3ERR_INVAL;
-    }
-
-    if error_str.contains("Invalid argument") {
-        return nfsstat3::NFS3ERR_INVAL;
-    }
-
-    // Try downcasting to std::io::Error
-    if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
-        use std::io::ErrorKind;
-        return match io_error.kind() {
-            ErrorKind::NotFound => nfsstat3::NFS3ERR_NOENT,
-            ErrorKind::PermissionDenied => nfsstat3::NFS3ERR_ACCES,
-            ErrorKind::InvalidInput => nfsstat3::NFS3ERR_INVAL,
-            _ => nfsstat3::NFS3ERR_IO,
-        };
-    }
-
-    // Default to IO error
-    nfsstat3::NFS3ERR_IO
 }
 
 /// Create READLINK3res response
@@ -279,5 +267,47 @@ mod tests {
         assert_eq!(&reply[28..32], &1u32.to_be_bytes());
         // Header (24), status, post_op_attr's flag and fattr3 (84).
         assert_eq!(reply.len(), 116);
+    }
+
+    /// A link that could not be read is answered by the error, as nfsd's
+    /// `nfserrno` answers it (`nfsd_readlink`, fs/nfsd/vfs.c), whatever
+    /// the words around it; but what is not found is what the handle
+    /// names, NFS3ERR_STALE.
+    #[tokio::test]
+    async fn a_link_that_cannot_be_read_is_answered_by_the_error() {
+        use crate::fsal::Unusable;
+        let root = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
+        let local =
+            LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let top = local.root_file_handle();
+        let link = local.lookup(&top, &checked_lookup("link")).await.unwrap();
+        let backend = FaultyBackend::new(local);
+        for (errno, status) in [
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::EINVAL, nfsstat3::NFS3ERR_INVAL),
+            (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ENOENT, nfsstat3::NFS3ERR_STALE),
+            (libc::ESTALE, nfsstat3::NFS3ERR_STALE),
+            (libc::ENFILE, nfsstat3::NFS3ERR_SERVERFAULT),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
+        ] {
+            backend.fail_with(Op::Readlink, errno);
+            let answered = readlink_status(&backend, link.clone()).await;
+            assert_eq!(answered, status as i32, "{errno}");
+        }
+        for (why, status) in [
+            (Unusable::Malformed, nfsstat3::NFS3ERR_BADHANDLE),
+            (Unusable::NotOurs, nfsstat3::NFS3ERR_STALE),
+            (Unusable::Gone, nfsstat3::NFS3ERR_STALE),
+        ] {
+            backend.refuse(Op::Readlink, why);
+            let answered = readlink_status(&backend, link.clone()).await;
+            assert_eq!(answered, status as i32, "{why:?}");
+        }
+        // Words alone say nothing.
+        let said = anyhow::anyhow!("No such file, Permission denied, Invalid argument");
+        assert_eq!(read_status(&said), nfsstat3::NFS3ERR_IO);
     }
 }
