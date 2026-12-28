@@ -92,34 +92,7 @@ pub async fn handle_lookup(
         ),
         Err(e) => {
             debug!("LOOKUP failed: {}", e);
-            // Return appropriate NFS error. What the export does not let
-            // a client reach is ACCES:
-            // - a name across a mount point. RFC 1813 3.3.3 says a server
-            //   "will not allow a LOOKUP operation to cross a mountpoint"
-            //   and answers with the directory under the mount point, as
-            //   nfsd does without `crossmnt`; a process cannot open the
-            //   directory a mount covers, so this server refuses instead.
-            // - `..` of a directory that is not under the export root (it
-            //   was moved out, or is deeper than the walk up goes). nfsd
-            //   without `subtree_check` gives the real parent, outside the
-            //   export; this server does not let a client climb out.
-            // ACCES is the RFC's status for a LOOKUP the server refuses.
-            let error_status = if crate::fsal::boundary(&e).is_some() {
-                nfsstat3::NFS3ERR_ACCES
-            } else if e.to_string().contains("not found") {
-                nfsstat3::NFS3ERR_NOENT
-            } else if e.to_string().contains("Invalid filename") {
-                nfsstat3::NFS3ERR_INVAL
-            } else if e.to_string().contains("Not a directory") {
-                nfsstat3::NFS3ERR_NOTDIR
-            } else {
-                nfsstat3::NFS3ERR_IO
-            };
-            // A name too long for the filesystem is NAMETOOLONG, whatever
-            // the message says.
-            let error_status = super::error::too_long(&e).unwrap_or(error_status);
-
-            let res_data = NfsMessage::create_lookup_error_response(error_status)?;
+            let res_data = NfsMessage::create_lookup_error_response(look_status(&e))?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
         }
     };
@@ -166,6 +139,43 @@ pub async fn handle_lookup(
 
     // Wrap in RPC reply
     RpcMessage::create_success_reply_with_data(xid, res_data)
+}
+
+/// The status of a LOOKUP whose look at the name, in a directory held and
+/// searched, failed with `e`: by the type of the error and the OS error
+/// in it, never by its words.
+///
+/// - What the export does not let a client reach
+///   ([`Boundary`]): NFS3ERR_ACCES, the RFC's status for a LOOKUP the
+///   server refuses:
+///   - a name across a mount point. RFC 1813 3.3.3 says a server "will
+///     not allow a LOOKUP operation to cross a mountpoint" and answers
+///     with the directory under the mount point, as nfsd does without
+///     `crossmnt`; a process cannot open the directory a mount covers, so
+///     this server refuses instead;
+///   - `..` of a directory that is not under the export root (it was moved
+///     out, or is deeper than the walk up goes). nfsd without
+///     `subtree_check` gives the real parent, outside the export; this
+///     server does not let a client climb out.
+/// - A handle that reaches no object: [`handle_status`].
+/// - Any other: the status of the OS error ([`os_error_status`]), as nfsd
+///   answers `nfserrno` of what the lookup gave it (`nfsd_lookup_dentry`,
+///   fs/nfsd/vfs.c): ENOENT NFS3ERR_NOENT, which a client keeps as the
+///   name's absence and nothing else may be answered with; ENAMETOOLONG
+///   NFS3ERR_NAMETOOLONG; EACCES NFS3ERR_ACCES (a security module: the
+///   caller's permission is judged before the look); ENOMEM
+///   NFS3ERR_JUKEBOX, which the client asks again; EIO NFS3ERR_IO.
+///   NFS3ERR_IO for a failure with no OS error in it.
+///
+/// [`handle_status`]: super::error::handle_status
+/// [`os_error_status`]: super::error::os_error_status
+fn look_status(e: &anyhow::Error) -> nfsstat3 {
+    if crate::fsal::boundary(e).is_some() {
+        return nfsstat3::NFS3ERR_ACCES;
+    }
+    super::error::handle_status(e)
+        .or_else(|| super::error::os_error_status(e))
+        .unwrap_or(nfsstat3::NFS3ERR_IO)
 }
 
 #[cfg(test)]
@@ -607,6 +617,54 @@ mod tests {
                 assert_eq!(status, wanted, "{name} in {object}");
             }
         }
+    }
+
+    /// A look at the name that failed is answered by its error, as nfsd's
+    /// `nfserrno` answers it (`nfsd_lookup_dentry`, fs/nfsd/vfs.c),
+    /// whatever the words around it; only the name's absence is
+    /// NFS3ERR_NOENT. No directory attributes follow.
+    #[tokio::test]
+    async fn a_look_that_fails_is_answered_by_its_error() {
+        use crate::fsal::Unusable;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let backend = FaultyBackend::new(*config.create_filesystem(1).unwrap());
+        let mut args = Vec::new();
+        xdr_codec::pack_opaque_flex(&backend.inner().root_file_handle(), None, &mut args).unwrap();
+        xdr_codec::pack_opaque_flex(b"entry", None, &mut args).unwrap();
+        let answered = async || {
+            let reply = handle_lookup(1, &args, &backend, &Credentials::root()).await;
+            let reply = reply.unwrap();
+            assert_eq!(&reply[28..], &[0, 0, 0, 0]);
+            i32::from_be_bytes(reply[24..28].try_into().unwrap())
+        };
+        for (errno, status) in [
+            (libc::ENOENT, nfsstat3::NFS3ERR_NOENT),
+            (libc::EACCES, nfsstat3::NFS3ERR_ACCES),
+            (libc::EPERM, nfsstat3::NFS3ERR_PERM),
+            (libc::ENOTDIR, nfsstat3::NFS3ERR_NOTDIR),
+            (libc::EINVAL, nfsstat3::NFS3ERR_INVAL),
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ESTALE, nfsstat3::NFS3ERR_STALE),
+            (libc::ENFILE, nfsstat3::NFS3ERR_SERVERFAULT),
+            (libc::EMFILE, nfsstat3::NFS3ERR_IO),
+        ] {
+            backend.fail_with(Op::Lookup, errno);
+            assert_eq!(answered().await, status as i32, "{errno}");
+        }
+        for (why, status) in [
+            (Unusable::Malformed, nfsstat3::NFS3ERR_BADHANDLE),
+            (Unusable::NotOurs, nfsstat3::NFS3ERR_STALE),
+        ] {
+            backend.refuse(Op::Lookup, why);
+            assert_eq!(answered().await, status as i32, "{why:?}");
+        }
+        // Words alone say nothing: neither the name's absence nor more.
+        let said = anyhow::anyhow!("File not found, Not a directory, Invalid filename");
+        assert_eq!(look_status(&said), nfsstat3::NFS3ERR_IO);
     }
 
     /// A disk that fails is NFS3ERR_IO ("A hard error (for example, a disk
