@@ -62,14 +62,13 @@ pub async fn handle_access(
         Ok(looked) => looked,
         Err(e) => {
             debug!("ACCESS failed: {}", e);
-            // Return appropriate NFS error
-            let error_status = if e.to_string().contains("not found")
-                || e.to_string().contains("Invalid handle")
-            {
-                nfsstat3::NFS3ERR_STALE
-            } else {
-                nfsstat3::NFS3ERR_IO
-            };
+            // By the type of the error, as every gate answers a look that
+            // failed: a handle that reaches nothing by why, and any other
+            // failure (a disk, an ACL that could not be read) NFS3ERR_IO.
+            // Never NFS3ERR_ACCES: RFC 1813 3.3.4 does not list it, and
+            // what the caller may not do is a bit not granted in a
+            // success.
+            let error_status = super::error::classify_handle_error(&e);
 
             // Create ACCESS error response with post_op_attr format
             use xdr_codec::Pack;
@@ -221,6 +220,53 @@ mod tests {
             result.is_ok(),
             "ACCESS should return error response (not panic)"
         );
+    }
+
+    /// ACCESS of a handle that reaches no object is answered by why, and
+    /// of an object that could not be looked at by the error, whatever the
+    /// words around either: malformed NFS3ERR_BADHANDLE, not the server's
+    /// or its object gone NFS3ERR_STALE (RFC 1813 2.6), any other failure
+    /// NFS3ERR_IO, the daemon's own EACCES too, which is no answer about
+    /// the caller.
+    #[tokio::test]
+    async fn a_look_that_fails_is_answered_by_its_error() {
+        use crate::fsal::Unusable;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let backend = FaultyBackend::new(*config.create_filesystem(1).unwrap());
+        let mut args = Vec::new();
+        crate::protocol::v3::nfs::ACCESS3args {
+            object: crate::protocol::v3::nfs::fhandle3(backend.inner().root_file_handle()),
+            access: ACCESS3_READ,
+        }
+        .pack(&mut args)
+        .unwrap();
+        let answered = async || {
+            let reply = handle_access(1, &args, &backend, &Credentials::root()).await;
+            i32::from_be_bytes(reply.unwrap()[24..28].try_into().unwrap())
+        };
+        for (why, status) in [
+            (Unusable::Malformed, nfsstat3::NFS3ERR_BADHANDLE),
+            (Unusable::NotOurs, nfsstat3::NFS3ERR_STALE),
+            (Unusable::Gone, nfsstat3::NFS3ERR_STALE),
+        ] {
+            backend.refuse(Op::Look, why);
+            assert_eq!(answered().await, status as i32, "{why:?}");
+        }
+        for (errno, status) in [
+            (libc::ESTALE, nfsstat3::NFS3ERR_STALE),
+            (libc::ENOENT, nfsstat3::NFS3ERR_STALE),
+            (libc::EACCES, nfsstat3::NFS3ERR_IO),
+            (libc::EMFILE, nfsstat3::NFS3ERR_IO),
+        ] {
+            backend.fail_with(Op::Look, errno);
+            assert_eq!(answered().await, status as i32, "{errno}");
+        }
     }
 
     /// An object whose attributes, or whose ACL, a failing disk does not
