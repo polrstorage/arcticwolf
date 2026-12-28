@@ -7,7 +7,7 @@ use bytes::BytesMut;
 use tracing::debug;
 
 use crate::fsal::NfsBackend;
-use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
+use crate::protocol::v3::nfs::NfsMessage;
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
 
@@ -58,13 +58,15 @@ pub async fn handle_fsinfo(
         Ok(attrs) => attrs,
         Err(e) => {
             debug!("FSINFO failed: {}", e);
-            let error_status = if e.to_string().contains("not found")
-                || e.to_string().contains("Invalid handle")
-            {
-                nfsstat3::NFS3ERR_STALE
-            } else {
-                nfsstat3::NFS3ERR_IO
-            };
+            // By the type of the error, as GETATTR, whose fetch this is,
+            // answers it. NFS3ERR_IO, for a failure that says nothing of
+            // the handle, is not in RFC 1813's list for FSINFO (3.3.19),
+            // which has no status for a disk that failed; it is what
+            // FSSTAT and PATHCONF answer here too. nfsd answers most such
+            // failures NFS3ERR_STALE (`nfsd_set_fh_dentry`,
+            // fs/nfsd/nfsfh.c), which has the client give up a handle that
+            // is good.
+            let error_status = super::error::classify_handle_error(&e);
 
             let res_data = NfsMessage::create_fsinfo_error_response(error_status)?;
             return RpcMessage::create_success_reply_with_data(xid, res_data);
@@ -161,6 +163,7 @@ pub async fn handle_fsinfo(
 mod tests {
     use super::*;
     use crate::fsal::BackendConfig;
+    use crate::protocol::v3::nfs::nfsstat3;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -259,6 +262,51 @@ mod tests {
             result.is_ok(),
             "FSINFO should return error response (not panic)"
         );
+    }
+
+    /// FSINFO of a handle that reaches no object is answered by why, and
+    /// of an object whose attributes could not be had by the error,
+    /// whatever the words around either: malformed NFS3ERR_BADHANDLE, not
+    /// the server's or its object gone NFS3ERR_STALE (RFC 1813 2.6), any
+    /// other failure NFS3ERR_IO.
+    #[tokio::test]
+    async fn attributes_that_cannot_be_had_are_answered_by_the_error() {
+        use crate::fsal::Unusable;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use xdr_codec::Pack;
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = BackendConfig::Local {
+            path: temp_dir.path().to_path_buf(),
+        };
+        let backend = FaultyBackend::new(*config.create_filesystem(1).unwrap());
+        let mut args = Vec::new();
+        crate::protocol::v3::nfs::FSINFO3args {
+            fsroot: crate::protocol::v3::nfs::fhandle3(backend.inner().root_file_handle()),
+        }
+        .pack(&mut args)
+        .unwrap();
+        let answered = async || {
+            let reply = handle_fsinfo(1, &args, &backend, &Credentials::root()).await;
+            i32::from_be_bytes(reply.unwrap()[24..28].try_into().unwrap())
+        };
+        for (why, status) in [
+            (Unusable::Malformed, nfsstat3::NFS3ERR_BADHANDLE),
+            (Unusable::NotOurs, nfsstat3::NFS3ERR_STALE),
+            (Unusable::Gone, nfsstat3::NFS3ERR_STALE),
+        ] {
+            backend.refuse(Op::Getattr, why);
+            assert_eq!(answered().await, status as i32, "{why:?}");
+        }
+        for (errno, status) in [
+            (libc::ESTALE, nfsstat3::NFS3ERR_STALE),
+            (libc::ENOENT, nfsstat3::NFS3ERR_STALE),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
+            (libc::EACCES, nfsstat3::NFS3ERR_IO),
+        ] {
+            backend.fail_with(Op::Getattr, errno);
+            assert_eq!(answered().await, status as i32, "{errno}");
+        }
     }
 
     /// What FSINFO says of times is what SETATTR does: it sets them
