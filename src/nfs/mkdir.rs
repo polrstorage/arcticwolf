@@ -7,7 +7,7 @@ use bytes::BytesMut;
 use tracing::debug;
 
 use crate::fsal::{NfsBackend, Requires, SetAttributes, Want};
-use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
+use crate::protocol::v3::nfs::NfsMessage;
 use crate::protocol::v3::reply::{MadeReply, WccData, to_rpc_reply};
 use crate::rpc::auth::Credentials;
 
@@ -86,26 +86,12 @@ pub async fn handle_mkdir(
         .await;
     let reply = made_reply(
         answer,
-        mkdir_status,
+        super::error::creating_error_status,
         RestRefused::Fails,
         tracing::Level::WARN,
     );
     debug!("MKDIR of {}: {:?}", args.name, reply.status);
     to_rpc_reply(xid, &reply)
-}
-
-/// The status of a MKDIR whose making failed with `e`: what the
-/// filesystem answers the caller that makes an object, by the error
-/// ([`super::error::creating_error_status`]), and anything else by the
-/// one mapping ([`super::error::os_error_status`]: a name that is taken
-/// NFS3ERR_EXIST, EOPNOTSUPP NFS3ERR_NOTSUPP, as nfsd answers `nfserrno`
-/// of what `vfs_mkdir` gave it), as SYMLINK answers it; a failure with no
-/// OS error in it NFS3ERR_IO. Never by the words of the error, which hold
-/// the name the client chose (issue #28).
-fn mkdir_status(e: &anyhow::Error) -> nfsstat3 {
-    super::error::creating_error_status(e)
-        .or_else(|| super::error::os_error_status(e))
-        .unwrap_or(nfsstat3::NFS3ERR_IO)
 }
 
 #[cfg(test)]
@@ -240,7 +226,7 @@ mod tests {
     async fn what_the_filesystem_refuses_a_mkdir_with_is_answered_by_its_error() {
         use crate::fsal::Filesystem;
         use crate::fsal::faulty::{FaultyBackend, Op};
-        use crate::protocol::v3::nfs::sattr3;
+        use crate::protocol::v3::nfs::{nfsstat3, sattr3};
 
         let temp = tempfile::TempDir::new().unwrap();
         fs::write(temp.path().join("file"), b"x").unwrap();
@@ -262,9 +248,7 @@ mod tests {
             (libc::EMLINK, nfsstat3::NFS3ERR_MLINK),
             (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
             (libc::EIO, nfsstat3::NFS3ERR_IO),
-            // By the one mapping, past what a creating call answers: a
-            // filesystem that makes no directory here (it was
-            // NFS3ERR_IO).
+            // A filesystem that makes no directory here.
             (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
             (libc::ENXIO, nfsstat3::NFS3ERR_NXIO),
         ];

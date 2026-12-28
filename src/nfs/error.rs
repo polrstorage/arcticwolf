@@ -3,9 +3,7 @@
 //! what each kind of procedure answers otherwise around it, and the
 //! statuses of a refused name or of a handle that reaches nothing. By the
 //! type of the error and the OS error in it, never by its words, which
-//! carry names the client chose; CREATE's and MKNOD's last fall-backs
-//! still read the words, and making the FSAL return a typed error is
-//! issue #28.
+//! carry names the client chose.
 
 use std::io::ErrorKind;
 
@@ -173,16 +171,18 @@ pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
 }
 
 /// The status of a creating procedure (CREATE, MKDIR, SYMLINK, MKNOD)
-/// whose backend call failed with one of the errors the filesystem
-/// answers the caller that makes an object, by the error itself and never
-/// by the words around it; `None` for any other failure, which each
-/// handler answers as it did. The statuses are nfsd's (`nfserrno`,
+/// whose making failed with `e`: by the type of the error and the OS
+/// error in it, never by the words around it, and alike for the four. The
+/// statuses are nfsd's, `nfserrno` of what `vfs_create`, `vfs_mkdir`,
+/// `vfs_symlink` or `vfs_mknod` gave it (`nfsd3_create_file`,
+/// fs/nfsd/nfs3proc.c; `nfsd_create_locked` and `nfsd_symlink`,
 /// fs/nfsd/vfs.c), which are RFC 1813's where it lists them for these
 /// procedures:
 ///
-/// - a change made and not synced: the status of the sync's error
-///   ([`not_synced_status`]);
+/// - a handle that reaches nothing: [`handle_status`];
 /// - `ENAMETOOLONG`: NFS3ERR_NAMETOOLONG ([`too_long`]);
+/// - `EEXIST`: NFS3ERR_EXIST (a name that is taken; for CREATE, GUARDED,
+///   or EXCLUSIVE of another file);
 /// - `EPERM`: NFS3ERR_PERM (a device node, other than the whiteout,
 ///   asked by anyone but the superuser; an immutable directory). Rust
 ///   gives it the kind of `EACCES`, so it is told by its number
@@ -199,32 +199,19 @@ pub(crate) fn setattr_error_status(e: &anyhow::Error) -> nfsstat3 {
 ///   request with a new RPC transaction ID" (RFC 1813 2.6): the kernel had
 ///   no memory for the call, or for the caller's credentials it is made
 ///   with, which is how nfsd answers its own `nfsd_setuser` failing so
-///   (fs/nfsd/auth.c; `nfserrno`); and `EAGAIN`, a call that would wait.
-///
-/// These are the errors a creating call can answer once it is made as the
-/// caller. The mapping is not complete: any other failure falls to each
-/// handler's own, and CREATE's and MKNOD's still choose by the
-/// words of the error, so that a name the client chose (a file called
-/// "Read-only") can pick the status of an error outside this list. Making
-/// every handler answer by the error is issue #28.
-pub(crate) fn creating_error_status(e: &anyhow::Error) -> Option<nfsstat3> {
-    if let Some(status) = not_synced_status(e).or_else(|| too_long(e)) {
-        return Some(status);
-    }
-    // Of the one mapping ([`os_error_status`]), the statuses listed
-    // above; an error that has another is the handler's to answer.
-    os_error_status(e).filter(|status| {
-        matches!(
-            status,
-            nfsstat3::NFS3ERR_PERM
-                | nfsstat3::NFS3ERR_ACCES
-                | nfsstat3::NFS3ERR_DQUOT
-                | nfsstat3::NFS3ERR_NOSPC
-                | nfsstat3::NFS3ERR_ROFS
-                | nfsstat3::NFS3ERR_MLINK
-                | nfsstat3::NFS3ERR_JUKEBOX
-        )
-    })
+///   (fs/nfsd/auth.c; `nfserrno`); and `EAGAIN`, a call that would wait;
+/// - `EOPNOTSUPP`: NFS3ERR_NOTSUPP (a filesystem that makes no such
+///   object); `ENOENT`: NFS3ERR_NOENT, which RFC 1813 lists for none of
+///   the four and nfsd answers (the directory was removed while it was
+///   held: `may_create`, fs/namei.c, `IS_DEADDIR`);
+/// - any other OS error, a sync's that failed after the change was made
+///   among them: as the one mapping says ([`os_error_status`]);
+/// - a failure with no OS error in it: NFS3ERR_IO.
+pub(crate) fn creating_error_status(e: &anyhow::Error) -> nfsstat3 {
+    handle_status(e)
+        .or_else(|| too_long(e))
+        .or_else(|| os_error_status(e))
+        .unwrap_or(nfsstat3::NFS3ERR_IO)
 }
 
 /// The NFSv3 status of a gate's refusal (`crate::fsal::Gate::judge`):
@@ -725,7 +712,7 @@ mod tests {
             assert_eq!(not_synced_status(&error), Some(status), "errno {errno}");
             assert_eq!(os_error_status(&error), Some(status), "errno {errno}");
             assert_eq!(setattr_error_status(&error), status, "errno {errno}");
-            assert_eq!(creating_error_status(&error), Some(status), "errno {errno}");
+            assert_eq!(creating_error_status(&error), status, "errno {errno}");
             let io = match status {
                 nfsstat3::NFS3ERR_NOTSUPP => nfsstat3::NFS3ERR_IO,
                 status => status,
@@ -945,9 +932,8 @@ mod tests {
         );
     }
 
-    /// The errors a creating call answers its caller are answered by the
-    /// error, whatever is said around it; any other failure is left to
-    /// the handler.
+    /// A creating call's failure is answered by the error, whatever is
+    /// said around it; one with no OS error in it is NFS3ERR_IO.
     #[test]
     fn a_creating_calls_refusal_is_answered_by_its_error() {
         let failed = |errno: i32| {
@@ -963,30 +949,26 @@ mod tests {
             (libc::EMLINK, nfsstat3::NFS3ERR_MLINK),
             (libc::ENAMETOOLONG, nfsstat3::NFS3ERR_NAMETOOLONG),
             (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EEXIST, nfsstat3::NFS3ERR_EXIST),
+            (libc::ENOENT, nfsstat3::NFS3ERR_NOENT),
+            (libc::ENOTDIR, nfsstat3::NFS3ERR_NOTDIR),
+            (libc::EINVAL, nfsstat3::NFS3ERR_INVAL),
+            (libc::EOPNOTSUPP, nfsstat3::NFS3ERR_NOTSUPP),
+            (libc::ESTALE, nfsstat3::NFS3ERR_STALE),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
         ] {
-            assert_eq!(
-                creating_error_status(&failed(errno)),
-                Some(status),
-                "{errno}"
-            );
+            assert_eq!(creating_error_status(&failed(errno)), status, "{errno}");
         }
-        for errno in [
-            libc::EIO,
-            libc::EEXIST,
-            libc::ENOENT,
-            libc::ENOTDIR,
-            libc::EINVAL,
-        ] {
-            assert_eq!(creating_error_status(&failed(errno)), None, "{errno}");
-        }
+        let malformed = anyhow::Error::new(HandleError::malformed("not found"));
+        assert_eq!(
+            creating_error_status(&malformed),
+            nfsstat3::NFS3ERR_BADHANDLE
+        );
         let no_os_error = anyhow::anyhow!("Permission denied, they say");
-        assert_eq!(creating_error_status(&no_os_error), None);
+        assert_eq!(creating_error_status(&no_os_error), nfsstat3::NFS3ERR_IO);
         // A change made and not synced is answered by the sync's error.
         let not_synced = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EIO))
             .context(crate::fsal::NotSynced("CREATE".to_string()));
-        assert_eq!(
-            creating_error_status(&not_synced),
-            Some(nfsstat3::NFS3ERR_IO)
-        );
+        assert_eq!(creating_error_status(&not_synced), nfsstat3::NFS3ERR_IO);
     }
 }
