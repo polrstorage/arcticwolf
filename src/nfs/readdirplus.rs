@@ -677,4 +677,51 @@ mod tests {
             (nfsstat3::NFS3ERR_STALE as u32, true)
         );
     }
+
+    /// A directory that cannot be read for want of memory is asked again,
+    /// as READDIR's is. An entry that cannot be held for it is not: it
+    /// goes out with neither handle nor attributes, in a listing that is
+    /// NFS3_OK, as nfsd sends it (`svcxdr_encode_entry3_plus`,
+    /// fs/nfsd/nfs3xdr.c: `out_noattrs` for whatever `compose_entry_fh`
+    /// failed with), and the client asks for that entry alone.
+    #[tokio::test]
+    async fn want_of_memory_fails_a_listing_and_not_one_for_its_entries() {
+        use crate::test_refused_calls::{Call, refused as with_refused};
+        let tree = TempDir::new().unwrap();
+        for name in ["one", "two", "three"] {
+            touch(tree.path(), name);
+        }
+        let fs = export(tree.path());
+        let root = fs.root_file_handle();
+        let (all, _) = listed(&fs, &root, 0, 4096).await;
+        let all = check::plus(&all);
+
+        let (looked, _) = with_refused(Call::Hold, libc::ENOMEM, || listed(&fs, &root, 0, 4096));
+        assert!(looked.reply.eof);
+        let looked = check::plus(&looked);
+        assert_eq!(looked.len(), all.len());
+        for (entry, whole) in looked.iter().zip(&all) {
+            assert_eq!((&entry.name, entry.cookie), (&whole.name, whole.cookie));
+            if !matches!(entry.name.as_str(), "." | "..") {
+                assert!(whole.handle.is_some() && whole.attributes.is_some());
+                assert!(entry.handle.is_none() && entry.attributes.is_none());
+            }
+        }
+
+        let answered = [libc::ENOMEM, libc::ETIMEDOUT, libc::EIO]
+            .map(|errno| with_refused(Call::ReadDirectory, errno, || refused(&fs, &root, 0, 4096)));
+        assert_eq!(
+            answered,
+            [
+                (nfsstat3::NFS3ERR_JUKEBOX as u32, true),
+                (nfsstat3::NFS3ERR_JUKEBOX as u32, true),
+                (nfsstat3::NFS3ERR_IO as u32, true),
+            ]
+        );
+        let (again, _) = listed(&fs, &root, 0, 4096).await;
+        assert_eq!(
+            check::but_atime(&check::plus(&again)),
+            check::but_atime(&all)
+        );
+    }
 }

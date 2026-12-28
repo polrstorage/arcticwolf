@@ -637,4 +637,51 @@ mod tests {
             assert_eq!(answered, (status as u32, false), "{errno}");
         }
     }
+
+    /// The local backend's own read of the directory, refused by the
+    /// kernel half-way through a listing: for want of memory, or by a
+    /// device that did not answer in time, it is asked again, as nfsd has
+    /// it (`nfsd_buffered_readdir`, fs/nfsd/vfs.c: `nfserrno` of what
+    /// `iterate_dir` gave), with the directory's attributes; for anything
+    /// else it is NFS3ERR_IO. Asked again, the listing goes on from the
+    /// client's cookie: what it gives in all is what one that met no
+    /// failure gives.
+    #[tokio::test]
+    async fn a_directory_not_read_for_want_of_memory_is_asked_again() {
+        use crate::test_refused_calls::Call;
+        let tree = TempDir::new().unwrap();
+        for n in 0..40 {
+            touch(tree.path(), &format!("entry-{n:02}"));
+        }
+        let fs = export(tree.path());
+        let root = fs.root_file_handle();
+        let (all, _) = whole(&fs, &root, 4096).await;
+        let (first, _) = listed(&fs, &root, 0, 512).await;
+        let mut got = check::names(&first);
+        assert!(!got.is_empty() && !first.reply.eof);
+        let cookie = got[got.len() - 1].2;
+
+        let mut answered = Vec::new();
+        let mut wanted = Vec::new();
+        for (errno, status) in [
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ETIMEDOUT, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_IO),
+            (libc::ENFILE, nfsstat3::NFS3ERR_IO),
+            (libc::EIO, nfsstat3::NFS3ERR_IO),
+        ] {
+            let (fs, root) = (&fs, &root);
+            let answer = crate::test_refused_calls::refused(Call::ReadDirectory, errno, || {
+                refused(fs, root, cookie, 4096)
+            });
+            answered.push((errno, answer));
+            wanted.push((errno, (status as u32, true)));
+        }
+        assert_eq!(answered, wanted);
+
+        let (rest, _) = listed(&fs, &root, cookie, 4096).await;
+        assert!(rest.reply.eof);
+        got.extend(check::names(&rest));
+        assert_eq!(got, all);
+    }
 }
