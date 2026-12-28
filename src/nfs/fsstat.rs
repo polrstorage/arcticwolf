@@ -209,4 +209,45 @@ mod tests {
             assert_eq!(&reply[28..], &[0, 0, 0, 0], "{failing:?}");
         }
     }
+
+    /// The object, or the handle opened again for the filesystem's own
+    /// figures, not had for want of memory: NFS3ERR_JUKEBOX, which a client
+    /// asks again, as nfsd answers it, with no attributes after it; a
+    /// server out of descriptors stays NFS3ERR_IO.
+    #[tokio::test]
+    async fn a_server_short_of_memory_is_asked_again() {
+        use crate::fsal::BackendConfig;
+        use crate::fsal::faulty::{FaultyBackend, Op};
+        use crate::protocol::v3::nfs::{FSSTAT3args, fhandle3};
+        use xdr_codec::Pack;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        for failing in [Op::Getattr, Op::FsStats] {
+            let config = BackendConfig::Local {
+                path: temp_dir.path().to_path_buf(),
+            };
+            let backend = FaultyBackend::new(*config.create_filesystem(1).unwrap());
+            let mut args = Vec::new();
+            FSSTAT3args {
+                fsroot: fhandle3(backend.inner().root_file_handle()),
+            }
+            .pack(&mut args)
+            .unwrap();
+            for (errno, status) in [
+                (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+                (libc::ETIMEDOUT, nfsstat3::NFS3ERR_JUKEBOX),
+                (libc::EAGAIN, nfsstat3::NFS3ERR_IO),
+                (libc::EMFILE, nfsstat3::NFS3ERR_IO),
+            ] {
+                backend.fail_with(failing, errno);
+                let reply = handle_fsstat(1, &args, &backend, &Credentials::root())
+                    .await
+                    .unwrap();
+                // The status follows the 24-byte accepted RPC header.
+                let answered = i32::from_be_bytes(reply[24..28].try_into().unwrap());
+                assert_eq!(answered, status as i32, "{failing:?} {errno}");
+                assert_eq!(&reply[28..], &[0, 0, 0, 0], "{failing:?} {errno}");
+            }
+        }
+    }
 }

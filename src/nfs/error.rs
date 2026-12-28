@@ -278,9 +278,9 @@ pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
 }
 
 /// Classify a failure to fetch what a handle names as `NFS3ERR_BADHANDLE`,
-/// `NFS3ERR_STALE` or `NFS3ERR_IO`: for `getattr` and `fs_stats`, the two
-/// fetches that take any kind of object, which is how GETATTR answers and
-/// how every gate first meets a handle.
+/// `NFS3ERR_STALE`, `NFS3ERR_JUKEBOX` or `NFS3ERR_IO`: for `getattr` and
+/// `fs_stats`, the two fetches that take any kind of object, which is how
+/// GETATTR answers and how every gate first meets a handle.
 ///
 /// A handle that reaches no object, as the backend says by its type, is
 /// answered by why ([`handle_status`]); what follows is for every other
@@ -298,15 +298,24 @@ pub(crate) fn status_for_kind(kind: ErrorKind) -> nfsstat3 {
 /// goes through [`os_error_status`] and is `NFS3ERR_NOTDIR`, which
 /// is defined for "a non-directory in a directory operation".
 ///
+/// `NFS3ERR_JUKEBOX` ("The client should wait and then try the request
+/// with a new RPC transaction ID", RFC 1813 section 2.6) for `ENOMEM` and
+/// `ETIMEDOUT`, and for nothing else: the two failures to decode a handle
+/// that nfsd does not make `-ESTALE` (`nfsd_set_fh_dentry`,
+/// fs/nfsd/nfsfh.c, v6.12 and v7.0), which its `nfserrno` (vfs.c) answers
+/// so. A Linux client asks again until it is answered otherwise
+/// (`nfs3_rpc_wrapper`, fs/nfs/nfs3proc.c), so a failure that need not
+/// pass must not be one of these.
+///
 /// `NFS3ERR_IO` for every other failure, which says nothing about the
 /// handle. A daemon that may not search a directory on the way is not
 /// `NFS3ERR_ACCES`: that status is about the caller's permission. A
-/// daemon out of descriptors (`EMFILE`, `ENFILE`) is IO as well; the
-/// RFC's word for a request the server cannot finish for now is
-/// `NFS3ERR_JUKEBOX` ("The client should wait and then try the request
-/// with a new RPC transaction ID"), which nfsd's `nfserrno` (vfs.c) gives
-/// to `ENOMEM` and `EAGAIN`, and `NFS3ERR_SERVERFAULT` to `ENFILE`, but
-/// the backend does not name that failure for anyone to answer it.
+/// daemon out of descriptors is IO as well: `EMFILE` and `ENFILE` are
+/// limits an operator set, and last while what fills them does. So is
+/// `EAGAIN`, which `nfserrno` answers `NFS3ERR_JUKEBOX`: in nfsd it is an
+/// export mountd has not told of yet (`cache_check`,
+/// net/sunrpc/cache.c), which this server has none of, and no fetch of
+/// the local backend asks the kernel not to wait.
 ///
 /// Walks the anyhow error chain looking for a `std::io::Error` so callers
 /// like `LocalFilesystem::getattr` — which wrap the underlying io error in
@@ -324,6 +333,7 @@ pub(crate) fn classify_handle_error(e: &anyhow::Error) -> nfsstat3 {
                 ErrorKind::NotFound
                 | ErrorKind::NotADirectory
                 | ErrorKind::StaleNetworkFileHandle => nfsstat3::NFS3ERR_STALE,
+                ErrorKind::OutOfMemory | ErrorKind::TimedOut => nfsstat3::NFS3ERR_JUKEBOX,
                 _ => nfsstat3::NFS3ERR_IO,
             };
         }
@@ -819,6 +829,31 @@ mod tests {
             os_error_status(&through_context(ErrorKind::NotADirectory)),
             Some(nfsstat3::NFS3ERR_NOTDIR)
         );
+    }
+
+    /// A server short of memory, and a device that did not answer in time,
+    /// are asked again, as nfsd has it, whatever is around the error; and
+    /// of the failures `nfserrno` answers alike elsewhere, or that are a
+    /// limit reached, none is: a client asks again for as long as it is
+    /// told to.
+    #[test]
+    fn classifies_what_passes_by_itself_as_jukebox() {
+        use std::io;
+        for (errno, status) in [
+            (libc::ENOMEM, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::ETIMEDOUT, nfsstat3::NFS3ERR_JUKEBOX),
+            (libc::EAGAIN, nfsstat3::NFS3ERR_IO),
+            (libc::EMFILE, nfsstat3::NFS3ERR_IO),
+            (libc::ENFILE, nfsstat3::NFS3ERR_IO),
+        ] {
+            let error = io::Error::from_raw_os_error(errno);
+            // As the local backend wraps what an open came to: by its kind.
+            let wrapped = io::Error::new(error.kind(), "Cannot use the object");
+            for error in [error, wrapped] {
+                let error = anyhow::Error::from(error).context("Cannot use it");
+                assert_eq!(classify_handle_error(&error), status, "{errno}");
+            }
+        }
     }
 
     /// No other failure to fetch what a handle names says anything about

@@ -461,7 +461,9 @@ impl HandleScheme for KernelHandles {
     /// kind. nfsd turns most failures to decode a handle it accepted into
     /// `-ESTALE` (`nfsd_set_fh_dentry`, nfsfh.c:246-254, all but `ENOMEM`
     /// and `ETIMEDOUT`); here they keep their kind, which the NFS layer
-    /// answers IO by.
+    /// answers by: those two asked again, the others IO. What the kernel
+    /// could not decode for any reason but `ENOMEM` it says is `ESTALE`
+    /// itself (`do_handle_to_path`, fs/fhandle.c), a timeout too.
     fn open(&self, handle: &FileHandle, requires: Requires) -> Result<Pinned, Unopened> {
         let kernel: KernelFh =
             wire::open(handle, self.export(), &self.key).map_err(Unopened::Handle)?;
