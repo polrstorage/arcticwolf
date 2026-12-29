@@ -765,9 +765,20 @@ impl<B: Filesystem> Filesystem for FaultyBackend<B> {
         self.inner.symlink(dir_handle, name, target, made_as).await
     }
 
-    async fn readlink(&self, handle: &FileHandle) -> Result<LinkText> {
-        self.enter(Op::Readlink).await?;
-        self.inner.readlink(handle).await
+    /// A failure told to READLINK is that of the reading: the link is had
+    /// and the gate judged by the backend underneath first, and what stops
+    /// it there is answered as it is.
+    async fn readlink(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+    ) -> std::result::Result<Checked<(LinkText, Option<FileAttributes>)>, Stopped> {
+        let told = self.enter(Op::Readlink).await;
+        let mut read = self.inner.readlink(handle, gate).await?;
+        if let Err(error) = told {
+            read.done = Err(error);
+        }
+        Ok(read)
     }
 
     async fn link(

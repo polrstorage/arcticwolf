@@ -612,8 +612,9 @@ pub enum Stopped {
         /// were read for it: for a call whose reply carries them on a
         /// refusal too (REMOVE's and RMDIR's directory, which nfsd
         /// answers with fresh attributes after, and none before:
-        /// `svcxdr_encode_wcc_data`, fs/nfsd/nfs3xdr.c). `None` for the
-        /// calls whose replies do not (READ, WRITE, COMMIT, LOOKUP).
+        /// `svcxdr_encode_wcc_data`, fs/nfsd/nfs3xdr.c; what a
+        /// READLINK names that is no link). `None` for the calls whose
+        /// replies do not (READ, WRITE, COMMIT, LOOKUP).
         seen: Option<FileAttributes>,
     },
     /// The object could not be held: a handle that reaches nothing, by
@@ -897,6 +898,16 @@ pub fn unchecked<T>(answer: std::result::Result<Result<T>, Stopped>) -> Result<T
 #[cfg(test)]
 pub fn any_file() -> Gate {
     Gate::without_permission(Requires::RegularFile, false)
+}
+
+/// For tests: the text of the link `handle` names, read by `fs` through a
+/// gate that asks for a link and nothing of the caller; what was not done
+/// as the error it was.
+#[cfg(test)]
+pub async fn text_of<F: Filesystem + ?Sized>(fs: &F, handle: &FileHandle) -> Result<LinkText> {
+    let gate = Gate::without_permission(Requires::SymbolicLink, false);
+    let read = fs.readlink(handle, gate).await.map(|read| read.done);
+    unchecked(read).map(|(text, _)| text)
 }
 
 /// Filesystem trait
@@ -1184,14 +1195,30 @@ pub trait Filesystem: Send + Sync {
         made_as: &Caller,
     ) -> Result<Durable<FileHandle>>;
 
-    /// Read a symbolic link
+    /// Read a symbolic link, once `gate` lets it through.
+    ///
+    /// A checked call (below, [`read_checked`](Self::read_checked) and the
+    /// others), and the only way to read a link: there is no form that
+    /// judges no gate, and so no default body. What stopped it is apart
+    /// from what it came to: a link that could not be had is
+    /// [`Stopped::Failed`], one held that could not be read is the error
+    /// in [`Checked::done`].
     ///
     /// # Arguments
     /// * `handle` - Symlink file handle
+    /// * `gate` - Asks for a symbolic link ([`Requires::SymbolicLink`])
     ///
     /// # Returns
-    /// Target path the symlink points to
-    async fn readlink(&self, handle: &FileHandle) -> Result<LinkText>;
+    /// The text the link holds, and the link's attributes once it was
+    /// read, from the link held (`None` when they cannot be had then). A
+    /// refusal carries the object's attributes, and so does a link that
+    /// could not be read ([`Checked::attrs`]): READLINK's reply has them
+    /// in both arms (RFC 1813 3.3.5).
+    async fn readlink(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+    ) -> Result<Checked<(LinkText, Option<FileAttributes>)>, Stopped>;
 
     /// Create a hard link
     ///

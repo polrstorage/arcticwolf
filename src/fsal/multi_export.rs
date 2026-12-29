@@ -242,8 +242,8 @@ impl ExportsSnapshot {
     ///
     /// A refusal is counted with the export (`ExportMetrics::refused`)
     /// once a call: `refused`, the call's own, is set by the first; a
-    /// handler that asks again (READLINK reads the attributes, then the
-    /// link) is not counted twice.
+    /// handler that asks again (READDIR judges its directory, then lists
+    /// it) is not counted twice.
     fn entry_for_handle(
         &self,
         handle: &FileHandle,
@@ -1279,11 +1279,21 @@ impl<R: AsRef<MultiExportFilesystem> + Send + Sync> Filesystem for ForClient<R> 
         r
     }
 
-    async fn readlink(&self, handle: &FileHandle) -> Result<LinkText> {
-        let (inner, metrics) = self.inner_for_handle(handle)?;
-        let r = inner.readlink(handle).await;
-        metrics.record_result(&r);
-        r
+    // A checked call, counted as those below.
+    async fn readlink(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+    ) -> Result<Checked<(LinkText, Option<FileAttributes>)>, Stopped> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (inner, metrics) = self.inner_for_handle(handle).map_err(Stopped::Failed)?;
+        let answer = inner.readlink(handle, gate).await;
+        if matches!(&answer, Err(Stopped::Failed(_)))
+            || answer.as_ref().is_ok_and(|read| read.done.is_err())
+        {
+            metrics.errors.fetch_add(1, Relaxed);
+        }
+        answer
     }
 
     async fn link(
@@ -2057,6 +2067,47 @@ mod tests {
         assert_eq!(sticky_refusal, Some(crate::fsal::Refused::Sticky));
         // The lookup is a request of its own; the refusal no error.
         assert_eq!(delta(counted()), (7, 2));
+    }
+
+    /// READLINK is one request of its export, an error when the link could
+    /// not be had or could not be read, none when its gate refused; and a
+    /// read-only export serves it.
+    #[tokio::test]
+    async fn a_readlink_is_counted_for_its_export() {
+        use crate::fsal::{Requires, text_of};
+        use crate::test_refused_calls::{Call, refused};
+        let (router, _data, backup) = build_two_export_router();
+        for name in ["link", "gone"] {
+            std::os::unix::fs::symlink("text", backup.path().join(name)).unwrap();
+        }
+        let root = router.root_handle_for("/backup").unwrap();
+        assert!(router.is_read_only(&root));
+        let link = router.lookup(&root, &checked_lookup("link")).await.unwrap();
+        let gone = router.lookup(&root, &checked_lookup("gone")).await.unwrap();
+        std::fs::remove_file(backup.path().join("gone")).unwrap();
+        let counted = || {
+            let of = &router.export_metrics()[1];
+            (of.requests, of.errors)
+        };
+        let before = counted();
+        let delta = |(r, e): (u64, u64)| (r - before.0, e - before.1);
+        let gate = || Gate::without_permission(Requires::SymbolicLink, false);
+
+        let text = text_of(&router, &link).await.unwrap();
+        assert_eq!(text.as_bytes(), b"text");
+        assert_eq!(delta(counted()), (1, 0));
+        let refused_kind = router.readlink(&root, gate()).await;
+        assert!(matches!(refused_kind, Err(Stopped::Refused { .. })));
+        assert_eq!(delta(counted()), (2, 0));
+        let failed = router.readlink(&gone, gate()).await;
+        assert!(matches!(failed, Err(Stopped::Failed(_))));
+        assert_eq!(delta(counted()), (3, 1));
+        let (router, link) = (&router, &link);
+        let unread = refused(Call::ReadLink, libc::EACCES, || {
+            router.readlink(link, gate())
+        });
+        assert!(unread.unwrap().done.is_err());
+        assert_eq!(delta(counted()), (4, 2));
     }
 
     /// SETATTR, checked, is one request of its export (main's handler made

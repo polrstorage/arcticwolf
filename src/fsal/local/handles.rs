@@ -1707,8 +1707,8 @@ mod tests {
             }
             Op::Readlink => (
                 nothing,
-                t.worked(fs.readlink(&t.link).await)?,
-                t.failed(fs.readlink(file).await)?,
+                t.worked(crate::fsal::text_of(fs, &t.link).await)?,
+                t.failed(crate::fsal::text_of(fs, file).await)?,
             ),
             Op::Link | Op::LinkChecked => {
                 // A name too long for the filesystem gets past every check

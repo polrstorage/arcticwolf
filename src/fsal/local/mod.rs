@@ -973,33 +973,16 @@ impl Filesystem for LocalFilesystem {
         .await?
     }
 
-    async fn readlink(&self, handle: &FileHandle) -> Result<LinkText> {
-        let handle = handle.clone();
-
-        // Anything but a symbolic link is `InvalidInput`, which is also
-        // what readlink(2) says of one.
-        let (id, target) = self
-            .on_worker(handle, |pool, handle, _| {
-                pool::done(|| {
-                    let link = pool.open(&handle, Requires::SymbolicLink)?;
-                    let id = link.id();
-                    let target =
-                        calls::read_link(&link).context(format!("Failed to read symlink {id}"))?;
-                    Ok::<_, anyhow::Error>((id, target))
-                })
-            })
-            .await??;
-
-        // The text as it is stored, byte for byte, as nfsd sends it
-        // (`nfs3svc_encode_readlinkres`, fs/nfsd/nfs3xdr.c): RFC 1813
-        // section 3.3.5, the data "is not interpreted". A link holds no
-        // empty text and no NUL, which `readlink(2)` could not give.
-        let text = LinkText::new(&target)
-            .with_context(|| format!("Symlink {id} holds no text a link can"))?;
-
-        debug!("READLINK: {} -> {}", id, text);
-
-        Ok(text)
+    async fn readlink(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+    ) -> Result<Checked<(LinkText, Option<FileAttributes>)>, Stopped> {
+        let trip = self.on_worker((handle.clone(), gate), |pool, (handle, gate), _| {
+            pool::done(|| read_link_checked(pool, &handle, &gate))
+        });
+        trip.await
+            .unwrap_or_else(|error| Err(Stopped::Failed(error)))
     }
 
     async fn link(
@@ -2669,6 +2652,39 @@ fn look_up_checked(
         let after = dir.meta_now().ok();
         let dir_after = after.map(|meta| LocalFilesystem::metadata_to_attr(&meta, fsid));
         Ok((handle, object_attrs, dir_after))
+    });
+    Ok(Checked { attrs, done })
+}
+
+/// READLINK's work: the object `handle` names held, `gate` judged on it, and
+/// the text of the link it is read from it. The attributes the gate judged
+/// go with a refusal, and with a link that could not be read; those of a
+/// link that was read are asked of it after (the reading moves its atime).
+fn read_link_checked(
+    pool: &pool::Opener,
+    handle: &FileHandle,
+    gate: &Gate,
+) -> Result<Checked<(LinkText, Option<FileAttributes>)>, Stopped> {
+    let link = pool.open(handle, Requires::Any).map_err(Stopped::Failed)?;
+    let attrs = attributes(pool, &link).map_err(Stopped::Failed)?;
+    if let Err(stopped) = judged_held(gate, &link, link.meta()) {
+        return Err(seeing(stopped, || Some(attrs)));
+    }
+    let id = link.id();
+    let read = calls::read_link(&link).context(format!("Failed to read symlink {id}"));
+    // The text as it is stored, byte for byte, as nfsd sends it
+    // (`nfs3svc_encode_readlinkres`, fs/nfsd/nfs3xdr.c): RFC 1813
+    // section 3.3.5, the data "is not interpreted". A link holds no
+    // empty text and no NUL, which `readlink(2)` could not give.
+    let text = read.and_then(|text| {
+        LinkText::new(&text).with_context(|| format!("Symlink {id} holds no text a link can"))
+    });
+    let done = text.map(|text| {
+        debug!("READLINK: {} -> {}", id, text);
+        // The same object, and so the same `fsid`.
+        let after = link.meta_now().ok();
+        let after = after.map(|meta| LocalFilesystem::metadata_to_attr(&meta, attrs.fsid));
+        (text, after)
     });
     Ok(Checked { attrs, done })
 }
@@ -5879,17 +5895,19 @@ mod tests {
         for (name, text) in &texts {
             let link = trees.link(name, text).await;
             assert_eq!(
-                fs.readlink(&link).await.unwrap(),
+                crate::fsal::text_of(fs, &link).await.unwrap(),
                 crate::fsal::name::checked_text(text),
                 "{name}"
             );
         }
 
         for name in ["file", "dir"] {
-            let error = fs.readlink(&trees.handle(name).await).await.unwrap_err();
+            let handle = trees.handle(name).await;
+            let error = crate::fsal::text_of(fs, &handle).await.unwrap_err();
+            let ftype = fs.getattr(&handle).await.unwrap().ftype;
             assert_eq!(
-                kind_of(&error),
-                Some(io::ErrorKind::InvalidInput),
+                refusal_of(&error),
+                Some(Refused::Kind(io::ErrorKind::InvalidInput, ftype)),
                 "{name}: {error:#}"
             );
         }
@@ -6667,7 +6685,11 @@ mod tests {
                     )
                     .await,
                 ),
-                Op::Readlink => said(fs.readlink(&self.link).await.map(|text| text.to_string())),
+                Op::Readlink => said(
+                    crate::fsal::text_of(fs, &self.link)
+                        .await
+                        .map(|text| text.to_string()),
+                ),
                 Op::Link | Op::LinkChecked if second => made(
                     crate::fsal::faulty::link_as(op, fs, &self.spare, dir, &checked_entry("new"))
                         .await,
@@ -7282,7 +7304,7 @@ pub(crate) mod descriptors_per_request {
                     .await?;
                 }
                 Op::Readlink => {
-                    fs.readlink(&self.link).await?;
+                    crate::fsal::text_of(fs, &self.link).await?;
                 }
                 Op::Link | Op::LinkChecked => {
                     crate::fsal::faulty::link_as(
@@ -7814,7 +7836,7 @@ mod trips {
                     .await?;
                 }
                 Op::Readlink => {
-                    fs.readlink(&self.link).await?;
+                    crate::fsal::text_of(fs, &self.link).await?;
                 }
                 Op::Link => {
                     fs.link(file, &self.root, &entry("second")).await?;
@@ -8083,7 +8105,10 @@ mod trips {
                 "RENAME",
                 fs.rename(&doomed, &e("n"), dir, &e("m")).await.map(drop),
             ),
-            failed("READLINK", fs.readlink(&doomed).await.map(drop)),
+            failed(
+                "READLINK",
+                crate::fsal::text_of(fs, &doomed).await.map(drop),
+            ),
             failed("FSSTAT", fs.fs_stats(&doomed).await.map(drop)),
         ];
         for (call, said) in opened_nothing {

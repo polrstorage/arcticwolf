@@ -350,7 +350,10 @@ async fn every_change_is_synced_before_it_is_answered() {
                 .await
             }
             Op::Readdir => holds(s, "READDIR", &[], collect::whole(fs, root, 10)).await,
-            Op::Readlink => holds(s, "READLINK", &[], fs.readlink(&s.handle("link").await)).await,
+            Op::Readlink => {
+                let link = s.handle("link").await;
+                holds(s, "READLINK", &[], crate::fsal::text_of(fs, &link)).await
+            }
             Op::FsStats => holds(s, "FSSTAT", &[], fs.fs_stats(root)).await,
             Op::Write => {
                 holds(

@@ -6,10 +6,12 @@ use anyhow::{Result, anyhow};
 use bytes::BytesMut;
 use tracing::{debug, warn};
 
-use crate::fsal::{LinkText, NfsBackend, Requires};
+use crate::fsal::{LinkText, NfsBackend, Requires, Stopped, Want};
 use crate::protocol::v3::nfs::{NfsMessage, nfsstat3};
 use crate::protocol::v3::rpc::RpcMessage;
 use crate::rpc::auth::Credentials;
+
+use super::access_check::ReadOnly;
 
 /// Handle READLINK procedure
 ///
@@ -24,9 +26,7 @@ pub async fn handle_readlink(
     xid: u32,
     args_data: &[u8],
     filesystem: &dyn NfsBackend,
-    // No permission check: attribute and link-target reads only need a
-    // valid handle (RFC 1813 §4.4), so the credential is unused here.
-    _cred: &Credentials,
+    cred: &Credentials,
 ) -> Result<BytesMut> {
     debug!("NFS READLINK: xid={}", xid);
 
@@ -35,51 +35,59 @@ pub async fn handle_readlink(
 
     debug!("  symlink: {} bytes", args.symlink.0.len());
 
-    // Get symlink attributes before operation (for post_op_attr)
-    let symlink_attr_before = filesystem.getattr(&args.symlink.0).await.ok();
-
-    // READLINK is for a symbolic link (RFC 1813 §3.3.5), and of anything
-    // else the RFC makes its example of NFS3ERR_INVAL (§2.6). A handle
-    // whose attributes could not be had is left to the backend to refuse.
-    if let Some(attrs) = &symlink_attr_before
-        && let Err(status) = super::perm::of_kind(attrs, Requires::SymbolicLink)
-    {
-        debug!("READLINK denied: {:?}", status);
-        let symlink_attr = Some(NfsMessage::fsal_to_fattr3(attrs));
-        return create_readlink_response(xid, status, symlink_attr, None);
-    }
-
-    // Read the symlink target
-    match filesystem.readlink(&args.symlink.0).await {
-        Ok(target) => {
-            debug!("READLINK OK: target = {}", target);
-
-            // Get symlink attributes after operation
-            let symlink_attr_after = match filesystem.getattr(&args.symlink.0).await {
-                Ok(attr) => Some(NfsMessage::fsal_to_fattr3(&attr)),
-                Err(e) => {
-                    warn!("Failed to get symlink attributes after readlink: {}", e);
-                    None
-                }
+    // A symbolic link (RFC 1813 §3.3.5), of any export, and no permission
+    // on it: §4.4 names none for READLINK, and nfsd asks none
+    // (`nfsd_readlink`, fs/nfsd/vfs.c: `fh_verify` with `S_IFLNK` and
+    // `NFSD_MAY_NOP`). Judged by the backend on the link it reads, in the
+    // same call.
+    let gate = super::access_check::gate(
+        filesystem,
+        &args.symlink.0,
+        cred,
+        Requires::SymbolicLink,
+        ReadOnly::Serves,
+        Want::Nothing,
+    );
+    let read = match filesystem.readlink(&args.symlink.0, gate).await {
+        Ok(read) => read,
+        Err(stopped) => {
+            // Of anything but a link the RFC makes READLINK its example
+            // of NFS3ERR_INVAL (§2.6), and the reply has the object's
+            // attributes; an object that could not be had is answered as
+            // GETATTR of its handle, and there are none.
+            let status = super::access_check::stopped_status(&stopped);
+            debug!("READLINK denied: {:?}", status);
+            let seen = match &stopped {
+                Stopped::Refused { seen, .. } => seen.as_ref(),
+                Stopped::Failed(_) => None,
             };
+            let symlink_attr = seen.map(NfsMessage::fsal_to_fattr3);
+            return create_readlink_response(xid, status, symlink_attr, None);
+        }
+    };
 
-            create_readlink_response(xid, nfsstat3::NFS3_OK, symlink_attr_after, Some(target))
+    match read.done {
+        Ok((target, after)) => {
+            debug!("READLINK OK: target = {}", target);
+            if after.is_none() {
+                warn!("Failed to get symlink attributes after readlink");
+            }
+            let symlink_attr = after.as_ref().map(NfsMessage::fsal_to_fattr3);
+            create_readlink_response(xid, nfsstat3::NFS3_OK, symlink_attr, Some(target))
         }
         Err(e) => {
             warn!("READLINK failed: {}", e);
-
-            let status = read_status(&e);
-
-            // Get symlink attributes for failure case
-            let symlink_attr = symlink_attr_before.map(|attr| NfsMessage::fsal_to_fattr3(&attr));
-
-            create_readlink_response(xid, status, symlink_attr, None)
+            // The link was had, and its attributes with it.
+            let symlink_attr = Some(NfsMessage::fsal_to_fattr3(&read.attrs));
+            create_readlink_response(xid, read_status(&e), symlink_attr, None)
         }
     }
 }
 
-/// The status of a READLINK the backend failed with `e`: by the type of
-/// the error and the OS error in it, never by its words.
+/// The status of a READLINK whose link the backend held and could not
+/// read, for `e`: by the type of the error and the OS error in it, never
+/// by its words. (A link it could not hold is no failure of the reading:
+/// [`stopped_status`](super::access_check::stopped_status).)
 ///
 /// - A handle that reaches no object:
 ///   [`handle_status`](super::error::handle_status).
@@ -165,22 +173,28 @@ mod tests {
     use tempfile::TempDir;
     use xdr_codec::Pack;
 
-    /// The status of the reply to a READLINK of what `handle` names.
-    async fn readlink_status(backend: &dyn NfsBackend, handle: Vec<u8>) -> i32 {
+    /// The reply to a READLINK of what `handle` names.
+    async fn readlink(backend: &dyn NfsBackend, handle: Vec<u8>) -> BytesMut {
         let mut args = Vec::new();
         fhandle3(handle).pack(&mut args).unwrap();
-        let reply = handle_readlink(1, &args, backend, &Credentials::root())
+        handle_readlink(1, &args, backend, &Credentials::root())
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// The status of the reply to a READLINK of what `handle` names.
+    async fn readlink_status(backend: &dyn NfsBackend, handle: Vec<u8>) -> i32 {
+        let reply = readlink(backend, handle).await;
         // The status follows the 24-byte accepted RPC header.
         i32::from_be_bytes(reply[24..28].try_into().unwrap())
     }
 
-    /// Only a link is read as one, and the handler says so itself before
-    /// the backend is asked: the backend here fails every READLINK it
-    /// gets, with an error that is no "invalid argument".
+    /// Only a link is read as one, and anything else is refused before the
+    /// reading: the backend here fails to read every link, with an error
+    /// that is no "invalid argument". The object's attributes follow the
+    /// refusal: its type is there.
     #[tokio::test]
-    async fn anything_but_a_link_is_inval_before_the_backend_is_asked() {
+    async fn anything_but_a_link_is_inval_before_it_is_read() {
         let root = TempDir::new().unwrap();
         std::fs::write(root.path().join("file"), b"data").unwrap();
         std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
@@ -193,9 +207,16 @@ mod tests {
         backend.fail(Op::Readlink, std::io::ErrorKind::Other);
 
         let inval = nfsstat3::NFS3ERR_INVAL as i32;
-        assert_eq!(readlink_status(&backend, file).await, inval);
-        assert_eq!(readlink_status(&backend, top).await, inval);
-        // The link does reach the backend, which fails as it was told to.
+        // NF3REG and NF3DIR (RFC 1813 2.5).
+        for (handle, ftype) in [(file, 1u32), (top, 2)] {
+            let reply = readlink(&backend, handle).await;
+            assert_eq!(reply[24..28], inval.to_be_bytes());
+            assert_eq!(reply[28..32], 1u32.to_be_bytes());
+            assert_eq!(reply[32..36], ftype.to_be_bytes());
+            // Header (24), status, post_op_attr's flag and fattr3 (84).
+            assert_eq!(reply.len(), 116);
+        }
+        // The link is read, which fails as it was told to.
         let io = nfsstat3::NFS3ERR_IO as i32;
         assert_eq!(readlink_status(&backend, link).await, io);
     }
@@ -309,5 +330,111 @@ mod tests {
         // Words alone say nothing.
         let said = anyhow::anyhow!("No such file, Permission denied, Invalid argument");
         assert_eq!(read_status(&said), nfsstat3::NFS3ERR_IO);
+    }
+
+    /// A link whose handle does not open is answered as GETATTR of the same
+    /// handle, whatever the errno (`classify_handle_error`), and with no
+    /// attributes: the errno of the open is not the link's, and is never
+    /// answered as one of `readlink(2)`. The local backend, its
+    /// `open_by_handle_at(2)` refused by the kernel.
+    #[tokio::test]
+    async fn a_link_that_does_not_open_is_answered_as_getattr_answers_it() {
+        use crate::test_refused_calls::{Call, refused};
+        let root = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
+        let fs = LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let top = fs.root_file_handle();
+        let link = fs.lookup(&top, &checked_lookup("link")).await.unwrap();
+        let mut args = Vec::new();
+        fhandle3(link).pack(&mut args).unwrap();
+
+        let (jukebox, stale, io) = (
+            nfsstat3::NFS3ERR_JUKEBOX as i32,
+            nfsstat3::NFS3ERR_STALE as i32,
+            nfsstat3::NFS3ERR_IO as i32,
+        );
+        let wanted = [
+            ("ENOMEM", libc::ENOMEM, jukebox),
+            ("ETIMEDOUT", libc::ETIMEDOUT, jukebox),
+            ("ESTALE", libc::ESTALE, stale),
+            ("EACCES", libc::EACCES, io),
+            ("EPERM", libc::EPERM, io),
+            ("ENFILE", libc::ENFILE, io),
+            ("EINVAL", libc::EINVAL, io),
+            ("EMFILE", libc::EMFILE, io),
+            ("EIO", libc::EIO, io),
+            ("ENOKEY", libc::ENOKEY, io),
+            ("ENOSYS", libc::ENOSYS, io),
+            ("ENXIO", libc::ENXIO, io),
+            ("ENODEV", libc::ENODEV, io),
+        ];
+        let mut answered = Vec::new();
+        for (name, errno, _) in wanted {
+            let (fs, args, cred) = (&fs, &args, &Credentials::root());
+            let (attributes, text) = refused(Call::OpenByHandle, errno, || async move {
+                (
+                    crate::nfs::getattr::handle_getattr(1, args, fs, cred).await,
+                    handle_readlink(1, args, fs, cred).await.unwrap(),
+                )
+            });
+            let status = |reply: &[u8]| i32::from_be_bytes(reply[24..28].try_into().unwrap());
+            answered.push((
+                name,
+                status(&attributes.unwrap()),
+                status(&text),
+                text[28..].to_vec(),
+            ));
+        }
+        // (errno, GETATTR, READLINK, what follows READLINK's status)
+        let wanted = wanted.map(|(name, _, status)| (name, status, status, vec![0; 4]));
+        assert_eq!(answered, wanted);
+    }
+
+    /// The attributes of a reply are the link's once its text is read: the
+    /// reading moves its atime (`touch_atime` in `do_readlinkat`,
+    /// fs/stat.c), and the reply has it moved, as nfsd's, whose attributes
+    /// are read as the reply is encoded (`svcxdr_encode_post_op_attr`,
+    /// fs/nfsd/nfs3xdr.c). RFC 1813 3.3.5: "The post-operation attributes".
+    #[tokio::test]
+    async fn the_attributes_are_the_links_once_it_is_read() {
+        use std::os::unix::fs::MetadataExt;
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("link");
+        std::os::unix::fs::symlink("file", &path).unwrap();
+        // Long before the link's mtime: `relatime` moves it when it is read.
+        let times = [libc::timespec {
+            tv_sec: 1000,
+            tv_nsec: 0,
+        }; 2];
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path is NUL-terminated and, with the times, outlives
+        // the call.
+        let set = unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        let local =
+            LocalFilesystem::new(root.path(), 1, crate::fsal::HandleKey::for_test()).unwrap();
+        let top = local.root_file_handle();
+        let link = local.lookup(&top, &checked_lookup("link")).await.unwrap();
+        let mut args = Vec::new();
+        fhandle3(link).pack(&mut args).unwrap();
+
+        let reply = handle_readlink(1, &args, &local, &Credentials::root())
+            .await
+            .unwrap();
+
+        let moved = std::fs::symlink_metadata(&path).unwrap().atime();
+        assert_ne!(moved, 1000, "the filesystem moves no atime (noatime?)");
+        // Header (24), status, post_op_attr's flag; then of fattr3 the
+        // type, mode, nlink, uid, gid (20), size, used, rdev, fsid and
+        // fileid (40), and the atime.
+        let atime = u32::from_be_bytes(reply[92..96].try_into().unwrap());
+        assert_eq!(i64::from(atime), moved);
     }
 }

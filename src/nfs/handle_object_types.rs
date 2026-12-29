@@ -1464,7 +1464,9 @@ mod tests {
             let Some(target) = fixture.target(kind) else {
                 continue;
             };
-            let text = fixture.backend.readlink(handle).await.unwrap();
+            let text = crate::fsal::text_of(&fixture.backend, handle)
+                .await
+                .unwrap();
             let made = link_text(kind, fixture.outside.path()).map(crate::fsal::name::checked_text);
             assert_eq!(Some(text), made);
             let inside = target.starts_with(fixture.export.path());

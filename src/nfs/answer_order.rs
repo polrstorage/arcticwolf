@@ -424,7 +424,8 @@ mod tests {
 
     /// An object whose last name goes the moment the request has opened
     /// it is still the request's: READ reads it, WRITE writes it, COMMIT
-    /// commits it, LOOKUP looks in it, and each answers NFS3_OK, as nfsd does once
+    /// commits it, LOOKUP looks in it, READLINK reads its text, and each
+    /// answers NFS3_OK, as nfsd does once
     /// `fh_verify` holds the object's dentry. When the gate was a call of
     /// its own, the operation opened the handle a second time, found the
     /// object gone and answered NFS3ERR_STALE; the check and the act are
@@ -432,12 +433,13 @@ mod tests {
     #[tokio::test]
     async fn an_object_removed_once_opened_is_still_acted_on() {
         use crate::fsal::LocalFilesystem;
-        let cases: [(&str, u32, fn(&[u8]) -> Wire); 4] = [
+        let cases: [(&str, u32, fn(&[u8]) -> Wire); 5] = [
             ("READ", 6, read),
             ("WRITE", 7, |handle| write(handle, 0)),
             ("COMMIT", 21, commit),
             // A directory, looked up in by its own name.
             ("LOOKUP", 3, |handle| fh(handle).text(".")),
+            ("READLINK", 5, fh),
         ];
         let mut wrong = Vec::new();
         for (what, procedure, arguments) in cases {
@@ -445,6 +447,8 @@ mod tests {
             let victim = data.path().join("victim");
             if procedure == 3 {
                 std::fs::create_dir(&victim).unwrap();
+            } else if procedure == 5 {
+                std::os::unix::fs::symlink("text", &victim).unwrap();
             } else {
                 std::fs::write(&victim, b"content").unwrap();
             }
@@ -470,12 +474,14 @@ mod tests {
                 .await
                 .unwrap();
             let (status, _) = nfsstat3::unpack(&mut std::io::Cursor::new(&reply[24..28])).unwrap();
-            if victim.exists() {
+            if std::fs::symlink_metadata(&victim).is_ok() {
                 wrong.push(format!("{what}: the file was not removed"));
             } else if status != nfsstat3::NFS3_OK {
                 wrong.push(format!("{what}: {status:?}"));
             } else if procedure == 6 && !reply.ends_with(b"cont") {
                 wrong.push(format!("{what}: not the data of the file"));
+            } else if procedure == 5 && !reply.ends_with(b"text") {
+                wrong.push(format!("{what}: not the text of the link"));
             }
         }
         assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
