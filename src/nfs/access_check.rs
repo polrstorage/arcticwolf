@@ -129,7 +129,7 @@ async fn judged(
 /// Returns the attributes so the handler can reuse them. In one order at
 /// every gate: a handle the backend cannot resolve maps through
 /// [`classify_handle_error`] (usually `NFS3ERR_STALE`); then an object of
-/// another kind gets the status of [`super::perm::of_kind`]; then a
+/// another kind gets its status ([`refused_status`]); then a
 /// read-only export refuses what `read_only` says it refuses, with
 /// `NFS3ERR_ROFS`, whoever asks; then a permission miss is
 /// `NFS3ERR_ACCES`.

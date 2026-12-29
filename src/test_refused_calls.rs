@@ -21,6 +21,8 @@ pub(crate) enum Call {
     OpenByHandle,
     /// `getdents64(2)`: a directory read.
     ReadDirectory,
+    /// `readlinkat(2)`: the text of a link held.
+    ReadLink,
 }
 
 /// What `work` came to with `call` refused as `errno`. What the work uses
@@ -71,6 +73,7 @@ fn refuse(call: Call, errno: i32) {
         Call::Hold => libc::SYS_openat,
         Call::OpenByHandle => libc::SYS_open_by_handle_at,
         Call::ReadDirectory => libc::SYS_getdents64,
+        Call::ReadLink => libc::SYS_readlinkat,
     } as u32;
     // `struct seccomp_data` (linux/seccomp.h): the call's number at 0, and
     // its third argument, `openat`'s flags, at 32, low half first.

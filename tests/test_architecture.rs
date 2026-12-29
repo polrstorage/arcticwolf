@@ -1758,6 +1758,12 @@ fn the_checked_procedures_call_only_the_checked_operation() {
             &[".lookup(", ".getattr("],
         ),
         (
+            "src/nfs/readlink.rs",
+            // The one form there is: it takes the gate.
+            ".readlink(",
+            &[".getattr(", ".look("],
+        ),
+        (
             "src/nfs/remove.rs",
             ".remove_checked(",
             &[".remove(", ".getattr(", ".lookup(", "check_sticky("],

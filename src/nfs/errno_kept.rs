@@ -42,8 +42,8 @@ mod tests {
 
     /// The local backend, its own calls refused by the kernel: RENAME that
     /// cannot hold the entry it moves, REMOVE and RMDIR that cannot hold
-    /// the entry the sticky rule judges, and READLINK that cannot open its
-    /// handle are answered by the errno, and nothing is changed.
+    /// the entry the sticky rule judges, and READLINK that cannot read the
+    /// link it holds are answered by the errno, and nothing is changed.
     #[tokio::test]
     async fn an_error_the_local_backend_copies_or_wraps_keeps_its_number() {
         let tree = TempDir::new().unwrap();
@@ -91,7 +91,7 @@ mod tests {
             let gone = refused(Call::Hold, errno, || {
                 crate::nfs::rmdir::handle_rmdir(&rmdir, fs, stranger)
             });
-            let read = refused(Call::OpenByHandle, errno, || {
+            let read = refused(Call::ReadLink, errno, || {
                 crate::nfs::readlink::handle_readlink(1, &readlink, fs, superuser)
             });
             answered.push((

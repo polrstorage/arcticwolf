@@ -272,8 +272,13 @@ impl Filesystem for Watched<'_> {
         )
     }
 
-    async fn readlink(&self, handle: &FileHandle) -> Result<LinkText> {
-        self.note(self.backend.readlink(handle).await, &[handle])
+    async fn readlink(
+        &self,
+        handle: &FileHandle,
+        gate: Gate,
+    ) -> Result<Checked<(LinkText, Option<FileAttributes>)>, Stopped> {
+        let answer = self.backend.readlink(handle, gate).await;
+        self.checked(answer, handle, |read| read.done.as_ref().err())
     }
 
     async fn link(
@@ -830,9 +835,10 @@ mod tests {
     /// own ESTALE; and every request whose object is removed between the
     /// handler's gate and the operation itself, by a real removal, is
     /// NFS3ERR_STALE. A request whose operation judges its gate on the
-    /// object it holds (READ, WRITE, COMMIT, LOOKUP:
-    /// `Filesystem::read_checked` and the others) has no moment between them: its object, removed
-    /// once held, is still acted on (`nfs::answer_order`).
+    /// object it holds (READ, WRITE, COMMIT, LOOKUP, READLINK:
+    /// `Filesystem::read_checked` and the others) has no moment between
+    /// them: its object, removed once held, is still acted on
+    /// (`nfs::answer_order`).
     #[tokio::test]
     async fn a_gone_object_is_stale_whatever_call_meets_it() {
         use crate::fsal::Unusable;
@@ -885,6 +891,7 @@ mod tests {
                     | Op::FsStats
                     | Op::Read
                     | Op::ReadChecked
+                    | Op::Readlink
                     | Op::Write
                     | Op::WriteChecked
                     | Op::Commit

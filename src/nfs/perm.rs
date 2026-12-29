@@ -6,7 +6,7 @@
 //! [`crate::fsal::Gate`], judged there, on what a GETATTR read
 //! (`super::access_check`) or in the backend's own trip
 //! (`Filesystem::read_checked` and the rest). What stays here is NFSv3's:
-//! the status an object of another kind is answered ([`of_kind`]).
+//! the bits an entry's directory is asked for ([`MODIFY_ENTRIES`]).
 //! SETATTR's decision is the FSAL's (`access::may_set`, the set-gid bit a
 //! caller may give among its rules), judged by the backend in the
 //! object's section, and answered with the statuses of
@@ -18,30 +18,25 @@
 //! again as the object is made, and by the procedures whose backend call
 //! judges the gate on the object it acts on, in one trip.
 
-use crate::fsal::{FileAttributes, Requires};
-use crate::protocol::v3::nfs::nfsstat3;
-
-use super::error::status_for_kind;
-
 pub use crate::fsal::access::{EXEC, READ, WRITE};
 /// What adding or removing an entry takes: write and search on the directory.
 pub const MODIFY_ENTRIES: u32 = WRITE | EXEC;
 
-/// Whether the object described by `attrs` is of the kind `kind`, and
-/// when it is not, the status that says so: `NFS3ERR_NOTDIR` where a
-/// directory is required; where a regular file is, `NFS3ERR_ISDIR` for a
-/// directory and `NFS3ERR_INVAL` for anything else. [`Requires::check`]
-/// holds the whole table and its basis.
-pub fn of_kind(attrs: &FileAttributes, kind: Requires) -> Result<(), nfsstat3> {
-    kind.check(attrs.ftype).map_err(status_for_kind)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::fsal::access::Identity;
-    use crate::fsal::{FileTime, FileType, SetAttributes, SetTime};
-    use crate::protocol::v3::nfs::nfstime3;
+    use crate::fsal::{
+        FileAttributes, FileTime, FileType, Gate, Requires, SetAttributes, SetTime, Subject,
+    };
+    use crate::protocol::v3::nfs::{nfsstat3, nfstime3};
+
+    /// Whether a gate for an object of the kind `kind` lets through the one
+    /// `attrs` describes, and the status its refusal is answered with.
+    fn of_kind(attrs: &FileAttributes, kind: Requires) -> Result<(), nfsstat3> {
+        Gate::without_permission(kind, false)
+            .judge(&Subject::mode_only(attrs.into()))
+            .map_err(super::super::error::refused_status)
+    }
 
     /// Whether `who` may set `wanted` on the object described by `attrs`,
     /// and whether the object is still as the client saw it (`guard`, the
