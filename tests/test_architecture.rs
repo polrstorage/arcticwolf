@@ -1665,35 +1665,54 @@ fn operation_answer_reads_a_checked_call_as_its_operation() {
     );
 }
 
-/// The calls of the backend that judge no gate (`Filesystem::read`,
-/// `write`, `commit`), and the files of the NFS layer that may still make
-/// one, with how many times: none. A handler serving a client makes the
-/// checked call, which judges the caller on the object it acts on
-/// (`read_checked` and the others). The forwarders of `stale.rs`, which
-/// pass every call of the trait on, are not handlers. Nor is a LOOKUP made
-/// any more for a rule of the handler's own: the entries the sticky rule
-/// and RENAME's rule on a directory moved judge are held by the backend
-/// (`rename_checked`).
-const UNCHECKED: &[(&str, &[(&str, usize)])] = &[
-    (".read(", &[]),
-    (".write(", &[]),
-    (".commit(", &[]),
-    (".lookup(", &[]),
-    (".rename(", &[]),
-    (".link(", &[]),
-];
+/// The methods of `Filesystem` that act on a handle, judge no gate of
+/// their own and may still be called by a handler: the fetches that take
+/// any kind of object, whose failure is that of the handle and nothing
+/// else, answered by `classify_handle_error` (src/nfs/error.rs).
+const FETCHES: &[&str] = &["getattr", "look", "fs_stats"];
+
+/// The other calls that open a handle and judge no gate, and the files of
+/// the NFS layer that make them, with how many times.
+///
+/// `listing::list` (src/fsal/listing.rs) calls `Filesystem::readdir`, which
+/// opens the directory again after the gate's look at it: a failure of that
+/// second open is answered by `dir_reply::status_of` as one of the listing.
+/// To be closed by a READDIR whose gate is judged in the same call.
+const UNCHECKED: &[(&str, &[(&str, usize)])] = &[(
+    "listing::list(",
+    &[("src/nfs/readdir.rs", 1), ("src/nfs/readdirplus.rs", 1)],
+)];
 
 /// No shipped line of the NFS layer makes an unchecked call of the
-/// backend but where [`UNCHECKED`] lists it: a handler added or changed
-/// that reads, writes or commits without its gate fails here.
+/// backend but where [`UNCHECKED`] lists it. A handler serving a client
+/// calls what judges the caller on the object it acts on, and says apart
+/// an object that could not be had: a method that answers a `Stopped`
+/// (`read_checked` and the others, `readlink`), or one of [`FETCHES`]. The
+/// methods are read from the trait, so that one added to it is refused
+/// here until it does. The forwarders of `stale.rs`, which pass every call
+/// of the trait on, are not handlers.
 #[test]
 fn no_handler_makes_an_unchecked_call() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(root.join("src/fsal/mod.rs")).unwrap();
+    let mut needles: Vec<(String, &[(&str, usize)])> = methods_of(&source, "Filesystem")
+        .into_iter()
+        .filter(|(name, answers)| {
+            let stops = answers.ends_with(",Stopped>") || answers.ends_with(",StoppedAt>");
+            !stops && !FETCHES.contains(&name.as_str())
+        })
+        .map(|(name, _)| (format!(".{name}("), [].as_slice()))
+        .collect();
+    assert!(
+        needles.iter().any(|(needle, _)| needle == ".read("),
+        "the unchecked methods were not read from the trait: {needles:?}"
+    );
+    needles.extend(UNCHECKED.iter().map(|(call, by)| (call.to_string(), *by)));
     let mut files = Vec::new();
     rust_files(&root.join("src/nfs"), &mut files);
     let mut wrong = Vec::new();
-    for (needle, allowed) in UNCHECKED {
-        let mut found: Vec<(String, usize)> = Vec::new();
+    for (needle, allowed) in &needles {
+        let mut found = Vec::new();
         for file in &files {
             let shown = file.strip_prefix(root).unwrap().display().to_string();
             if shown == "src/nfs/stale.rs" {
@@ -1702,25 +1721,21 @@ fn no_handler_makes_an_unchecked_call() {
             let code = code_of(&fs::read_to_string(file).unwrap());
             let calls: Vec<usize> = production_lines(&code)
                 .into_iter()
-                .filter(|(_, line)| line.contains(needle))
+                .filter(|(_, line)| line.contains(needle.as_str()))
                 .map(|(number, _)| number)
                 .collect();
-            if !calls.is_empty() {
-                found.push((shown.clone(), calls.len()));
-            }
             let listed = allowed.iter().find(|(name, _)| *name == shown);
-            if listed.map_or(0, |(_, count)| *count) != calls.len() {
+            let listed = listed.map_or(0, |(_, count)| *count);
+            if listed != calls.len() {
                 wrong.push(format!(
-                    "{shown}: `{needle}` at lines {calls:?}, where {} are listed",
-                    listed.map_or(0, |(_, count)| *count)
+                    "{shown}: `{needle}` at lines {calls:?}, where {listed} are listed"
                 ));
             }
+            found.push(shown);
         }
         for (name, _) in allowed.iter() {
-            if !found.iter().any(|(shown, _)| shown == name) {
-                wrong.push(format!(
-                    "{name} is listed for `{needle}` and makes no such call"
-                ));
+            if !found.iter().any(|shown| shown == name) {
+                wrong.push(format!("{name} is listed for `{needle}` and is no file"));
             }
         }
     }
