@@ -188,13 +188,18 @@ What the locks do not do:
   - A client on the node itself (a volume the kubelet mounts) kept its locks
     at 50 of 50 kills of the server (SIGKILL) and 15 of 15 deletions of its
     pod; clients in pods at 50 of 50 deletions and, with their last lock
-    call 8 to 35 s before, at 100 of 100 kills.
+    call 8 to 35 s before, at 100 of 100 kills; one whose last call was
+    minutes before, at 6 of 6 deletions and 6 of 6 kills.
   - Limit: a client in a pod that makes lock calls as the server is killed
-    lost its locks at 5 of 100 kills (1 of 20 in a later run): k3s's network
-    policy controller lets its connection pass kube-proxy's refusal, and it
-    comes back too late. The application is not told, and another client can
-    take the lock. The client's kernel logs "lockd: failed to reclaim lock",
-    and `arcticwolfctl metrics` counts `reclaims_refused`.
+    lost its locks at 5 of 100 kills (1 of 20 in a later run). While the
+    Service has no pod, kube-proxy refuses connections to it, but k3s's
+    network policy controller lets a pod's pass before that: they leave the
+    node, nobody answers, and the client comes back after 60 s, too late.
+    With kube-proxy's refusal put first (by hand, to measure it) the client
+    came back after 6 s, and none lost a lock at 100 kills. The application
+    is not told, and another client can take the lock. The client's kernel
+    logs "lockd: failed to reclaim lock", and `arcticwolfctl metrics` counts
+    `reclaims_refused`.
   - Limit: a node that mounts the server through two Services keeps only the
     locks taken through the one `notify_name` names (4 of 4 lost through the
     other), and new locks then waited the full 45 s. This is one node's
@@ -203,11 +208,25 @@ What the locks do not do:
     the deletion, 28 to 29 s when a client did not take its locks again.
   - Files, with or without locks: calls made as the server ends can hang, at
     19 of 25 restarts from a pod (78 s) and 4 of 25 from the node (71 to
-    134 s). Measured from pods, `publishNotReadyAddresses: true` on the
-    Service left 4 of 25; with a second container in the server's pod that
-    has `lifecycle.preStop.sleep.seconds: 1` (1 s, not more), none of 30.
+    134 s); otherwise they wait 3 s. From a pod the reason is the limit
+    above, and how long is up to the network outside the node. From the
+    node all 4 were deletions, where the pod's address was gone before the
+    client first tried again.
+  - What helps files is in the deployment, not in the server. Measured from
+    pods, `publishNotReadyAddresses: true` on the Service left 4 of 25
+    (deletions again); with it, a second container in the server's pod that
+    has `lifecycle.preStop.sleep.seconds: 1`, whose pod keeps its address
+    for that second and refuses: none of 30 (15 deletions, 15 rollouts),
+    3 s each. Not more than 1 s: a rollout waits for the old pod to go, and
+    with 5 s its clients came back to a Service without a pod, at 9 of 10
+    (81 s). The new pod was there 0.8 s before the clients came: a node
+    where it starts more slowly may need another way. These two settings
+    were measured with files, not with locks, and not from the node.
   - Not kept (not measured): locks when the server's node is lost without a
-    word (power, network).
+    word (power, network). Nothing ends the clients' connections then, and
+    their nodes go on sending them to the pod that is gone, for two minutes
+    and more after the client has given one up: longer than the 45 s (read
+    in Linux's and kube-proxy's sources). The application is not told.
   - Not measured: a client on another node than the server; a Service by
     IPVS or nftables.
 - The same with the state in a Secret, by the manifests of
