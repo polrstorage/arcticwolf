@@ -1,7 +1,19 @@
 name: NFS Test Factory
 
+# CI gives no input and tests an image it builds. release.yml gives
+# both: the suites then run against the image a release would name,
+# pulled by its digest, with the scripts of the commit it was built from.
 on:
   workflow_call:
+    inputs:
+      ref:
+        description: "The commit to check out; the caller's own when empty"
+        type: string
+        default: ''
+      image:
+        description: 'An image to test in place of a build: <name>@sha256:<digest>'
+        type: string
+        default: ''
 
 jobs:
   nfstest:
@@ -13,20 +25,41 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
 
       # The checker that judges the suites below, against its own tests.
       - name: Test the known-failures checker
         run: ./ci/nfstest.sh selftest
 
       - name: Setup Earthly
+        if: inputs.image == ''
         uses: earthly/actions-setup@43211c7a0eae5344d6d79fb4aaf209c8f8866203 # v1.0.13
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build Docker image
+        if: inputs.image == ''
         run: |
           make image
           docker tag freezevicente/arcticwolf:latest arcticwolf:test
+
+      # Only by its digest: a tag can be given to other bytes between
+      # this run and the release. Pulled as anyone may, the image being
+      # public; were it not, this step fails.
+      - name: Pull the image under test
+        if: inputs.image != ''
+        shell: bash
+        env:
+          UNDER_TEST: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$UNDER_TEST" =~ ^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "$UNDER_TEST: not an image named by its digest" >&2
+            exit 1
+          fi
+          docker pull "$UNDER_TEST"
+          docker tag "$UNDER_TEST" arcticwolf:test
 
       # The test steps live in ci/nfstest.sh so they can also be run
       # outside GitHub Actions.

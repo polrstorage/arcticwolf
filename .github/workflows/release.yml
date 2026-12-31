@@ -3,12 +3,14 @@ name: Release
 # A release of the commit a tag vX.Y.Z or vX.Y.Z-rcN names. Nothing is
 # built: the image head-image.yml published for that commit (sha-<commit>)
 # is given the tag's name by digest, and the tarball's binaries are copied
-# out of that same image. The logic is ci/release.sh, tested by
-# `ci/nfstest.sh selftest`; the jobs here only call it.
+# out of that same image. Before it is named, that image goes through the
+# client suites CI runs (nfstest-factory.yml): CI passed for the commit,
+# but on an image it built for itself. The logic is ci/release.sh, tested
+# by `ci/nfstest.sh selftest`; the jobs here only call it.
 #
 # workflow_dispatch is the trial: a tag's name and a commit, and every
-# check and the stage run as for a tag, but no image is named, no release
-# is made and no tag is pushed.
+# check, the suites and the stage run as for a tag, but no image is named,
+# no release is made and no tag is pushed.
 on:
   push:
     tags: ['v*']
@@ -132,10 +134,22 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # The image by its digest, with the scripts of the tag's commit. Its
+  # time limits are the factory's own.
+  suites:
+    name: Client suites on the image
+    needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/nfstest-factory.yml
+    with:
+      ref: ${{ needs.check.outputs.commit }}
+      image: ghcr.io/${{ needs.check.outputs.image }}@${{ needs.check.outputs.digest }}
+
   publish-image:
     name: Name the image after the tag
     if: github.event_name == 'push'
-    needs: [check, stage]
+    needs: [check, stage, suites]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
