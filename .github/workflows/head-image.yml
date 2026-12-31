@@ -30,38 +30,63 @@ jobs:
           ref: ${{ github.event_name == 'push' && github.sha || 'refs/heads/main' }}
           persist-credentials: false
 
+      # A commit's image is built once. The nightly run, and a run made
+      # again, find it and leave it: a release names that image by its
+      # digest (release.yml), and a second build of one commit is other
+      # bytes under the same name. A registry that does not say whether
+      # it has the image fails the run (ci/release.sh find).
+      - name: Look for the commit's image
+        id: found
+        shell: bash
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          name="${GITHUB_REPOSITORY_OWNER,,}/arcticwolf"
+          revision=$(git rev-parse HEAD)
+          echo "NAME=$name" >> "$GITHUB_ENV"
+          echo "REVISION=$revision" >> "$GITHUB_ENV"
+          ci/release.sh find ghcr.io "$name" "sha-$revision" | tee -a "$GITHUB_OUTPUT"
+
       - uses: earthly/actions-setup@43211c7a0eae5344d6d79fb4aaf209c8f8866203 # v1.0.13
+        if: steps.found.outputs.digest == ''
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           version: v0.8.16
 
       - name: Build the commit image
+        if: steps.found.outputs.digest == ''
         shell: bash
         run: |
           set -euo pipefail
-          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
-          revision=$(git rev-parse HEAD)
-          make image IMAGE_REPO="$repo" IMAGE_TAG="sha-$revision"
-          echo "IMAGE=$repo/arcticwolf" >> "$GITHUB_ENV"
-          echo "REVISION=$revision" >> "$GITHUB_ENV"
+          make image IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" IMAGE_TAG="sha-$REVISION"
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        if: steps.found.outputs.digest == ''
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish the commit image and update head for current main
+      - name: Publish the commit image
+        if: steps.found.outputs.digest == ''
+        run: docker push "ghcr.io/$NAME:sha-$REVISION"
+
+      # head is the commit's image by its digest, built now or found:
+      # the same bytes under both names.
+      - name: Update head for current main
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          docker push "$IMAGE:sha-$REVISION"
           main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
           if [[ "$REVISION" != "$main_sha" ]]; then
             echo "main is now at $main_sha. Skipping the head tag for $REVISION."
             exit 0
           fi
-          docker tag "$IMAGE:sha-$REVISION" "$IMAGE:head"
-          docker push "$IMAGE:head"
+          digest=$(ci/release.sh digest ghcr.io "$NAME" "sha-$REVISION")
+          ci/release.sh retag ghcr.io "$NAME" "$digest" head
