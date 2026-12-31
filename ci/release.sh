@@ -16,6 +16,10 @@
 #   ci/release.sh digest <registry> <name> <reference>
 #       Prints the digest of <registry>/<name>:<reference>, or fails
 #       saying there is no such image.
+#   ci/release.sh find <registry> <name> <reference>
+#       Prints `digest=<digest>` (for $GITHUB_OUTPUT), or `digest=` when
+#       the registry says it has no such image (HTTP 404). Any other
+#       answer fails: not having been told is not the image's absence.
 #   ci/release.sh stage <tag> <commit> <image> <out-dir>
 #       From the image: each binary's --version is exactly
 #       `<binary> <version> (<commit>)`; the binaries are copied out, the
@@ -131,23 +135,34 @@ auth_header() {
 }
 
 # Prints the digest of <registry> <name> <reference> (a tag or a digest).
+# With `or-none` after them, a reference the registry does not have
+# (HTTP 404) prints nothing and is no failure.
 manifest_digest() {
-  local auth status headers
+  local auth status headers digest
   auth="$(auth_header "$1" "$2" pull)"
   headers="$(mktemp -p "${SCRATCH}")"
   status="$(curl -sS -o /dev/null -D "${headers}" -w '%{http_code}' -I \
     ${auth:+-H "${auth}"} -H "Accept: ${MANIFEST_TYPES}" \
     "${SCHEME}://$1/v2/$2/manifests/$3")" || fail "$1: no answer"
+  if [ "${status}" = 404 ] && [ "${4:-}" = or-none ]; then
+    return 0
+  fi
   [ "${status}" = 200 ] || fail "no image $1/$2:$3 (HTTP ${status})"
-  tr -d '\r' <"${headers}" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p'
+  digest="$(tr -d '\r' <"${headers}" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p')"
+  [ -n "${digest}" ] || fail "$1/$2:$3: the registry named no digest"
+  echo "${digest}"
 }
 
 cmd_digest() {
   [ "$#" -eq 3 ] || fail "usage: digest <registry> <name> <reference>"
+  manifest_digest "$@"
+}
+
+cmd_find() {
+  [ "$#" -eq 3 ] || fail "usage: find <registry> <name> <reference>"
   local digest
-  digest="$(manifest_digest "$@")"
-  [ -n "${digest}" ] || fail "$1/$2:$3: the registry named no digest"
-  echo "${digest}"
+  digest="$(manifest_digest "$@" or-none)"
+  echo "digest=${digest}"
 }
 
 cmd_retag() {
@@ -255,13 +270,13 @@ glibc_needed() {
 }
 
 case "${1:-}" in
-  tag | on-main | ci-green | digest | stage | retag)
+  tag | on-main | ci-green | digest | find | stage | retag)
     command="cmd_${1//-/_}"
     shift
     "${command}" "$@"
     ;;
   *)
-    echo "usage: $0 <tag|on-main|ci-green|digest|stage|retag> ..." >&2
+    echo "usage: $0 <tag|on-main|ci-green|digest|find|stage|retag> ..." >&2
     exit 2
     ;;
 esac

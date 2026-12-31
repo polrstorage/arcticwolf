@@ -10,10 +10,11 @@ Usage: ci/release-tests/run.py
   commit's build would): the image of the right commit is staged, its
   tarball holds what it should and its .sha256 is right; an image of
   another commit, and a tag of another version, are refused;
-- digest and retag: against a registry stub here (the manifest calls of
-  the distribution API, over http): a name is given to a digest with the
-  digest kept, and a name the registry does not have is said to be
-  missing.
+- digest, find and retag: against a registry stub here (the manifest
+  calls of the distribution API, over http): a name is given to a digest
+  with the digest kept, and a name the registry does not have is said to
+  be missing; find tells an image that is not there from a registry that
+  did not say.
 
 on-main and ci-green ask GitHub, and are not run here. Needs docker and
 python3. Prints one line per case; exits 1 if any case is not as
@@ -69,6 +70,7 @@ class Registry(http.server.BaseHTTPRequestHandler):
     """The manifest calls of the distribution API, in memory."""
 
     manifests = {}  # reference (tag or digest) -> (content type, bytes)
+    refused = set()  # references answered 500, as a registry in trouble
 
     def log_message(self, *args):
         pass
@@ -79,6 +81,10 @@ class Registry(http.server.BaseHTTPRequestHandler):
 
     def _answer(self, with_body):
         found = self.manifests.get(self._name_ref() or "")
+        if self._name_ref() in self.refused:
+            self.send_response(500)
+            self.end_headers()
+            return
         if found is None:
             self.send_response(404)
             self.end_headers()
@@ -198,6 +204,16 @@ try:
     expect("the digest of a commit's image", ["digest", registry, "o/arcticwolf", f"sha-{COMMIT}"], 0, digest, http_env)
     expect("a commit with no image is said to have none", ["digest", registry, "o/arcticwolf", f"sha-{OTHER}"], 1,
            f"no image {registry}/o/arcticwolf:sha-{OTHER} (HTTP 404)", http_env)
+    expect("an image that is there is found, by its digest", ["find", registry, "o/arcticwolf", f"sha-{COMMIT}"], 0,
+           f"digest={digest}\n", http_env)
+    got, out = release("find", registry, "o/arcticwolf", f"sha-{OTHER}", env=http_env)
+    case("an image that is not there is found absent, and that is no failure", got == 0 and out == "digest=\n",
+         f"status {got}", out)
+    Registry.refused.add(f"sha-{OTHER}")
+    expect("a registry that does not say is not taken for an absent image",
+           ["find", registry, "o/arcticwolf", f"sha-{OTHER}"], 1,
+           f"no image {registry}/o/arcticwolf:sha-{OTHER} (HTTP 500)", http_env)
+    Registry.refused.clear()
     expect("a name given to a digest keeps it", ["retag", registry, "o/arcticwolf", digest, "v0.1.0-rc1"], 0,
            f"{registry}/o/arcticwolf:v0.1.0-rc1 is {digest}", http_env)
     kept = Registry.manifests.get("v0.1.0-rc1")
