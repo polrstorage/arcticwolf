@@ -15,7 +15,9 @@ times its rate, on 4 KiB reads), 4 to 11% behind with one, and well
 behind on chmod, create and link, which arcticwolf syncs before
 answering.
 
-Status: no release yet. NFSv4 is the next goal.
+Status: v0.1.0, the first release, serves NFSv3
+([releases](https://github.com/polrstorage/arcticwolf/releases)). NFSv4
+is the next goal.
 
 ## Quick start
 
@@ -23,6 +25,7 @@ On a Linux machine with Docker and an NFS client (`nfs-common` on Debian
 and Ubuntu). The image is built for x86-64 only; elsewhere,
 `make image IMAGE_REPO=local IMAGE_TAG=dev` (it needs Earthly) builds
 `local/arcticwolf:dev` from this repository, to name in step 2 instead.
+Step 2 names the release; the tag `head` is main's newest commit.
 
 1. A directory to export, the key the server signs its file handles
    with, and a configuration with one export:
@@ -41,7 +44,7 @@ and Ubuntu). The image is built for x86-64 only; elsewhere,
    ```sh
    docker run -d --name arcticwolf --cap-add DAC_READ_SEARCH \
      -v "$PWD/arcticwolf:/etc/arcticwolf:ro" -v "$PWD/arcticwolf/export:/export" \
-     ghcr.io/polrstorage/arcticwolf:head
+     ghcr.io/polrstorage/arcticwolf:v0.1.0
    ```
 
 3. Mount it, with `nolock` because this server has no state directory,
@@ -101,6 +104,11 @@ the image built from the commit, into a one-node k3s cluster
 server on the pod network behind a Service, its state in a Kubernetes
 Secret and no state volume
 ([Behind a Kubernetes Service](docs/container.md#behind-a-kubernetes-service)).
+
+Both name the image `head`, built from main's newest commit, as the
+files are main's. To run a release, check its tag out
+(`git checkout v0.1.0`) and write it as `newTag` in the
+`kustomization.yaml` you apply.
 
 ## Documentation
 
